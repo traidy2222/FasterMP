@@ -316,10 +316,12 @@ mod tests {
                 ..Default::default()
             };
             let (state, sizes) = (&mut self.state, &mut self.sizes);
-            let output = self.context.clone().run_ui(raw, |ui| {
+            let mut output = self.context.clone().run_ui(raw, |ui| {
                 actions.clear();
                 state.show(ui, &view, sizes, Path::new("."), pressed, &mut actions);
             });
+            // Nothing is painted here, and egui minds textures dropped unseen.
+            output.textures_delta.clear();
             (actions, output)
         }
     }
