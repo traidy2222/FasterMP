@@ -39,6 +39,8 @@ pub enum Action {
 pub struct State {
     /// The action waiting for a key, and when the wait began.
     waiting: Option<(&'static str, f64)>,
+    /// The last key pressed for it cannot be used: it waits for another.
+    refused: bool,
     /// Asked to be sure before resetting everything.
     confirm_reset: bool,
 }
@@ -47,10 +49,14 @@ pub struct State {
 /// Escape stops the choice, and the mouse is what clicked.
 const NOT_CHOSEN: [u32; 3] = [0x01, 0x02, 0x1B];
 
-/// The first key pressed since the last frame, for the action waiting.
-pub fn pressed_key(m: &Mod) -> Option<u32> {
+/// The first key pressed since the last frame, for the action waiting
+/// (`id`), or the mouse button held where it can have one.
+pub fn pressed_key(m: &Mod, id: &str) -> Option<u32> {
     if m.key_pressed(0x1B) {
         return Some(0x1B);
+    }
+    if let Some(button) = crate::keys::mouse_held(id) {
+        return Some(button);
     }
     (0x03..=0xFE)
         .filter(|k| !NOT_CHOSEN.contains(k))
@@ -65,6 +71,7 @@ impl State {
 
     pub fn cancel(&mut self) {
         self.waiting = None;
+        self.refused = false;
         self.confirm_reset = false;
     }
 
@@ -83,8 +90,13 @@ impl State {
             && let Some(key) = pressed
             && now - since > 0.15
         {
-            self.waiting = None;
-            if key != 0x1B {
+            // One it cannot have is said so, and the wait goes on: ending
+            // it there looked as if the key was not heard.
+            self.refused = key != 0x1B && !crate::keys::takes(id, key);
+            if !self.refused {
+                self.waiting = None;
+            }
+            if key != 0x1B && !self.refused {
                 actions.push(Action::Set {
                     id,
                     pad: false,
@@ -178,7 +190,12 @@ impl State {
                     if ui.button("Reset all to defaults").clicked() {
                         self.confirm_reset = true;
                     }
-                    if self.waiting.is_some() {
+                    if self.waiting.is_some() && self.refused {
+                        ui.colored_label(
+                            RED,
+                            "That key can't be used for this. Press another, or Escape to keep the one it has.",
+                        );
+                    } else if self.waiting.is_some() {
                         ui.colored_label(
                             PINK,
                             "Press the key to use, or Escape to keep the one it has.",
@@ -206,7 +223,9 @@ impl State {
     ) {
         ui.label(&row.label.to_string());
         let waiting = self.waiting() == Some(row.id);
-        let text = if waiting {
+        let text = if waiting && self.refused {
+            RichText::new("Not that key...").color(RED)
+        } else if waiting {
             RichText::new("Press a key...").color(PINK)
         } else {
             RichText::new(&row.key)
@@ -218,6 +237,7 @@ impl State {
         );
         if button.clicked() {
             self.waiting = if waiting { None } else { Some((row.id, now)) };
+            self.refused = false;
         }
         let mut pad = row.pad;
         egui::ComboBox::from_id_salt(("pad", row.id))
@@ -252,5 +272,82 @@ impl State {
                 });
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(id: &'static str, key: &str) -> Setting {
+        Setting { id, label: "An action", menu_control: false, key: key.into(), pad: 0, pad_name: "Unbound".into(), default: true }
+    }
+
+    /// The page as `ui::settings` runs it: frame by frame, with a click at
+    /// `click` or a key pressed.
+    struct Page {
+        context: egui::Context,
+        state: State,
+        sizes: browser::State,
+        time: f64,
+    }
+
+    impl Page {
+        fn new() -> Page {
+            let context = egui::Context::default();
+            Page { context, state: State::default(), sizes: browser::State::default(), time: 1.0 }
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>, pressed: Option<u32>, step: f64) -> (Vec<Action>, egui::FullOutput) {
+            self.time += step;
+            let rows: Vec<Setting> = ["menu", "console", "ride", "spawn", "chat", "command_chat", "roster", "talk", "up", "down", "left", "right", "accept", "back", "secondary", "tertiary", "page_up", "page_down"]
+                .into_iter().enumerate().map(|(i, id)| { let mut r = row(id, if id == "chat" { "T" } else { "Some key" }); r.menu_control = i > 7; r }).collect();
+            let pads = crate::keys::pad_choices();
+            let view = View { rows: &rows, pads: &pads, note: None, back: false };
+            let mut actions = Vec::new();
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0))),
+                time: Some(self.time),
+                events,
+                focused: true,
+                ..Default::default()
+            };
+            let (state, sizes) = (&mut self.state, &mut self.sizes);
+            let output = self.context.clone().run_ui(raw, |ui| {
+                actions.clear();
+                state.show(ui, &view, sizes, Path::new("."), pressed, &mut actions);
+            });
+            (actions, output)
+        }
+    }
+
+    fn find_text(shape: &egui::Shape, text: &str) -> Option<egui::Pos2> {
+        match shape {
+            egui::Shape::Text(t) if t.galley.text() == text => Some(t.pos + t.galley.size() / 2.0),
+            egui::Shape::Vec(v) => v.iter().find_map(|s| find_text(s, text)),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_key_pressed_after_clicking_its_button_is_bound() {
+        let mut page = Page::new();
+        for _ in 0..3 {
+            page.frame(vec![], None, 0.02);
+        }
+        let (_, out) = page.frame(vec![], None, 0.02);
+        let at = out.shapes.iter().find_map(|s| find_text(&s.shape, "T")).expect("the chat key's button");
+        let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        page.frame(vec![egui::Event::PointerMoved(at)], None, 0.02);
+        page.frame(vec![press(true)], None, 0.02);
+        page.frame(vec![press(false)], None, 0.06);
+        assert_eq!(page.state.waiting(), Some("chat"));
+        page.frame(vec![], None, 0.5);
+        // Shift is none of chat's: said so, and still waiting.
+        let (actions, out) = page.frame(vec![], Some(0xA0), 0.02);
+        assert_eq!((actions.as_slice(), page.state.waiting()), (&[][..], Some("chat")));
+        assert!(out.shapes.iter().any(|s| find_text(&s.shape, "Not that key...").is_some()));
+        let (actions, _) = page.frame(vec![], Some(0x59), 0.02);
+        assert_eq!(actions, [Action::Set { id: "chat", pad: false, value: 0x59 }]);
     }
 }

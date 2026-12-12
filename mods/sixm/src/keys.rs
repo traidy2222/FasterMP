@@ -269,6 +269,18 @@ fn key_ok(k: u32) -> bool {
 fn hold_key(k: u32) -> bool {
     HOLD_KEYS.iter().any(|r| r.1 == k)
 }
+/// Whether the action `id` can have the key `k` at all.
+pub fn takes(id: &str, k: u32) -> bool {
+    key_ok(k) || holds(id) && hold_key(k)
+}
+/// Whether the action `id` is held, so it can have a mouse button.
+fn holds(id: &str) -> bool {
+    index(id) == Some(Talk)
+}
+/// The mouse buttons held that the action `id` can have: larp reports none.
+pub fn mouse_held(id: &str) -> Option<u32> {
+    (0x04..=0x06).find(|&k| holds(id) && mouse_down(k))
+}
 pub fn pad_primary(bits: u32) -> u32 {
     let non_modifier = bits & !MODS;
     if non_modifier == 0 {
@@ -943,6 +955,12 @@ mod tests {
         assert!(!pad_edge_matches(0, pad::B, pad::A));
         assert!(!pad_edge_matches(0, pad::LEFT_SHOULDER | pad::LEFT, pad::LEFT));
         assert!(pad_edge_matches(pad::LEFT_SHOULDER, pad::LEFT_SHOULDER | pad::LEFT, pad::LEFT));
+    }
+    #[test]
+    fn only_talk_takes_a_mouse_button_or_a_held_key() {
+        assert!(takes("talk", 0x05) && takes("talk", vk::SHIFT) && takes("talk", b'N' as u32));
+        assert!(!takes("chat", 0x05) && !takes("chat", vk::SHIFT) && takes("chat", b'Y' as u32));
+        assert!(!takes("talk", 0x60), "the number pad");
     }
     #[test]
     fn chord_does_not_also_trigger_plain_dpad() {
