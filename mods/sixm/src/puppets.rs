@@ -3669,13 +3669,15 @@ fn steer_vehicle(m: &Mod, p: &mut Puppet, veh: Guid, s: &PlayerState, authority_
     // reading back 0, until it was put in place 45-64 m behind (2026-12-13;
     // parked close by it goes at once). Waking its physics didn't move it;
     // SET_VEHICLE_FORWARD_SPEED does. A copy made a moment ago is left
-    // alone, as a boat's is.
+    // alone, as a boat's is. Shared traffic has `traffic_push`, which looks
+    // for cars in front.
     if p.road_born.is_none_or(|(g, _)| g != veh) { p.road_born = Some((veh, now)); }
-    if !protect && fresh_owner && !crate::flight::floats(m, s.vehicle)
+    if !protect && fresh_owner && !matches!(source, "ambient_shared" | "npc_copy") && !crate::flight::floats(m, s.vehicle)
         && measured.is_some_and(|r| r.x.hypot(r.y) < 0.3)
         && p.road_born.is_some_and(|(_, t)| now.saturating_duration_since(t) >= Duration::from_secs(1))
         && p.road_woken.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(500))
         && let Some(push) = world::heading(m, veh).and_then(|h| road_push(h, s.velocity))
+        && !someone_ahead(m, Vector3::new(s.velocity[0], s.velocity[1], 0.0), at, driver)
         && !retired(veh) && !crate::tp::busy()
     {
         p.road_woken = Some(now);
