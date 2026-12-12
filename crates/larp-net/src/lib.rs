@@ -343,6 +343,17 @@ mod tests {
         assert!(e.contains(&Event::Bundle(bundle.clone())));
         assert!(e.iter().any(|e| matches!(e, Event::Notice(t) if t.contains("nothing"))));
 
+        // The same files come a few times, however often they are asked for;
+        // changed files come again.
+        let bundles = |e: &[Event], b: &Bundle| e.iter().filter(|e| matches!(e, Event::Bundle(x) if x == b)).count();
+        for _ in 0..200 {
+            a.fetch("chat");
+        }
+        assert_eq!(bundles(&events(&a, 600), &bundle) + 1, usize::from(server::MAX_SAME_RESOURCE));
+        let long = "n".repeat(5000);
+        a.fetch(&long);
+        assert!(events(&a, 300).iter().any(|e| matches!(e, Event::Notice(t) if t.contains("nnn") && t.len() < 100)));
+
         a.emit("chat:message", vec!["hello".into()]);
         a.command("me waves");
         handle.emit(server::Target::All, "chat:add", vec![serde_json::json!({"text": "hi all"})]);
@@ -388,6 +399,9 @@ mod tests {
         let started: Vec<&Event> = e.iter().filter(|e| matches!(e, Event::Started(_))).collect();
         assert_eq!(started, vec![&Event::Started(changed.reference())], "once: the same files again change nothing");
         assert!(e.contains(&Event::Stopped("chat".into())));
+        handle.start_resource(changed.clone());
+        a.fetch("chat");
+        assert_eq!(bundles(&events(&a, 300), &changed), 1);
 
         a.close();
         std::thread::sleep(Duration::from_millis(300));
