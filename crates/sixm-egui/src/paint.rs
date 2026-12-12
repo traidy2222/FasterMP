@@ -775,6 +775,9 @@ pub unsafe fn frame(chain: *mut c_void) -> Result<(), String> {
         }
         // Said as a failure, so the menus without egui take over.
         let Some(queue) = hook::queue_of(&swap_chain) else {
+            if hook::none_seen_yet() {
+                return Ok(());
+            }
             return Err("the queue this swap chain presents with is not known".into());
         };
         if painter

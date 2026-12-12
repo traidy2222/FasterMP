@@ -298,9 +298,16 @@ fn key(
 }
 
 /// Whether [`SHIFT`] or [`CONTROL`] is held, by the left or the right key.
+/// Not Ctrl while the right Alt is: Windows reports AltGr as both, and it
+/// types characters (`@` on a German keyboard).
 fn either_down(m: &Mod, virtual_key: u32) -> bool {
+    held(virtual_key, |k| m.key_down(k))
+}
+
+fn held(virtual_key: u32, down: impl Fn(u32) -> bool) -> bool {
+    const RIGHT_ALT: u32 = 0xA5;
     let left = 0xA0 + (virtual_key - SHIFT) * 2;
-    [virtual_key, left, left + 1].into_iter().any(|k| m.key_down(k))
+    !(virtual_key == CONTROL && down(RIGHT_ALT)) && [virtual_key, left, left + 1].into_iter().any(down)
 }
 
 /// What the player did since the last frame, as egui takes it.
@@ -444,6 +451,15 @@ pub fn command(m: &Mod, what: Option<&str>, value: Option<&str>) -> Result<Strin
 #[cfg(test)]
 mod tests {
     use super::points_per_pixel;
+
+    #[test]
+    fn either_ctrl_is_ctrl_but_altgr_is_not() {
+        use super::{CONTROL, SHIFT, held};
+        let with = |keys: &'static [u32]| move |k| keys.contains(&k);
+        assert!(held(CONTROL, with(&[0xA2])) && held(CONTROL, with(&[0xA3])) && held(CONTROL, with(&[0x11])));
+        assert!(held(SHIFT, with(&[0xA1])) && !held(SHIFT, with(&[0xA2])));
+        assert!(!held(CONTROL, with(&[0xA2, 0xA5])), "AltGr");
+    }
 
     #[test]
     fn the_interface_follows_the_resolution_and_the_size_chosen() {

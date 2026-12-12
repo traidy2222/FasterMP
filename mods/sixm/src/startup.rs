@@ -5,7 +5,8 @@
 //! start, before the player could update or turn anything off (2026-12-13).
 //! Should drawing ever end it again, a note in the data folder counts the
 //! runs of this build that ended within [`SETTLED`] of their first tick;
-//! after [`MOST`] of them sixm starts with the menus it had before egui.
+//! after [`MOST`] of them sixm starts with the menus it had before egui,
+//! and the start after that tries again.
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -22,6 +23,8 @@ enum Step {
     Loaded,
     /// The first tick was then; the note goes once the game lived on.
     Ticking(Instant),
+    /// With the older menus: once this run lives on, the next tries again.
+    Older(Option<Instant>),
     Done,
 }
 static STEP: Mutex<Step> = Mutex::new(Step::Loaded);
@@ -43,8 +46,8 @@ fn counted(dir: &Path, build: u32) -> u32 {
 pub fn may_draw(m: &Mod) -> bool {
     let may = counted(&m.data_dir(), crate::update::BUILD) < MOST;
     if !may {
-        *STEP.lock().unwrap_or_else(|e| e.into_inner()) = Step::Done;
-        m.log(&format!("ui: the game ended {MOST} times right after it started: the older menus this time (delete {NOTE} in sixm's data folder to try the new ones again)"));
+        *STEP.lock().unwrap_or_else(|e| e.into_inner()) = Step::Older(None);
+        m.log(&format!("ui: the game ended {MOST} times right after it started: the older menus this time; the next start tries the new ones again"));
     }
     may
 }
@@ -54,6 +57,14 @@ pub fn tick(m: &Mod) {
     let mut step = STEP.lock().unwrap_or_else(|e| e.into_inner());
     match *step {
         Step::Done => {}
+        Step::Older(None) => *step = Step::Older(Some(Instant::now())),
+        Step::Older(Some(since)) => {
+            // One more that ends early brings the older menus back.
+            if since.elapsed() >= SETTLED {
+                let _ = std::fs::write(m.data_dir().join(NOTE), format!("{} {}", crate::update::BUILD, MOST - 1));
+                *step = Step::Done;
+            }
+        }
         Step::Loaded => {
             let (dir, build) = (m.data_dir(), crate::update::BUILD);
             let _ = std::fs::write(dir.join(NOTE), format!("{build} {}", counted(&dir, build) + 1));

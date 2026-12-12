@@ -441,6 +441,12 @@ unsafe fn kept_queue(chain: &IDXGISwapChain3) -> Option<ID3D12CommandQueue> {
     }
 }
 
+/// No queue was seen yet where the swap chains do not say theirs: the next
+/// frame may know.
+pub fn none_seen_yet() -> bool {
+    QUEUE_AT.load(Ordering::Acquire) == 0 && SEEN_QUEUE.load(Ordering::Acquire) == 0
+}
+
 /// The queue `chain` presents with; none where that is not certain.
 pub unsafe fn queue_of(chain: &IDXGISwapChain3) -> Option<ID3D12CommandQueue> {
     // SAFETY: the chain presenting now; the seen queue is held with a reference.
