@@ -1,9 +1,17 @@
 //! The swap chain's presents, hooked after the fact.
 //!
 //! A swap chain of our own (on a hidden window) shares its vtable with the
-//! game's, so patching ours patches the game's. The queue the game presents
-//! with is asked of its swap chain; where that is refused, it is the first
-//! direct queue seen executing lists on the swap chain's device.
+//! game's, so patching ours patches the game's.
+//!
+//! A frame may only be drawn into from the queue its swap chain was made
+//! with. Guessing it (the first direct queue seen executing) is right only
+//! until frame generation, whose own swap chain and queue present for the
+//! game: build 183 drew from the game's queue there, and D3D12 removed the
+//! device for it (0x887A002B, "writing to a shared resource with read-only
+//! access"; VODKA with DLSS frame generation, 2026-12-13). So the queue is
+//! read from the swap chain: where a swap chain of ours, made with a queue
+//! we know, keeps it. Only where that is not found is the one queue seen
+//! taken, and only while it is the only one; else nothing is drawn.
 
 use std::ffi::c_void;
 use std::sync::Mutex;
@@ -20,7 +28,10 @@ use windows_sys::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_PIN,
     GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW, GetModuleHandleExW,
 };
-use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+use windows_sys::Win32::System::Memory::{
+    MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD,
+    PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY, VirtualProtect, VirtualQuery,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
 
 use crate::paint;
@@ -43,6 +54,13 @@ static OFF: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 /// A direct queue seen executing lists, held with a reference.
 static SEEN_QUEUE: AtomicUsize = AtomicUsize::new(0);
+/// Another direct queue executed lists too: which presents is not known.
+static SEEN_MORE: AtomicBool = AtomicBool::new(false);
+/// How far into a swap chain its queue is kept (0: not found), and the
+/// vtables of the swap chains and queues that is true of.
+static QUEUE_AT: AtomicUsize = AtomicUsize::new(0);
+static CHAIN_KIND: AtomicUsize = AtomicUsize::new(0);
+static QUEUE_KIND: AtomicUsize = AtomicUsize::new(0);
 /// Where each hook was put: the slot, our function and what was there.
 static PATCHES: Mutex<Vec<(usize, usize, usize)>> = Mutex::new(Vec::new());
 
@@ -69,6 +87,8 @@ pub fn installed() -> bool {
 /// where in the vtable they are kept.
 static PRESENT_REAL: AtomicUsize = AtomicUsize::new(0);
 static PRESENT1_REAL: AtomicUsize = AtomicUsize::new(0);
+static EXECUTE_REAL: AtomicUsize = AtomicUsize::new(0);
+static EXECUTE_SLOT: AtomicUsize = AtomicUsize::new(0);
 static PRESENT_SLOT: AtomicUsize = AtomicUsize::new(0);
 static PRESENT1_SLOT: AtomicUsize = AtomicUsize::new(0);
 
@@ -244,6 +264,7 @@ pub fn install() -> Result<(), String> {
             let chain = factory
                 .CreateSwapChainForHwnd(&queue, HWND(window), &desc, None, None)
                 .map_err(|e| format!("egui: no swap chain of our own: {e}"))?;
+            learn_queue_place(&chain, &queue);
             let vtable = *(chain.as_raw() as *const *const usize);
             for (index, real, slot) in [
                 (SLOT_PRESENT, &PRESENT_REAL, &PRESENT_SLOT),
@@ -258,12 +279,22 @@ pub fn install() -> Result<(), String> {
                 real.store(method, Ordering::Release);
                 slot.store(at as usize, Ordering::Release);
             }
-            let ok = patch(
-                queue.as_raw(),
-                SLOT_EXECUTE,
-                execute as *const () as usize,
-                &EXECUTE,
-            ) && patch(
+            // The same way out of a ring for the queue's method. Where it is
+            // not found only that is missing.
+            let at = (*(queue.as_raw() as *const *const usize)).add(SLOT_EXECUTE);
+            if let Some(method) = pristine(at) {
+                EXECUTE_REAL.store(method, Ordering::Release);
+                EXECUTE_SLOT.store(at as usize, Ordering::Release);
+            }
+            // Queues are watched only where the swap chains do not say theirs.
+            let ok = (QUEUE_AT.load(Ordering::Acquire) != 0
+                || patch(
+                    queue.as_raw(),
+                    SLOT_EXECUTE,
+                    execute as *const () as usize,
+                    &EXECUTE,
+                ))
+                && patch(
                 chain.as_raw(),
                 SLOT_PRESENT,
                 present as *const () as usize,
@@ -339,6 +370,7 @@ pub fn uninstall() {
         std::thread::sleep(Duration::from_millis(1));
     }
     paint::release();
+    SEEN_MORE.store(false, Ordering::Release);
     let queue = SEEN_QUEUE.swap(0, Ordering::AcqRel) as *mut c_void;
     if !queue.is_null() {
         // SAFETY: the reference taken in `execute`.
@@ -346,12 +378,78 @@ pub fn uninstall() {
     }
 }
 
-/// The queue `chain` presents with.
+/// How many bytes from `at` on can be read, at most `most`.
+fn readable(at: usize, most: usize) -> usize {
+    let mut to = at;
+    while to < at + most {
+        // SAFETY: a plain query about an address.
+        let region = unsafe {
+            let mut region: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+            if VirtualQuery(to as *const c_void, &mut region, size_of_val(&region)) == 0 {
+                break;
+            }
+            region
+        };
+        const READ: u32 = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+        if region.State != MEM_COMMIT || region.Protect & READ == 0 || region.Protect & PAGE_GUARD != 0 {
+            break;
+        }
+        to = region.BaseAddress as usize + region.RegionSize;
+    }
+    to.saturating_sub(at).min(most)
+}
+
+/// Finds where `chain`, made with `queue`, keeps it.
+unsafe fn learn_queue_place(chain: &IDXGISwapChain1, queue: &ID3D12CommandQueue) {
+    QUEUE_AT.store(0, Ordering::Release);
+    let Ok(chain) = chain.cast::<IDXGISwapChain3>() else {
+        return;
+    };
+    // SAFETY: live objects; only bytes that can be read are.
+    unsafe {
+        let (at, wanted) = (chain.as_raw() as usize, queue.as_raw() as usize);
+        let words = readable(at, 0x1000) / 8;
+        // Not the first word: the vtable.
+        if let Some(i) = (1..words).find(|i| ((at + i * 8) as *const usize).read_volatile() == wanted) {
+            CHAIN_KIND.store((at as *const usize).read(), Ordering::Release);
+            QUEUE_KIND.store((wanted as *const usize).read(), Ordering::Release);
+            QUEUE_AT.store(i * 8, Ordering::Release);
+        }
+    }
+}
+
+/// The queue `chain` keeps, if it is a swap chain and a queue of the kinds
+/// [`learn_queue_place`] saw.
+unsafe fn kept_queue(chain: &IDXGISwapChain3) -> Option<ID3D12CommandQueue> {
+    let place = QUEUE_AT.load(Ordering::Acquire);
+    let at = chain.as_raw() as usize;
+    // SAFETY: the chain presenting now; what it points to is read only
+    // where it can be, and used only as the kind of object it is.
+    unsafe {
+        if place == 0 || (at as *const usize).read() != CHAIN_KIND.load(Ordering::Acquire) {
+            return None;
+        }
+        let queue = ((at + place) as *const usize).read_volatile();
+        if queue == 0
+            || queue % 8 != 0
+            || readable(queue, 8) < 8
+            || (queue as *const usize).read() != QUEUE_KIND.load(Ordering::Acquire)
+        {
+            return None;
+        }
+        ID3D12CommandQueue::from_raw_borrowed(&(queue as *mut c_void)).cloned()
+    }
+}
+
+/// The queue `chain` presents with; none where that is not certain.
 pub unsafe fn queue_of(chain: &IDXGISwapChain3) -> Option<ID3D12CommandQueue> {
     // SAFETY: the chain presenting now; the seen queue is held with a reference.
     unsafe {
-        if let Ok(queue) = chain.GetDevice::<ID3D12CommandQueue>() {
+        if let Some(queue) = kept_queue(chain) {
             return Some(queue);
+        }
+        if QUEUE_AT.load(Ordering::Acquire) != 0 || SEEN_MORE.load(Ordering::Acquire) {
+            return None;
         }
         let seen = SEEN_QUEUE.load(Ordering::Acquire) as *mut c_void;
         let queue = ID3D12CommandQueue::from_raw_borrowed(&seen)?.clone();
@@ -364,9 +462,14 @@ pub unsafe fn queue_of(chain: &IDXGISwapChain3) -> Option<ID3D12CommandQueue> {
 
 unsafe extern "system" fn execute(queue: *mut c_void, count: u32, lists: *const *mut c_void) {
     let _call = Call::enter();
+    let (_depth, outermost) = Depth::enter(&EXECUTING);
     // SAFETY: the queue executing now, then the method as it was.
     unsafe {
-        if SEEN_QUEUE.load(Ordering::Acquire) == 0
+        // Only where the swap chains do not say their queue.
+        let seen = SEEN_QUEUE.load(Ordering::Acquire);
+        if seen != queue as usize
+            && QUEUE_AT.load(Ordering::Acquire) == 0
+            && !SEEN_MORE.load(Ordering::Acquire)
             && !OFF.load(Ordering::Acquire)
             && let Some(unknown) = IUnknown::from_raw_borrowed(&queue)
             && let Ok(found) = unknown.cast::<ID3D12CommandQueue>()
@@ -377,38 +480,49 @@ unsafe extern "system" fn execute(queue: *mut c_void, count: u32, lists: *const 
                 .compare_exchange(0, raw as usize, Ordering::AcqRel, Ordering::Acquire)
                 .is_err()
             {
+                SEEN_MORE.store(SEEN_QUEUE.load(Ordering::Acquire) != raw as usize, Ordering::Release);
                 drop(ID3D12CommandQueue::from_raw(raw));
             }
         }
-        let original: Execute = std::mem::transmute(EXECUTE.load(Ordering::Acquire));
+        let original: Execute = std::mem::transmute(next(
+            &EXECUTE,
+            &EXECUTE_REAL,
+            &EXECUTE_SLOT,
+            execute as *const () as usize,
+            outermost,
+        ));
         original(queue, count, lists);
     }
 }
 
 thread_local! {
     /// Presents of ours under way on this thread.
-    static DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static PRESENTING: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// And lists executed.
+    static EXECUTING: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
-/// One present of ours on this thread, counted while it runs: a present
+type Counter = std::thread::LocalKey<std::cell::Cell<u32>>;
+
+/// One call of ours on this thread, counted while it runs: a present
 /// that reaches us again from inside another (one method calling the other,
 /// or a hook laid over ours calling back) draws nothing more.
-struct Present0;
+struct Depth(&'static Counter);
 
-impl Present0 {
-    /// Whether this is the outermost present.
-    fn enter() -> (Self, bool) {
-        let depth = DEPTH.with(|d| {
+impl Depth {
+    /// Whether this is the outermost call.
+    fn enter(counter: &'static Counter) -> (Self, bool) {
+        let depth = counter.with(|d| {
             d.set(d.get() + 1);
             d.get()
         });
-        (Self, depth == 1)
+        (Self(counter), depth == 1)
     }
 }
 
-impl Drop for Present0 {
+impl Drop for Depth {
     fn drop(&mut self) {
-        DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        self.0.with(|d| d.set(d.get().saturating_sub(1)));
     }
 }
 
@@ -425,7 +539,7 @@ unsafe fn draw(chain: *mut c_void, flags: u32, outermost: bool) {
 
 unsafe extern "system" fn present(chain: *mut c_void, interval: u32, flags: u32) -> HRESULT {
     let _call = Call::enter();
-    let (_present, outermost) = Present0::enter();
+    let (_present, outermost) = Depth::enter(&PRESENTING);
     // SAFETY: draws on the chain presenting, then the method as it was.
     unsafe {
         draw(chain, flags, outermost);
@@ -447,7 +561,7 @@ unsafe extern "system" fn present1(
     parameters: *const c_void,
 ) -> HRESULT {
     let _call = Call::enter();
-    let (_present, outermost) = Present0::enter();
+    let (_present, outermost) = Depth::enter(&PRESENTING);
     // SAFETY: as `present`.
     unsafe {
         draw(chain, flags, outermost);
@@ -497,5 +611,37 @@ mod tests {
         assert_eq!(in_file(&library(base, base + 0x9000), 0x1010), None);
         assert_eq!(in_file(&library(base, 0x10), 0x1010), None);
         assert_eq!(in_file(b"MZ", 0x1010), None);
+    }
+
+    /// As with frame generation: the game's queue executes first, and the
+    /// swap chain on screen was made with another.
+    #[test]
+    fn the_queue_is_the_one_the_swap_chain_was_made_with() {
+        use super::*;
+        // SAFETY: objects of the test's own.
+        unsafe {
+            let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+            let window = || CreateWindowExW(0, class.as_ptr(), class.as_ptr(), WS_POPUP, 0, 0, 8, 8, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null());
+            let mut device: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut device).is_err() {
+                return; // No graphics card here.
+            }
+            let device = device.unwrap();
+            let queue = || device.CreateCommandQueue::<ID3D12CommandQueue>(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).unwrap();
+            let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+            let chain = |queue: &ID3D12CommandQueue| -> IDXGISwapChain3 {
+                let desc = DXGI_SWAP_CHAIN_DESC1 { Width: 8, Height: 8, Format: DXGI_FORMAT_R8G8B8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT, BufferCount: 2, SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD, ..Default::default() };
+                factory.CreateSwapChainForHwnd(queue, HWND(window()), &desc, None, None).unwrap().cast().unwrap()
+            };
+            let ours = queue();
+            learn_queue_place(&chain(&ours).cast().unwrap(), &ours);
+            let (game, shown) = (queue(), queue());
+            let on_screen = chain(&shown);
+            game.ExecuteCommandLists(&[]);
+            println!("XX kept at {:#x}; asked of the chain: {:?}", QUEUE_AT.load(Ordering::Acquire), on_screen.GetDevice::<ID3D12CommandQueue>().map(|q| q.as_raw() == shown.as_raw()).map_err(|e| e.code()));
+            assert_eq!(kept_queue(&on_screen).expect("its queue").as_raw(), shown.as_raw());
+            assert_eq!(queue_of(&on_screen).expect("its queue").as_raw(), shown.as_raw());
+            assert_eq!(kept_queue(&chain(&game)).expect("its queue").as_raw(), game.as_raw());
+        }
     }
 }

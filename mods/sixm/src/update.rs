@@ -18,7 +18,7 @@ use larp_net::update::{Checked, FROM, Failure, Validator, check};
 mod policy;
 
 /// This build. Raised for every release: only a higher one replaces it.
-pub const BUILD: u32 = 183;
+pub const BUILD: u32 = 184;
 /// The release key's public half.
 const KEY: &str = "4ff860b1fac61cad8bddc5d74929ec740df2a81506e20d71ad8309efe26e0377";
 
@@ -308,7 +308,24 @@ fn install(dll: &[u8]) -> Result<(), String> {
     let new = file.with_extension("dll.new");
     std::fs::write(&new, dll).map_err(|e| e.to_string())?;
     let _ = std::fs::copy(&file, file.with_extension("dll.previous"));
-    std::fs::rename(&new, &file).map_err(|e| e.to_string())
+    if std::fs::rename(&new, &file).is_ok() {
+        return Ok(());
+    }
+    // Some runners load sixm.dll from the mods folder itself, and Windows
+    // replaces no DLL in use: the new one was left as `sixm.dll.new`, to be
+    // renamed by hand. One in use can be renamed, so it makes way.
+    make_way(&new, &file).map_err(|e| e.to_string())
+}
+
+/// Puts `new` in `file`'s place with `file` moved aside, or leaves both.
+fn make_way(new: &std::path::Path, file: &std::path::Path) -> std::io::Result<()> {
+    let aside = file.with_extension("dll.old");
+    let _ = std::fs::remove_file(&aside);
+    let aside = if aside.exists() { file.with_extension(format!("dll.old{}", std::process::id())) } else { aside };
+    std::fs::rename(file, &aside)?;
+    std::fs::rename(new, file).inspect_err(|_| {
+        let _ = std::fs::rename(&aside, file);
+    })
 }
 
 /// Query status, check only, or explicitly request check and apply.
@@ -317,5 +334,34 @@ pub fn command(m: &Mod, arg: Option<&str>) -> String {
         Some("now") => manual(m, true),
         Some("check") => manual(m, false),
         _ => format!("sixm build {BUILD}: {}", state().said),
+    }
+}
+
+#[cfg(all(test, windows))]
+mod install_tests {
+    use super::make_way;
+
+    #[test]
+    fn a_dll_in_use_makes_way_for_the_new_one() {
+        use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
+        let dir = std::env::temp_dir().join(format!("sixm-way-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (file, new) = (dir.join("sixm.dll"), dir.join("sixm.dll.new"));
+        let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/version.dll");
+        std::fs::copy(system, &file).unwrap();
+        let wide: Vec<u16> = file.to_string_lossy().encode_utf16().chain([0]).collect();
+        // SAFETY: a system library, copied; it stays loaded to the test's end.
+        assert!(!unsafe { LoadLibraryW(wide.as_ptr()) }.is_null());
+        for text in ["new", "newer"] {
+            std::fs::write(&new, text).unwrap();
+            if std::fs::rename(&new, &file).is_err() {
+                make_way(&new, &file).unwrap();
+            }
+            assert_eq!(std::fs::read(&file).unwrap(), text.as_bytes());
+            assert!(!new.exists());
+        }
+        // With nothing to put there the old one stays.
+        assert!(make_way(&new, &file).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"newer");
     }
 }

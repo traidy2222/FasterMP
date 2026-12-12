@@ -773,8 +773,9 @@ pub unsafe fn frame(chain: *mut c_void) -> Result<(), String> {
         if primitives.is_empty() {
             return Ok(());
         }
+        // Said as a failure, so the menus without egui take over.
         let Some(queue) = hook::queue_of(&swap_chain) else {
-            return Ok(());
+            return Err("the queue this swap chain presents with is not known".into());
         };
         if painter
             .gpu

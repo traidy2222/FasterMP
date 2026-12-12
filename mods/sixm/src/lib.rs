@@ -100,6 +100,7 @@ mod resources;
 mod tp;
 mod ui;
 mod game_input;
+mod startup;
 mod update;
 mod vehtrace;
 mod spawn_trace;
@@ -253,11 +254,16 @@ fn main(m: Mod) {
         Err(e) => m.log(&format!("input: the runner's input cannot be held back: {e}")),
     }
     m.on_unload(game_input::uninstall);
-    ui::start(&m);
+    if startup::may_draw(&m) {
+        ui::start(&m);
+    }
     m.on_unload(ui::stop);
+    let stopping = m.clone();
+    m.on_unload(move || startup::stop(&stopping));
     let ticker = m.clone();
     m.on_tick(move || {
         let _working = crash_place::Working::now();
+        startup::tick(&ticker);
         pad_source::begin_frame();
         if let Some(note) = sdl_pad::take_note() {
             ticker.log(&note);
