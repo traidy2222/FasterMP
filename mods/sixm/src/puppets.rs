@@ -707,6 +707,9 @@ struct Puppet {
     seat_fails: (Option<Guid>, u8),
     /// The boat copy and when it was first steered.
     boat_born: Option<(Guid, Instant)>,
+    /// The road copy and when it was first steered; when it was last woken.
+    road_born: Option<(Guid, Instant)>,
+    road_woken: Option<Instant>,
     /// When a running aircraft copy's blades were last set spinning.
     rotor_at: Option<Instant>,
     /// The doors last set on its vehicle.
@@ -825,7 +828,7 @@ impl Puppet {
     }
 
     fn new() -> Self {
-        Puppet { player_spawn: Default::default(), npc_spawn: Default::default(), model_swap: model_swap::ModelSwapTracker::new(), pending_swap: None, ped: Slot::None, ped_missing_since: None, look: None, look_epoch: Default::default(), look_variants: Vec::new(), look_preset:None, dressed: Default::default(), vehicle: Slot::None, lights: Default::default(), walk: Default::default(), health: 0, weapon: 0, armed_at: None, seated_check: None, copy_renewed: None, held_since: None, boat_freed: None, seat_fails: (None, 0), boat_born: None, rotor_at: None, doors: 0, engine: None, doing: "new", error: 0.0, ticks: 0, error_sum: 0.0, error_max: 0.0, snaps: 0, vehicle_tick: None, cabin_bias: (0.0, 0.0), cabin_track: None, cabin_probe: None, cabin_write_probe: None, cabin_travel: Default::default(), last_at: None, fresh_time: None, seat_miss: None, seat_said: None, prev_target_z: None, sunk_since: None, player_floor_attempt: None, player_hard_floor_since: None, last_rtt_ms: 0.0, still_since: None, freed_at: None, ambient_wake_at: None, ambient_burst: None, yields: 0, air: crate::takeoff::PuppetAirState::new(), jumps: 0, shot_at: None, died_at: None, ducked_at: None, riding: None, last_ride_seat: None, ride_status:"seat unverified", base: None, dead: false, hurt: 0, ped_since: None, held: 0, fights_stopped: 0, swung_at: None, swing_queued: None, swing_retried: 0, swing_dropped: 0, fight_cleared_at: None, swings: 0, hurt_by_vehicle: false, struck_at: None, stale_knockdown: None, knockdown_repair_at: None, owner_walking_now: false, impact: None, impacts: 0, events_open: false, aiming: None, boarding: None, liked: false, shake: (None, 0.0, 0.0, 0), clock: None, motion_lead: None, steering: None, yaw_track: None, far_since: None, window: Default::default() }
+        Puppet { player_spawn: Default::default(), npc_spawn: Default::default(), model_swap: model_swap::ModelSwapTracker::new(), pending_swap: None, ped: Slot::None, ped_missing_since: None, look: None, look_epoch: Default::default(), look_variants: Vec::new(), look_preset:None, dressed: Default::default(), vehicle: Slot::None, lights: Default::default(), walk: Default::default(), health: 0, weapon: 0, armed_at: None, seated_check: None, copy_renewed: None, held_since: None, boat_freed: None, seat_fails: (None, 0), boat_born: None, road_born: None, road_woken: None, rotor_at: None, doors: 0, engine: None, doing: "new", error: 0.0, ticks: 0, error_sum: 0.0, error_max: 0.0, snaps: 0, vehicle_tick: None, cabin_bias: (0.0, 0.0), cabin_track: None, cabin_probe: None, cabin_write_probe: None, cabin_travel: Default::default(), last_at: None, fresh_time: None, seat_miss: None, seat_said: None, prev_target_z: None, sunk_since: None, player_floor_attempt: None, player_hard_floor_since: None, last_rtt_ms: 0.0, still_since: None, freed_at: None, ambient_wake_at: None, ambient_burst: None, yields: 0, air: crate::takeoff::PuppetAirState::new(), jumps: 0, shot_at: None, died_at: None, ducked_at: None, riding: None, last_ride_seat: None, ride_status:"seat unverified", base: None, dead: false, hurt: 0, ped_since: None, held: 0, fights_stopped: 0, swung_at: None, swing_queued: None, swing_retried: 0, swing_dropped: 0, fight_cleared_at: None, swings: 0, hurt_by_vehicle: false, struck_at: None, stale_knockdown: None, knockdown_repair_at: None, owner_walking_now: false, impact: None, impacts: 0, events_open: false, aiming: None, boarding: None, liked: false, shake: (None, 0.0, 0.0, 0), clock: None, motion_lead: None, steering: None, yaw_track: None, far_since: None, window: Default::default() }
     }
 }
 
@@ -3661,6 +3664,23 @@ fn steer_vehicle(m: &Mod, p: &mut Puppet, veh: Guid, s: &PlayerState, authority_
             return;
         }
     }
+    // A road copy parked some 20 m or more from the camera sleeps as a
+    // boat's does: its owner set off and it stood still, velocity writes
+    // reading back 0, until it was put in place 45-64 m behind (2026-12-13;
+    // parked close by it goes at once). Waking its physics didn't move it;
+    // SET_VEHICLE_FORWARD_SPEED does. A copy made a moment ago is left
+    // alone, as a boat's is.
+    if p.road_born.is_none_or(|(g, _)| g != veh) { p.road_born = Some((veh, now)); }
+    if !protect && fresh_owner && !crate::flight::floats(m, s.vehicle)
+        && measured.is_some_and(|r| r.x.hypot(r.y) < 0.3)
+        && p.road_born.is_some_and(|(_, t)| now.saturating_duration_since(t) >= Duration::from_secs(1))
+        && p.road_woken.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(500))
+        && let Some(push) = world::heading(m, veh).and_then(|h| road_push(h, s.velocity))
+        && !retired(veh) && !crate::tp::busy()
+    {
+        p.road_woken = Some(now);
+        m.call(larp_mod_api::natives::SET_VEHICLE_FORWARD_SPEED, &larp_mod_api::Args::new().guid(veh).float(push));
+    }
     // Real control-component inputs on Road/Bike copies when sent; else steer bias + handbrake.
     let guessed = wheel_angle(&mut p.steering, s, Instant::now());
     crate::drive::apply_controls(m, veh, s, guessed, HEADING_DEAD_BAND, fresh_owner, local_driver);
@@ -4470,6 +4490,16 @@ mod tests {
 }
 
 
+/// The speed along its own nose (back is negative) that wakes a road copy
+/// facing `heading` so it goes its owner's way; none while the owner is
+/// nearly still or goes across it.
+fn road_push(heading: f32, velocity: [f32; 3]) -> Option<f32> {
+    let (sin, cos) = heading.to_radians().sin_cos();
+    let along = -sin * velocity[0] + cos * velocity[1];
+    let speed = velocity[0].hypot(velocity[1]);
+    (along.is_finite() && speed > 1.0 && along.abs() >= 0.7 * speed).then_some(along)
+}
+
 /// After this many seat tries in a row that left the ped out, the ped is
 /// placed aboard first; after `ABOARD_AFTER`, kept aboard between tries.
 /// A copy facing `copy_heading` may be pushed along its nose when its owner,
@@ -4545,6 +4575,16 @@ fn seat_plan(fails: u8) -> (bool, bool) {
 }
 
 #[cfg(test)]
+#[test]
+fn a_sleeping_car_is_pushed_along_its_nose_either_way() {
+    // Facing north, its owner goes forwards, backwards, across, and stands.
+    assert_eq!(road_push(0.0, [0.0, 7.0, 0.0]), Some(7.0));
+    assert_eq!(road_push(0.0, [0.0, -3.0, 0.0]), Some(-3.0));
+    assert_eq!(road_push(0.0, [7.0, 0.0, 0.0]), None);
+    assert_eq!(road_push(0.0, [0.0, 0.5, 0.0]), None);
+    assert!(road_push(270.0, [8.0, 0.0, 0.0]).is_some_and(|v| v > 7.9));
+}
+
 #[test]
 fn a_boat_is_pushed_only_along_its_owners_way() {
     // Seen 2026-12-12: owner 107° going (-6.7,-2.1); copy left at 277°.

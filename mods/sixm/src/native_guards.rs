@@ -372,6 +372,38 @@ pub(super) fn model_part(resume: usize, skip: usize) -> Vec<u8> {
     code
 }
 
+/// SET_PED_INTO_VEHICLE on a car made a moment ago: starting the driver's
+/// animation asks for what it works on from a context that is not there yet
+/// (a read of 20h at title+4E6EA30, 2026-12-13). larp then refuses the native
+/// for the rest of the run, and every other player's driver floated over
+/// their car. Both callers on the way take "nothing", as for number -1.
+pub(super) const SUBJECT_AT: usize = 0x4E6_EA20;
+pub(super) const SUBJECT_BYTES: [u8; 16] = [
+    0x83, 0xFA, 0xFF, 0x74, 0x11, // cmp edx,-1; je 4E6EA36
+    0x8D, 0x42, 0xFD, 0x83, 0xF8, 1, 0x76, 0x0C, // lea eax,[rdx-3]; cmp eax,1; jbe 4E6EA39
+    0x48, 0x63, 0xC2, // movsxd rax,edx
+];
+pub(super) const SUBJECT_NONE: usize = 0x4E6_EA36;
+pub(super) const SUBJECT_OTHER: usize = 0x4E6_EA39;
+pub(super) fn subject(resume: usize, none: usize, other: usize) -> Vec<u8> {
+    let mut code = SUBJECT_BYTES[..3].to_vec();
+    let unnumbered = conditional(&mut code, 0x84);
+    code.extend_from_slice(&SUBJECT_BYTES[5..11]);
+    let elsewhere = conditional(&mut code, 0x86);
+    code.extend_from_slice(&[0x48, 0x85, 0xC9]); // test rcx,rcx
+    let no_context = conditional(&mut code, 0x84);
+    code.extend_from_slice(&SUBJECT_BYTES[13..]);
+    code.extend_from_slice(&jump(resume));
+    let out = code.len();
+    near_target(&mut code, unnumbered, out);
+    near_target(&mut code, no_context, out);
+    code.extend_from_slice(&jump(none));
+    let out = code.len();
+    near_target(&mut code, elsewhere, out);
+    code.extend_from_slice(&jump(other));
+    code
+}
+
 /// SET_VEHICLE_HANDBRAKE on a car that has no controls yet (a read of 28h at
 /// title+4EC3179, 7 times from players by 2026-12-12). It matters beyond the
 /// call: larp refuses a native that faulted for the rest of the run.

@@ -206,6 +206,8 @@ fn later_guards(base: usize, put: &dyn Fn(&str, usize, &[u8], &[u8])) {
         &guards::list(after(guards::LIST_AT, &guards::LIST_BYTES), base + guards::LIST_EMPTY));
     put("model part", base + guards::MODEL_PART_AT, &guards::MODEL_PART_BYTES,
         &guards::model_part(after(guards::MODEL_PART_AT, &guards::MODEL_PART_BYTES), base + guards::MODEL_PART_SKIP));
+    put("driver's animation", base + guards::SUBJECT_AT, &guards::SUBJECT_BYTES,
+        &guards::subject(after(guards::SUBJECT_AT, &guards::SUBJECT_BYTES), base + guards::SUBJECT_NONE, base + guards::SUBJECT_OTHER));
     put("handbrake", base + guards::HANDBRAKE_AT, &guards::HANDBRAKE_BYTES,
         &guards::handbrake(after(guards::HANDBRAKE_AT, &guards::HANDBRAKE_BYTES), base + guards::HANDBRAKE_FIRST));
     put("vehicle controls", base + guards::CONTROL_AT, &guards::CONTROL_BYTES,
@@ -315,6 +317,12 @@ mod tests {
             };
             assert_eq!(call(guards::HANDBRAKE_AT, 0, 1), 0);
             assert_eq!((call(guards::CONTROL_AT, 0, 5 << 32), call(guards::BLIP_AT, 0, 16)), (0, 0));
+            // What an animation works on: none without a context or a number.
+            let context = [0usize, 0, 0, 0, 7, 8, 9];
+            let c = context.as_ptr() as usize;
+            assert_eq!([(0, 0), (0, 2), (c, 0xFFFF_FFFF), (c, 0), (c, 2)].map(|(c, i)| call(guards::SUBJECT_AT, c, i)), [0, 0, 0, 7, 9]);
+            p.add(guards::SUBJECT_OTHER).copy_from_nonoverlapping([0xB8u8, 5, 0, 0, 0, 0xC3].as_ptr(), 6); // mov eax,5; ret
+            assert_eq!([3, 4].map(|i| call(guards::SUBJECT_AT, c, i)), [5, 5]);
             let nothing = [0usize; 32];
             let mut controls = [0usize; 32];
             controls[2] = nothing.as_ptr() as usize;
