@@ -75,7 +75,7 @@ function accept(data){
       pending=null;model=null;root.hidden=true;list.replaceChildren();kept.clear();window.SixMPad?.dismiss?.(false);return;
     case 'sixm-roster-start':
       if(!Number.isSafeInteger(data.id)||data.id<=newest||!Number.isInteger(data.total)||data.total<1||data.total>MAX)return;
-      newest=data.id;pending={id:data.id,total:data.total,mode:data.mode,latency:data.latency,voice:data.voice===true,closeKey:data.closeKey,rows:[]};return;
+      newest=data.id;pending={id:data.id,total:data.total,mode:data.mode,latency:data.latency,voice:data.voice===true,peek:data.peek===true,closeKey:data.closeKey,rows:[]};return;
     case 'sixm-roster-part':
       if(!pending||data.id!==pending.id||data.first!==pending.rows.length+1||!Array.isArray(data.rows)||pending.rows.length+data.rows.length>pending.total)return;
       for(const r of data.rows){
@@ -87,9 +87,10 @@ function accept(data){
       if(!pending||data.id!==pending.id||pending.rows.length!==pending.total)return;
       const first=root.hidden;
       model=pending;pending=null;
+      root.classList.toggle('peek',model.peek);
       if(first){search.value='';root.hidden=false;}
       draw();
-      if(first){list.scrollTop=0;list.focus();}
+      if(first&&!model.peek){list.scrollTop=0;list.focus();}
   }
 }
 async function close(){

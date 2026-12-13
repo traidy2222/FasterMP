@@ -1,4 +1,4 @@
-description = "Live player roster: Backtick, RB + D-pad Down, or /roster"
+description = "Live player roster: hold Shift to peek; Backtick, RB + D-pad Down, or /roster to open"
 version = "1.1"
 client_scripts = ["client.luau"]
 ui_page = "ui/index.html"

@@ -4,6 +4,11 @@ local open = false
 local next_update = 0
 local refresh_id = 0
 local previous = nil
+-- Holding Shift shows the list without taking focus, so it never steals the
+-- game's input and has no buttons; the key above still opens the full list.
+local PEEK_DELAY = 0.3
+local peek = false
+local held_since = nil
 -- Older builds can still use the command without calling an unknown key.
 local supports_grave = type(input.has_key) == "function" and input.has_key("grave")
 
@@ -26,6 +31,17 @@ local function close()
     SetNuiFocus(false, false)
 end
 
+local function stop_peek()
+    if not peek then return end
+    peek = false
+    previous = nil
+    SendNUIMessage({type="sixm-roster-close"})
+end
+
+local function shift_held()
+    return type(input.down) == "function" and input.down("shift") == true
+end
+
 local function can_open()
     if type(input.overlay_busy) == "function" and input.overlay_busy() then return false end
     return type(IsNuiReady) == "function" and IsNuiReady() and type(RegisterNUICallback) == "function"
@@ -35,7 +51,7 @@ local function snapshot()
     local self = me()
     if not self then return nil end
     local members = {}
-    local muted = muted_players()
+    local muted = if peek then nil else muted_players()
     for _, p in players() do
         table.insert(members, {id=p.id, name=p.name, self=p.id == self.id, muted=muted and muted[p.id]})
     end
@@ -49,7 +65,7 @@ end
 
 local function update()
     local data = snapshot()
-    if not data then close(); return end
+    if not data then close(); stop_peek(); return end
     local keys = {tostring(data.latency), tostring(data.mode), tostring(data.voice)}
     for _, p in data.members do
         table.insert(keys, tostring(p.id) .. ":" .. tostring(p.self) .. ":" .. tostring(p.muted) .. ":" .. tostring(p.name))
@@ -59,7 +75,7 @@ local function update()
     refresh_id += 1
     local token = refresh_id
     local total = #data.members
-    local ok = SendNUIMessage({type="sixm-roster-start", id=token, total=total, mode=data.mode, latency=data.latency, voice=data.voice, closeKey=type(input.action_key)=="function" and input.action_key("roster") or nil})
+    local ok = SendNUIMessage({type="sixm-roster-start", id=token, total=total, mode=data.mode, latency=data.latency, voice=data.voice, peek=peek or nil, closeKey=type(input.action_key)=="function" and input.action_key("roster") or nil})
     if not ok then return end
     for first = 1, total, PAGE_SIZE do
         local batch = {}
@@ -75,6 +91,7 @@ end
 
 local function toggle()
     if open then close(); return end
+    stop_peek()
     if not me() then
         ui.notify("Join a SixM session to see its players.", 2500)
         return
@@ -109,6 +126,21 @@ on("tick", function()
             update()
         end
         return
+    end
+    if shift_held() and me() and can_open() then
+        held_since = held_since or now()
+        if not peek and now() - held_since >= PEEK_DELAY then
+            peek = true
+            previous = nil
+            next_update = now() + 1
+            update()
+        elseif peek and now() >= next_update then
+            next_update = now() + 1
+            update()
+        end
+    else
+        held_since = nil
+        stop_peek()
     end
     if type(input.action_pressed) == "function" then
         if input.action_pressed("roster") then toggle() end
