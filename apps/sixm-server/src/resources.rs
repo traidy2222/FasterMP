@@ -78,6 +78,7 @@ use serde::Deserialize;
 use sixm_script::{Json, Limits, Vm, to_json};
 
 mod fivem;
+mod maps;
 
 mod registry;
 mod places;
@@ -104,6 +105,8 @@ struct Manifest {
     client_scripts: Vec<String>,
     #[serde(default)]
     files: Vec<String>,
+    #[serde(default)]
+    maps: Vec<String>,
     #[serde(default)]
     ui_page: Option<String>,
     #[serde(default = "yes")]
@@ -523,16 +526,20 @@ fn read(resource: &Path, path: &str) -> Result<String, String> {
 /// Loads one declared UI asset. No symlink/junction may turn the resource into
 /// a mount of a different directory, and an oversized file is not read in full.
 fn ui_asset(resource: &Path, path: &str, remaining: usize) -> Result<Vec<u8>, String> {
-    use std::io::Read;
     if !sixm_script::nui::valid_path(path) {
         return Err(format!("unsupported UI asset: {path}"));
     }
+    bounded_file(resource, path, remaining, "NUI resource exceeds bundle limit")
+}
+
+fn bounded_file(resource: &Path, path: &str, remaining: usize, limit: &str) -> Result<Vec<u8>, String> {
+    use std::io::Read;
     let root = resource.canonicalize().map_err(|e| e.to_string())?;
     let real = inside(resource, path)?
         .canonicalize()
         .map_err(|e| format!("{path}: {e}"))?;
     if !real.starts_with(root) || !real.is_file() {
-        return Err("UI asset outside resource or not a file".into());
+        return Err("asset outside resource or not a file".into());
     }
     let f = std::fs::File::open(real).map_err(|e| e.to_string())?;
     let mut bytes = Vec::new();
@@ -540,14 +547,14 @@ fn ui_asset(resource: &Path, path: &str, remaining: usize) -> Result<Vec<u8>, St
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
     if bytes.len() > remaining {
-        return Err("NUI resource exceeds bundle limit".into());
+        return Err(limit.into());
     }
     Ok(bytes)
 }
 
 fn client_bundle(name: &str, dir: &Path, manifest: &Manifest, fx: Option<&fivem::Fx>) -> Result<Bundle, String> {
     use sixm_script::nui;
-    let mut files = BTreeMap::new();
+    let mut files = maps::load(dir, manifest)?;
     if manifest.files.iter().chain(&manifest.client_scripts).chain(&manifest.ui_page)
         .any(|p| larp_net::streams::reserved(p)) {
         return Err("stream/ is reserved for binary data".into());
@@ -1216,6 +1223,7 @@ impl Host {
             let lease = self.world.load(name)?;
             let cars = Cars(self.handle.clone(), Arc::new(()));
             self.api(&vm, cars.1.clone(), owner)?;
+            maps::bind(&vm, &manifest, &bundle.files)?;
             if fx.is_none(){ areas::bind(&vm, lease.0.clone(), self.handle.clone())?; }
             let db = self.db.bind(&vm)?;
             store_api(&vm, dir.join("store.json"))?;
@@ -1250,7 +1258,8 @@ impl Host {
                     vm.load(path, &read(&dir, path)?).map_err(|e| format!("{path}: {e}"))?;
                 }
             }
-            let has_client = manifest.ui_page.is_some() || !manifest.client_scripts.is_empty();
+            let has_client = manifest.ui_page.is_some() || !manifest.client_scripts.is_empty()
+                || !manifest.maps.is_empty();
             store.publish(publication)?;
             if name == VOICE_RESOURCE { self.handle.set_voice_policy(voice); }
             if has_client {
