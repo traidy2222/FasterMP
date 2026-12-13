@@ -83,6 +83,7 @@ mod voice {
     }
 }
 mod stats;
+mod street;
 mod takeoff;
 mod titlecrash;
 mod scene;
