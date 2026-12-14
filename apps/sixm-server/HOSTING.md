@@ -358,7 +358,7 @@ under `/srv/sixm`, as the user `sixm`; `sixm-server@one` is the folder
 from this repository first (as part 9 does in Docker). On the machine:
 
 ```
-sudo apt-get install -y build-essential git curl
+sudo apt-get update && sudo apt-get install -y build-essential git curl
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
 . ~/.cargo/env
 git clone https://github.com/traidy2222/sixm && cd sixm
