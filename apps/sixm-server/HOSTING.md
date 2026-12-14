@@ -350,6 +350,37 @@ server with "Permission denied": `sudo chown -R 10001:10001 apps/sixm-server/doc
 runs one only when it is newer than the image's own build and starts.
 Delete that folder to go back to the image's build.
 
+## 10. On Linux, without Docker (systemd)
+
+`apps/sixm-server/systemd/sixm-server@.service` runs one server per folder
+under `/srv/sixm`, as the user `sixm`; `sixm-server@one` is the folder
+`/srv/sixm/one`. On the machine, with that file at hand:
+
+```
+sudo useradd --system --home-dir /srv/sixm --shell /usr/sbin/nologin sixm
+sudo mkdir -p /srv/sixm/one && cd /srv/sixm/one
+sudo curl -fL -o sixm-server https://github.com/traidy2222/sixm/releases/latest/download/sixm-server-linux-x86_64
+sudo chmod 755 sixm-server && sudo ./sixm-server init
+sudo chown -R sixm:sixm /srv/sixm/one
+sudo cp sixm-server@.service /etc/systemd/system/ && sudo systemctl daemon-reload
+sudo systemctl enable --now sixm-server@one
+```
+
+Change `who` and the `[list]` part in `/srv/sixm/one/server.toml` as in
+part 9, then `sudo systemctl restart sixm-server@one`. For a second server,
+a second folder (`/srv/sixm/two`, the same steps) with its own UDP port in
+`bind`. Each start runs `sixm-server init`, which only writes missing files.
+
+| | |
+|---|---|
+| `journalctl -u sixm-server@one -f` | what it says |
+| `sudo systemctl restart sixm-server@one` | restart it; `systemctl stop` and `restart` stop it cleanly, off the list first |
+| `sudo systemctl disable --now sixm-server@one` | stop it, also after a reboot |
+| stop it, download `sixm-server` again as above, `chown`, start it | update it |
+
+A service has no console: add admins in `admins.txt` (part 5) and restart.
+Run the program in a terminal instead when you need the console.
+
 ## Troubleshooting
 
 - **People outside can't join:** part 3.

@@ -1,0 +1,27 @@
+# One sixm server per folder, without Docker: sixm-server@NAME runs
+# /srv/sixm/NAME/sixm-server in /srv/sixm/NAME (its server.toml, admins.txt,
+# resources, key and certificate). HOSTING.md, part 10, has the steps.
+
+[Unit]
+Description=sixm server %i
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=sixm
+Group=sixm
+WorkingDirectory=/srv/sixm/%i
+ExecStartPre=/srv/sixm/%i/sixm-server init
+ExecStart=/srv/sixm/%i/sixm-server
+# SIGTERM (systemctl stop) is a clean stop: the server leaves the list first.
+TimeoutStopSec=15
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/srv/sixm/%i
+
+[Install]
+WantedBy=multi-user.target
