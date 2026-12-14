@@ -196,9 +196,9 @@ fn ago(seconds: u64) -> String {
 fn players(server: &Listed) -> String {
     let l = &server.listing;
     if l.max_players > 0 {
-        format!("{}/{}", l.players.len(), l.max_players)
+        format!("{}/{}", l.occupancy(), l.max_players)
     } else {
-        l.players.len().to_string()
+        l.occupancy().to_string()
     }
 }
 
@@ -911,11 +911,15 @@ impl State {
             .id_salt("players")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                if l.players.is_empty() {
+                if l.occupancy() == 0 {
                     ui.label(RichText::new("Nobody is on right now.").color(DIM));
                 }
                 for player in &l.players {
                     ui.label(player);
+                }
+                let others = l.occupancy() - l.players.len();
+                if others > 0 {
+                    ui.label(RichText::new(format!("+{others} more")).color(DIM));
                 }
             });
     }

@@ -116,6 +116,7 @@ pub(crate) fn tick(m: &Mod) {
     let player = larp_mod_api::game::player_ped(m);
     let mut taken = 0;
     for e in batch {
+        if e.car && !crate::story::free(m) { continue; }
         // Only the very entity: still there, the same model, nobody's.
         let skip = |i: usize| SKIPPED.lock().unwrap_or_else(|e| e.into_inner())[i] += 1;
         if !world::exists(m, e.guid) {

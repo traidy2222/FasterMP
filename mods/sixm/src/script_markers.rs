@@ -166,6 +166,27 @@ pub fn checkpoint(m: &Mod, at: Vector3, beam: bool, finish: bool) -> Option<i32>
     create(m, &checkpoint_desc(at, beam, finish))
 }
 
+/// Kind [0]'s models (the title's marker model list): the race chevron, a
+/// cylinder with a ring on the ground, and a cylinder in the objective pink.
+pub const MODEL_CHEVRON: u32 = 0x0C5B_4035;
+pub const MODEL_CYLINDER: u32 = 0x94FD_AE17;
+pub const MODEL_CYLINDER_PINK: u32 = 0xEC03_2ADD;
+
+/// A model marker (kind [0]) of `model` (one of the list above) at `at`,
+/// turned by `rotation` (degrees about x, y and z). The chevron unturned
+/// lies flat pointing north; 90 about x stands it up pointing up; z turns
+/// it like a heading.
+pub fn model_desc(model: u32, at: Vector3, rotation: [f32; 3]) -> Desc {
+    let mut d = Desc::new(kind(0).expect("kind 0"), at);
+    d.uint(0x08, model);
+    d.vec4(0x38, [rotation[0], rotation[1], rotation[2], 0.0]);
+    d
+}
+
+pub fn model_marker(m: &Mod, model: u32, at: Vector3, rotation: [f32; 3]) -> Option<i32> {
+    create(m, &model_desc(model, at, rotation))
+}
+
 /// Markers made from the console, for `marker clear`.
 static LAB: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
 
@@ -186,6 +207,11 @@ fn set(d: &mut Desc, token: &str, here: Vector3) -> Result<(), String> {
         "v" => {
             let v = if value == "here" {
                 [here.x, here.y, here.z, 0.0]
+            } else if let Some(off) = value.strip_prefix("here+") {
+                // `here+dx,dy,dz`: a place near the marker's own.
+                let p: Vec<f32> = off.split(',').map(num).collect::<Result<_, _>>()?;
+                let p = |i: usize| p.get(i).copied().unwrap_or(0.0);
+                [here.x + p(0), here.y + p(1), here.z + p(2), 0.0]
             } else {
                 let p: Vec<f32> = value.split(',').map(num).collect::<Result<_, _>>()?;
                 let p = |i: usize| p.get(i).copied().unwrap_or(0.0);
@@ -198,18 +224,53 @@ fn set(d: &mut Desc, token: &str, here: Vector3) -> Result<(), String> {
     ok.then_some(()).ok_or_else(|| format!("{token}: offset out of range"))
 }
 
+/// Where kind [0] looks its model up (1.0.2.1): a sorted array of 16-byte
+/// entries (name hash, then a pointer to the model's settings) and its count.
+const MODELS_AT: usize = 0x999_F450;
+const MODELS_COUNT_AT: usize = 0x999_F458;
+
+fn peek<T: Copy + Default>(at: usize) -> T {
+    let mut out = T::default();
+    if crate::pool::readable(at, std::mem::size_of::<T>()) {
+        // SAFETY: the bytes were just found readable; T is plain data.
+        out = unsafe { (at as *const T).read_unaligned() };
+    }
+    out
+}
+
+/// `marker models`: the names kind [0] takes, as hashes, with the first
+/// words of each one's settings (also written to the log).
+fn models(m: &Mod) -> Result<String, String> {
+    let base = crate::pool::title().ok_or("no title")?;
+    let (list, count): (usize, u16) = (peek(base + MODELS_AT), peek(base + MODELS_COUNT_AT));
+    let mut lines = vec![format!("{count} marker models at {list:#x}")];
+    for i in 0..usize::from(count).min(64) {
+        let e = list + 16 * i;
+        let (hash, at): (u32, usize) = (peek(e), peek(e + 8));
+        let words: Vec<String> = (0..0x30).step_by(4).map(|o| format!("{:08X}", peek::<u32>(at + o))).collect();
+        lines.push(format!("{hash:08X} @{at:#x}: {}", words.join(" ")));
+    }
+    for l in &lines {
+        m.log(&format!("marker models: {l}"));
+    }
+    Ok(lines.join("\n"))
+}
+
 /// The console's `marker` command: `marker <kind> [fields]`, `marker clear`.
 pub fn command<'a>(m: &Mod, mut w: impl Iterator<Item = &'a str>) -> Result<String, String> {
     if !supported(m) {
         return Err("this build has no script markers".into());
     }
-    let first = w.next().ok_or("marker <0|1|2|3|5> [<offset><b|i|f|h|v|o>=<value> ...] | marker clear")?;
+    let first = w.next().ok_or("marker <0|1|2|3|5> [<offset><b|i|f|h|v|o>=<value> ...] | marker clear | marker models")?;
     if first == "clear" {
         let all = std::mem::take(&mut *LAB.lock().unwrap_or_else(|e| e.into_inner()));
         for h in &all {
             remove(m, *h);
         }
         return Ok(format!("removed {} markers", all.len()));
+    }
+    if first == "models" {
+        return models(m);
     }
     let kind = first.parse().ok().and_then(kind).ok_or("kind is 0, 1, 2, 3 or 5")?;
     let player = game::player_ped(m).ok_or("no player")?;
@@ -258,12 +319,22 @@ mod tests {
     }
 
     #[test]
+    fn a_model_marker_names_its_model_and_turn() {
+        let d = model_desc(MODEL_CHEVRON, Vector3::new(1.0, 2.0, 3.0), [90.0, -20.0, 45.0]);
+        assert_eq!(u32::from_le_bytes(d.bytes[8..12].try_into().unwrap()), MODEL_CHEVRON);
+        assert_eq!(&d.bytes[0x18..0x24], [1.0f32, 2.0, 3.0].map(f32::to_le_bytes).concat().as_slice());
+        assert_eq!(&d.bytes[0x38..0x44], [90.0f32, -20.0, 45.0].map(f32::to_le_bytes).concat().as_slice());
+    }
+
+    #[test]
     fn console_fields_land_where_they_say() {
         let here = Vector3::new(5.0, 6.0, 7.0);
         let mut d = Desc::new(kind(2).unwrap(), here);
         set(&mut d, "18b=1", here).unwrap();
         set(&mut d, "1cf=2.5", here).unwrap();
         set(&mut d, "2o=40", here).unwrap();
+        set(&mut d, "40v=here+1,-2,0.5", here).unwrap();
+        assert_eq!(&d.bytes[0x40..0x4C], [6.0f32, 4.0, 7.5].map(f32::to_le_bytes).concat().as_slice());
         assert_eq!(d.bytes[0x18], 1);
         assert_eq!(&d.bytes[0x1C..0x20], 2.5f32.to_le_bytes());
         assert_eq!((&d.bytes[0x30..0x34], d.bytes[0x34]), (&40f32.to_le_bytes()[..], 1));

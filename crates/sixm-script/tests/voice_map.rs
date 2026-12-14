@@ -163,3 +163,63 @@ fn someone_straight_above_is_inside_only_within_the_full_distance() {
         (json!("Two floors up"), json!(0), json!(0), json!(false)),
     ]);
 }
+
+#[test]
+fn the_map_sends_again_only_what_would_draw_differently() {
+    let vm = vm(Limits::CLIENT, r#"
+        clock, messages, pressed, placed = 0, {}, false, true
+        people = {
+            [1]={id=1, name="Me", pos={x=0, y=0, z=0}},
+            [2]={id=2, name="Lift", pos={x=0, y=10, z=0}},
+        }
+        function now() return clock end
+        function me() return {id=1, name="Me"} end
+        function players() return {people[1], people[2]} end
+        function player(id)
+            local p = people[id]
+            if p and id == 1 then return if placed then {id=1, name=p.name, pos=p.pos, heading=0} else {id=1, name=p.name} end
+            return p
+        end
+        function IsNuiReady() return true end
+        function SendNUIMessage(m) table.insert(messages, m); return true end
+        input = {action_pressed=function(id) return id == "voicemap" and pressed end}
+        input.action_key = function() return "F11" end
+        voice = {talking=function() return false end}
+        ui = {notify=function() end}
+        function net.emit() end
+        function last() return messages[#messages] end
+    "#, CLIENT);
+    let tick = |clock: f64| {
+        vm.load("time", &format!("clock = {clock}")).unwrap();
+        let errors = vm.fire("tick", &[]);
+        assert!(errors.is_empty(), "{errors:?}");
+    };
+    let count = || vm.eval("return #messages").unwrap();
+    vm.load("press", "pressed = true").unwrap();
+    tick(0.1);
+    vm.load("release", "pressed = false").unwrap();
+    assert!(vm.fire_net("voice:range", None, &[json!("normal"), json!(30)]).is_empty());
+    tick(0.4);
+    assert_eq!(vm.eval("return last().map.rows[1].inside").unwrap(), json!(true));
+    // A tenth of a metre: the same picture, nothing sent.
+    let before = count();
+    vm.load("nudge", "people[2].pos = {x=0.1, y=10.1, z=0}").unwrap();
+    tick(0.7);
+    assert_eq!(count(), before, "a move under half a metre sends nothing");
+    // Straight up, out of range: x and y are the same, but it is sent.
+    vm.load("lift", "people[2].pos = {x=0.1, y=10.1, z=40}").unwrap();
+    tick(1.0);
+    let row = vm.eval("return last().map.rows[1]").unwrap();
+    assert_eq!((row["x"].clone(), row["y"].clone(), row["inside"].clone(), row["d"].clone()), (json!(0), json!(10), json!(false), json!(41)));
+    // This player is nowhere for a moment (loading): the old picture goes.
+    vm.load("gone", "placed = false").unwrap();
+    tick(1.3);
+    assert_eq!(vm.eval("return last().type").unwrap(), json!("sixm-voicemap-hide"));
+    let hidden = count();
+    tick(1.6);
+    assert_eq!(count(), hidden, "hidden once");
+    // Back: drawn again.
+    vm.load("back", "placed = true").unwrap();
+    tick(1.9);
+    assert_eq!(vm.eval("return last().type").unwrap(), json!("sixm-voicemap"));
+}

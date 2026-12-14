@@ -31,4 +31,5 @@ register_command("blips", function(_, args: {string})
         return
     end
     ui.notify(if enabled then "Player blips are on." else "Player blips are off.", 2500)
-end, {help="toggles nearby player radar markers: /blips [on|off|status]"})
+end, {help="toggles nearby player radar markers: /blips [on|off|status]", usage="/blips [on | off | status]",
+    details={"nothing: turns them on or off", "on, off: turns them on or off", "status: says which"}, complete={{"on", "off", "status"}}})

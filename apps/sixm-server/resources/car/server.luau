@@ -34,11 +34,13 @@ register_command("car", function(src, args)
 		return say(src, "Server could not register your car. Move a little, or remove an old car with /dv and try again.")
 	end
 	say(src, "Car #" .. car .. " registered. Waiting for the game to create it.")
-end, { help = "a car in front of you: /car [model hash]" })
+end, { help = "a car in front of you: /car [model hash]", usage = "/car [tulip or model hash]",
+	details = { "nothing or tulip: the stock car", "model hash: a vehicle's hash in hex, e.g. /car 3d45e1e69ec09232 (F3 lists them)" },
+	complete = { { "tulip" } } })
 
 register_command("dv", function(src)
 	say(src, remove_held_car(src) and "your car is gone" or "you have no car from /car")
-end, { help = "removes your /car car" })
+end, { help = "removes your /car car", usage = "/dv", details = { "no values: removes the car /car gave you" } })
 
 on("player_left", function(p)
 	last[p.id] = nil

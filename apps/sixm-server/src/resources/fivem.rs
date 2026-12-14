@@ -105,7 +105,12 @@ pub fn load(dir: &Path, name: &str) -> Result<(Manifest, Fx), String> {
     walk(dir, "", 0, &mut files)?;
     let mut x = Expand { files: &files, notes: Vec::new() };
     let client = x.scripts(&said.scripts("client"));
-    let server = x.scripts(&said.scripts("server"));
+    // Only server script imports can use the built-in compatibility library.
+    let mut server_patterns = said.scripts("server");
+    server_patterns.retain(|path| {
+        !matches!(path.as_str(), "@oxmysql/lib/MySQL.lua" | "@mysql-async/lib/MySQL.lua")
+    });
+    let server = x.scripts(&server_patterns);
     let mut named = x.all(said.list("file"));
     let mut page = said.one("ui_page").map(|p| p.replace('\\', "/").trim_start_matches("./").trim_start_matches('/').to_owned());
     if page.as_deref().is_some_and(|p| p.contains("://")) {

@@ -5,6 +5,8 @@ import * as store from "../lib/store.js";
 import { fromAddress } from "../lib/listing.js";
 import { readLimits } from "../lib/limits.js";
 
+const occupancy = (s) => s.player_count ?? s.players.length;
+
 export async function GET(request) {
   if (request) {
     const limits = readLimits();
@@ -24,15 +26,18 @@ export async function GET(request) {
       }
     }
   }
-  const servers = (await store.all())
+  const probe = request && (request.headers.has("x-sixm-seed") ||
+    new URL(request.url, "http://list").searchParams.has("seed"));
+  const { servers: rows, cacheable } = await store.display(probe);
+  const servers = rows
     .map(({ time, owner, ...s }) => s)
-    .sort((a, b) => b.players.length - a.players.length || a.name.localeCompare(b.name));
+    .sort((a, b) => occupancy(b) - occupancy(a) || a.name.localeCompare(b.name));
   return new Response(JSON.stringify({ servers, store: store.kind }), {
     headers: {
       "Content-Type": "application/json",
       "Access-Control-Allow-Origin": "*",
       // Browsers and Vercel's edge keep it 5 s: the list is not hammered.
-      "Cache-Control": "public, max-age=5, s-maxage=5",
+      "Cache-Control": cacheable ? "public, max-age=5, s-maxage=5" : "no-store",
     },
   });
 }

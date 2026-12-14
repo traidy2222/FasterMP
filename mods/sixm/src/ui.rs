@@ -10,6 +10,7 @@ pub mod console;
 pub mod list;
 pub mod panels;
 pub mod plates;
+pub mod race_hud;
 pub mod settings;
 pub mod store;
 
@@ -69,6 +70,8 @@ struct Ui {
     /// Other players' nameplates, nearest first, and when they were placed.
     plates: Vec<plates::Plate>,
     plates_at: Option<std::time::Instant>,
+    /// The race's numbers in the game's look (`race.hud`).
+    race_hud: Option<race_hud::RaceHud>,
 }
 
 impl Ui {
@@ -88,6 +91,13 @@ fn ui() -> std::sync::MutexGuard<'static, Option<Ui>> {
     UI.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The runner reads its settings toggle after its pad sweep. The caller
+/// checks the game window is in front before asking for this one key.
+#[cfg(windows)]
+pub(crate) fn runner_toggle_down() -> bool {
+    mouse::down(0x79) // F10
+}
+
 /// Hooks the game's frames, unless `no-egui.txt` says not to.
 pub fn start(m: &Mod) {
     let dir = m.data_dir();
@@ -99,6 +109,9 @@ pub fn start(m: &Mod) {
             clear_host_note_soon(m);
             let context = egui::Context::default();
             browser::style(&context);
+            if let Err(e) = race_hud::load_font(&context) {
+                m.log(&format!("ui: the race HUD's type: {e}; egui's own instead"));
+            }
             *ui() = Some(Ui {
                 context,
                 typed: String::new(),
@@ -117,6 +130,7 @@ pub fn start(m: &Mod) {
                 toasts: Vec::new(),
                 plates: Vec::new(),
                 plates_at: None,
+                race_hud: None,
             });
             m.log("ui: the game's frames are hooked for egui");
         }
@@ -194,6 +208,20 @@ pub fn show_plates(m: &Mod, list: Vec<plates::Plate>) -> bool {
         u.plates_at = Some(std::time::Instant::now());
     }
     true
+}
+
+/// Shows the race's numbers in the game's look, or takes them away: false
+/// where egui is not drawing (show them another way).
+pub fn show_race_hud(m: &Mod, hud: Option<race_hud::RaceHud>) -> bool {
+    let shown = hud.is_some();
+    if shown && !usable(m) {
+        return false;
+    }
+    if let Some(u) = ui().as_mut() {
+        u.race_hud = hud;
+        return true;
+    }
+    !shown
 }
 
 pub fn hide_panel(surface: larp_mod_api::Surface) {
@@ -306,8 +334,10 @@ pub fn end_tick(m: &Mod) {
             std::mem::take(&mut u.drew),
             u.panels.iter().any(Option::is_some)
                 || u.notice.is_some()
+                || crate::voice::badge()
                 || !u.toasts.is_empty()
-                || !u.plates().is_empty(),
+                || !u.plates().is_empty()
+                || u.race_hud.is_some(),
             u.shown,
         )
     };
@@ -821,6 +851,8 @@ fn frame(m: &Mod, screen: bool, mut build: impl FnMut(&mut egui::Ui, &mut Ui, &s
     let context = u.context.clone();
     context.set_pixels_per_point(points);
     let dir = m.data_dir();
+    #[cfg(windows)]
+    let badge = crate::voice::badge();
     let output = context.run_ui(raw, |ui| {
         // Not with a page open: the names would lie over its text.
         if !screen {
@@ -834,12 +866,29 @@ fn frame(m: &Mod, screen: bool, mut build: impl FnMut(&mut egui::Ui, &mut Ui, &s
                 panels::paint(ui, surface, panel);
             }
         }
+        // Not over a page or the console.
+        if !screen && let Some(hud) = &u.race_hud {
+            race_hud::paint(ui, hud);
+        }
         if let Some((key, until)) = &u.notice {
             let left = until.saturating_duration_since(std::time::Instant::now());
             panels::notice(ui, key, (left.as_secs_f32() / 1.5).min(1.0));
         }
         build(ui, u, &dir);
         panels::toasts(ui, &u.toasts);
+        #[cfg(windows)]
+        if badge {
+            let painter = ui.ctx().layer_painter(egui::LayerId::new(
+                egui::Order::Tooltip, egui::Id::new("sixm_hot_mic")));
+            let sending = crate::voice::transmitting();
+            let at = ui.max_rect().right_top() + egui::vec2(-14.0, 12.0);
+            let rect = egui::Rect::from_min_size(at - egui::vec2(172.0,0.0), egui::vec2(172.0,28.0));
+            painter.rect_filled(rect, 5.0, egui::Color32::from_gray(20));
+            painter.text(rect.center(), egui::Align2::CENTER_CENTER,
+                if sending { "HOT MIC · SENDING" } else { "HOT MIC" },
+                egui::FontId::proportional(15.0),
+                if sending { egui::Color32::LIGHT_GREEN } else { egui::Color32::YELLOW });
+        }
         // Never two: the runner shows the system's own whenever it lets the
         // mouse go, and hides it while it looks around with it.
         if screen && !mouse::system_pointer_shown() {
@@ -872,6 +921,8 @@ fn frame(m: &Mod, screen: bool, mut build: impl FnMut(&mut egui::Ui, &mut Ui, &s
         textures: output.textures_delta,
         pixels_per_point: output.pixels_per_point,
     });
+    #[cfg(windows)]
+    if badge { crate::voice::submitted(sixm_egui::status().drawn); }
 }
 
 /// Where in a frame of `frame` pixels a place in a window of `client` pixels

@@ -1631,32 +1631,63 @@ pub fn readable_pub(at: usize, len: usize) -> bool {
     readable(at, len)
 }
 
-/// `len` bytes at `at` can be read (committed, readable, not a guard page).
+/// `len` bytes at `at` can be read: a byte of each page is. Never with
+/// `VirtualQuery` here: for one address it walks every used page of the region
+/// around it, 3.6 ms a GB. In the title's heap that was 45 ms a question and
+/// two questions for one native's answer, so a game stood at a few frames a
+/// second near one car or person (2026-12-14). A copy of one byte asks only
+/// for that page.
 fn readable(at: usize, len: usize) -> bool {
-    use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_GUARD, PAGE_READONLY,
-        PAGE_READWRITE, PAGE_WRITECOPY, VirtualQuery,
+    use windows_sys::Win32::System::{Diagnostics::Debug::ReadProcessMemory, Threading::GetCurrentProcess};
+    let Some(last) = at.checked_add(len.saturating_sub(1)).filter(|&l| at >= 0x10000 && l < 0x7FFF_FFFF_0000) else {
+        return false;
     };
-    if at < 0x10000 {
-        return false;
+    let byte = |at: usize| {
+        let (mut to, mut got) = (0u8, 0usize);
+        // SAFETY: one byte into our own buffer, from this process: an address
+        // that cannot be read fails the call.
+        unsafe { ReadProcessMemory(GetCurrentProcess(), at as *const _, (&raw mut to).cast(), 1, &mut got) != 0 && got == 1 }
+    };
+    byte(at) && (at / 4096 + 1..=last / 4096).all(|page| byte(page * 4096))
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn readable_asks_page_by_page() {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect};
+    // SAFETY: three pages of our own: one to read, one closed, one reserved.
+    unsafe {
+        let at = VirtualAlloc(std::ptr::null(), 3 * 4096, MEM_RESERVE, PAGE_READWRITE) as usize;
+        assert!(at != 0 && !readable(at, 1));
+        assert!(!VirtualAlloc(at as _, 2 * 4096, MEM_COMMIT, PAGE_READWRITE).is_null());
+        assert!(readable(at, 2 * 4096) && readable(at + 4095, 2));
+        assert!(!readable(at, 2 * 4096 + 1) && !readable(at + 2 * 4096, 8));
+        let mut old = 0;
+        assert!(VirtualProtect((at + 4096) as _, 4096, PAGE_NOACCESS, &mut old) != 0);
+        assert!(readable(at, 4096) && !readable(at + 4095, 2) && !readable(at + 4096, 1));
+        VirtualFree(at as _, 0, MEM_RELEASE);
     }
-    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-    // SAFETY: a query of an address; `info` is ours.
-    let got = unsafe { VirtualQuery(at as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
-    if got == 0 || info.State != MEM_COMMIT || info.Protect & PAGE_GUARD != 0 {
-        return false;
-    }
-    let ok = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE;
-    info.Protect & ok != 0 && at + len <= info.BaseAddress as usize + info.RegionSize
+    assert!(!readable(0, 8) && !readable(0xFFFF, 1) && !readable(usize::MAX - 2, 8));
 }
 
 /// An ASCII string of 3 or more printable bytes at `at`, if there is one.
 fn text_at(at: usize) -> Option<String> {
-    if !readable(at, 64) {
+    if at < 0x10000 {
         return None;
     }
-    // SAFETY: 64 readable bytes, checked above.
-    let bytes = unsafe { std::slice::from_raw_parts(at as *const u8, 64) };
+    // A copy, not a slice of the title's memory: 64 bytes can reach into
+    // another allocation, which a slice must not.
+    let mut bytes = [0u8; 64];
+    let mut got = 0usize;
+    // SAFETY: 64 bytes into our own buffer, from this process: an address that
+    // cannot be read fails the call.
+    let ok = unsafe {
+        use windows_sys::Win32::System::{Diagnostics::Debug::ReadProcessMemory, Threading::GetCurrentProcess};
+        ReadProcessMemory(GetCurrentProcess(), at as *const _, bytes.as_mut_ptr().cast(), bytes.len(), &mut got) != 0
+    };
+    if !ok || got != bytes.len() {
+        return None;
+    }
     let len = bytes.iter().position(|&b| b == 0)?;
     (len >= 3 && bytes[..len].iter().all(|b| b.is_ascii_graphic() || *b == b' ')).then(|| String::from_utf8_lossy(&bytes[..len]).into_owned())
 }

@@ -108,19 +108,23 @@
   const joinLink = (s) => `sixm://join/${encodeURIComponent(s.join)}?fp=${s.fingerprint}`;
   const command = (s) => `mod sixm join ${s.join} ${s.fingerprint}`;
 
+  const occupancy = (s) => Number.isInteger(s.player_count)
+    ? Math.max(s.players.length, Math.min(s.max_players, s.player_count))
+    : s.players.length;
+
   function shown() {
     const q = document.getElementById("search").value.trim().toLowerCase();
     const hideFull = document.getElementById("hideFull").checked;
     const hideEmpty = document.getElementById("hideEmpty").checked;
     return servers
       .filter((s) => !q || [s.name, s.description, ...s.tags, ...s.players].some((t) => t.toLowerCase().includes(q)))
-      .filter((s) => !hideFull || s.players.length < s.max_players)
-      .filter((s) => !hideEmpty || s.players.length > 0)
+      .filter((s) => !hideFull || occupancy(s) < s.max_players)
+      .filter((s) => !hideEmpty || occupancy(s) > 0)
       .filter((s) => [...chosen].every((t) => s.tags.includes(t)))
       .sort((a, b) => {
         const d = sort.by === "name" ? a.name.localeCompare(b.name)
           : sort.by === "since" ? a.since - b.since
-          : a.players.length - b.players.length;
+          : occupancy(a) - occupancy(b);
         return sort.down ? -d : d;
       });
   }
@@ -133,7 +137,7 @@
       list.append(el("tr", {}, el("td", { colspan: "4", class: "empty", text: servers.length ? "No server matches." : "No servers are up right now." })));
     }
     for (const s of rows) {
-      const full = s.players.length >= s.max_players;
+      const full = occupancy(s) >= s.max_players;
       const nameCell = el("td", {}, el("div", { class: "name", text: s.name }));
       if (s.description) nameCell.append(el("div", { class: "desc", text: s.description }));
       if (s.version !== PROTOCOL) {
@@ -150,21 +154,25 @@
       join.addEventListener("click", (e) => e.stopPropagation());
       const row = el("tr", { class: "server" },
         nameCell,
-        el("td", { class: `count${full ? " full" : ""}`, text: `${s.players.length} / ${s.max_players}` }),
+        el("td", { class: `count${full ? " full" : ""}`, text: `${occupancy(s)} / ${s.max_players}` }),
         el("td", { class: "hide-small", text: since(s.since) }),
         el("td", { class: "actions" }, join, " ", copy));
       row.addEventListener("click", () => { open = open === s.key ? null : s.key; render(); });
       list.append(row);
       if (open === s.key) {
         const d = el("td", { colspan: "4" });
-        d.append(el("div", {}, "Players: ", el("span", { class: "players", text: s.players.length ? s.players.join(", ") : "nobody yet" })));
+        const more = occupancy(s) - s.players.length;
+        const names = s.players.length
+          ? s.players.join(", ") + (more ? " +" + more + " more" : "")
+          : more ? "names unavailable" : "nobody yet";
+        d.append(el("div", {}, "Players: ", el("span", { class: "players", text: names })));
         if (s.tags.length) d.append(el("div", { text: `Tags: ${s.tags.join(", ")}` }));
         d.append(el("div", {}, "Address: ", el("code", { text: s.join })));
         d.append(el("div", {}, "Certificate: ", el("code", { text: s.fingerprint })));
         list.append(el("tr", { class: "details" }, d));
       }
     }
-    const players = servers.reduce((n, s) => n + s.players.length, 0);
+    const players = servers.reduce((n, s) => n + occupancy(s), 0);
     document.getElementById("totals").textContent = `${servers.length} server${servers.length === 1 ? "" : "s"}, ${players} player${players === 1 ? "" : "s"} in`;
   }
 

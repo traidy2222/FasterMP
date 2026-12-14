@@ -177,6 +177,8 @@ Stop moderation to disable these commands and other moderation tools.
 | `time` | `HH:MM` | Set the clock to 00:00–23:59, resetting seconds. |
 | `weather` | none; `cycle`; or optional `instant` followed by a name, `0x` hash or `none` | Report the weather cycle, resume it, or stop it and request a fixed type or local weather. A normal change may wait for the current blend. Use `weather instant rain` for an immediate change. |
 | `ambient` | `on` or `off` | Enable or disable game traffic and pedestrians. |
+| `traffic` | `0` to `1` | Change the free roam traffic cap until restart, e.g. `traffic 0.5`. Existing cars stay until the game removes them. |
+| `people` | `0` to `1` | Change the free roam pedestrian cap until restart. `world` shows both settings. `ambient off` overrides both. |
 | `objects` | none | Show shared object IDs, kinds, models, owners and positions. |
 | `remove` | decimal object ID | Remove the matching shared object, not a player. Check `objects` first. |
 
@@ -198,6 +200,7 @@ use `/fix` and `/flip`: `"admin"` (default), `"all"` or `"off"`. Run
 
 | Server command | Arguments | Result |
 | --- | --- | --- |
+| `db` | list, backup, restore, import, export | Local stdin only. See [database commands and precautions](../modding/database.md#local-owner-console-only). |
 | `resources` | none | Show discovered resources and status; running entries include version and memory. |
 | `refresh` | none | Scan and list names only. Does not reload scripts. |
 | `start` | resource name | Start unless already running. |
@@ -219,11 +222,35 @@ restricted commands below also work for admins in chat with a leading slash.
 ## Map markers and meetings
 
 The `waypoint` resource comes with every new server; on an older one, copy its
-folder from a fresh `init`. It adds `/tpwp`, `/meet` and a page in F3. At the
-top of its `server.luau`, `travel` (going to a marker, or accepting an
-invitation) and `share` (inviting) each take `"all"` (default), `"admin"` or
-`"off"`. This doesn't limit the ordinary `/tp`. Run `restart waypoint` after a
-change; open invitations end with it.
+folder from a fresh `init`. It gives `/tp` its meaning on your server (`/tp`
+alone goes to your marker, `/tp <name>` to a player), and adds `/meet` and a
+page in F3. Run `restart waypoint` after a change; open invitations end with it.
+
+### Teleporting
+
+Each kind of teleport can be on for everyone, for admins only, or off:
+
+| Setting | Where | Values | What it allows |
+| --- | --- | --- | --- |
+| `travel` | `access` at the top of `resources/waypoint/server.luau` | `"all"` (default), `"admin"`, `"off"` | `/tp` alone, to your marker; accepting a `/meet` invitation |
+| `share` | the same | `"all"` (default), `"admin"`, `"off"` | `/meet`, inviting others to your marker |
+| `player` | the same | `"all"` (default), `"admin"`, `"off"` | `/tp <name or #id>`, `/tp @p`, `/tp @r` |
+| `moves` | top of `resources/moderation/server.luau` | `"admin"` (default), `"off"` | admins moving other players: `/tp <who> <to>` and `@a` |
+
+Set all four to `"off"`, then `restart waypoint` and `restart moderation`
+to disable these commands. The server checks travel, sharing and forced
+moves. `player` is a client command setting, not a server admission check;
+older clients may ignore it. None of these switches controls admin visits
+(`/goto`) or invitations via `/bring`.
+
+Admin moves need two explicit values, each a `#id`, `@p` (nearest, possibly
+you) or `@r` (random other player). Only the first may be `@a` (group);
+only the second may be `@s` (you). For example, `/tp @a @s` requests moves
+to you without asking for consent. A name, even two words, is a visit,
+as is `/tp player #5`. Admins aren't moved by other
+admins, and both players must be alive in main free roam. A player on an older
+SixM isn't moved. The admin commands, `/time` and `/weather` included, show up
+in an admin's chat suggestions, Tab and `/help`.
 
 Only players in free roam in the main zone take part. A friend who accepts
 gets the sender's number, name and the place. The server checks that the

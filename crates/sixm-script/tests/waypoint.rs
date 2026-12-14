@@ -75,7 +75,7 @@ fn nobody_moves_without_asking_and_only_to_the_place_they_saw() {
     tell("waypoint:ok", &[json!(1), json!(1), json!(1), json!(2), json!(3)]);
     assert_eq!(moves(), json!(0), "an answer to nothing");
     // The marker moves between asking and the answer.
-    vm.command("tpwp", 0, &[], "").unwrap().unwrap();
+    vm.command("tp", 0, &[], "tp").unwrap().unwrap();
     vm.load("moved", "x = 6").unwrap();
     tell("waypoint:ok", &[json!(1), json!(0), json!(5), json!(2), json!(3)]);
     assert_eq!(moves(), json!(0));
@@ -87,4 +87,183 @@ fn nobody_moves_without_asking_and_only_to_the_place_they_saw() {
     }
     assert_eq!(moves(), json!(1));
     assert_eq!(vm.eval("return page.rows[1].id").unwrap(), json!("travel"), "the invitation is used");
+}
+
+/// The client script with players in: me (#1 Me), Andy #2 near, "Two Words"
+/// #3 far, Tide #4; what it said, ran and asked for.
+fn tp_client(rights: Option<Json>) -> Vm {
+    let vm = vm(
+        Limits::CLIENT,
+        r#"
+        said, ran, went, asked = {}, {}, {}, nil
+        people = {
+            {id=1, name="Me", pos={x=0,y=0,z=0}},
+            {id=2, name="Andy", pos={x=10,y=0,z=0}},
+            {id=3, name="Two Words", pos={x=500,y=0,z=0}},
+            {id=4, name="Tide", pos={x=90,y=0,z=0}},
+        }
+        function me() return {id=1, name="Me"} end
+        function players() return people end
+        function player(id) for _, p in people do if p.id == id then return p end end return nil end
+        function roster_session() return {mode="free"} end
+        function waypoint() return marker end
+        function execute(line) table.insert(ran, line) end
+        ui = {notify=function(text) table.insert(said, text) end, page=function() end}
+        teleport = {busy=function() return false end, player=function(who) table.insert(went, who) end, to=function() end}
+        function net.emit(...) asked = {...} end
+    "#,
+        CLIENT,
+    );
+    if let Some(r) = rights {
+        assert!(vm.fire_net("waypoint:access", None, &[r]).is_empty());
+    }
+    vm
+}
+
+/// `/tp line`: what it said last, where it went, what it ran.
+fn tp(vm: &Vm, line: &str) -> (String, String, String) {
+    vm.load("again", "said, ran, went = {}, {}, {}").unwrap();
+    let args: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
+    vm.command("tp", 0, &args, &format!("tp {line}"))
+        .unwrap()
+        .unwrap();
+    let get = |code: &str| vm.eval(code).unwrap().as_str().unwrap().to_owned();
+    (
+        get("return said[#said] or ''"),
+        get("return table.concat(went, ',')"),
+        get("return table.concat(ran, ',')"),
+    )
+}
+
+#[test]
+fn one_tp_goes_to_the_waypoint_a_player_or_moves_others() {
+    let vm = tp_client(None);
+    // Nothing: the waypoint, once there is one.
+    assert_eq!(tp(&vm, "").0, "Place a waypoint on the map, then type /tp.");
+    vm.load("marker", "marker = 5").unwrap();
+    tp(&vm, "");
+    assert_eq!(vm.eval("return asked[2]").unwrap(), json!("travel"));
+    // A player: a name start, a number, a name with a space in it.
+    assert_eq!(tp(&vm, "An").1, "An");
+    assert_eq!(tp(&vm, "#4").1, "#4");
+    assert_eq!(tp(&vm, "two words").1, "two words");
+    assert_eq!(tp(&vm, "@p").1, "#2", "the nearest other player");
+    assert!(["#2", "#3", "#4"].contains(&tp(&vm, "@r").1.as_str()));
+    assert_eq!(tp(&vm, "@s").0, "That's you.");
+    // Others: only an admin, and the server checks again.
+    assert_eq!(
+        tp(&vm, "#2 #4"),
+        (
+            "Only an admin can move other players.".into(),
+            "".into(),
+            "".into()
+        )
+    );
+    assert!(tp(&vm, "@a").0.contains("admins only"));
+    let admin = tp_client(Some(
+        json!({"travel": true, "share": true, "player": true, "admin": true}),
+    ));
+    assert_eq!(tp(&admin, "#2 #4").2, "move #2 #4");
+    assert_eq!(tp(&admin, "@a @s").2, "move @a @s");
+    assert_eq!(
+        tp(&admin, "two words").1,
+        "two words",
+        "still one player, not two"
+    );
+    // /tpwp is gone, and says what to do.
+    vm.command("tpwp", 0, &[], "tpwp").unwrap().unwrap();
+    assert_eq!(
+        vm.eval("return said[#said]").unwrap(),
+        json!("/tpwp is gone: place a waypoint on the map and type /tp.")
+    );
+    assert_eq!(vm.eval("return #went").unwrap(), json!(0));
+}
+
+#[test]
+fn the_server_decides_who_may_tp_where() {
+    let client = tp_client(Some(
+        json!({"travel": false, "share": true, "player": false, "admin": false}),
+    ));
+    client.load("marker", "marker = 5").unwrap();
+    assert_eq!(
+        tp(&client, "").0,
+        "This server has turned off /tp to your waypoint."
+    );
+    assert_eq!(client.eval("return asked == nil").unwrap(), json!(true));
+    for line in ["Andy", "@p", "@r"] {
+        assert_eq!(
+            tp(&client, line),
+            (
+                "This server has turned off /tp to players.".into(),
+                "".into(),
+                "".into()
+            ),
+            "{line}"
+        );
+    }
+    // What the server sends each player: "admin" depends on who they are.
+    let server = vm(
+        Limits::SERVER,
+        r#"
+        sent = {}
+        people = {{id=1, name="a", zone=0}, {id=2, name="b", zone=0}}
+        function players() return people end
+        function player(id) return people[id] end
+        function is_admin(id) return id == 1 end
+        function now() return 0 end
+        function notice() end
+        function set_interval(_, f) tick = f end
+        function net.emit(id, name, r) if name == "waypoint:access" then sent[id] = r end end
+    "#,
+        &SERVER.replace(r#"player="all""#, r#"player="admin""#),
+    );
+    assert!(server.fire("resource_started", &[]).is_empty());
+    assert_eq!(
+        server.eval("return sent[1]").unwrap(),
+        json!({"travel": true, "share": true, "player": true, "admin": true})
+    );
+    assert_eq!(
+        server.eval("return sent[2]").unwrap(),
+        json!({"travel": true, "share": true, "player": false, "admin": false})
+    );
+    // Made an admin while in: told within a second, without a rejoin.
+    server
+        .load(
+            "promoted",
+            "sent = {}; function is_admin(id) return true end; tick()",
+        )
+        .unwrap();
+    assert_eq!(
+        server.eval("return sent[2]").unwrap(),
+        json!({"travel": true, "share": true, "player": true, "admin": true})
+    );
+    assert_eq!(
+        server.eval("return sent[1] == nil").unwrap(),
+        json!(true),
+        "only who changed"
+    );
+}
+
+#[test]
+fn departure_never_turns_a_visit_into_a_move() {
+    for admin in [false, true] {
+        let vm = tp_client(Some(json!({"admin":admin, "player":true})));
+        vm.load("rename", r#"people[3].name = "Andy Tide""#).unwrap();
+        assert_eq!(tp(&vm, "Andy Tide").1, "Andy Tide");
+        vm.load("leave", "table.remove(people, 3)").unwrap();
+        for line in ["Andy Tide", "player #4", "#3", "Andy @s"] {
+            let (_, visit, moved) = tp(&vm, line);
+            assert_eq!(visit, line);
+            assert!(moved.is_empty());
+        }
+        assert!(tp(&vm, "@s #2").2.is_empty());
+    }
+}
+
+#[test]
+fn legacy_tpwp_still_requests_travel() {
+    let vm = tp_client(None);
+    vm.load("legacy", "teleport.player = nil; marker = 5").unwrap();
+    vm.command("tpwp", 0, &[], "tpwp").unwrap().unwrap();
+    assert_eq!(vm.eval("return asked[2]").unwrap(), json!("travel"));
 }

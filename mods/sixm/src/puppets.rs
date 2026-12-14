@@ -40,6 +40,7 @@ use vehicle_binding::Choice;
 use std::sync::Mutex;
 #[path="ped_identity.rs"] pub(crate) mod ped_identity;
 #[path="ped_request.rs"] mod ped_request;
+#[path="fight_contacts.rs"] mod fight_contacts;
 #[path="receipt.rs"] mod receipt;
 #[path="unseen.rs"] pub(crate) mod unseen;
 #[path="ped_admission.rs"] pub(crate) mod ped_admission;
@@ -179,7 +180,7 @@ const AIM_EVERY: Duration = Duration::from_millis(250);
 const AIM_AGAIN: Duration = Duration::from_secs(2);
 /// How long a swing its player threw is left to play before the steering
 /// tasks the puppet again.
-const SWING_HOLD: Duration = Duration::from_millis(1200);
+pub(crate) const SWING_HOLD: Duration = Duration::from_millis(1200);
 /// How long a swing waits to be thrown: the title's task helper sometimes
 /// finds the ped unable to take a task just then (a refused `TASK_MELEE`,
 /// title+0x13B42CF, about 1 swing in 12); it is tried again each tick.
@@ -375,6 +376,27 @@ fn a_spawned_car_is_overdue_for_its_spot_after_two_seconds_only() {
     assert!(!manual_overdue(Some(VehicleKey::Manual(78))));
 }
 static AWAITED: Mutex<Vec<Awaited>>=Mutex::new(Vec::new());
+pub(crate) fn forget_requests() {
+    for w in AWAITED.lock().unwrap_or_else(|e|e.into_inner()).drain(..) {
+        if let Some(id) = w.direct { crate::direct_car::abandon(id); }
+    }
+}
+
+pub(crate) fn forget_session() {
+    let mut p = puppets();
+    for replica in p.by_player.values_mut() {
+        replica.vehicle = Slot::None;
+        replica.riding = None;
+    }
+    for replica in p.by_object.values_mut() {
+        replica.vehicle = Slot::None;
+        replica.riding = None;
+    }
+    drop(p);
+    RETIRED.lock().unwrap_or_else(|e| e.into_inner()).retain(|r| !r.2);
+    crate::direct_car::forget_session();
+}
+
 fn awaited()->std::sync::MutexGuard<'static,Vec<Awaited>> {
     let mut a=AWAITED.lock().unwrap_or_else(|e|e.into_inner());
     a.retain_mut(|w| {
@@ -534,12 +556,23 @@ fn consumed_direct_answer_has_one_model_decision() {
     assert_eq!(direct_handoff(car, true, 77, |_| panic!("already managed")), DirectHandoff::Protected);
 }
 
-fn direct_answer(m: &Mod, id: u32, model: u64, before: Option<Guid>, player: Option<Guid>) -> Option<Guid> {
-    let answer = crate::direct_car::take(id)?;
-    if let Some(g) = answer {
+fn direct_answer(m: &Mod, key: VehicleKey, id: u32, model: u64, before: Option<Guid>, player: Option<Guid>) -> Option<Guid> {
+    let strict = !crate::story::free(m);
+    let handoff = |g| {
         let protected = Some(g) == before || Some(g) == player || is_puppet(g)
             || crate::objects::is_object(g) || crate::is_ours(g);
-        match direct_handoff(g, protected, model, |car| world::model_of(m, car)) {
+        direct_handoff(g, protected, model, |car| world::model_of(m, car))
+    };
+    let answer = crate::direct_car::take(id, strict, |g| {
+        crate::story::active(m) && !retired(g)
+            && { let waits = awaited(); waits.iter().any(|w| w.key == key && w.model == model && w.direct == Some(id)) }
+            && world::existence(m,g) == Some(true)
+            && handoff(g) == DirectHandoff::Bind(g)
+            && crate::direct_car::pin(g,key,id,model)
+    })?;
+    if let Some(g) = answer {
+        let accepted = if strict { DirectHandoff::Bind(g) } else { handoff(g) };
+        match accepted {
             // Preserve the hold on a conflict. Never register damage proof for another slot.
             DirectHandoff::Protected => {
                 crate::direct_car::disposition(g, "refused reason=already_managed", false);
@@ -634,6 +667,8 @@ impl Slot {
 
 #[derive(Default,Debug)]
 struct PlayerSpawnProof {
+    // First observation during this request, not a creation time or ownership proof.
+    observed: std::collections::HashMap<Guid, Duration>,
     mark: Option<receipt::Request>,
     received: Option<Guid>,
     before: std::collections::HashSet<Guid>,
@@ -763,7 +798,15 @@ impl PlayerSpawnProof {
         if self.ambiguous || self.next_probe.is_some_and(|t|now<t) {return None;}
         self.next_probe=Some(now+Duration::from_millis(160));
         let local=game::player_ped(m)?;
-        let all=crate::pool::ped_snapshot()?;
+        let diagnostic = ped_admission::sample_due(now);
+        let Some(all) = crate::pool::ped_snapshot() else {
+            if diagnostic { ped_admission::record(Default::default()); }
+            return None;
+        };
+        let mut sample = ped_admission::Sample::default();
+        sample.pool = true;
+        let mut others = Vec::new();
+        let observed = &mut self.observed;
         self.received = None;
         if late || self.mark.as_ref().is_some_and(|r| r.expired(now)) { self.mark = None; }
         let marked = self.mark.is_some();
@@ -775,6 +818,17 @@ impl PlayerSpawnProof {
             let live=world::model_of(m,g).filter(|v| *v!=0);
             let other = live.is_some_and(|v|v!=model);
             let pos = if other { None } else { game::coords(m,g) };
+            if !excluded {
+                if observed.len() < 600 { observed.entry(g).or_insert(age); }
+                if diagnostic {
+                    let seen = observed.get(&g).map(|&start| age.saturating_sub(start));
+                    if other && others.len() < 16 {
+                        others.push((g, seen));
+                    } else {
+                        sample.see(pos.map(|p| at.distance(p)), live.map(|v| v == model), seen);
+                    }
+                }
+            }
             let site=pos.and_then(|v| ped_spawn_distance(at, v));
             let evidence=vehicle_binding::candidate(g,model,live,site.map(|(d,_)|d),FIND_RADIUS);
             let result = if excluded || other { Ok(None) }
@@ -796,6 +850,14 @@ impl PlayerSpawnProof {
         if marked { eligible.for_each(drop); } else { drop(eligible); }
         let hit = scan.unique().filter(|&g| is_script_spawn(m,g) == Some(true));
         let found = self.finish_probe(hit, choice, complete, age, ped_admission::stalled);
+        if diagnostic && found.is_none() {
+            sample.partial = !marked && self.ambiguous;
+            // Only once near a stall, after deciding the claim. Never feed this back.
+            for (g, seen) in others {
+                sample.see(game::coords(m, g).map(|p| at.distance(p)), Some(false), seen);
+            }
+            ped_admission::record(sample);
+        }
         if self.ambiguous { m.log(&format!("player_spawn model={model:016x} result=ambiguous")); }
         found
     }
@@ -970,6 +1032,7 @@ fn pending_ped_at(model:u64,at:Vector3)->bool{
 }
 #[derive(Debug)]
 struct Puppet {
+    bullet_block: Option<BulletBlock>,
     player_spawn: PlayerSpawnProof,
     npc_spawn: NpcSpawnProof,
     model_swap: model_swap::ModelSwapTracker,
@@ -1100,7 +1163,14 @@ struct Puppet {
     /// when a fight of its own was last cleared.
     swung_at: Option<Instant>,
     /// A swing to throw at the next ticks: its target, when it came, tries.
-    swing_queued: Option<(Guid, Instant, u32)>,
+    swing_queued: Option<PendingSwing>,
+    local_frame: Option<Guid>,
+    aim: Option<(Guid, Guid)>,
+    fall: crate::combat::fall::Observation,
+    distant: bool,
+    action: Option<u64>,
+    firing: Option<Instant>,
+    owner: Option<u32>,
     /// Swings thrown only on a later try, and swings given up.
     swing_retried: u32,
     swing_dropped: u32,
@@ -1110,7 +1180,11 @@ struct Puppet {
     /// Whether our vehicle did the damage in `hurt`.
     hurt_by_vehicle: bool,
     /// When we last struck it: its reaction plays until IMPACT_HOLD after.
+    reaction_level: Option<(Guid, bool)>,
     struck_at: Option<Instant>,
+    melee_reaction: bool,
+    observed: bool,
+    eligible_fall: bool,
     stale_knockdown: Option<(Guid, Instant)>,
     knockdown_repair_at: Option<Instant>,
     owner_walking_now: bool,
@@ -1141,12 +1215,15 @@ impl Puppet {
     }
 
     fn new() -> Self {
-        Puppet { move_refused_at: None, seat_deferred: false, player_spawn: Default::default(), npc_spawn: Default::default(), model_swap: model_swap::ModelSwapTracker::new(), pending_swap: None, ped: Slot::None, ped_missing_since: None, look: None, look_epoch: Default::default(), look_variants: Vec::new(), look_preset:None, dressed: Default::default(), vehicle: Slot::None, lights: Default::default(), walk: Default::default(), health: 0, weapon: 0, armed_at: None, seated_check: None, copy_renewed: None, held_since: None, boat_freed: None, seat_fails: (None, 0), boat_born: None, road_born: None, road_woken: None, rotor_at: None, doors: 0, engine: None, doing: "new", error: 0.0, ticks: 0, error_sum: 0.0, error_max: 0.0, snaps: 0, vehicle_tick: None, cabin_bias: (0.0, 0.0), cabin_track: None, cabin_probe: None, cabin_write_probe: None, cabin_travel: Default::default(), last_at: None, fresh_time: None, seat_miss: None, seat_said: None, prev_target_z: None, sunk_since: None, player_floor_attempt: None, player_hard_floor_since: None, last_rtt_ms: 0.0, still_since: None, freed_at: None, ambient_wake_at: None, ambient_burst: None, yields: 0, air: crate::takeoff::PuppetAirState::new(), jumps: 0, shot_at: None, died_at: None, ducked_at: None, riding: None, last_ride_seat: None, ride_status:"seat unverified", base: None, dead: false, hurt: 0, ped_since: None, held: 0, fights_stopped: 0, swung_at: None, swing_queued: None, swing_retried: 0, swing_dropped: 0, fight_cleared_at: None, swings: 0, hurt_by_vehicle: false, struck_at: None, stale_knockdown: None, knockdown_repair_at: None, owner_walking_now: false, impact: None, impacts: 0, events_open: false, aiming: None, boarding: None, liked: false, friend_check: None, shake: (None, 0.0, 0.0, 0), clock: None, motion_lead: None, steering: None, yaw_track: None, far_since: None, window: Default::default() }
+        Puppet { bullet_block: None, move_refused_at: None, seat_deferred: false, player_spawn: Default::default(), npc_spawn: Default::default(), model_swap: model_swap::ModelSwapTracker::new(), pending_swap: None, ped: Slot::None, ped_missing_since: None, look: None, look_epoch: Default::default(), look_variants: Vec::new(), look_preset:None, dressed: Default::default(), vehicle: Slot::None, lights: Default::default(), walk: Default::default(), health: 0, weapon: 0, armed_at: None, seated_check: None, copy_renewed: None, held_since: None, boat_freed: None, seat_fails: (None, 0), boat_born: None, road_born: None, road_woken: None, rotor_at: None, doors: 0, engine: None, doing: "new", error: 0.0, ticks: 0, error_sum: 0.0, error_max: 0.0, snaps: 0, vehicle_tick: None, cabin_bias: (0.0, 0.0), cabin_track: None, cabin_probe: None, cabin_write_probe: None, cabin_travel: Default::default(), last_at: None, fresh_time: None, seat_miss: None, seat_said: None, prev_target_z: None, sunk_since: None, player_floor_attempt: None, player_hard_floor_since: None, last_rtt_ms: 0.0, still_since: None, freed_at: None, ambient_wake_at: None, ambient_burst: None, yields: 0, air: crate::takeoff::PuppetAirState::new(), jumps: 0, shot_at: None, died_at: None, ducked_at: None, riding: None, last_ride_seat: None, ride_status:"seat unverified", base: None, dead: false, hurt: 0, ped_since: None, held: 0, fights_stopped: 0, swung_at: None, swing_queued: None, local_frame: None, aim: None, fall: Default::default(), distant:true, action: None, firing: None, owner: None, swing_retried: 0, swing_dropped: 0, fight_cleared_at: None, swings: 0, hurt_by_vehicle: false, reaction_level: None, struck_at: None, melee_reaction: false, observed: false, eligible_fall: false, stale_knockdown: None, knockdown_repair_at: None, owner_walking_now: false, impact: None, impacts: 0, events_open: false, aiming: None, boarding: None, liked: false, friend_check: None, shake: (None, 0.0, 0.0, 0), clock: None, motion_lead: None, steering: None, yaw_track: None, far_since: None, window: Default::default() }
     }
 }
 
 #[path="pop_in.rs"] mod pop_in;
 struct Puppets {
+    // Keyed by owner life, independent of visual replica replacement.
+    contacts: BTreeMap<u32, fight_contacts::Contacts>,
+    pose_since: BTreeMap<u32, Instant>,
     watch: unseen::Watch,
     pop: Option<pop_in::Meter>,
     on: bool,
@@ -1155,7 +1232,7 @@ struct Puppets {
     by_object: BTreeMap<u32, Puppet>,
 }
 
-static PUPPETS: Mutex<Puppets> = Mutex::new(Puppets { pop: None, watch: unseen::Watch::new(), on: true, by_player: BTreeMap::new(), by_object: BTreeMap::new() });
+static PUPPETS: Mutex<Puppets> = Mutex::new(Puppets { contacts: BTreeMap::new(), pose_since: BTreeMap::new(), pop: None, watch: unseen::Watch::new(), on: true, by_player: BTreeMap::new(), by_object: BTreeMap::new() });
 
 fn puppets() -> std::sync::MutexGuard<'static, Puppets> {
     PUPPETS.lock().unwrap_or_else(|e| e.into_inner())
@@ -1164,10 +1241,60 @@ fn puppets() -> std::sync::MutexGuard<'static, Puppets> {
 /// A player joined again under the same id (a reload before the old connection
 /// timed out): their sequence numbers start over, so the take-off state starts over.
 pub fn peer_rejoined(id: u32) {
+    forget_swings(id);
     let mut all = puppets();
     all.watch.forget(id);
     if let Some(p) = all.by_player.get_mut(&id) {
         p.air.session_replaced();
+    }
+}
+
+pub fn life_changed(id: u32, local: Option<u32>) {
+    if Some(id) == local { local_changed(); } else { forget_swings(id); }
+}
+
+pub fn local_changed() {
+    let mut all = puppets();
+    all.contacts.clear();
+    for p in all.by_player.values_mut() {
+        // The next positive reserve sample must start a fresh baseline.
+        p.base = None;
+        p.hurt = 0;
+        p.hurt_by_vehicle = false;
+        p.impact = None;
+        p.fall = Default::default(); p.firing = None;
+        p.struck_at = None;
+        if p.swing_queued.is_some_and(|q| !q.nobody && q.peer.is_none()) {
+            p.cancel_swing();
+        }
+    }
+}
+
+pub fn forget_swings(id: u32) {
+    crate::combat::fall::swing(id, None);
+    crate::pose::forget_player(id);
+    let mut all = puppets();
+    all.contacts.remove(&id);
+    all.pose_since.insert(id, Instant::now());
+    forget_pending(&mut all.by_player, id);
+}
+
+pub fn pose_body(id: u32, at: Instant) -> Option<Guid> {
+    let all = puppets();
+    if all.pose_since.get(&id).is_some_and(|since| at <= *since) { return None; }
+    all.by_player.get(&id)?.ped.guid()
+}
+
+fn forget_pending(players: &mut BTreeMap<u32, Puppet>, id: u32) {
+    for (&actor, p) in players.iter_mut() {
+        if actor == id {
+            p.cancel_swing();
+            p.swung_at = None;
+            p.fall = Default::default(); p.firing = None;
+            p.struck_at = None;
+        } else if p.swing_queued.is_some_and(|q| q.peer == Some(id)) {
+            p.cancel_swing();
+        }
     }
 }
 
@@ -1281,34 +1408,123 @@ pub fn player_of(ped: Guid) -> Option<u32> {
     puppets().by_player.iter().find(|(_, p)| p.ped.guid() == Some(ped)).map(|(id, _)| *id)
 }
 
+#[derive(Clone, Copy, Debug)]
+struct PendingSwing {
+    body: Option<Guid>,
+    target: Option<Guid>,
+    shown: bool,
+    nobody: bool,
+    probe: Option<Instant>,
+    peer: Option<u32>,
+    at: Instant,
+    tries: u32,
+}
+
+impl PendingSwing {
+    fn bind(&mut self, current: Option<Guid>) -> bool {
+        if self.nobody { return current.is_none(); }
+        if self.target.is_some() && self.target != current { return false; }
+        self.target = current;
+        true
+    }
+
+    fn probe_due(&mut self, now: Instant, distant: bool) -> bool {
+        if distant && self.probe.is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(100)) {
+            return false;
+        }
+        self.probe = Some(now);
+        true
+    }
+
+    fn valid(self, ped: Guid, now: Instant) -> bool {
+        self.body.is_none_or(|g| g == ped) && now.saturating_duration_since(self.at) <= SWING_WAIT
+    }
+}
+
+impl Puppet {
+    fn cancel_swing(&mut self) {
+        if self.swing_queued.take().is_some_and(|q| !q.shown) {
+            self.swing_dropped += 1;
+        }
+    }
+}
+
+#[test]
+fn missing_target_may_arrive_but_must_not_change_or_be_invented() {
+    let target = Guid { low: 5, high: 4 };
+    let mut q = PendingSwing { probe: None, body: None, target: None, peer: Some(7),
+        shown: false, nobody: false, at: Instant::now(), tries: 0 };
+    assert!(q.bind(None));
+    assert_eq!(q.target, None);
+    assert!(q.bind(Some(target)));
+    assert!(!q.bind(Some(Guid { low: 9, high: 1 })));
+    assert!(!q.bind(None));
+    let mut miss = PendingSwing { peer: None, nobody: true, target: None, ..q };
+    assert!(miss.bind(None));
+    assert!(!miss.bind(Some(target)));
+    assert_eq!(miss.target, None);
+}
+
+#[test]
+fn swing_retry_is_bound_to_body_deadline_and_session() {
+    let at = Instant::now();
+    let a = Guid { low: 1, high: 1 };
+    let b = Guid { low: 2, high: 1 };
+    let q = PendingSwing { probe: None, body: Some(a), target: Some(b), shown:false, nobody:false, peer: Some(2), at, tries: 0 };
+    let mut missing = PendingSwing { body: None, ..q };
+    assert!(missing.probe_due(at, true));
+    assert!(!missing.probe_due(at + Duration::from_millis(40), true));
+    assert!(missing.probe_due(at + Duration::from_millis(100), true));
+    assert!(missing.valid(a, at + Duration::from_millis(599)));
+    assert!(!missing.valid(a, at + Duration::from_millis(601)));
+    assert!(q.valid(a, at + SWING_WAIT));
+    assert!(!q.valid(a, at + SWING_WAIT + Duration::from_millis(1)));
+    assert!(!q.valid(b, at));
+    let mut players = BTreeMap::new();
+    for id in 1..=3 {
+        let mut p = Puppet::new();
+        p.swing_queued = Some(if id == 1 { q } else { PendingSwing { peer: None, ..q } });
+        players.insert(id, p);
+    }
+    forget_pending(&mut players, 2);
+    forget_pending(&mut players, 2);
+    for id in [1, 2] {
+        assert_eq!(players[&id].swing_dropped, 1);
+        assert!(players[&id].swing_queued.is_none());
+    }
+    assert!(players[&3].swing_queued.is_some());
+}
+
 /// Player `player` swung (at `target`, a ped here): their puppet plays the
 /// attack. Its damage here is nothing (the AI's melee damage is off while
 /// connected); the hit, if it lands in their game, comes as a hit event.
-pub fn swing(m: &Mod, player: u32, target: Option<Guid>) -> Result<(), String> {
-    let ped = ped_of(player).ok_or("no puppet")?;
-    // A posed puppet already throws the real swing, bone for bone; a
-    // TASK_MELEE of its own picked another attack and pulled it off its
-    // place (2026-12-12).
-    if crate::pose::posed(player) {
-        if let Some(p) = puppets().by_player.get_mut(&player) {
-            p.swings += 1;
-        }
-        return Ok(());
+pub fn swing(m: &Mod, view: &View, player: u32, target: Option<u32>, at: Option<Guid>) -> Result<&'static str, &'static str> {
+    if !view.players.contains_key(&player) || target == Some(player) {
+        return Err("retired");
     }
-    // TASK_MELEE requires a real target. Never redirect an untargeted hit at a bystander.
-    let target = target.ok_or("no target")?;
-    let ready = game::in_any_vehicle(m, ped) == Some(false) && world::can_take_task(m, ped) && world::exists(m, target);
-    if ready && world::melee(m, ped, target).is_some() {
-        if let Some(p) = puppets().by_player.get_mut(&player) {
-            swung(p);
-        }
-        return Ok(());
-    }
-    // Refused just now: the puppet's ticks try again for a moment.
+    let peer = target.filter(|t| Some(*t) != view.id);
+    let now = Instant::now();
+    let here = game::player_ped(m).and_then(|me| game::coords(m, me));
+    let far = view.states.get(&player).is_some_and(|(s,_)| here.is_some_and(|h| h.distance(v3(s.pos)) > SHOWN));
     let mut all = puppets();
-    let p = all.by_player.get_mut(&player).ok_or("no puppet")?;
-    p.swing_queued = Some((target, Instant::now(), if ready { 1 } else { 0 }));
-    Err("swing queued for retry".into())
+    if !all.on { return Err("retired"); }
+    let p = all.by_player.entry(player).or_insert_with(Puppet::new);
+    p.cancel_swing();
+    if far { return Err("too-far"); }
+    if p.dead || view.states.get(&player).is_some_and(|(s,_)| s.flags & flags::DEAD != 0) {
+        return Err("retired");
+    }
+    let body = p.ped.guid();
+    let shown = body.is_some_and(|ped| crate::pose::posed(player, ped, None));
+    p.swing_queued = Some(PendingSwing { probe: None, body, target: at, peer, at: now, tries: 0, shown, nobody: target.is_none() });
+    if shown {
+        p.swings += 1;
+        return Ok("bones");
+    }
+    if target.is_none() { return Err("nobody"); }
+    if body.is_none() { return Err("not-made"); }
+    if at.is_none() { return Err("target-not-made"); }
+    Ok("queued")
 }
 
 fn swung(p: &mut Puppet) {
@@ -1321,29 +1537,61 @@ fn swung(p: &mut Puppet) {
 
 /// A swing refused before: thrown now if it can be, before anything else
 /// tasks the ped this tick.
-fn throw_queued(m: &Mod, p: &mut Puppet, ped: Guid) {
-    let Some((target, at, tries)) = p.swing_queued else { return };
-    if at.elapsed() > SWING_WAIT {
-        p.swing_queued = None;
-        p.swing_dropped += 1;
-        m.log(&format!("puppet: a swing given up after {tries} tries"));
+fn throw_queued(m: &Mod, p: &mut Puppet, ped: Guid, me: Option<Guid>) {
+    let Some(mut q) = p.swing_queued else { return };
+    let Some(actor) = p.owner else { p.cancel_swing(); return };
+    if !q.valid(ped, Instant::now()) {
+        if q.shown { p.swing_queued = None } else { p.cancel_swing() }
         return;
     }
-    if !world::can_take_task(m, ped) || !world::exists(m, target) {
+    q.body = Some(ped);
+    let current = match q.peer {
+        Some(id) => {
+            let all = puppets();
+            let other = all.by_player.get(&id);
+            if other.is_some_and(|other| other.dead || other.died_at.is_some()) {
+                p.cancel_swing();
+                return;
+            }
+            other.and_then(|other| other.ped.guid())
+        }
+        None if q.nobody => None,
+        None if crate::combat::dead() => { p.cancel_swing(); return; }
+        None => me,
+    };
+    if !q.bind(current) {
+        p.cancel_swing();
+        return;
+    }
+    if crate::pose::posed(actor, ped, None) {
+        if !q.shown { p.swings += 1; }
+        q.shown = true;
+        p.swing_queued = Some(q);
+        return;
+    }
+    p.swing_queued = Some(q);
+    let Some(target) = current else { return };
+    if !q.probe_due(Instant::now(), p.distant) { return; }
+    p.swing_queued = Some(q);
+    // One native validation on acquisition or an actual attempt only.
+    if !world::can_take_task(m, ped) { return; }
+    if !world::exists(m, target) || world::health(m, target).is_none_or(|hp| hp <= 0) {
+        p.cancel_swing();
         return;
     }
     if world::melee(m, ped, target).is_some() {
+        crate::protection::accepted(me, target, q.peer.is_some());
         swung(p);
-        p.swing_retried += 1;
-        m.log(&format!("puppet: a swing thrown at try {}", tries + 1));
+        if q.shown { p.swings -= 1; }
+        p.swing_retried += u32::from(q.tries > 0);
     } else {
-        p.swing_queued = Some((target, at, tries + 1));
+        p.swing_queued = Some(PendingSwing { tries: q.tries.saturating_add(1), ..q });
     }
 }
 
 /// Whether `g` is a puppet's ped or vehicle (an NPC clone's too).
 pub(crate) fn retired(g: Guid) -> bool {
-    RETIRED.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(r, _, _)| *r == g)
+    RETIRED.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(r, _, _, _)| *r == g)
 }
 
 /// The cars of players' puppets here (not NPC clones'), for the registry audit.
@@ -1441,6 +1689,8 @@ pub(crate) fn purge_streamed_but(m: &Mod, car: Option<Guid>) {
         let mut p = puppets();
         p.watch.stop();
         if let Some(meter) = &mut p.pop { meter.purge(); }
+        p.contacts.clear();
+        p.pose_since.clear();
         (std::mem::take(&mut p.by_player), std::mem::take(&mut p.by_object))
     };
     let (aboard, players): (BTreeMap<_, _>, BTreeMap<_, _>) = players.into_iter().partition(|(_, p)| {
@@ -1454,13 +1704,101 @@ pub(crate) fn purge_streamed_but(m: &Mod, car: Option<Guid>) {
 
 fn remove_object(m: &Mod, p: &mut Puppet) {
     if let Some(g) = p.ped.guid() { retire(m, g); }
-    if let Some(g) = p.vehicle.guid() {
+    if let Some(g) = p.vehicle.guid() && (crate::story::free(m) || story_car(m,g)) {
         p.lights.stop_horn_and_reset(m, g);
         retire_car(m, g);
     }
 }
 
+/// Owned by one remote player body. The shared retirement queue also
+/// contains NPCs, which must never be cleared indiscriminately.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BulletBlock { ped: Guid, model: u64 }
+
+impl BulletBlock {
+    fn matches(self, current: Option<Self>, local: Option<Guid>, own: bool) -> bool {
+        current == Some(self) && local.is_some_and(|g| g.is_some() && g != self.ped) && !own
+    }
+
+    fn verified(self, m: &Mod) -> bool {
+        if !world::exists(m, self.ped) { return false; }
+        let current = world::model_of(m, self.ped).map(|model| Self { ped: self.ped, model });
+        self.matches(current, game::player_ped(m), crate::skin::is_own(self.ped))
+    }
+
+    // Game-thread only. Reserve space before SET, never evict a live obligation.
+    fn install(self, m: &Mod) -> bool {
+        if !self.verified(m) { return false; }
+        {
+            let mut list = BULLET_BLOCKS.lock().unwrap_or_else(|e| e.into_inner());
+            if !reserve_block(&mut list, self) { return false; }
+        }
+        if world::bullet_block(m, self.ped, true) { return true; }
+        forget_block(self.ped);
+        false
+    }
+}
+
+const MAX_BLOCKS: usize = 512;
+static BULLET_BLOCKS: Mutex<Vec<BulletBlock>> = Mutex::new(Vec::new());
+
+fn reserve_block(list: &mut Vec<BulletBlock>, block: BulletBlock) -> bool {
+    if list.len() >= MAX_BLOCKS || list.iter().any(|b| b.ped == block.ped) { return false; }
+    list.push(block);
+    true
+}
+
+fn forget_block(ped: Guid) {
+    BULLET_BLOCKS.lock().unwrap_or_else(|e| e.into_inner()).retain(|b| b.ped != ped);
+}
+
+// Drop the obligation only on successful CLEAR or confirmed loss of the body.
+// A transient failure during retirement gets one more chance at unload.
+fn restore_block(m: &Mod, ped: Guid) -> bool {
+    let block = BULLET_BLOCKS.lock().unwrap_or_else(|e| e.into_inner())
+        .iter().copied().find(|b| b.ped == ped);
+    let Some(block) = block else { return true };
+    let exists = world::existence(m, ped);
+    let model = (exists == Some(true)).then(|| world::model_of(m, ped)).flatten();
+    let local = game::player_ped(m);
+    let own = crate::skin::is_own(ped);
+    if exists == Some(false) || own || local == Some(ped)
+        || model.is_some_and(|v| v != 0 && v != block.model)
+    {
+        // The original body is gone or no longer ours. Do not retain a
+        // reservation that could later point at a recycled actor.
+        forget_block(ped);
+        return false;
+    }
+    let current = model.map(|model| BulletBlock { ped, model });
+    if !block.matches(current, local, own) || !world::bullet_block(m, ped, false) { return false; }
+    forget_block(ped);
+    true
+}
+
+#[test]
+fn restore_only_the_marked_player_body() {
+    let ped = Guid { low: 1, high: 2 };
+    let me = Guid { low: 1, high: 3 };
+    let b = BulletBlock { ped, model: 17 };
+    assert!(b.matches(Some(b), Some(me), false));
+    assert!(!b.matches(None, Some(me), false));
+    assert!(!b.matches(Some(BulletBlock { model: 18, ..b }), Some(me), false));
+    assert!(!b.matches(Some(BulletBlock { ped: me, ..b }), Some(me), false));
+    assert!(!b.matches(Some(b), Some(ped), false));
+    assert!(!b.matches(Some(b), None, false));
+    assert!(!b.matches(Some(b), Some(me), true));
+    assert!(Puppet::new().bullet_block.is_none());
+    let mut pending = vec![];
+    assert!(reserve_block(&mut pending, b));
+    assert!(!reserve_block(&mut pending, BulletBlock { model: 18, ..b }));
+    pending.resize(MAX_BLOCKS, b);
+    assert!(!reserve_block(&mut pending, BulletBlock { ped: me, ..b }));
+    assert_eq!(pending[0], b);
+}
+
 fn remove_player(m: &Mod, id: u32, p: &mut Puppet) {
+    if let Some(old) = p.bullet_block.take() { restore_block(m, old.ped); }
     p.dressed.clear_hat(m);
     let _freeze = crate::Freeze(m, "remove_player", Instant::now());
     crate::ride::release_driver(m, id);
@@ -1474,14 +1812,14 @@ fn remove_player(m: &Mod, id: u32, p: &mut Puppet) {
             retire_ped(m, guid, true, PedExit::Player);
         }
     }
-    if let Some(g) = p.vehicle.guid() {
+    if let Some(g) = p.vehicle.guid() && (crate::story::free(m) || story_car(m,g)) {
         p.lights.stop_horn_and_reset(m, g);
         retire_car(m, g);
     }
 }
 
 /// Peds on their way out, and since when.
-static RETIRED: Mutex<Vec<(Guid, Option<Instant>, bool)>> = Mutex::new(Vec::new());
+static RETIRED: Mutex<Vec<(Guid, Option<Instant>, bool, Option<(u64,u64)>)>> = Mutex::new(Vec::new());
 const RETIRE_FOR: Duration = Duration::from_secs(2);
 /// A dead vehicle copy is made again at most this often per player.
 const COPY_RENEW_EVERY: Duration = Duration::from_secs(5);
@@ -1534,17 +1872,39 @@ fn retire_ped(m: &Mod, ped: Guid, interrupt_tasks: bool, exit: PedExit) {
         let _ = world::set_coords(m, ped, Vector3::new(at.x, at.y, at.z + 200.0));
     }
     m.call(n::FREEZE_ENTITY_POSITION, &Args::new().guid(ped).bool(true));
-    RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push((ped, Some(Instant::now()), false));
+    RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push((ped, Some(Instant::now()), false, None));
 }
 
 /// Takes a car away the same way: hidden and frozen now, deleted a little
 /// later, a few at a time. Deleted at once among a burst of others the game's
 /// worker threads read a freed car and faulted (2026-12-09, in a city drive).
+pub(crate) fn story_car(m: &Mod, car: Guid) -> bool {
+    let Some((_,model)) = crate::direct_car::receipt(car) else { return false };
+    if world::existence(m,car) == Some(true) && world::model_of(m,car) == Some(model) {
+        return true;
+    }
+    crate::direct_car::disposition(car,"identity_lost",true);
+    false
+}
+
+fn car_event(m: &Mod, car: Guid, phase: &str) {
+    if crate::story::free(m) { return; }
+    if let Some((seq,model)) = crate::direct_car::receipt(car) {
+        let age = crate::scene::scene_age().map_or(-1.0, |d| d.as_secs_f32());
+        crate::stats::event(format!("ev=story_car phase={phase} model={model:016x} proof=direct request={seq} story=1 scene_secs={age:.2}"));
+    }
+}
+
 pub(crate) fn retire_car(m: &Mod, car: Guid) {
+    if !crate::story::free(m) && !story_car(m,car) { return; }
     crate::far_cars::forget(m, car);
     crate::drive::release(m, car, false);
     crate::vehicle_lights::forget_vehicle(car);
-    if retired(car) || !world::exists(m, car) { return; }
+    if retired(car) { return; }
+    if !world::exists(m, car) {
+        crate::direct_car::disposition(car,"retirement_missing",true);
+        return;
+    }
     let hidden = if car_is_clear(m, car) {
         hide_car(m, car);
         Some(Instant::now())
@@ -1552,7 +1912,8 @@ pub(crate) fn retire_car(m: &Mod, car: Guid) {
         // Keep tracking the exact handle, but do not touch the player's vehicle.
         None
     };
-    RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push((car, hidden, true));
+    RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push((car, hidden, true, crate::direct_car::receipt(car)));
+    car_event(m, car, "retired");
     crate::direct_car::disposition(car,"retirement_queued",false);
 }
 
@@ -1568,6 +1929,7 @@ fn hide_car(m: &Mod, car: Guid) {
     m.call(n::SET_ENTITY_AS_MISSION_ENTITY, &Args::new().guid(car).bool(true).bool(true));
     let _ = world::detach_for_retirement(m, car, true);
     retired_hidden(m, car, true);
+    car_event(m, car, "hidden");
 }
 
 /// None means that the player's seat could not be read, not that the vehicle is empty.
@@ -1620,6 +1982,19 @@ pub(crate) fn finish_unload(m: &Mod) {
     bury(m, true);
 }
 
+fn same_retirement(old: Option<(u64,u64)>, live: Option<(u64,u64)>) -> bool {
+    old.is_some() && old == live
+}
+
+#[test]
+fn later_receipt_never_authorizes_old_queue_entry() {
+    assert!(!same_retirement(None,None));
+    assert!(!same_retirement(None,Some((1,77))));
+    assert!(!same_retirement(Some((1,77)),Some((2,77))));
+    assert!(!same_retirement(Some((1,77)),Some((1,78))));
+    assert!(same_retirement(Some((1,77)),Some((1,77))));
+}
+
 fn bury(m: &Mod, unloading: bool) {
     let _freeze = crate::Freeze(m, "bury", Instant::now());
     let old = std::mem::take(&mut *RETIRED.lock().unwrap_or_else(|e| e.into_inner()));
@@ -1629,20 +2004,26 @@ fn bury(m: &Mod, unloading: bool) {
     let mut retry = Vec::new();
     let mut deleted = 0;
     let mut inspected = 0;
-    for (g, mut hidden, car) in old {
+    for (g, mut hidden, car, proof) in old {
+        if car && !crate::story::free(m) && !same_retirement(proof,crate::direct_car::receipt(g)) { continue; }
         let clear = if car { occupied.map(|v| v != Some(g)) } else { Some(true) };
         let action = disposal(clear, hidden.map(|at| at.elapsed()), deleted, unloading);
+        if car && action != Disposal::Wait && !crate::story::free(m) && !story_car(m,g) {
+            crate::direct_car::disposition(g,"proof_lost",true);
+            continue;
+        }
         // Bound seat scans too. Retried entries go to the back, behind any
         // that didn't get a turn. Only actual delete calls cost a delete slot.
         if action == Disposal::Delete {
             if inspected >= 2 * BURY_MOST {
-                wait.push((g, hidden, car));
+                wait.push((g, hidden, car, proof));
                 continue;
             }
             inspected += 1;
         }
         // Most entries are just waiting for their grace. Do not poll every handle each frame.
         if action != Disposal::Wait && !world::exists(m, g) {
+            if !car && world::existence(m, g) == Some(false) { forget_block(g); }
             if car { crate::direct_car::disposition(g,"retirement_lost_or_unreadable",true); }
             continue;
         }
@@ -1651,14 +2032,19 @@ fn bury(m: &Mod, unloading: bool) {
                 if let Some(gone) = world::try_delete(m, g, car) {
                     deleted += 1;
                     if gone {
-                        if car { crate::direct_car::disposition(g,"taken_away evidence=delete_ack",true); }
+                        if !car { forget_block(g); }
+                        if car { car_event(m,g,"deleted"); crate::direct_car::disposition(g,"taken_away evidence=delete_ack",true); }
                         continue;
                     }
                 }
-                retry.push((g, Some(Instant::now()), car)); // includes any newly detached occupant
+                retry.push((g, Some(Instant::now()), car, proof)); // includes any newly detached occupant
                 continue;
             }
             Disposal::Restore => {
+                if !car && !restore_block(m, g) {
+                    m.log("puppet: bullet reset unconfirmed, withholding handback");
+                    continue;
+                }
                 retired_hidden(m, g, false);
                 if unloading && clear == Some(true) {
                     if !car { world::block_events(m, g, false); }
@@ -1670,7 +2056,8 @@ fn bury(m: &Mod, unloading: bool) {
             Disposal::Hide => { hide_car(m, g); hidden = Some(Instant::now()); }
             Disposal::Wait => {}
         }
-        if !unloading { wait.push((g, hidden, car)); }
+        if !unloading { wait.push((g, hidden, car, proof)); }
+        else if car { crate::direct_car::disposition(g,"unloaded",true); }
     }
     wait.extend(retry);
     RETIRED.lock().unwrap_or_else(|e| e.into_inner()).extend(wait);
@@ -1890,7 +2277,11 @@ fn v3(p: [f32; 3]) -> Vector3 {
 /// Spawns, steers and removes puppets to match `view`; `shared` are the
 /// shared objects' vehicles here (owner, vehicle, model). Gives back the
 /// impacts the player gave puppets, for their players.
-pub fn tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Guid, u64)]) -> Vec<Impact> {
+pub fn tick(m: &Mod, view: &View, model: u64, shared: &[(u32, Guid, u64)]) -> Vec<Impact> {
+    fighting_tick(m, view, model, shared, None, false, None).0
+}
+
+pub fn fighting_tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Guid, u64)], action: Option<u64>, firing: bool, aim: Option<(Guid, Guid)>) -> (Vec<Impact>, Vec<(Guid, u32)>) {
     crate::far_cars::reconcile(m, view);
     report_work(m,Instant::now());
     if view.id.is_some() { awaited().retain(|w| {
@@ -1899,10 +2290,26 @@ pub fn tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Guid, u64)]
         keep
     }); }
     let mut hits = Vec::new();
+    let mut throws = Vec::new();
+    // Close old windows even while the model or pose is unavailable.
+    let finish_contacts = |hits: &mut Vec<Impact>| {
+        let now = Instant::now();
+        let mut all = puppets();
+        all.pose_since.retain(|id, _| view.players.contains_key(id));
+        all.contacts.retain(|id, contact| {
+            if !view.players.contains_key(id) { return false; }
+            let hp = view.states.get(id).map_or(i32::MAX, |(s, _)| {
+                if s.flags & flags::DEAD != 0 { 0 } else { i32::from(s.health).max(1) }
+            });
+            contact.finish_frame(now, action, hp, hits);
+            hp > 0
+        });
+    };
     // As for spawns: nothing is made while the screen is faded out.
     if !puppets().on || !world::screen_faded_in(m) {
         unseen::sample(view, None, Instant::now());
-        return hits;
+        finish_contacts(&mut hits);
+        return (hits, throws);
     }
     let now = Instant::now();
     // Players gone: their puppets go.
@@ -1914,7 +2321,8 @@ pub fn tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Guid, u64)]
     for (id, mut p) in gone {
         remove_player(m, id, &mut p);
     }
-    let here = game::player_ped(m).and_then(|me| game::coords(m, me));
+    let local_frame = game::player_ped(m);
+    let here = local_frame.and_then(|me| game::coords(m, me));
     let unbound=crate::objects::unbound_cars(view);
     for (id, history) in &view.history {
         if !view.players.contains_key(id) {
@@ -1975,6 +2383,37 @@ pub fn tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Guid, u64)]
             hosts.push(Host { player: view.id.unwrap_or(0), vehicle: car, model, shared: false });
         }
         let mut p = puppets().by_player.remove(id).unwrap_or_else(Puppet::new);
+        if !crate::story::free(m) {
+            hosts.retain(|h| story_car(m,h.vehicle));
+            if p.vehicle.guid().is_some_and(|g| !crate::direct_car::for_slot(g,VehicleKey::Player(*id)) || !story_car(m,g)) { p.vehicle = Slot::None; }
+            if p.riding.is_some_and(|g| !story_car(m,g)) { p.riding = None; }
+            if s.vehicle != 0 {
+                // A passenger needs an explicit host. Never substitute the local mission
+                // car. Poll a private driver ticket independently of the rider's body.
+                let has_host = s.seat_parent != 0 && hosts.iter().any(|h| h.shared
+                    && h.model == s.vehicle && Some(h.vehicle) == crate::objects::seat_vehicle(s.seat_parent));
+                if !has_host && s.seat_parent == 0 && s.seat == -1
+                    && s.flags & flags::DRIVER != 0 && s.flags & flags::IN_VEHICLE != 0 {
+                    drive_slot(m,&mut p.vehicle,Some(VehicleKey::Player(*id)),s.vehicle,
+                        v3(s.pos),s.heading,p.ped.guid(),false);
+                }
+                if !has_host && (s.seat_parent != 0 || s.seat != -1 || s.flags & flags::DRIVER == 0
+                    || !p.vehicle.guid().is_some_and(|g| story_car(m,g) && world::model_of(m,g)==Some(s.vehicle))) {
+                    let pending = if s.seat_parent == 0 && s.seat == -1 && s.flags & flags::DRIVER != 0 {
+                        std::mem::replace(&mut p.vehicle, Slot::None)
+                    } else { Slot::None };
+                    if !matches!(p.ped, Slot::None) || p.vehicle.guid().is_some() || p.pending_swap.is_some() {
+                        remove_player(m,*id,&mut p);
+                    }
+                    let mut waiting = Puppet::new();
+                    waiting.vehicle = pending;
+                    waiting.doing = "waiting for proven story vehicle";
+                    puppets().by_player.insert(*id, waiting);
+                    continue;
+                }
+                if !has_host { hosts.clear(); }
+            }
+        }
         let _damage = crate::damage::observe(p.vehicle.guid(), view, EntityRef::Player(*id), history);
         p.air.ingest_history(history);
         p.owner_walking_now = now.saturating_duration_since(*received) < Duration::from_millis(500)
@@ -2006,15 +2445,59 @@ pub fn tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Guid, u64)]
             .filter(|v| v.model == model && p.look.is_some())
             .and_then(|v| v.knocked_off.first().copied()));
         let declared=unbound.get(id).is_some_and(|cars|cars.iter().any(|(model,at)|*model==s.vehicle && at.distance(v3(s.pos))<RIDE_NEAR));
+        p.owner = Some(*id);
+        p.distant = here.is_none_or(|h| v3(newest.pos).distance(h) > 40.0);
+        p.action = action;
+        p.observed = false;
+        p.eligible_fall = false;
+        p.local_frame = local_frame;
+        p.aim = aim.filter(|(actor,_)| Some(*actor) == local_frame);
+        if firing { p.firing = Some(now); }
+        if p.swing_queued.is_some_and(|q| q.peer.is_some_and(|target|
+            !view.players.contains_key(&target) || view.states.get(&target).is_some_and(|(s,_)| s.flags & flags::DEAD != 0))) {
+            p.cancel_swing();
+        }
+        if newest.flags & flags::DEAD != 0 { p.cancel_swing(); }
+        let before = p.ped.guid();
+        let previous_block = p.bullet_block;
         step(m, &mut p, &s, model, &hosts, *id, EntityRef::Player(*id), declared, confirmed_stationary(history, now), owner_fresh(history, now), latest_motion(history, &s, now));
-        if let Some(i) = p.impact.take() {
-            hits.push(i);
+        if p.ped.guid().is_some() { crate::low_fps::shown(); }
+        // step can retire the predecessor AND initialise its replacement.
+        // Undo the old flag before the retirement queue can release the body.
+        if let Some(old) = previous_block && p.ped.guid() != Some(old.ped) {
+            restore_block(m, old.ped);
+            if p.bullet_block == Some(old) { p.bullet_block = None; }
+        }
+        let hp = if p.dead || newest.flags & flags::DEAD != 0 { 0 } else { i32::from(newest.health).max(1) };
+        {
+            let mut all = puppets();
+            let c = all.contacts.entry(*id).or_default();
+            c.seen = p.observed && before.is_some() && before == p.ped.guid();
+            if !c.seen { c.missing(); }
+            if let Some(i) = p.impact.take()
+                && c.record(now, action, hp, Some(i), p.eligible_fall, &mut hits)
+            {
+                // Contact starts now; do not wait for the damage/fall sum.
+                if let Some(actor) = local_frame
+                    && c.own_blow(action, i, *id)
+                {
+                    throws.push((actor, *id));
+                }
+                p.struck_at = Some(now);
+                p.melee_reaction = true;
+            }
+        }
+        if before.is_some() && before != p.ped.guid() {
+            p.fall = Default::default(); p.firing = None;
+            p.struck_at = None;
+            p.swung_at = None;
         }
         puppets().by_player.insert(*id, p);
     }
+    finish_contacts(&mut hits);
     unseen::sample(view, here.filter(|_| !crate::tp::busy()), Instant::now());
     crate::timed(m, "outfit queue", || crate::outfit::step_queue(m));
-    hits
+    (hits, throws)
 }
 
 /// Snapshot only real player replicas, never shared NPCs/objects. No native
@@ -2276,9 +2759,11 @@ pub fn tick_npcs(m: &Mod, view: &View) -> Vec<Impact> {
 /// injury threshold must not decide that a living player is dead. NPC replicas
 /// retain their original health behavior; only player replicas use the reserve.
 fn fight(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, npc: bool, on_foot: bool) -> bool {
+    let local = if npc { game::player_ped(m) } else { p.local_frame };
     let owner_hp = i32::from(s.health).max(1);
     let want = replica_health(owner_hp, npc);
     if s.flags & flags::DEAD != 0 {
+        p.cancel_swing();
         if !p.dead {
             m.log("puppet: its player died");
             world::set_health(m, ped, 0);
@@ -2307,13 +2792,18 @@ fn fight(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, npc: bool, on_foot
         }
     };
     if proxy_dead {
+        p.cancel_swing();
         // Killed here while its player lives (a blow bigger than its
         // health): count it, and a new ped stands in. Not at once: one that
         // dies again and again (traffic, a fire) was deleted and made many
         // times a second, and the game faulted on the churn.
         let died = *p.died_at.get_or_insert_with(Instant::now);
-        if p.base.is_some() && game::player_ped(m).is_some_and(|me| world::damaged_by(m, ped, me)) {
+        if p.base.is_some() && let Some(by_car) = local_source(m, ped, local) {
+            p.hurt_by_vehicle = by_car;
             let lost = world::health(m,ped).zip(p.base.take()).map_or(0, |(hp,base)| base.saturating_sub(hp).max(0));
+            // A confirmed loss on this dying body is a real sample, not an
+            // observation gap before the final blow of a combo.
+            p.observed = lost > 0;
             p.hurt = p.hurt.saturating_add(lost.min(owner_hp));
         }
         if died.elapsed() < REMADE_AFTER {
@@ -2335,8 +2825,10 @@ fn fight(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, npc: bool, on_foot
     // again. Gently (`CLEAR_PED_TASKS`, at most every FIGHT_CLEAR_EVERY):
     // clearing a ped's tasks at once mid-melee with the player crashed the
     // game in the player's melee update (title+0x8119FD, 2026-12-07).
+    let me = if on_foot { local } else { None };
+    let near = on_foot && me.and_then(|me| game::coords(m, me)).zip(game::coords(m, ped)).is_some_and(|(a, b)| a.distance(b) < REACT_RANGE);
     if on_foot {
-        throw_queued(m, p, ped);
+        throw_queued(m, p, ped, me);
     } else if p.swing_queued.take().is_some() {
         p.swing_dropped += 1;
     }
@@ -2344,25 +2836,40 @@ fn fight(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, npc: bool, on_foot
     // Near our player it reacts to events, so a hit plays the game's own
     // reaction on it; farther, it ignores them.
     // A nearby occupant must not react independently to a local threat.
-    let near = on_foot && game::player_ped(m).and_then(|me| game::coords(m, me)).zip(game::coords(m, ped)).is_some_and(|(a, b)| a.distance(b) < REACT_RANGE);
     if near != p.events_open {
         world::block_events(m, ped, !near);
         p.events_open = near;
     }
     // A hit's reaction is the game's melee playing on it: left alone.
-    let reacting = p.struck_at.is_some_and(|at| at.elapsed() < IMPACT_HOLD);
+    // A shove takes no health: the copy stumbling by itself is its only sign.
+    let level = if !npc && near { world::melee_level(m, ped) } else { None };
+    let rise = stumble_edge(&mut p.reaction_level, ped, level, me, p.aim);
+    if rise && !swinging && p.struck_at.is_none() && p.action.is_some() {
+        p.struck_at = Some(Instant::now());
+        p.melee_reaction = true;
+    }
+    let reacting = reaction(p, ped);
+    if !reacting { p.struck_at = None; }
     if on_foot && !swinging && !reacting && p.fight_cleared_at.is_none_or(|at| at.elapsed() >= FIGHT_CLEAR_EVERY) && world::in_combat(m, ped) {
         world::end_tasks(m, ped);
         p.fight_cleared_at = Some(Instant::now());
         p.walk.reset(m, Some(ped));
         p.fights_stopped += 1;
     }
+    // Retry independently of the health baseline: a missing local ped or
+    // failed SET must not disable this copy for its entire lifetime.
+    if !npc && let Slot::Have { guid, model } = p.ped
+        && guid == ped && model != 0
+    {
+        let block = BulletBlock { ped, model };
+        if p.bullet_block != Some(block) && block.install(m) { p.bullet_block = Some(block); }
+    }
     let Some(base) = p.base else {
         world::make_fightable(m, ped);
         p.liked = false;
         // A player's puppet has our player's max (the same kind of
         // character); an NPC its own health, as its owner's game has it.
-        let max = if npc { want } else { replica_health(game::player_ped(m).and_then(|me| world::max_health(m, me)).unwrap_or(200).max(owner_hp), false) };
+        let max = if npc { want } else { replica_health(local.and_then(|me| world::max_health(m, me)).unwrap_or(200).max(owner_hp), false) };
         world::set_max_health(m, ped, max);
         world::set_health(m, ped, want);
         world::clear_damage(m, ped);
@@ -2373,14 +2880,26 @@ fn fight(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, npc: bool, on_foot
         }
         return true;
     };
-    let health = world::health(m, ped).unwrap_or(base);
-    if health < base {
-        let by_player = game::player_ped(m).is_some_and(|me| {
-            world::damaged_by(m, ped, me) || world::vehicle_of(m, me).is_some_and(|v| world::damaged_by(m, ped, v))
-        });
-        if by_player {
+    let read = world::health(m, ped);
+    p.observed = read.is_some();
+    let health = read.unwrap_or(base);
+    let blame = (health < base).then(|| local_source(m, ped, local));
+    let eligible = crate::combat::falls() && !npc && on_foot && !p.distant
+        && p.firing.is_none_or(|t| t.elapsed() >= Duration::from_millis(400))
+        && s.flags & (flags::RAGDOLL | flags::DEAD) == 0;
+    p.eligible_fall = eligible && p.aim.is_some_and(|(_, target)| target == ped);
+    if let Some(delta) = p.fall.sample(m, ped, p.action, p.aim, eligible, blame)
+        && let Some(id) = p.owner && let Some(at) = game::coords(m, ped)
+    {
+        let mut push = Impact::hit(id, ImpactKind::Melee, 0, world::UNARMED, [at.x,at.y,at.z]);
+        push.ragdoll = true;
+        push.impulse = delta;
+        p.impact = Some(push);
+    }
+    if let Some(source) = blame {
+        if let Some(by_car) = source {
             p.hurt = p.hurt.saturating_add((base - health).min(owner_hp));
-            p.hurt_by_vehicle = game::player_ped(m).and_then(|me| world::vehicle_of(m, me)).is_some_and(|v| world::damaged_by(m, ped, v));
+            p.hurt_by_vehicle = by_car;
         }
         world::clear_damage(m, ped);
     }
@@ -2405,6 +2924,20 @@ pub(crate) fn drive_slot(m: &Mod, slot: &mut Slot, key: Option<VehicleKey>, mode
 fn drive_slot_with_player(m:&Mod,slot:&mut Slot,key:Option<VehicleKey>,model:u64,at:Vector3,heading:f32,driver:Option<Guid>,mut proof:Option<(&mut PlayerSpawnProof,Option<u32>)>,background:bool){
     let _freeze = crate::Freeze(m, "drive_slot", Instant::now());
     let vehicle = key.is_some();
+    let story_vehicle = vehicle && !crate::story::free(m);
+    if story_vehicle {
+        if let Slot::Have { guid, .. } | Slot::VerifyVehicle { guid, .. } = *slot
+            && (!key.is_some_and(|k| crate::direct_car::for_slot(guid,k)) || !story_car(m,guid)) {
+                *slot = Slot::None;
+                return;
+            }
+        if !crate::story::active(m) {
+            if let Some(g) = slot.guid() { crate::direct_car::disposition(g,"unknown_mode",true); }
+            *slot = Slot::None;
+            return;
+        }
+        if matches!(*slot, Slot::None) && (crate::scene::hold_cars() || !crate::direct_car::available()) { return; }
+    }
     let admits = if vehicle { crate::crashfix::admits_drawable } else { crate::crashfix::admits_person };
     if !can_service(*slot, || admits(player_drawable(key, background))) { return; }
     let closest = |m: &Mod, at: Vector3| world::closest_ped(m, at, FIND_RADIUS);
@@ -2429,6 +2962,10 @@ fn drive_slot_with_player(m:&Mod,slot:&mut Slot,key:Option<VehicleKey>,model:u64
             match world::existence(m,guid){
                 Some(true) if had==model=>{},
                 Some(true)=>{if world::model_of(m,guid)==Some(had){retire_car(m,guid);}*slot=Slot::None;},
+                Some(false) | None if story_vehicle => {
+                    crate::direct_car::disposition(guid,"existence_lost",true);
+                    *slot=Slot::None;
+                }
                 Some(false)=>*slot=Slot::None,
                 None=>*slot=Slot::VerifyVehicle{guid,model:had,next:Instant::now()+Duration::from_millis(500)},
             }
@@ -2459,7 +2996,7 @@ fn drive_slot_with_player(m:&Mod,slot:&mut Slot,key:Option<VehicleKey>,model:u64
             // for a car or a person on its spot (2026-12-11).
             // The budget first: it costs nothing, the searches below do.
             if vehicle && let Some(key) = key && !vehicle_turn_open(key, background) { gate(5); return; }
-            let overdue = vehicle && manual_overdue(key);
+            let overdue = vehicle && !story_vehicle && manual_overdue(key);
             if vehicle && !overdue && someone_at(m, at, 3.0, driver) { gate(1); return; }
             let site = if vehicle { world::closest_vehicle_read(m, at, 2.5, 0) } else { Some(None) };
             let read = site.map(|maybe| maybe.map(|car| game::coords(m, car)));
@@ -2490,6 +3027,7 @@ fn drive_slot_with_player(m:&Mod,slot:&mut Slot,key:Option<VehicleKey>,model:u64
             if let Some((state,_))=proof.as_mut(){
                 if pending_ped_at(model,at) || !ped_admission::admit() { return; }
                 let Some(full)=crate::pool::ped_snapshot() else { crate::stats::event(format!("ev=player_spawn phase=baseline_unavailable model={model:016x}")); *slot=Slot::Failed{since:Instant::now()};return };
+                state.observed.clear();
                 state.before=full.into_iter().collect();
                 state.observations=None;
                 state.legacy=false;
@@ -2541,7 +3079,7 @@ fn drive_slot_with_player(m:&Mod,slot:&mut Slot,key:Option<VehicleKey>,model:u64
                 // never found, held back every other car for up to 18 s and
                 // was then given up for good: a car its owner drove and one
                 // in seven others never saw (builds 167-183).
-                if vehicle && direct.is_none() && crate::direct_car::available() {
+                if vehicle && direct.is_none() && (story_vehicle || crate::direct_car::available()) {
                     gate(7);
                     let since = Instant::now();
                     *slot = if matches!(key, VehicleKey::Manual(_)) {
@@ -2616,7 +3154,10 @@ fn drive_slot_with_player(m:&Mod,slot:&mut Slot,key:Option<VehicleKey>,model:u64
                 if asked_model!=model {hold_vehicle(key,asked_model);*slot=Slot::None;key.diag(m,5);return}
                 let direct=awaited().iter().find(|w|w.key==key && w.model==asked_model).and_then(|w|w.direct);
                 if let Some(id) = direct {
-                    direct_answer(m, id, asked_model, before, player)
+                    direct_answer(m, key, id, asked_model, before, player)
+                } else if story_vehicle {
+                    awaited().retain(|w| w.key != key || w.model != asked_model);
+                    None
                 } else {
                     match searched_car(m,key,asked_model,asked_at){
                         Choice::Unique(g)=>Some(g).filter(eligible),
@@ -2676,6 +3217,7 @@ fn drive_slot_with_player(m:&Mod,slot:&mut Slot,key:Option<VehicleKey>,model:u64
                     }
                     if vehicle {
                         m.call(larp_mod_api::natives::SET_ENTITY_AS_MISSION_ENTITY, &larp_mod_api::Args::new().guid(guid).bool(true).bool(true));
+                        car_event(m,guid,"adopted");
                         if let Some(key)=key{awaited().retain(|w| !(w.key==key && w.model==asked_model));key.diag(m,6);}
                     }
                     m.log("puppet: settled");
@@ -3367,6 +3909,67 @@ fn try_foot_move(p: &mut Puppet, kind: FootMove, now: Instant, target: Vector3, 
     true
 }
 
+/// How long a copy shows a hit of ours by itself while its player sends their
+/// own movements: theirs to this hit are on their way, the newest ones still
+/// show them unhurt.
+const REACT_LOCAL: Duration = Duration::from_millis(450);
+
+fn stumble_edge(last: &mut Option<(Guid, bool)>, ped: Guid, level: Option<bool>,
+                me: Option<Guid>, aim: Option<(Guid, Guid)>) -> bool {
+    let Some(active) = level else { return false };
+    let before = last.replace((ped, active));
+    active && before == Some((ped, false)) && me.is_some() && me.map(|g| (g, ped)) == aim
+}
+
+#[test]
+fn stumble_only_on_targeted_rise() {
+    let a = Guid { low: 1, high: 0 };
+    let b = Guid { low: 2, high: 0 };
+    let c = Guid { low: 3, high: 0 };
+    let aim = Some((a, b));
+    let mut last = None;
+    assert!(!stumble_edge(&mut last, b, Some(true), Some(a), aim));
+    assert!(!stumble_edge(&mut last, b, Some(false), Some(a), aim));
+    assert!(stumble_edge(&mut last, b, Some(true), Some(a), aim));
+    assert!(!stumble_edge(&mut last, b, None, None, None));
+    assert!(!stumble_edge(&mut last, b, Some(true), Some(a), aim));
+    assert!(!stumble_edge(&mut last, b, Some(false), Some(a), aim));
+    assert!(!stumble_edge(&mut last, c, Some(true), Some(a), Some((a, c))));
+    assert!(!stumble_edge(&mut last, c, Some(false), Some(a), aim));
+    assert!(!stumble_edge(&mut last, c, Some(true), Some(a), aim));
+    assert!(!stumble_edge(&mut last, b, Some(false), Some(a), aim));
+    assert!(!stumble_edge(&mut last, b, Some(true), Some(c), aim));
+}
+
+fn reaction(p: &Puppet, ped: Guid) -> bool {
+    let Some(hit) = p.struck_at else { return false };
+    let enabled = p.owner.is_some() && crate::combat::reactions();
+    if p.melee_reaction {
+        return hold_reaction(enabled && p.owner.is_some_and(|id| crate::pose::sends(id,ped)), hit.elapsed());
+    }
+    let age = hit.elapsed();
+    if enabled {
+        age < Duration::from_millis(300) && !p.owner.is_some_and(|id| crate::pose::posed(id, ped, Some(hit)))
+    } else { age < IMPACT_HOLD }
+}
+
+fn hold_reaction(theirs: bool, age: Duration) -> bool {
+    age < if theirs { REACT_LOCAL } else { IMPACT_HOLD }
+}
+
+/// Whether player `id`'s copy is showing a hit of ours.
+pub(crate) fn shows_hit(id: u32) -> bool {
+    crate::combat::reactions() && puppets().by_player.get(&id).filter(|p| p.melee_reaction).and_then(|p| p.struck_at).is_some_and(|at| at.elapsed() < REACT_LOCAL)
+}
+
+#[test]
+fn a_copy_shows_a_hit_until_its_player_can_have_answered_it() {
+    assert!(hold_reaction(true, Duration::from_millis(449)));
+    assert!(!hold_reaction(true, REACT_LOCAL));
+    assert!(hold_reaction(false, Duration::from_millis(1199)));
+    assert!(!hold_reaction(false, IMPACT_HOLD));
+}
+
 fn steer_on_foot(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, player_replica: bool) {
     let Some(at) = game::coords(m, ped) else { return };
     let target = v3(s.pos);
@@ -3379,7 +3982,7 @@ fn steer_on_foot(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, player_rep
     let flat_error = (target.x - at.x).hypot(target.y - at.y);
     let climb_delta = p.prev_target_z.map(|z| (z - target.z).abs());
     p.prev_target_z = Some(target.z);
-    let reacting = p.struck_at.is_some_and(|at| at.elapsed() < IMPACT_HOLD);
+    let reacting = reaction(p, ped);
     let airborne_task = p.air.is_active();
     // Do not task or teleport a body across the map when its owner has already
     // recovered. Only a sustained disagreement with fresh walking samples qualifies.
@@ -3450,6 +4053,7 @@ fn steer_on_foot(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, player_rep
         snap,
         reacting,
         swinging,
+        p.owner.is_some_and(|id| s.flags & flags::RAGDOLL != 0 && crate::pose::assignment(id,ped,None) != Some(false)),
         since.elapsed() >= FRESH,
         &mut p.aiming,
         &mut walk_order,
@@ -4789,6 +5393,16 @@ pub fn report(view: &View) -> String {
     lines.join("\n")
 }
 
+/// Both the reserve and fatal paths require attribution to the local
+/// body or its vehicle. An unflagged health delta alone is not a contact.
+fn local_source(m: &Mod, ped: Guid, local: Option<Guid>) -> Option<bool> {
+    let me = local?;
+    if world::vehicle_of(m, me).is_some_and(|v| world::damaged_by(m, ped, v)) {
+        return Some(true);
+    }
+    world::damaged_by(m, ped, me).then_some(false)
+}
+
 /// The hit the game gave puppet `ped` (of player `player`) this tick, as
 /// [`fight`] counted it: an impact for its player, with our weapon and the
 /// bone the game says it hit.
@@ -4798,20 +5412,37 @@ fn struck(m: &Mod, p: &mut Puppet, ped: Guid, target: EntityRef) {
     if damage <= 0 {
         return;
     }
-    let Some(me) = game::player_ped(m) else { return };
+    let local = if matches!(target, EntityRef::Player(_)) { p.local_frame } else { game::player_ped(m) };
+    let Some(me) = local else { return };
     let Some(at) = game::coords(m, ped) else { return };
-    let kind = if by_vehicle {
+    let weapon = if by_vehicle { 0 } else { world::weapon(m, me) };
+    let kind = if matches!(target, EntityRef::Player(_)) {
+        let shot = p.firing.is_some_and(|at| at.elapsed() < Duration::from_millis(400));
+        let far = !by_vehicle && !shot && p.action.is_none()
+            && game::coords(m, me).is_some_and(|c| c.distance(at) > MELEE_RANGE);
+        let Some(kind) = fight_contacts::source(true, by_vehicle, p.action.is_some(), shot, far) else { return };
+        kind
+    } else if by_vehicle {
         ImpactKind::Vehicle
     } else if game::coords(m, me).is_some_and(|c| c.distance(at) > MELEE_RANGE) {
+        // Shared NPC behaviour is unchanged.
         ImpactKind::Bullet
     } else {
         ImpactKind::Melee
     };
-    let mut impact = Impact::hit(0, kind, damage, if by_vehicle { 0 } else { world::weapon(m, me) }, [at.x, at.y, at.z]);
+    let mut impact = Impact::hit(0, kind, damage, weapon, [at.x, at.y, at.z]);
     impact.target = target;
+    if kind == ImpactKind::Melee && let Some(push) = p.impact.filter(|i| i.ragdoll) {
+        impact.ragdoll = true;
+        impact.impulse = push.impulse;
+    }
     impact.bone = world::last_damage_bone(m, ped).unwrap_or(-1);
     p.impact = Some(impact);
-    p.struck_at = Some(Instant::now());
+    // Player melee reactions start only at a contact boundary, above.
+    if kind != ImpactKind::Melee || !matches!(target, EntityRef::Player(_)) {
+        p.melee_reaction = false;
+        p.struck_at = Some(Instant::now());
+    }
     p.impacts += 1;
 }
 

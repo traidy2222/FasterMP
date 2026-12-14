@@ -197,6 +197,7 @@ const SWEEP_MOST: usize = 4;
 /// cars doubled after each reload (2026-12-12). Boats stay each game's own
 /// (see `scan`).
 pub fn sweep_doubles(m: &Mod) {
+    if !crate::story::free(m) { return; }
     static LAST: Mutex<Option<Instant>> = Mutex::new(None);
     {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());

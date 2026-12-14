@@ -63,6 +63,7 @@ use std::time::{Duration, Instant};
 
 mod bundled;
 mod config;
+mod fight_rig;
 mod host_check;
 mod links;
 mod reach;
@@ -70,6 +71,7 @@ mod resources;
 mod scaffold;
 mod restart;
 mod store;
+mod database;
 mod weather;
 
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
@@ -114,6 +116,12 @@ struct Args {
     /// No game people or traffic.
     #[arg(long)]
     no_ambient: bool,
+    /// Free roam traffic cap, from 0 to 1.
+    #[arg(long, default_value = "0.6")]
+    traffic: larp_net::proto::Density,
+    /// Free roam pedestrian cap, from 0 to 1.
+    #[arg(long, default_value = "1")]
+    people: larp_net::proto::Density,
     /// Players near each other each keep their own people instead of sharing one set.
     #[arg(long)]
     own_peds: bool,
@@ -195,6 +203,8 @@ enum Command {
     PickBinary { dir: Option<String> },
     /// A headless client, for testing.
     Bot {
+        #[command(flatten)]
+        rig: fight_rig::Options,
         /// The server: ip, host, or ip:port.
         server: String,
         #[arg(long, default_value = "bot")]
@@ -367,7 +377,8 @@ fn main() {
             }
         },
         None => {
-            let mut world = World { ms_per_minute: args.minute_ms, ambient: !args.no_ambient, ..World::default() };
+            let mut world = World { ms_per_minute: args.minute_ms, ambient: !args.no_ambient,
+                traffic: Some(args.traffic), people: Some(args.people), ..World::default() };
             if let Err(e) = set_time(&mut world, &args.time) {
                 return stop(format!("--time: {e}"));
             }
@@ -427,8 +438,9 @@ fn main() {
         Some(Command::Check) => host_check::before(args, &given),
         Some(Command::Open { link }) => links::open(&link),
         Some(Command::Bot {
-            server, name, key, ping, walk, stand, path, model, hat, hold, at, seconds, seat, wait_rider, jump_every, crouch_every, shoot_every, aim_every, doors_every, weapon, hit, hit_every, shoot_npcs, damage, die_every, own_car, chat, chat_every, people, people_churn, cars,
+            rig, server, name, key, ping, walk, stand, path, model, hat, hold, at, seconds, seat, wait_rider, jump_every, crouch_every, shoot_every, aim_every, doors_every, weapon, hit, hit_every, shoot_npcs, damage, die_every, own_car, chat, chat_every, people, people_churn, cars,
         }) => {
+            if rig.requested() { return rig.run(&server); }
             let model = model.and_then(|m| u64::from_str_radix(m.trim_start_matches("0x"), 16).ok()).unwrap_or(0);
             let hat = match hat {
                 Some(h) => match u32::from_str_radix(h.trim_start_matches("0x"), 16) {
@@ -504,7 +516,9 @@ fn set_time(world: &mut World, t: &str) -> Result<(), String> {
 fn show(w: &World) -> String {
     let weather = if w.weather == 0 { "each game's own".to_owned() } else { format!("{:08x}", w.weather) };
     let clock = if w.ms_per_minute == 0 { "stopped".to_owned() } else { format!("{} ms a minute", w.ms_per_minute) };
-    format!("{:02}:{:02} ({clock}), weather {weather}, ambient {}", w.hour, w.minute, if w.ambient { "on" } else { "off" })
+    format!("{:02}:{:02} ({clock}), weather {weather}, ambient {}, traffic {}, people {}",
+        w.hour, w.minute, if w.ambient { "on" } else { "off" },
+        w.traffic.map_or(1.0, |v| v.value()), w.people.map_or(1.0, |v| v.value()))
 }
 
 /// The admins, and the file they are kept in.
@@ -631,6 +645,12 @@ fn admin(server: &larp_net::server::Server, admins: &Admins, line: &str) -> Opti
             }
             Err(e) => e,
         },
+        "traffic" | "people" => match rest.parse::<larp_net::proto::Density>() {
+            Ok(value) => show(&server.set_world(|w| {
+                if cmd == "traffic" { w.traffic = Some(value); } else { w.people = Some(value); }
+            })),
+            Err(e) => format!("{cmd}: {e}"),
+        },
         "ambient" => match rest {
             "on" | "off" => show(&server.set_world(|w| w.ambient = rest == "on")),
             _ => "ambient on|off".into(),
@@ -653,7 +673,7 @@ fn admin(server: &larp_net::server::Server, admins: &Admins, line: &str) -> Opti
             Ok(id) if server.remove_object(id) => format!("object {id} removed"),
             _ => format!("no object `{rest}`"),
         },
-        "help" => "check | rules [reload] | who [home|private|everyone] | invite | world | time HH:MM | weather [instant] <name|hex|none> | weather cycle | ambient on|off | players | objects | remove <id> | \
+        "help" => "check | rules [reload] | who [home|private|everyone] | invite | world | time HH:MM | weather [instant] <name|hex|none> | weather cycle | ambient on|off | traffic <0..1> | people <0..1> | players | objects | remove <id> | \
 admin [add|remove <player>] | resources | start <name> | stop <name> | restart <name> | refresh | <a resource's command>"
             .into(),
         _ => return None,
@@ -815,7 +835,24 @@ fn serve(
         println!("{} world: {}", stamp(), show(&server.world()));
         let check_dir = resource_dir.clone();
         let mut checking: Option<tokio::task::JoinHandle<()>> = None;
-        let resources = resources::Resources::start(&server, resource_dir.clone(), admins.keys.clone(), |line| println!("{} {line}", stamp()));
+        let settings = config::read(&config_path, config_explicit)
+            .map(|config| config.unwrap_or_default().database)
+            .unwrap_or_else(|_| {
+                eprintln!("database disabled: cannot read server.toml");
+                let mut settings = database::Settings::default();
+                settings.enabled = false;
+                settings
+            });
+        let engine = database::Engine::new(config_path.with_file_name("data"), settings);
+        let db_owner = engine.owner_console();
+        let outstanding = engine.pending_writes.clone();
+        let resources = resources::Resources::configured(
+            engine,
+            &server,
+            resource_dir.clone(),
+            admins.keys.clone(),
+            |line| println!("{} {line}", stamp()),
+        );
         let port = server.addr.port();
         if to.listing.port == 0 {
             to.listing.port = port;
@@ -962,6 +999,9 @@ fn serve(
                     }
                 }
                 line = lines.recv(), if console => match line {
+                    Some(line) if matches!(line.split_whitespace().next(), Some("db")) => {
+                        println!("{}",db_owner(&line));
+                    }
                     Some(line) if line.trim() == "check" => {
                         host_check::running(&reach, server.addr, bind.port());
                         if checking.as_ref().is_some_and(|task| !task.is_finished()) {
@@ -1059,7 +1099,18 @@ fn serve(
         let router = tokio::task::spawn_blocking(move || reach.close());
         let left = server.goodbye().await;
         // Those who did leave in time are handled in any case.
-        if !(resources.settle(std::time::Duration::from_secs(1)) && left) {
+        let drained = resources.settle(std::time::Duration::from_secs(10));
+        if !drained {
+            if let Some(restart::Prepared::Update(update)) = restart_next.take() {
+                update.discard();
+            }
+            println!(
+                "{} database drain unconfirmed: {} unconfirmed write-capable requests, automatic restart cancelled",
+                stamp(),
+                outstanding.load(std::sync::atomic::Ordering::Acquire)
+            );
+        }
+        if !(drained && left) {
             println!("{} the resources didn't hear of every player leaving in time", stamp());
         }
         if !store::flush(std::time::Duration::from_secs(2)) {
@@ -1380,7 +1431,9 @@ fn bot(
         Err(e) => return eprintln!("{key}: {e}"),
     };
     let centre: Vec<f32> = at.split(',').filter_map(|v| v.trim().parse().ok()).collect();
-    let centre = [centre.first().copied().unwrap_or(0.0), centre.get(1).copied().unwrap_or(0.0), centre.get(2).copied().unwrap_or(0.0)];
+    let mut centre = [centre.first().copied().unwrap_or(0.0), centre.get(1).copied().unwrap_or(0.0), centre.get(2).copied().unwrap_or(0.0)];
+    // Said once it is in: Free Roam, as a game says, so an admin may move it.
+    let mut said_mode = false;
     println!("{} bot {name} ({}) connecting to {server}", stamp(), &identity.public_hex()[..8]);
     let client = match Client::connect_bot(server, name, identity) {
         Ok(c) => c,
@@ -1480,9 +1533,24 @@ fn bot(
                 None => client.emit("chat:message", vec![line.clone().into()]),
             }
         }
+        if v.id.is_some() && !said_mode {
+            said_mode = true;
+            client.emit("sixm:mode", vec![false.into()]);
+        }
         for e in client.events() {
             println!("{} {e}", stamp());
             match e {
+                // An admin's /tp: stand or walk beside the player it names.
+                Event::Script { name, args }
+                    if name == "moderation:move"
+                        && args.first().and_then(|a| a.as_str()) == Some("summon") =>
+                {
+                    let to = args.get(3).and_then(|a| a.as_u64()).map(|t| t as u32);
+                    if let Some((s, _)) = to.and_then(|t| v.states.get(&t)) {
+                        centre = [s.pos[0] + 2.0, s.pos[1], s.pos[2]];
+                        println!("{} moved by an admin to #{}", stamp(), to.unwrap_or(0));
+                    }
+                }
                 Event::Script { name, args } if name == "chat:add" && talk.line.is_some() => {
                     // The chat resource's line: {kind, author_id, to, text, ...}.
                     let m = args.first().cloned().unwrap_or_default();

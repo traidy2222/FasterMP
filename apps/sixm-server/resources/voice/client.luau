@@ -5,7 +5,8 @@ on("resource_started", function()
 end)
 register_command("voice", function()
     if voice ~= nil and voice.settings ~= nil then voice.settings() end
-end, {help = "open SixM voice settings; your talk key is N unless you change it"})
+end, {help = "open SixM voice settings; your talk key is N unless you change it", usage = "/voice",
+    details = {"no values: opens the voice settings; /voicerange sets how far you carry"}})
 
 -- The range map: who is around you and inside your voice range. It only
 -- draws; it takes no focus and no input. The server says the range.
@@ -82,16 +83,21 @@ local function snapshot()
     }
 end
 
--- Sends what changed, to the half metre and in whole names.
+local function hide()
+    previous = nil
+    if supported() then SendNUIMessage({type = "sixm-voicemap-hide"}) end
+end
+
+-- Sends what changed, to the half metre and in whole names. While this
+-- player is nowhere (loading, switching), the last picture goes away.
 local function draw()
     local data = snapshot()
-    if not data then return end
-    local parts = {tostring(data.mode), tostring(data.metres), tostring(data.turned), tostring(data.talking), tostring(data.key)}
-    for _, r in data.rows do
-        table.insert(parts, string.format("%d:%s:%.1f:%.1f:%s", r.id, r.name, r.x, r.y, tostring(r.talking)))
+    if not data then
+        if previous ~= nil then hide() end
+        return
     end
-    local fingerprint = table.concat(parts, "\0")
-    if fingerprint == previous then return end
+    -- Rounded first, so the fingerprint sees what would be drawn: a move
+    -- that changes no half metre sends nothing.
     for _, r in data.rows do
         local stop = utf8.offset(r.name, 25)
         if stop then r.name = r.name:sub(1, stop - 1) end
@@ -99,12 +105,15 @@ local function draw()
         r.y = math.floor(r.y * 2 + 0.5) / 2
         r.d = math.floor(r.d + 0.5)
     end
+    local parts = {tostring(data.mode), tostring(data.metres), tostring(data.turned), tostring(data.talking), tostring(data.key)}
+    for _, r in data.rows do
+        -- Inside and the distance too: a move only up or down changes them,
+        -- not x or y.
+        table.insert(parts, string.format("%d:%s:%g:%g:%d:%s:%s", r.id, r.name, r.x, r.y, r.d, tostring(r.inside), tostring(r.talking)))
+    end
+    local fingerprint = table.concat(parts, "\0")
+    if fingerprint == previous then return end
     if SendNUIMessage({type = "sixm-voicemap", map = data}) then previous = fingerprint end
-end
-
-local function hide()
-    previous = nil
-    if supported() then SendNUIMessage({type = "sixm-voicemap-hide"}) end
 end
 
 local function set_shown(on: boolean): boolean
@@ -138,7 +147,9 @@ register_command("voicemap", function(_, args: {string})
     ui.notify(if shown
         then "Voice range map is on." .. (if key then " " .. key .. " hides it." else "")
         else "Voice range map is off.", 2500)
-end, {help = "shows who is around you and inside your voice range: /voicemap [on|off|status]"})
+end, {help = "shows who is around you and inside your voice range: /voicemap [on|off|status]", usage = "/voicemap [on | off | status]",
+    details = {"no values: shows or hides the map", "on, off: shows or hides it", "status: says whether it is shown"},
+    complete = {{"on", "off", "status"}}})
 
 on("tick", function()
     if type(input.action_pressed) == "function" and input.action_pressed("voicemap")

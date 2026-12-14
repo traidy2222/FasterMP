@@ -67,6 +67,7 @@ const DEFAULT_RESOURCES: &[(&str, &str)] = &[
     ("playerblips/resource.toml", include_str!("../resources/playerblips/resource.toml")),
     ("playerblips/client.luau", include_str!("../resources/playerblips/client.luau")),
     ("race/resource.toml", include_str!("../resources/race/resource.toml")),
+    ("race/races.luau", include_str!("../resources/race/races.luau")),
     ("race/server.luau", include_str!("../resources/race/server.luau")),
     ("race/client.luau", include_str!("../resources/race/client.luau")),
     ("save/resource.toml", include_str!("../resources/save/resource.toml")),
@@ -107,6 +108,7 @@ pub enum OldBuilds {
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    #[serde(default)] pub database: crate::database::Settings,
     who: Option<Who>,
     open_port: Option<bool>,
     introduce: Option<bool>,
@@ -118,6 +120,8 @@ pub struct Config {
     minute_ms: Option<u32>,
     weather: Option<String>,
     ambient: Option<bool>,
+    traffic: Option<larp_net::proto::Density>,
+    people: Option<larp_net::proto::Density>,
     first_join: Option<bool>,
     welcome: Option<String>,
     name_filter: Option<bool>,
@@ -210,6 +214,8 @@ pub fn apply(args: &mut Args, given: &ArgMatches, c: Config) {
     {
         args.weather = (!w.trim().is_empty()).then_some(w);
     }
+    if let Some(v) = c.traffic && !flag("traffic") { args.traffic = v; }
+    if let Some(v) = c.people && !flag("people") { args.people = v; }
     if let Some(a) = c.ambient
         && !flag("no_ambient")
     {
@@ -409,6 +415,19 @@ mod tests {
         assert_eq!(a.fluxer_trust, vec![key]);
         assert!(toml::from_str::<Config>("[fluxer]\nsecret = \"x\"\n").is_err(), "the secret only comes from the environment");
         assert!(toml::from_str::<Config>(TEMPLATE).is_ok());
+    }
+
+    #[test]
+    fn population_limits_and_overrides() {
+        let (defaults, _) = parse(&["sixm-server"]);
+        assert_eq!((defaults.traffic.value(), defaults.people.value()), (0.6, 1.0));
+        for bad in ["-0.1", "1.001", "nan", "inf", "true", "'high'"] {
+            assert!(toml::from_str::<Config>(&format!("traffic = {bad}")).is_err());
+            assert!(bad.parse::<larp_net::proto::Density>().is_err());
+        }
+        let (mut args, flags) = parse(&["sixm-server", "--traffic", "0.25"]);
+        apply(&mut args, &flags, toml::from_str("traffic = 1\npeople = 0").unwrap());
+        assert_eq!((args.traffic.value(), args.people.value()), (0.25, 0.0));
     }
 
     #[test]

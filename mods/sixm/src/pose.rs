@@ -150,6 +150,10 @@ impl Pose {
 }
 
 impl Pose {
+    fn fresh_turn(&self, i: usize, progress: f32) -> bool {
+        progress > 0.0 && self.age.get(i).is_none_or(|(age, _)| *age == 0)
+    }
+
     fn expired(&self, i: usize, now: Instant) -> bool {
         self.age.get(i).and_then(|a| a.1)
             .is_some_and(|first| now.saturating_duration_since(first).as_millis() > STALE_MS)
@@ -205,6 +209,10 @@ fn unpack(b: &[u8], shared: usize) -> Option<Pose> {
 /// move between.
 #[derive(Clone)]
 struct Target {
+    ped: Guid,
+    // Last actual local bone assignment and its source packet. Each
+    // continuous actor/body/rig shares one cell, never acquired blocking.
+    applied: Arc<std::sync::Mutex<Option<(Instant, Instant)>>>,
     /// A player's id, or a shared NPC's object id when `npc`.
     player: u32,
     npc: bool,
@@ -425,16 +433,26 @@ unsafe fn write(skeleton: usize, frame: usize, map: usize, target: &Target) {
         }
         let now = Instant::now();
         let t = target.progress(now);
+        let mut assigned = false;
         for i in 0..shared {
             if target.bones.driven(i) { continue }
             let Some(q) = target.to.rotation(&target.from, i, t, now) else { continue };
-            if let Some(slot) = slots(frame, map, i).0 { slot.write_unaligned(q) }
+            if let Some(slot) = slots(frame, map, i).0 {
+                slot.write_unaligned(q);
+                assigned |= target.to.fresh_turn(i, t);
+            }
         }
         for &(i, _) in &target.to.t {
             if target.bones.driven(i) { continue }
             if let (Some(v), Some(slot)) = (target.to.position(&target.from, i, t), slots(frame, map, i).1) {
                 slot.write_unaligned([v[0], v[1], v[2], 0.0]);
+                assigned |= t > 0.0;
             }
+        }
+        if assigned && let Ok(mut last) = target.applied.try_lock()
+            && last.is_none_or(|(_, source)| source <= target.at)
+        {
+            *last = Some((now, target.at));
         }
     }
 }
@@ -567,6 +585,7 @@ fn learned(skeleton: usize, frame: usize, map: usize, bones: &Bones, run: impl F
 /// Before the mod unloads: the title's entries as they were, and time for
 /// the threads in ours to leave.
 pub fn unhook() {
+    if let Ok(mut s) = SENDS.lock() { s.clear(); }
     if let Ok(mut t) = TARGETS.write() {
         *t = None;
     }
@@ -835,6 +854,7 @@ fn send_npcs(m: &Mod, client: &Client, view: &View, learning: &mut HashMap<usize
 pub fn tick(m: &Mod, me: Guid, client: &Client, view: &View) {
     crate::anim::tidy(m);
     if OFF.load(Ordering::Acquire) {
+        if let Ok(mut s) = SENDS.lock() { s.clear(); }
         return;
     }
     let mut learning = LEARNING.read().ok().and_then(|l| l.clone()).unwrap_or_default();
@@ -845,7 +865,7 @@ pub fn tick(m: &Mod, me: Guid, client: &Client, view: &View) {
             && at.elapsed().as_secs() < 3 && (st.pos[0] - h.x).hypot(st.pos[1] - h.y) < AUDIENCE_M));
         if watched && s.last.is_none_or(|at| at.elapsed().as_millis() >= EVERY_MS)
             && let Some(model) = crate::world::model_of(m, me)
-            && let Some((print, locals, _, reach)) = sample(me)
+            && let Some((print, locals, _, reach)) = crate::low_fps::span("pose_sample", || sample(me))
         {
             let motion = s.rigs.entry(print).or_default();
             motion.observe(locals, &reach);
@@ -870,6 +890,7 @@ pub fn tick(m: &Mod, me: Guid, client: &Client, view: &View) {
     if let Ok(mut l) = LEARNING.write() { *l = Some(learning) }
     let old = TARGETS.read().ok().and_then(|t| t.clone()).unwrap_or_default();
     let mut new = HashMap::new();
+    let mut usable = Vec::new();
     let players = view.poses.iter().map(|(id, p)| (*id, p, false));
     let npcs = view.object_poses.iter().map(|(id, p)| (*id, p, true));
     for (id, (seq, bytes, at), npc) in players.chain(npcs) {
@@ -879,9 +900,11 @@ pub fn tick(m: &Mod, me: Guid, client: &Client, view: &View) {
         let ped = if npc {
             puppets::clone_of(id)
         } else {
-            view.players.contains_key(&id).then(|| puppets::ped_of(id)).flatten()
+            view.players.contains_key(&id).then(|| puppets::pose_body(id, *at)).flatten()
         };
         let Some(ped) = ped else { continue };
+        // The game plays the hit we gave it; its player's bones come after.
+        let reacting = !npc && puppets::shows_hit(id);
         let Some(skeleton) = pool::with_skeleton(ped, |s| s) else { continue };
         let now = Instant::now();
         let Some((model, shared, print, body)) = unwire(bytes) else { continue };
@@ -893,11 +916,11 @@ pub fn tick(m: &Mod, me: Guid, client: &Client, view: &View) {
         };
         let rig = (model, shared, print);
         let compatible = same_rig(m, ped, model, shared, print);
-        if let Some(allowed) = player_clips(npc, compatible, &clips) {
-            crate::anim::drive(m, id, ped, allowed, *at);
+        if !reacting && let Some(allowed) = player_clips(npc, compatible, &clips) {
+            crate::low_fps::span("anim_drive", || crate::anim::drive(m, id, ped, allowed, *at));
         }
         if !compatible { continue }
-        let before = old.get(&skeleton).filter(|b| b.player == id && b.npc == npc && b.rig == rig && now.saturating_duration_since(b.at).as_millis() <= STALE_MS);
+        let before = old.get(&skeleton).filter(|b| b.ped == ped && b.player == id && b.npc == npc && b.rig == rig && now.saturating_duration_since(b.at).as_millis() <= STALE_MS);
         let target = match before {
             Some(b) if b.seq == *seq => b.clone(),
             _ => {
@@ -908,23 +931,74 @@ pub fn tick(m: &Mod, me: Guid, client: &Client, view: &View) {
                 });
                 let from = before.map_or_else(|| to.clone(), |b| b.displayed(now));
                 let gap = before.map_or(0.05, |b| at.saturating_duration_since(b.at).as_secs_f32().clamp(0.02, 0.15));
-                Target { player: id, npc, rig, seq: *seq, from, to, at: *at, started: now, gap, bones: bones_of(print, shared) }
+                Target { ped, applied: before.map(|b| b.applied.clone()).unwrap_or_default(), player: id, npc, rig, seq: *seq, from, to, at: *at, started: now, gap, bones: bones_of(print, shared) }
             }
         };
-        new.insert(skeleton, target);
+        if !npc { usable.push((id,ped,*at)); }
+        if !reacting { new.insert(skeleton, target); }
     }
-    if (sending || !new.is_empty()) && !hook() {
+    if (sending || !new.is_empty() || !usable.is_empty()) && !hook() {
+        if let Ok(mut s) = SENDS.lock() { s.clear(); }
         return;
     }
+    if let Ok(mut s) = SENDS.lock() { *s = usable; }
     if let Ok(mut t) = TARGETS.write() {
         *t = Some(new);
     }
 }
 
-/// Whether player `id`'s puppet shows their own poses now: their body is
-/// theirs, frame by frame, and no task need act it out.
-pub fn posed(id: u32) -> bool {
-    TARGETS.read().ok().is_some_and(|t| t.as_ref().is_some_and(|t| t.values().any(|x| !x.npc && x.player == id && x.at.elapsed().as_millis() <= STALE_MS)))
+/// The players whose own movements arrive.
+static SENDS: std::sync::Mutex<Vec<(u32,Guid,Instant)>> = std::sync::Mutex::new(Vec::new());
+
+pub(crate) fn sends(id: u32, ped: Guid) -> bool {
+    !OFF.load(Ordering::Acquire) && SENDS.lock().is_ok_and(|s| s.iter().any(|&(who,g,at)|
+        who == id && g == ped && at.elapsed().as_millis() <= STALE_MS))
+}
+
+pub fn forget_player(id: u32) {
+    if let Ok(mut s) = SENDS.lock() { s.retain(|x| x.0 != id); }
+    if let Ok(mut cache) = TARGETS.write() && let Some(targets) = cache.as_mut() {
+        targets.retain(|_, t| t.npc || t.player != id);
+    }
+}
+
+fn fresh_assignment(now: Instant, stamp: Option<(Instant, Instant)>, after: Option<Instant>) -> bool {
+    let Some((assigned, source)) = stamp else { return false };
+    let fresh = |at| now.saturating_duration_since(at) <= Duration::from_millis(150);
+    fresh(assigned) && fresh(source) && after.is_none_or(|hit| source > hit && assigned > hit)
+}
+
+/// Bone assignment is not proof of rendered pixels or a particular move.
+pub fn posed(id: u32, ped: Guid, after: Option<Instant>) -> bool {
+    assignment(id, ped, after) == Some(true)
+}
+
+// A busy cache is not evidence that physics should start a second fall.
+pub fn assignment(id: u32, ped: Guid, after: Option<Instant>) -> Option<bool> {
+    let t = TARGETS.try_read().ok()?;
+    let Some(targets) = t.as_ref() else { return Some(false) };
+    let Some(x) = targets.values().find(|x| !x.npc && x.ped == ped && x.player == id)
+        else { return Some(false) };
+    let stamp = *x.applied.try_lock().ok()?;
+    Some(fresh_assignment(Instant::now(), stamp, after))
+}
+
+#[test]
+fn held_turns_cannot_relabel_an_old_hit_as_a_new_response() {
+    let pose = Pose { q: vec![], t: vec![], age: vec![(1, Some(Instant::now())), (0, None)] };
+    assert!(!pose.fresh_turn(0, 1.0));
+    assert!(!pose.fresh_turn(1, 0.0));
+    assert!(pose.fresh_turn(1, 0.5));
+}
+
+#[test]
+fn pose_requires_real_fresh_assignment_and_newer_source_after_hit() {
+    let t = Instant::now();
+    let later = t + Duration::from_millis(50);
+    assert!(!fresh_assignment(t, None, None));
+    assert!(!fresh_assignment(later, Some((later, t)), Some(t)));
+    assert!(fresh_assignment(later, Some((later, later)), Some(t)));
+    assert!(!fresh_assignment(t + Duration::from_millis(151), Some((later, t)), None));
 }
 
 fn pose_counts(is_npc: impl Iterator<Item = bool>) -> (usize, usize) {
@@ -1081,7 +1155,7 @@ mod tests {
     fn early_pose_arrival_blends_from_the_displayed_frame() {
         let now = Instant::now();
         let pose = |x| Arc::new(Pose { q: vec![Some(ID); 4], t: vec![(0, [x, 0., 0.])], age: Vec::new() });
-        let mut target = Target { player: 4, npc: false, rig: (1, 4, 2), seq: 2, started: now, at: now, from: pose(0.), to: pose(1.), gap: 0.1, bones: Arc::new(Bones::new(4)) };
+        let mut target = Target { ped: Guid::NONE, applied: Default::default(), player: 4, npc: false, rig: (1, 4, 2), seq: 2, started: now, at: now, from: pose(0.), to: pose(1.), gap: 0.1, bones: Arc::new(Bones::new(4)) };
         let mid = now + std::time::Duration::from_millis(25);
         target.from = target.displayed(mid);
         target.to = pose(2.);
@@ -1151,7 +1225,7 @@ mod tests {
         let half_turn = [0., 0., 1., 0.];
         let from = Arc::new(Pose { q: vec![Some(ID), Some(ID), None], t: vec![(0,[0.;3]), (1,[1.;3])], age: Vec::new() });
         let to = Arc::new(Pose { q: vec![Some(half_turn), None, Some(ID)], t: vec![(0,[1.;3]), (2,[2.;3])], age: Vec::new() });
-        let target = Target { player: 1, npc: false, rig: (1,3,2), started: now, at: now, gap: 0.1, seq: 3, from, to, bones: Arc::new(Bones::new(3)) };
+        let target = Target { ped: Guid::NONE, applied: Default::default(), player: 1, npc: false, rig: (1,3,2), started: now, at: now, gap: 0.1, seq: 3, from, to, bones: Arc::new(Bones::new(3)) };
         let start = target.displayed(now);
         assert_eq!(start.q, vec![Some(ID), None, Some(ID)]);
         assert_eq!(start.t, vec![(0,[0.;3]), (2,[2.;3])]);

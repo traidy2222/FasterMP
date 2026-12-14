@@ -17,6 +17,9 @@ use std::process::Command;
 const KEY: &str = r"HKCU\Software\Classes\sixm";
 
 pub fn links(what: &str) -> Result<String, String> {
+    if !cfg!(windows) {
+        return Err("links are for players' Windows PCs, where the game runs; a server on this system does not need them".into());
+    }
     match what {
         "install" => install(),
         "uninstall" => {
@@ -95,6 +98,14 @@ fn send(addr: &str, fp: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::parse;
+
+    #[cfg(not(windows))]
+    #[test]
+    fn links_say_they_are_for_windows_elsewhere() {
+        for what in ["install", "uninstall"] {
+            assert!(super::links(what).is_err_and(|e| e.contains("Windows")), "{what}");
+        }
+    }
 
     #[test]
     fn links_are_taken_apart_strictly() {

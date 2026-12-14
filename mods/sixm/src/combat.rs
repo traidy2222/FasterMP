@@ -29,10 +29,75 @@ use larp_net::{Client, EntityRef, Event, Impact, View, World};
 
 use crate::{puppets, world};
 
+#[path="fight_fall.rs"]
+pub(crate) mod fall;
+
 /// A hit this long before our death makes its player the killer.
 pub const KILL_WINDOW: Duration = Duration::from_secs(10);
 pub const RESPAWN_AFTER: Duration = Duration::from_secs(5);
 const CLOCK_SET_EVERY: Duration = Duration::from_secs(1);
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static FALLS: AtomicBool = AtomicBool::new(true);
+pub(crate) fn falls() -> bool { FALLS.load(Ordering::Relaxed) }
+static REACT: AtomicBool = AtomicBool::new(true);
+pub fn reactions() -> bool { REACT.load(Ordering::Relaxed) }
+static PAIR: AtomicBool = AtomicBool::new(false);
+
+
+pub fn option(name: Option<&str>, value: Option<&str>) -> Result<String, String> {
+    let usage = "fight react|pair|falls on|off";
+    let flag = match name {
+        Some("pair") => &PAIR,
+        Some("falls") => &FALLS,
+        Some("react") => &REACT,
+        _ => return Err(usage.into()),
+    };
+    let on = match value {
+        Some("on") => true,
+        Some("off") => false,
+        _ => return Err(usage.into()),
+    };
+    flag.store(on, Ordering::Relaxed);
+    Ok(format!("fight {} {}", name.unwrap(), value.unwrap()))
+}
+
+#[derive(Default)]
+struct TraceBudget {
+    recent: [Option<Instant>; 10],
+    next: usize,
+}
+
+impl TraceBudget {
+    fn take(&mut self, now: Instant) -> bool {
+        if self.recent[self.next].is_some_and(|at| now.saturating_duration_since(at) < Duration::from_secs(1)) {
+            return false;
+        }
+        self.recent[self.next] = Some(now);
+        self.next = (self.next + 1) % self.recent.len();
+        true
+    }
+}
+
+#[test]
+fn fight_lines_have_a_rolling_limit() {
+    let mut b = TraceBudget::default();
+    let now = Instant::now();
+    for _ in 0..10 { assert!(b.take(now)); }
+    assert!(!b.take(now + Duration::from_millis(999)));
+    assert!(b.take(now + Duration::from_secs(1)));
+}
+
+// Pair mode labels the other endpoint bot only for an isolated rig trial.
+// No action key on 189; never emit shown on receipt or applied on dispatch.
+pub fn trace(m: &Mod, event: &str, target: &str, damage: i32, bone: i32) {
+    static BUDGET: std::sync::LazyLock<Mutex<TraceBudget>> = std::sync::LazyLock::new(Default::default);
+    if !BUDGET.lock().unwrap_or_else(|e| e.into_inner()).take(Instant::now()) { return; }
+    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
+    let label = if target == "peer" && PAIR.load(Ordering::Relaxed) { "bot" } else { target };
+    m.log(&format!("FIGHT {ms} {event} - {label} {damage} {bone}"));
+}
 
 struct Combat {
     /// Who hit us last, with what, when.
@@ -58,6 +123,8 @@ struct Combat {
     /// thrown and replayed (sent by others) since the connection.
     swing_edge: SwingEdge,
     swings_thrown: u32,
+    serial: u64,
+    body: Option<Guid>,
     swings_replayed: u32,
     swings_missed: u32,
     /// When the AI's melee damage was last set to none.
@@ -82,8 +149,10 @@ static COMBAT: Mutex<Combat> = Mutex::new(Combat {
     damage_taken: 0,
     deaths: 0,
     kills: 0,
-    swing_edge: SwingEdge { active: false, pending: None },
+    swing_edge: SwingEdge { active: false, pending: None, received: None, held: false },
     swings_thrown: 0,
+    serial: 0,
+    body: None,
     swings_replayed: 0,
     swings_missed: 0,
     ai_damage_off_at: None,
@@ -102,7 +171,9 @@ pub fn dead() -> bool {
 
 /// A new connection: the world is applied afresh.
 pub fn reset() {
+    fall::connected();
     let mut c = combat();
+    c.body = None;
     c.applied = None;
     c.weather = LocalWeather::EMPTY;
     c.clock_checked = None;
@@ -115,27 +186,26 @@ pub fn reset() {
 /// Disconnected: the game's AI does melee damage again, and the police
 /// come as before.
 pub fn disconnected(m: &Mod) {
+    combat().swing_edge = SwingEdge::default();
     if combat().weather.release() { world::set_weather(m, 0); }
     world::ai_melee_damage(m, None);
-    if let Some(level) = combat().wanted_before.take() {
+    crate::protection::drain(m);
+    let prior = combat().wanted_before.take();
+    if let Some(level) = prior {
         world::set_max_wanted(m, level);
-    }
-    if let Some(player) = game::player_ped(m) {
-        world::puppets_can_hurt(m, player, true);
     }
     combat().ai_damage_off_at = None;
 }
 
 pub fn set_spawn_point(m: &Mod, what: &str) -> Result<String, String> {
-    let mut c = combat();
     if what == "clear" {
-        c.spawn_point = None;
+        combat().spawn_point = None;
         return Ok("respawning where we die".into());
     }
     let player = game::player_ped(m).ok_or("no player")?;
     let at = game::coords(m, player).ok_or("no position")?;
     let heading = world::heading(m, player).unwrap_or(0.0);
-    c.spawn_point = Some((at, heading));
+    combat().spawn_point = Some((at, heading));
     Ok(format!("respawning at {at} from now on (`spawnpoint clear` undoes it)"))
 }
 
@@ -147,7 +217,8 @@ pub fn event(m: &Mod, client: &Client, view: &View, e: &Event) {
     match *e {
         Event::Impact { from, ref impact } => {
             // On one of our NPCs: its owner's job is ours.
-            if crate::npcs::apply(m, impact, puppets::ped_of(from)) || crate::objects::apply(m, impact) {
+            let source = puppets::ped_of(from).filter(|&ped| world::exists(m, ped));
+            if crate::npcs::apply(m, impact, source) || crate::objects::apply(m, impact) {
                 return;
             }
             // The rest is for our ped.
@@ -159,18 +230,25 @@ pub fn event(m: &Mod, client: &Client, view: &View, e: &Event) {
             if combat().dead.is_some() {
                 return;
             }
-            let source = puppets::ped_of(from);
             // The game's own path: its damage event, with the attacker's
             // puppet as the source, plays the reaction a hit gets here.
-            world::apply_damage(m, player, damage, impact.bone, source, impact.weapon);
+            let baseline = fall::before(m, player, from, source, impact);
+            let dispatched = world::apply_damage(m, player, damage, impact.bone, source, impact.weapon);
+            if impact.ragdoll {
+                fall::after(m, baseline);
+            }
             let mut c = combat();
+            // Void native: successful dispatch, not proof of health loss.
+            c.swing_edge.received_hit(player, Instant::now(), impact.kind, damage, dispatched);
             c.last_hit = Some((from, weapon, Instant::now()));
             c.hits_taken += 1;
             c.damage_taken += damage;
             drop(c);
-            m.log(&format!("combat: {} hit us for {damage}; attacker_replica={} health now {:?}", name(from), u8::from(source.is_some()), game::health(m, player)));
+            trace(m, "received", "game", damage, impact.bone);
         }
+        Event::Respawned(id) => puppets::life_changed(id, view.id),
         Event::Died { id, killer, .. } => {
+            puppets::life_changed(id, view.id);
             let line = match killer {
                 Some(k) => {
                     if Some(k) == view.id {
@@ -189,17 +267,17 @@ pub fn event(m: &Mod, client: &Client, view: &View, e: &Event) {
                 Some(t) => puppets::ped_of(t),
                 None => None,
             };
-            let done = puppets::swing(m, from, at);
+            let actor = if target.is_some() && target == view.id { puppets::ped_of(from) } else { None };
+            fall::swing(from, actor);
+            let done = puppets::swing(m, view, from, target, at);
             let mut c = combat();
             match &done {
-                Ok(()) => c.swings_replayed += 1,
+                Ok(_) => c.swings_replayed += 1,
                 Err(_) => c.swings_missed += 1,
             }
-            let n = c.swings_replayed + c.swings_missed;
             drop(c);
-            if n <= 20 || n % 50 == 0 {
-                m.log(&format!("combat: {} swings at {}: {}", name(from), target.map_or("nobody".to_owned(), name), done.err().unwrap_or_else(|| "replayed".into())));
-            }
+            let reason = match done { Ok(reason) | Err(reason) => reason };
+            trace(m, "received", reason, 0, -1);
         }
         Event::World(w) => {
             m.log(&format!("combat: world {:02}:{:02} weather {:08x} ambient {}", w.hour, w.minute, w.weather, w.ambient));
@@ -269,21 +347,27 @@ fn owner_death_requires_positive_evidence() {
 }
 
 /// Every tick while connected: deaths, respawns, the world.
-pub fn tick(m: &Mod, client: &Client, view: &View) {
-    let Some(player) = game::player_ped(m) else { return };
+pub fn tick(m: &Mod, client: &Client, view: &View) -> Option<Guid> {
+    let player = game::player_ped(m)?;
     let hp = game::health(m, player);
     let life = life_sample(m, player, hp);
+    let death_location = (life == Some(true) && !dead()).then(|| {
+        game::coords(m, player).map(|at| (at, world::heading(m, player).unwrap_or(0.0)))
+    }).flatten();
+    let story = life == Some(true) && crate::story::active(m);
     let mut c = combat();
     let impacts = c.hits_taken;
     let health_loss = c.health_trace.sample(Instant::now(), player, hp, impacts);
-    let dead_now = life.unwrap_or(c.dead.is_some());
+    let was_dead = c.dead.is_some();
+    let dead_now = life.unwrap_or(was_dead);
+    let mut notify = false;
     match (c.dead, dead_now) {
         (None, true) => {
             let killer = c.last_hit.filter(|(_, _, at)| at.elapsed() <= KILL_WINDOW).map(|(k, w, _)| (k, w));
             client.died(killer.map(|(k, _)| k), killer.map_or(0, |(_, w)| w));
             c.dead = Some(Instant::now());
             c.deaths += 1;
-            c.died_at = game::coords(m, player).map(|at| (at, world::heading(m, player).unwrap_or(0.0)));
+            c.died_at = death_location;
             c.last_hit = None;
             m.log(&format!("combat: we died (killer {:?})", killer.map(|(k, _)| k)));
         }
@@ -294,7 +378,7 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
             m.log("combat: back (the game's own respawn)");
         }
         // In story mode the game handles our death.
-        (Some(since), true) if life == Some(true) && since.elapsed() >= RESPAWN_AFTER && !crate::story::active(m) => {
+        (Some(since), true) if life == Some(true) && since.elapsed() >= RESPAWN_AFTER && !story => {
             let (at, heading) = c.spawn_point.or(c.died_at).unwrap_or((Vector3::new(0.0, 0.0, 0.0), 0.0));
             drop(c);
             let ok = world::resurrect(m, at, heading);
@@ -307,7 +391,7 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
             if back {
                 c.dead = None;
                 client.respawned();
-                crate::ui::notify(&m, "sixm: respawned", 2000);
+                notify = true;
             } else {
                 // Try again in a while.
                 c.dead = Some(Instant::now());
@@ -315,7 +399,11 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
         }
         _ => {}
     }
+    let changed = was_dead != c.dead.is_some();
+    if changed { c.swing_edge = SwingEdge::default(); }
     drop(c);
+    if notify { crate::ui::notify(&m, "sixm: respawned", 2000); }
+    if changed { puppets::local_changed(); }
     if let Some((loss, impact_seen)) = health_loss {
         // Engine damage flags persist; they are hints, not per-hit attribution.
         let flag = |native| m.call(native, &Args::new().guid(player)).map_or(-1, |r| i32::from(r.bool()));
@@ -325,8 +413,9 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
         m.log(&line);
         crate::stats::event(line);
     }
-    swings(m, client, player);
     apply_world(m, view);
+    // Skip the transition frame itself (including an in-tick resurrection).
+    (life == Some(false) && !changed).then_some(player)
 }
 
 /// Sends our player's swings: the start of each melee action, with the
@@ -335,13 +424,36 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
 struct SwingEdge {
     active: bool,
     pending: Option<Instant>,
+    received: Option<(Guid, Instant)>,
+    held: bool,
 }
 
 impl SwingEdge {
+    fn received_hit(&mut self, player: Guid, now: Instant, kind: larp_net::ImpactKind, loss: i32, dispatched: bool) {
+        if dispatched && loss > 0 && kind == larp_net::ImpactKind::Melee {
+            self.received = Some((player, now));
+        }
+    }
+
+    fn changed_body(&mut self, player: Guid) {
+        // Events are drained before action() learns of a skin change.
+        let received = self.received.filter(|(body, _)| *body == player);
+        *self = Self { received, ..Self::default() };
+    }
+
+    fn confirm(&mut self, active_action: Option<u64>, serial: u64) -> bool {
+        self.active && active_action == Some(serial) && std::mem::take(&mut self.held)
+    }
+
     fn sample(&mut self, now: Instant, active: bool, target: Option<u32>) -> Option<Option<u32>> {
         if active && !self.active {
-            self.pending = Some(now);
+            // Classify at the edge only. Crossing the deadline is not
+            // evidence of an attack; a held edge cannot flush a miss.
+            self.held = self.received.is_some_and(|(_, at)|
+                now.saturating_duration_since(at) < Duration::from_millis(1200));
+            self.pending = (!self.held).then_some(now);
         }
+        if !active { self.held = false; }
         self.active = active;
         let since = self.pending?;
         // The action flag can rise before the engine resolves its target.
@@ -377,23 +489,156 @@ fn melee_edge_expires_without_inventing_a_target() {
     assert_eq!(edge.sample(t + Duration::from_millis(350), false, Some(9)), Some(None));
 }
 
-fn swings(m: &Mod, client: &Client, player: larp_mod_api::Guid) {
+fn continuity(previous: Option<Guid>, observed: Option<Guid>) -> bool {
+    observed.is_some() && previous == observed
+}
+
+fn invalidate_body() {
+    fall::reset(None);
+    {
+        let mut c = combat();
+        c.body = None;
+        c.swing_edge = SwingEdge::default();
+    }
+    puppets::local_changed();
+}
+
+pub fn still_alive(m: &Mod, sampled: Option<Guid>) -> bool {
+    let current = game::player_ped(m);
+    if continuity(sampled, current)
+        && current.is_some_and(|ped| life_sample(m, ped, game::health(m, ped)) == Some(false))
+    {
+        return true;
+    }
+    invalidate_body();
+    false
+}
+
+#[test]
+fn contact_life_requires_continuous_positive_observation() {
+    let body = Some(Guid { low: 3, high: 7 });
+    assert!(continuity(body, body));
+    assert!(!continuity(body, None));
+    assert!(!continuity(None, body)); // even the same handle after loss
+    assert!(!continuity(None, None));
+    assert!(!continuity(body, Some(Guid { low: 4, high: 7 })));
+    assert_eq!(owner_dead(None, Some(20)), None);
+    assert_eq!(owner_dead(Some(false), None), None);
+}
+
+pub fn action(m: &Mod, client: &Client, observed: Option<Guid>, aimed: &mut Option<Guid>) -> Option<u64> {
+    let Some(player) = observed else {
+        invalidate_body();
+        return None;
+    };
     let active = world::in_melee_action(m, player);
     let mut c = combat();
+    if !continuity(c.body, observed) {
+        fall::reset(Some(player));
+        c.body = Some(player);
+        c.swing_edge.changed_body(player);
+        drop(c);
+        puppets::local_changed();
+        c = combat();
+    }
+    if active && !c.swing_edge.active { c.serial = c.serial.wrapping_add(1); }
+    let action = active.then_some(c.serial);
     if c.dead.is_some() {
         c.swing_edge = SwingEdge::default();
-        return;
+        return None;
     }
-    if !active && !c.swing_edge.active { return; }
-    let target = if active && (!c.swing_edge.active || c.swing_edge.pending.is_some()) {
-        world::melee_target(m, player).and_then(puppets::player_of)
-    } else {
-        None
-    };
-    let Some(target) = c.swing_edge.sample(Instant::now(), active, target) else { return };
+    if !active && !c.swing_edge.active { return None; }
+    let serial = c.serial;
+    let resolve = active && (!c.swing_edge.active || c.swing_edge.pending.is_some());
+    drop(c);
+    *aimed = active.then(|| world::melee_target(m, player)).flatten();
+    let target = if resolve { (*aimed).and_then(puppets::player_of) } else { None };
+    let mut c = combat();
+    if c.dead.is_some() || c.body != observed || c.serial != serial { return None; }
+    // A temporary swap in the event loop can already have ended by this tick.
+    if c.swing_edge.received.is_some_and(|(body, _)| body != player) {
+        c.swing_edge.received = None;
+    }
+    let Some(target) = c.swing_edge.sample(Instant::now(), active, target) else { return action };
     c.swings_thrown += 1;
     drop(c);
     client.melee(target);
+    trace(m, "throw", if target.is_some() { "peer" } else { "none" }, 0, -1);
+    action
+}
+
+/// Called only on the first attributed loss, before the delayed Impact.
+pub fn confirm_throw(m: &Mod, client: &Client, player: Guid, action: Option<u64>, peer: u32) {
+    let mut c = combat();
+    let serial = c.serial;
+    if c.body != Some(player) || c.dead.is_some() || !c.swing_edge.confirm(action, serial) { return; }
+    c.swings_thrown += 1;
+    drop(c);
+    client.melee(Some(peer));
+    trace(m, "throw", "peer", 0, -1);
+}
+
+#[test]
+fn stumbles_never_flush_even_at_end_or_timeout() {
+    let now = Instant::now();
+    for ms in [145, 177, 268, 360, 364, 615, 661, 918, 998, 1089, 1199] {
+        let mut e = SwingEdge::default();
+        e.received_hit(Guid::NONE, now, larp_net::ImpactKind::Melee, 6, true);
+        assert_eq!(e.sample(now + Duration::from_millis(ms), true, Some(3)), None);
+        assert_eq!(e.sample(now + Duration::from_secs(2), true, Some(3)), None);
+        assert_eq!(e.sample(now + Duration::from_secs(3), false, None), None);
+        assert!(!e.confirm(Some(1), 1));
+    }
+}
+
+#[test]
+fn real_edge_miss_shove_and_combo_still_send_once() {
+    let now = Instant::now();
+    for ms in [1200, 3017] {
+        let mut e = SwingEdge::default();
+        e.received_hit(Guid::NONE, now, larp_net::ImpactKind::Melee, 6, true);
+        let edge = now + Duration::from_millis(ms);
+        assert_eq!(e.sample(edge, true, Some(3)), Some(Some(3))); // even a shove
+        for delay in [460, 640, 820] {
+            assert_eq!(e.sample(edge + Duration::from_millis(delay), true, Some(3)), None);
+            assert!(!e.confirm(Some(1), 1));
+        }
+        assert_eq!(e.sample(edge + Duration::from_secs(1), false, None), None);
+        assert_eq!(e.sample(edge + Duration::from_secs(2), true, None), None);
+        assert_eq!(e.sample(edge + Duration::from_secs(3), false, None), Some(None)); // miss
+    }
+}
+
+#[test]
+fn counter_releases_at_contact_only_for_same_action() {
+    let now = Instant::now();
+    let mut e = SwingEdge::default();
+    e.received_hit(Guid::NONE, now, larp_net::ImpactKind::Melee, 6, true);
+    assert_eq!(e.sample(now, true, Some(3)), None);
+    assert!(!e.confirm(Some(6), 7));
+    assert!(e.confirm(Some(7), 7));
+    assert!(!e.confirm(Some(7), 7)); // second blow in the same combo
+    assert_eq!(e.sample(now, false, None), None);
+    e.received_hit(Guid::NONE, now, larp_net::ImpactKind::Melee, 6, true);
+    assert_eq!(e.sample(now, true, Some(3)), None);
+    e.changed_body(Guid { low: 1, high: 2 });
+    assert!(!e.confirm(Some(7), 7));
+    assert_eq!(e.sample(now, true, Some(3)), Some(Some(3)));
+}
+
+#[test]
+fn only_dispatched_positive_melee_on_this_body_holds_the_edge() {
+    use larp_net::ImpactKind::*;
+    let now = Instant::now();
+    for (kind, amount, ok) in [(Vehicle, 4, true), (Bullet, 4, true), (Melee, 0, true), (Melee, 4, false)] {
+        let mut e = SwingEdge::default();
+        e.received_hit(Guid::NONE, now, kind, amount, ok);
+        assert_eq!(e.sample(now, true, Some(3)), Some(Some(3)));
+    }
+    let mut e = SwingEdge::default();
+    e.received_hit(Guid::NONE, now, Melee, 4, true);
+    e.changed_body(Guid::NONE);
+    assert_eq!(e.sample(now, true, Some(3)), None);
 }
 
 /// Getter keys are canonical, not the script hashes. Equal endpoints are a
@@ -412,6 +657,7 @@ fn weather_sync_verifies_both_canonical_keys_and_fraction() {
     assert!(weather_agrees(Some((22,22)), 1.0, true, Some((22,22,0.0))));
 }
 
+#[derive(Clone, Copy)]
 struct LocalWeather {
     key: Option<(u64, u64, u32, u32)>,
     canonical: Option<(u32,u32)>,
@@ -514,15 +760,7 @@ fn apply_world(m: &Mod, view: &View) {
     // The story has its own AI, police, clock and weather.
     if crate::story::active(m) {
         if combat().weather.release() { world::set_weather(m, 0); }
-        let mut c = combat();
-        c.applied = None;
-        if c.ai_damage_off_at.is_none_or(|at| at.elapsed() >= CLOCK_SET_EVERY) {
-            c.ai_damage_off_at = Some(Instant::now());
-            drop(c);
-            if let Some(player) = game::player_ped(m) {
-                world::puppets_can_hurt(m, player, false);
-            }
-        }
+        combat().applied = None;
         return;
     }
     // Only players' hits do damage while connected (see the module's doc).
@@ -539,10 +777,7 @@ fn apply_world(m: &Mod, view: &View) {
                 combat().wanted_before = Some(before);
             }
             world::set_max_wanted(m, 0);
-            // Set again each time: a respawn gives a new player ped.
-            if let Some(player) = game::player_ped(m) {
-                world::puppets_can_hurt(m, player, false);
-            }
+
         }
     }
     let Some(w) = view.world_now() else { return };
@@ -551,9 +786,13 @@ fn apply_world(m: &Mod, view: &View) {
     if !w.ambient {
         world::no_ambient_this_frame(m);
     }
-    let mut c = combat();
+    let c = combat();
     let changed = c.applied.is_none_or(|a| a.weather != w.weather || a.ms_per_minute != w.ms_per_minute);
-    c.weather.apply(m, w, view.weather_clock_offset_ms);
+    let mut weather = c.weather;
+    drop(c);
+    weather.apply(m, w, view.weather_clock_offset_ms);
+    let mut c = combat();
+    c.weather = weather;
     if changed {
         c.applied = Some(w);
         m.log(&format!("combat: world applied: {:02}:{:02}, weather {:08x}, {} ms a minute", w.hour, w.minute, w.weather, w.ms_per_minute));
@@ -564,21 +803,36 @@ fn apply_world(m: &Mod, view: &View) {
     // clock stays stopped.
     if changed || c.clock_checked.is_none_or(|at| at.elapsed() >= CLOCK_SET_EVERY) {
         c.clock_checked = Some(Instant::now());
+        let log = c.clock_logged.is_none_or(|at| at.elapsed() >= Duration::from_secs(60));
+        if log { c.clock_logged = Some(Instant::now()); }
+        drop(c);
         world::stop_clock(m);
         world::set_clock(m, w.hour, w.minute, w.second);
-        if c.clock_logged.is_none_or(|at| at.elapsed() >= Duration::from_secs(60)) {
-            c.clock_logged = Some(Instant::now());
+        if log {
             let ours = world::clock(m);
-            m.log(&format!("combat: clock {:02}:{:02} (the game reads {ours:?}); {}", w.hour, w.minute, c.weather.report()));
+            m.log(&format!("combat: clock {:02}:{:02} (the game reads {ours:?}); {}", w.hour, w.minute, weather.report()));
         }
     }
 }
 
 /// Impacts our player gave puppets this tick: to their players.
-pub fn hits_given(client: &Client, hits: &[Impact]) {
-    let mut c = combat();
+pub fn hits_given(m: &Mod, client: &Client, hits: &[Impact]) {
     for i in hits {
-        client.impact(i.clone());
+        let mut outgoing = *i;
+        if outgoing.ragdoll {
+            if outgoing.damage <= 0 { continue; }
+            if !falls() {
+                outgoing.ragdoll = false;
+                outgoing.impulse = [0.;3];
+            } else {
+                m.log("ev=fall sent reason=observed");
+            }
+        }
+        client.impact(outgoing);
+        if matches!(i.target, EntityRef::Player(_)) {
+            trace(m, "sent", "peer", i.damage, i.bone);
+        }
+        let mut c = combat();
         c.hits_given += 1;
         c.damage_given += i.damage;
     }
@@ -595,7 +849,7 @@ pub fn report(view: Option<&View>) -> String {
     });
     let weather = c.weather.report();
     format!(
-        "{state}; gave {} hits ({} health), took {} hits ({} health); {} deaths, {} kills; swung {} times, {} swings of others replayed ({} not)\n{world}\n{weather}",
+        "{state}; gave {} hits ({} health), took {} hits ({} health); {} deaths, {} kills; swung {} times, {} remote swings accepted ({} not)\n{world}\n{weather}",
         c.hits_given, c.damage_given, c.hits_taken, c.damage_taken, c.deaths, c.kills, c.swings_thrown, c.swings_replayed, c.swings_missed
     )
 }

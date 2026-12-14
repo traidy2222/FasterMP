@@ -35,7 +35,7 @@ pub mod tls;
 
 /// The SixM build shipped with this server and its bot, not the wire version.
 /// Keep in step with the mod's update::BUILD (checked by the mod's tests).
-pub const BUILD: u32 = 189;
+pub const BUILD: u32 = 191;
 
 pub use client::{Client, Event, Farewell, HISTORY, View};
 pub use identity::Identity;
@@ -1934,5 +1934,37 @@ mod tests {
         assert!(!near.view().player_radios.contains_key(&ia), "passenger cannot publish player radio");
 
         drop((a, near, far, server));
+    }
+
+    #[test]
+    fn only_a_held_peer_keeps_the_zone() {
+        let (_rt, server, addr) = serve();
+        let h = server.handle();
+        let key = Identity::generate().unwrap();
+        let join = || Client::connect(&addr, "returning", Identity::from_pkcs8(key.pkcs8()).unwrap()).unwrap();
+        let mut a = join();
+        let id = wait_for(&a, |v| v.id.is_some()).id.unwrap();
+        for zone in [1000 + id, 5] {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !h.set_zone(id, zone) {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            a.close_for_now();
+            let b = join();
+            assert_eq!(wait_for(&b, |v| v.id.is_some()).id, Some(id));
+            assert_eq!(h.zone(id), Some(zone));
+            b.close();
+            let end = std::time::Instant::now() + Duration::from_secs(5);
+            while h.zone(id).is_some() {
+                assert!(std::time::Instant::now() < end);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let c = join();
+            assert_eq!(wait_for(&c, |v| v.id.is_some()).id, Some(id));
+            assert_eq!(h.zone(id), Some(0));
+            a = c;
+        }
+        drop(a);
     }
 }

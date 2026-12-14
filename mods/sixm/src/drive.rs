@@ -104,7 +104,7 @@ pub fn read(m: &Mod) -> f32 {
     // can use them; those inputs are not delivered to the driving game.
     if !crate::controller::foreground() || crate::resources::holding_input() || crate::console::is_open()
         || crate::menu::is_open() || crate::nui::captures_game_input() { return 0.0; }
-    let frame=m.pad();
+    let frame=crate::pad_source::sample(m);
     let stick = frame.map_or(0.0, |p| p.left_x);
     let keys = f32::from(u8::from(m.key_down(vk::key('D')))) - f32::from(u8::from(m.key_down(vk::key('A'))));
     let steer = if keys != 0.0 { keys } else if stick.abs() > DEAD { stick } else { 0.0 };

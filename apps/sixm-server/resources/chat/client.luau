@@ -8,7 +8,8 @@ end
 -- hears what; this shows what it sends (`chat:add`) and sends what is typed.
 --
 -- T opens it (/ opens it with a / typed), Enter sends and closes, Esc
--- closes, Up/Down go through what was sent, Page Up/Down scroll. Closed, new
+-- closes, Up/Down go through what was sent, Page Up/Down scroll, Tab
+-- completes a command's name, a player's name or /help's. Closed, new
 -- lines show for FADE seconds. Text goes to the server as `chat:message`;
 -- a line starting with / runs a command (execute): this resource's own
 -- (/clear, /help), else the server's (/me, /l, /w, /r, /players...).
@@ -30,7 +31,11 @@ local sent: { string } = {}
 local recall: number? = nil -- where Up/Down are in `sent`
 local draft = "" -- the line being typed before Up
 local scroll = 0 -- rows scrolled back from the newest
-local suggestions: { { name: string, help: string } } = {}
+type Command = { name: string, help: string, usage: string?, details: { string }?, complete: { { string } }? }
+local suggestions: { Command } = {}
+-- Tab's completion: what was typed before the first Tab, and how many since.
+local tab_base: string? = nil
+local tab_step = 0
 local shown = false
 local web = false
 local serial = 0
@@ -93,19 +98,170 @@ on("server_notice", function(text)
 	system("server: " .. tostring(text), "warn")
 end)
 
+-- sixm's own /tp, for a server whose resources don't have one.
+local OWN: { Command } = {
+	{ name = "tp", help = "go to a player: /tp <name or #id>", usage = "/tp <name or #id>",
+		details = { "name: the start of a player's name, e.g. /tp An; Tab inserts #id", "#id: a player's number, from /players" } },
+}
+
+-- Every command that can be typed here: this game's resources' own, the
+-- server's, then sixm's; each name once, in order.
+local function known(): { Command }
+	local out, seen = {}, {}
+	local function take(c)
+		if type(c) == "table" and type(c.name) == "string" and c.name ~= "" and not seen[c.name] then
+			seen[c.name] = true
+			table.insert(out, c)
+		end
+	end
+	if type(commands) == "function" then
+		local ok, list = pcall(commands)
+		if ok and type(list) == "table" then
+			for _, c in list do take(c) end
+		end
+	end
+	for _, c in suggestions do take(c) end
+	for _, c in OWN do take(c) end
+	table.sort(out, function(a, b) return a.name < b.name end)
+	return out
+end
+
+-- The commands whose first value is a player: show names but insert IDs.
+local NAMED = { tp = true, w = true, whisper = true, msg = true, move = true }
+
+-- What Tab gives for `text` (as typed before the first Tab) after `step`
+-- more Tabs, and every match. Unchanged when nothing matches.
+local function complete(text: string, step: number): (string, { string })
+	local matches = {}
+	local tokens: { [string]: string } = {}
+	local function pick(prefix: string, after: string): (string, { string })
+		if #matches == 0 then return text, matches end
+		table.sort(matches, function(a, b)
+			-- A literal player name like "@a" comes before the group selector.
+			if (tokens[a] == nil) ~= (tokens[b] == nil) then return tokens[a] ~= nil end
+			return string.lower(a) < string.lower(b)
+		end)
+		local label = matches[step % #matches + 1]
+		return prefix .. (tokens[label] or label) .. after, matches
+	end
+	-- A command's name.
+	local word = text:match("^/(%S*)$")
+	if word then
+		for _, c in known() do
+			if c.name:sub(1, #word) == string.lower(word) then table.insert(matches, c.name) end
+		end
+		return pick("/", " ")
+	end
+	-- /help's command.
+	local asked = text:match("^/help%s+/?(%S*)$")
+	if asked then
+		for _, c in known() do
+			if c.name:sub(1, #asked) == string.lower(asked) then table.insert(matches, c.name) end
+		end
+		return pick("/help ", "")
+	end
+	-- A value the command lists words for (as /weather's names).
+	local name, rest = text:match("^/(%S+)%s+(.*)$")
+	if not name then return text, matches end
+	do
+		local head, last = rest:match("^(.*%s)(%S*)$")
+		head, last = head or "", last or rest
+		local at = 1
+		for _ in head:gmatch("%S+") do at += 1 end
+		local words: { string }? = nil
+		for _, c in known() do
+			if c.name == string.lower(name) and type(c.complete) == "table" and type(c.complete[at]) == "table" then
+				words = c.complete[at]
+			end
+		end
+		if words and #words > 0 then
+			local start = string.lower(last)
+			for _, w in words do
+				if type(w) == "string" and string.lower(w):sub(1, #start) == start then table.insert(matches, w) end
+			end
+			if #matches > 0 or not NAMED[string.lower(name)] then
+				return pick(text:sub(1, #text - #last), " ")
+			end
+		end
+	end
+	-- A completed player is always one token, even for names like "Al Bo",
+	-- "#5" or "@a". Never revisit a whisper once its message has started.
+	local cmd = name:lower()
+	if not NAMED[cmd] then return text, matches end
+	local travel = cmd == "tp" or cmd == "move"
+	local admin = false
+	if travel then
+		for _, c in known() do
+			if c.name == "move" then admin = true end
+		end
+	end
+	local before, part = "", rest
+	if travel then
+		local first, tail = rest:match("^(%S+)%s+(.*)$")
+		if first and (first:match("^#%d+$") or first:lower():match("^@[pras]$")) then
+			if not admin or first:lower() == "@s" then return text, matches end
+			before, part = first .. " ", tail
+		end
+	elseif rest:find("%s") then
+		return text, matches
+	end
+	local prefix = text:sub(1, #text - #rest) .. before
+	local start = string.lower(part)
+	if travel and start:sub(1, 1) == "@" then
+		local selectors = { "@p", "@r" }
+		if before ~= "" then table.insert(selectors, "@s")
+		elseif admin then table.insert(selectors, "@a") end
+		for _, s in selectors do
+			if s:sub(1, #start) == start then table.insert(matches, s) end
+		end
+	end
+	local mine = me()
+	if type(players) == "function" then
+		for _, p in players() do
+			if type(p) == "table" and type(p.name) == "string" and type(p.id) == "number"
+				and (not mine or p.id ~= mine.id) and string.lower(p.name):sub(1, #start) == start then
+				local token = "#" .. p.id
+				local label = p.name .. " (" .. token .. ")"
+				tokens[label] = token
+				table.insert(matches, label)
+			end
+		end
+	end
+	return pick(prefix, " ")
+end
+
 register_command("clear", function()
 	lines = {}
     serial += 1
-end, { help = "empties the chat box" })
+end, { help = "empties the chat box", usage = "/clear", details = { "no values: empties the chat box" } })
 
-register_command("help", function()
+register_command("help", function(_, args)
+	local asked = args and args[1]
+	if asked then
+		local name = string.lower((asked:gsub("^/", "")))
+		for _, c in known() do
+			if c.name == name then
+				system(if type(c.usage) == "string" and c.usage ~= "" then c.usage else "/" .. c.name, "value")
+				if c.help ~= "" then system("  " .. c.help) end
+				if type(c.details) == "table" then
+					for _, line in c.details do
+						if type(line) == "string" then system("  " .. line) end
+					end
+				end
+				return
+			end
+		end
+		return system("No command /" .. name .. ". /help lists them.", "warn")
+	end
 	system("Chat defaults to T. See Settings > Controls.")
-	system("Enter: send | Esc: close | Up/Down: what you sent | PgUp/PgDn: scroll")
-	system("/clear | /help")
-	for _, s in suggestions do
+	system("Enter: send | Esc: close | Tab: complete | Up/Down: what you sent | PgUp/PgDn: scroll")
+	system("/help <command> explains one and its values. Tab completes commands and names.")
+	for _, s in known() do
 		system("/" .. s.name .. (s.help ~= "" and ("  " .. s.help) or ""))
 	end
-end, { help = "the chat's keys and commands" })
+end, { help = "the chat's keys and commands; /help <command> explains one",
+	usage = "/help [command]",
+	details = { "nothing: the keys, and every command you can use", "command: how to type it and what its values mean, e.g. /help tp" } })
 
 -- The pieces of a line laid out in rows of `width` characters, breaking at
 -- spaces where it can; rows after the first indented by two. Each row is a
@@ -168,6 +324,7 @@ local function open_box(with: string, force_native: boolean?)
         force_native = true
     end
 	open = true
+	tab_base, tab_step = nil, 0
 	typing = with
 	recall = nil
 	scroll = 0
@@ -194,6 +351,7 @@ local function close_box()
     last_web = ""
     next_web = 0
 	open = false
+	tab_base, tab_step = nil, 0
 	typing = ""
 	recall = nil
 	scroll = 0
@@ -253,6 +411,16 @@ if type(RegisterNUICallback) == "function" then
             close_box()
             return
         end
+        if data.action == "complete" then
+            -- Tab in the page: what the line becomes, and every match.
+            local text, step = data.text, data.step
+            if type(text) ~= "string" or #text > MAX_INPUT*4 or type(step) ~= "number" or step < 0 or step > 1000 then
+                cb({ok=false,error="Nothing to complete."}); return
+            end
+            local line, matches = complete(text, math.floor(step))
+            cb({ok=true,text=line,matches=matches})
+            return
+        end
         if data.action == "spawn" then
             -- The spawn menu's key, pressed in the page: the box steps aside
             -- (what was typed is kept for next time) and the menu opens.
@@ -310,6 +478,7 @@ local function keys()
 	end
 	local done, line = false, nil
 	for _, code in utf8.codes(input.typed()) do
+		if code ~= 9 then tab_base = nil end -- typing starts a new completion
 		if code == 13 then -- Enter
 			done, line = true, typing
 			break
@@ -321,6 +490,14 @@ local function keys()
 		elseif code >= 32 and (utf8.len(typing) or 0) < MAX_INPUT then
 			typing ..= utf8.char(code)
 		end
+	end
+	if not done and input.pressed("tab") then
+		if tab_base == nil then
+			tab_base, tab_step = typing, 0
+		else
+			tab_step += 1
+		end
+		typing = (complete(tab_base :: string, tab_step))
 	end
 	-- Keys held from outside the window (tests) reach key states only.
 	if not done and (input.pressed("escape") or action("back","escape","b")) then
@@ -338,8 +515,10 @@ local function keys()
 			recall = math.max(1, recall - 1)
 		end
 		typing = sent[recall]
+		tab_base = nil
 	end
 	if action("down","down","down") and recall ~= nil then
+		tab_base = nil
 		if recall < #sent then
 			recall += 1
 			typing = sent[recall]
@@ -400,15 +579,21 @@ local function draw()
 		end
 		local cursor = if math.floor(t * 2) % 2 == 0 then "_" else " "
 		table.insert(out, { band = "selected", spans = { { 0, "> ", "accent" }, { 2, shownText .. cursor, "heading" } } })
-		-- Commands that fit what is typed after a /.
+		-- Commands that fit what is typed after a /, or the players.
 		local word = typing:match("^/(%S*)$")
 		if word then
 			local n = 0
-			for _, s in suggestions do
+			for _, s in known() do
 				if n < 4 and s.name:sub(1, #word) == word:lower() then
 					table.insert(out, { band = "plain", spans = { { 2, "/" .. s.name, "value" }, { 4 + #s.name, s.help, "dim" } } })
 					n += 1
 				end
+			end
+		elseif typing:sub(1, 1) == "/" then
+			local _, matches = complete(tab_base or typing, 0)
+			local first = if tab_base and #matches > 0 then (tab_step % #matches) + 1 else 1
+			for i = first, math.min(first + 3, #matches) do
+				table.insert(out, { band = "plain", spans = { { 2, matches[i], "value" } } })
 			end
 		end
 	end
@@ -432,8 +617,9 @@ local function draw_web()
     local history, commands = {}, {}
     if interactive then
         for i = math.max(1, #sent - 19), #sent do table.insert(history, sent[i]) end
-        for i = 1, math.min(#suggestions, 80) do
-            local s = suggestions[i]
+        local all = known()
+        for i = 1, math.min(#all, 80) do
+            local s = all[i]
             if type(s) == "table" and type(s.name) == "string" then
                 table.insert(commands, {name=s.name:sub(1,48), help=type(s.help)=="string" and s.help:sub(1,120) or ""})
             end

@@ -75,6 +75,45 @@ pub(super) fn destination(pos: [f32; 3], age: Duration, clearance: f32) -> Resul
     Ok(offset)
 }
 
+/// How far (m, each way) a group's centre may be from where we see the target.
+const CENTRE_DRIFT: f32 = 10.0;
+
+/// The slot's place around `centre`, which the server gives everybody alike:
+/// each game's own view of the target differs by a moment, and laying slots
+/// out around those put two players in one spot. Ours only checks it.
+pub(super) fn group_slot(centre: [f32; 3], seen: [f32; 3], age: Duration, slot: u8) -> Result<[f32; 3], String> {
+    destination(seen, age, 0.0)?;
+    if !centre.iter().zip(seen).all(|(a, b)| (*a - b).abs() <= CENTRE_DRIFT) {
+        return Err("Group destination has moved.".into());
+    }
+    group_destination(centre, Duration::ZERO, slot)
+}
+
+/// How many slots each ring has, and how far (m) it is from the target. Nobody
+/// lands nearer than [`BY_AIRCRAFT`], and cars have over 12 m between them.
+const RINGS: [(u8, f32); 4] = [(6, 16.0), (12, 29.0), (18, 42.0), (28, 55.0)];
+
+/// The slot's place around the locally seen target, the nearest ring first.
+pub(super) fn group_destination(pos: [f32; 3], age: Duration, slot: u8) -> Result<[f32; 3], String> {
+    let mut at = slot;
+    let (count, radius) = RINGS
+        .into_iter()
+        .find(|(count, _)| {
+            let here = at < *count;
+            if !here { at -= count; }
+            here
+        })
+        .ok_or("Invalid group landing slot.")?;
+    let [x, y, z] = destination(pos, age, 0.0)?;
+    let angle = f32::from(at) * std::f32::consts::TAU / f32::from(count);
+    let (dy, dx) = angle.sin_cos();
+    let offset = [x + radius * dx, y + radius * dy, z];
+    if !offset.iter().all(|n| n.is_finite() && n.abs() < 100_000.0) {
+        return Err("No usable group landing slot.".into());
+    }
+    Ok(offset)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{destination, BY_AIRCRAFT, ON_FOOT, Duration};
@@ -159,4 +198,34 @@ mod tests {
             [2., 0., 0.5]
         );
     }
+}
+
+#[test]
+fn group_slots_fit_cars_and_reject_unusable_targets() {
+    use std::time::Duration;
+    let at = |slot| group_destination([0.; 3], Duration::ZERO, slot).unwrap();
+    for i in 0..64 {
+        for j in i+1..64 {
+            let [x,y,_] = at(i);
+            let [a,b,_] = at(j);
+            assert!((x-a).hypot(y-b) > 12.0);
+        }
+        let [x,y,_] = at(i);
+        assert!(x.hypot(y) >= BY_AIRCRAFT);
+    }
+    assert!(group_destination([0.; 3], Duration::ZERO, 64).is_err());
+    assert!(group_destination([0.; 3], Duration::from_secs(4), 0).is_err());
+    assert!(group_destination([99_999., 0., 0.], Duration::ZERO, 0).is_err());
+}
+
+#[test]
+fn everybody_in_a_group_uses_the_same_centre() {
+    let fresh = Duration::ZERO;
+    let slot = |x, age, n| group_slot([0.; 3], [x, 0., 0.], age, n);
+    // Two games that see the target in different places.
+    assert_eq!(slot(0., fresh, 0).unwrap(), [16., 0., 0.5]);
+    assert_eq!(slot(3., fresh, 0).unwrap(), [16., 0., 0.5]);
+    assert!(slot(11., fresh, 0).is_err(), "the target isn't there any more");
+    assert!(slot(f32::NAN, fresh, 0).is_err());
+    assert!(slot(0., Duration::from_secs(4), 0).is_err(), "not seen lately");
 }

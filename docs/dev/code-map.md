@@ -141,6 +141,9 @@ Start with [architecture](architecture.md) for the runtime path. Paths below are
 - `resources.rs`: Client resource execution.
 - `ride.rs`: Passenger entry.
 - `sdl_pad.rs`: Controller state through SDL.
+- `game_interaction.rs`: The game's own interactions on a person (its world prompt), with a mod's words.
+- `game_prompt.rs`: The game's own button prompts with a mod's words.
+- `list_menu.rs`: The game's own list menu with a mod's words (lent labels in the game's text table) and the `listmenu` test command.
 - `script_markers.rs`: The game's script markers (race checkpoints) and the `marker` test command.
 - `takeoff.rs`: Airborne movement and send timing.
 - `testdata/`: Recorded driving trace fixture.

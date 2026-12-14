@@ -490,6 +490,7 @@ impl State {
         actions: &mut Vec<Action>,
     ) {
         let mut p = self.voice.unwrap_or(voice.now);
+        p.hot_mic = voice.now.hot_mic; // Never restore an old toggle from a slider drag.
         let (mut moved, mut done) = (false, false);
         ui.horizontal(|ui| {
             done |= ui.checkbox(&mut p.enabled, "Voice chat on").changed();
@@ -505,6 +506,8 @@ impl State {
                 done = true;
             }
         });
+        done |= ui.add_enabled(p.enabled,
+            egui::Checkbox::new(&mut p.hot_mic, "Hot mic (talk without a key)")).changed();
         microphones(ui, voice, p.enabled, actions);
         for (label, value, levels) in [
             ("Microphone", &mut p.mic, MIC_LEVELS),
@@ -514,6 +517,8 @@ impl State {
             (moved, done) = (moved || m, done || d);
         }
         let said = match (voice.running, talk) {
+            _ if p.enabled && p.hot_mic =>
+                "Hot mic is on: players near you hear you when you speak.".to_owned(),
             (false, _) => {
                 "This server has no voice chat. These settings are kept for servers that do."
                     .to_owned()
@@ -1028,10 +1033,10 @@ mod tests {
 
         fn frame(&mut self, events: Vec<egui::Event>, pressed: Option<u32>, step: f64) -> (Vec<Action>, egui::FullOutput) {
             self.time += step;
-            let rows: Vec<Setting> = ["menu", "console", "ride", "spawn", "chat", "command_chat", "roster", "talk", "voicemap", "up", "down", "left", "right", "accept", "back", "secondary", "tertiary", "page_up", "page_down"]
-                .into_iter().enumerate().map(|(i, id)| { let mut r = row(id, if id == "chat" { "T" } else { "Some key" }); r.menu_control = i > 8; r }).collect();
+            let rows: Vec<Setting> = ["menu", "console", "ride", "spawn", "chat", "command_chat", "roster", "talk", "up", "down", "left", "right", "accept", "back", "secondary", "tertiary", "page_up", "page_down", "hotmic", "voicemap"]
+                .into_iter().enumerate().map(|(i, id)| { let mut r = row(id, if id == "chat" { "T" } else { "Some key" }); r.menu_control = (8..18).contains(&i); r }).collect();
             let pads = crate::keys::pad_choices();
-            let on = Preferences { enabled: true, noise_suppression: true, mic: 250, output: 150 };
+            let on = Preferences { enabled: true, hot_mic: false, noise_suppression: true, mic: 250, output: 150 };
             let voice = Voice { now: self.voice.unwrap_or(on), defaults: on, running: true, microphone: self.microphone.clone(), microphones: Some(self.microphones.clone()) };
             let general = General { discord: None, name: "Player", autojoin: true, updates: self.updates, build: 184, update_note: "", nameplates: true, nameplate_range: crate::nameplates::DEFAULT_RANGE, story: self.story, switching: false };
             let view = View { rows: &rows, pads: &pads, note: None, back: false, tab: std::mem::take(&mut self.tab), tab_buttons: "LB / RB", keys_first: self.keys_first, voice, general, step: std::mem::take(&mut self.step), accept: std::mem::take(&mut self.accept), accept_held: self.accept_held, players: self.players.as_deref() };
@@ -1094,7 +1099,7 @@ mod tests {
         }
         let on = Preferences {
             enabled: true,
-            noise_suppression: true,
+            hot_mic: false, noise_suppression: true,
             mic: 250,
             output: 150,
         };
@@ -1103,8 +1108,11 @@ mod tests {
             ..on
         };
         page.click("Voice chat");
+        let label = "Hot mic (talk without a key)";
+        assert_eq!(page.click(label), [Action::Voice(Preferences { hot_mic:true, ..on })]);
         assert_eq!(page.click("Voice chat on"), [Action::Voice(off)]);
         page.voice = Some(off);
+        assert!(page.click(label).is_empty());
         // Off is not the default: the page offers it back.
         assert_eq!(page.click("Defaults"), [Action::Voice(on)]);
     }

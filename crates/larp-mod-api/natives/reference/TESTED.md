@@ -73,11 +73,13 @@ work too, but nobody has written down that it does: try it with `mod call` first
 | `bool GET_CLOSEST_PED(Vector3 pos, float radius, bool p3, bool p4, Guid* out_ped, int p6, int p7, int p8, int p9)` | Whether a ped is within radius of pos; its guid (two slots) written to out_ped. sixm calls it (pos, r, true, true, &out, 0, 0, 0, 0); the player counts. |
 | `Vector3 GET_PED_BONE_COORDS(Ped ped, int boneTag, Vector3 offset)` | A bone TAG, looked up safely: an unknown tag gives the entity's own position (no fault). GTA V's head tag 31086 is unknown here; 21030 (RDR2's head) resolves to a bone but moved under 2 cm between crouched and standing, so it is not a crouch signal. |
 | `int GET_PED_BONE_INDEX(Ped ped, int boneTag)` | -1 for an unknown tag (31086 is unknown). |
+| `int _GET_PED_BRAWLING_STYLE(Ped ped)` | Live 189: own character 0x1f1bec15; created humans differed by model. |
 | `void GET_PED_NEARBY_PEDS(Ped ped, uint64_t* out_array, int ignore_type)` | Live: sixm's npcs.rs uses it. Writes a script array's address to out_array: +8 the count (u32), +10h each entry's size (16), entries from +28h, each a ped's 16-byte guid. ignore_type is a ped type to leave out; -1 leaves none out. |
 | `Vehicle GET_VEHICLE_PED_IS_USING(Ped ped, int p1)` | Called (ped, 0): the vehicle's guid while the ped is in one (the database's GET_VEHICLE_PED_IS_IN has no hash in this build). |
 | `bool IS_PED_SHOOTING(Ped p0)` | Live 2026-12-08: true only on the frame of the shot: latch it every tick. |
 | `bool _IS_PED_WEARING_CLOTHING_ITEM(Ped ped, Hash item)` | Checked live 2026-12-08 with the item hashes of the ped's inventory. title+0x3E8BF70. Made-up name. |
 | `void _REMOVE_CLOTHING_ITEM_FROM_PED(Ped ped, Hash item)` | Checked live 2026-12-08: takes the item off and redraws the ped. title+0x3E8F1D0. Made-up name. |
+| `void _SET_PED_BRAWLING_STYLE(Ped ped, int style)` | Live 189: restoring the original style restored melee action twice (0/12 to 8/12 each time). |
 
 ## PLAYER
 

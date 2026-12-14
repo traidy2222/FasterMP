@@ -109,12 +109,98 @@ fn commands_run_with_their_arguments() {
          register_command('me', function(src, args, raw) print('me', raw) end)",
     )
     .unwrap();
-    assert_eq!(vm.command_info("kick"), Some(CommandInfo { name: "kick".into(), help: "kicks".into(), restricted: true }));
+    assert_eq!(
+        vm.command_info("kick"),
+        Some(CommandInfo {
+            name: "kick".into(),
+            help: "kicks".into(),
+            restricted: true,
+            usage: String::new(),
+            details: vec![],
+            complete: vec![]
+        })
+    );
     assert_eq!(vm.commands().len(), 2);
     assert_eq!(vm.command("kick", 3, &["4".into(), "bye".into()], "kick 4 bye"), Some(Ok(())));
     assert_eq!(vm.command("nope", 0, &[], "nope"), None);
     assert_eq!(*printed.borrow(), vec!["[test] 3 2 4 kick 4 bye"]);
     assert!(vm.load("t", "register_command('two words', function() end)").is_err());
+}
+
+#[test]
+fn a_command_says_how_it_is_typed_and_what_its_values_mean() {
+    let (vm, _) = vm();
+    vm.load(
+        "t",
+        "register_command('tp', function() end, {help = 'go', usage = '/tp [name]', details = {'name: a player', 'none: your waypoint'}})
+         register_command('odd', function() end, {usage = 5, details = 'not a list'})
+         register_command('mixed', function() end, {details = {'one', 2, 'three'}})",
+    )
+    .unwrap();
+    let tp = vm.command_info("tp").unwrap();
+    assert_eq!(
+        (tp.usage.as_str(), tp.details),
+        (
+            "/tp [name]",
+            vec![
+                "name: a player".to_owned(),
+                "none: your waypoint".to_owned()
+            ]
+        )
+    );
+    // A number is taken as text; any other wrong type is left out, not an error.
+    let odd = vm.command_info("odd").unwrap();
+    assert_eq!((odd.usage.as_str(), odd.details.len()), ("5", 0));
+    assert_eq!(
+        vm.command_info("mixed").unwrap().details,
+        ["one", "2", "three"]
+    );
+    // Kept short.
+    vm.load("long", "register_command('long', function() end, {usage = string.rep('x', 500), details = table.create(40, string.rep('y', 500))})").unwrap();
+    let long = vm.command_info("long").unwrap();
+    assert_eq!(
+        (
+            long.usage.chars().count(),
+            long.details.len(),
+            long.details[0].chars().count()
+        ),
+        (120, 12, 160)
+    );
+}
+
+#[test]
+fn a_command_lists_the_words_tab_offers_for_its_values() {
+    let (vm, _) = vm();
+    vm.load(
+        "t",
+        "register_command('weather', function() end, {complete = {{'rain', 'sunny'}, {'now'}}})
+         register_command('blips', function() end, {complete = {'on', 'off'}})
+         register_command('odd', function() end, {complete = {{'two words', '', 5, 'ok'}, 'not a list', {'fine'}}})
+         register_command('bad', function() end, {complete = 'rain'})",
+    )
+    .unwrap();
+    let words = |name: &str| vm.command_info(name).unwrap().complete;
+    assert_eq!(words("weather"), [vec!["rain", "sunny"], vec!["now"]]);
+    assert_eq!(
+        words("blips"),
+        [vec!["on", "off"]],
+        "one list: the first value's"
+    );
+    // Only single words; a list that isn't one stands for no words there.
+    assert_eq!(
+        words("odd"),
+        [vec!["ok".to_owned()], vec![], vec!["fine".to_owned()]]
+    );
+    assert!(words("bad").is_empty());
+    vm.load(
+        "long",
+        "register_command('long', function() end, {complete = {table.create(200, 'w'), {string.rep('x', 40), 'y'}}})",
+    )
+    .unwrap();
+    assert_eq!(
+        words("long").iter().map(Vec::len).collect::<Vec<_>>(),
+        [128, 1]
+    );
 }
 
 #[test]

@@ -32,6 +32,12 @@ const RECHECK: Duration = Duration::from_millis(500);
 /// `blip_style_objective`: the style the game's own missions give the place
 /// to drive to next (read off mission blips; see the design note).
 const STYLE_OBJECTIVE: u32 = 0x1857_A152;
+/// The style and the sprite of the game's own race blips (the blue pin with
+/// the chequered flag and the clock, as Gellhorn Raceway's), read off one
+/// in the blip pool (`blipstyle list`). The style alone draws a plain dot;
+/// the sprite gives the icon, and on the objective style it turns pink.
+const STYLE_RACE: u32 = 0xC277_C3A0;
+const SPRITE_RACE: u32 = 0x7FEC_961B;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -45,6 +51,9 @@ pub(crate) enum Kind {
     Grid,
     /// Where a saved race can be started.
     Start,
+    /// Where a race organizer stands: the race's blip, with no marker on
+    /// the ground (the person there is the marker).
+    Organizer,
 }
 
 impl Kind {
@@ -55,6 +64,7 @@ impl Kind {
             "finish" => Kind::Finish,
             "grid" => Kind::Grid,
             "start" => Kind::Start,
+            "organizer" => Kind::Organizer,
             _ => return None,
         })
     }
@@ -66,14 +76,172 @@ impl Kind {
         matches!(self, Kind::Next | Kind::Finish)
     }
 
+    /// Stood on the ground found under it: the beams, and the starts'
+    /// markers.
+    pub(crate) fn grounded(self) -> bool {
+        self.beam() || self == Kind::Start
+    }
+
     fn style(self) -> u32 {
         match self {
-            Kind::Next | Kind::After | Kind::Finish | Kind::Grid | Kind::Start => STYLE_OBJECTIVE,
+            Kind::Next | Kind::After | Kind::Finish | Kind::Grid => STYLE_OBJECTIVE,
+            Kind::Start | Kind::Organizer => STYLE_RACE,
+        }
+    }
+
+    /// The sprite put on the blip, where the style's own is not the look.
+    fn sprite(self) -> Option<u32> {
+        match self {
+            Kind::Start | Kind::Organizer => Some(SPRITE_RACE),
+            _ => None,
         }
     }
 }
 
 type Pos = [f32; 3];
+
+/// `g_CBlipPool` (build 1.0.2.1, from the GotTwoApples mission-blip
+/// research): a pool whose header holds the items (+0), the item size
+/// (+8) and the slot count (+0xC). A blip keeps its style hash at +0x88,
+/// the styles and modifiers applied to it at +0x44 (count) and +0x48
+/// (list), a sprite override at +0x128 (its hash at +8) and its handle at
+/// +0x140.
+const BLIP_POOL: usize = 0x7BC_6828;
+
+fn read<T: Copy + Default>(at: usize) -> T {
+    let mut out = T::default();
+    if crate::pool::readable(at, std::mem::size_of::<T>()) {
+        // SAFETY: the bytes were just found readable; T is plain data.
+        out = unsafe { (at as *const T).read_unaligned() };
+    }
+    out
+}
+
+/// `blipstyle list [n]`: the game's blips nearest the player, with the
+/// style each was made with, what is applied to it and its sprite.
+fn list_blips(m: &Mod, most: usize) -> Result<String, String> {
+    let base = crate::pool::title().ok_or("no title")?;
+    let pool: usize = read(base + BLIP_POOL);
+    if pool == 0 {
+        return Err("no blip pool".into());
+    }
+    let (items, size, count): (usize, u32, u32) = (read(pool), read(pool + 8), read(pool + 0xC));
+    if items == 0 || !(0x14C..=0x1000).contains(&size) || count == 0 || count > 8192 {
+        return Err(format!("blip pool header looks wrong: items {items:#x} size {size:#x} count {count}"));
+    }
+    let player = crate::game::player_ped(m).ok_or("no player")?;
+    let me = crate::game::coords(m, player).ok_or("no player position")?;
+    let mut found = Vec::new();
+    for i in 0..count as usize {
+        let b = items + i * size as usize;
+        let handle: i32 = read(b + 0x140);
+        let style: u32 = read(b + 0x88);
+        // A live slot names itself: its index at +0x144 and in its handle.
+        if handle == 0 || style == 0 || read::<u32>(b + 0x144) as usize != i || (handle as u32 >> 8) as usize != i {
+            continue;
+        }
+        let applied: u32 = read(b + 0x44);
+        let list: usize = read(b + 0x48);
+        let applied: Vec<String> = (0..applied.min(8) as usize)
+            .map(|k| format!("{:08X}", read::<u32>(list + k * 4)))
+            .collect();
+        let sprite_at: usize = read(b + 0x128);
+        let sprite: u32 = if sprite_at == 0 { 0 } else { read(sprite_at + 8) };
+        // Where it is, kept in the slot at +0xD0.
+        let (x, y): (f32, f32) = (read(b + 0xD0), read(b + 0xD4));
+        let far = ((x - me.x).powi(2) + (y - me.y).powi(2)).sqrt();
+        let far = if far.is_finite() { far } else { f32::MAX };
+        let (c8, e0): (u32, u32) = (read(b + 0xC8), read(b + 0xE0));
+        found.push((far, format!("{handle:#x} style {style:08X} c8 {c8:08X} e0 {e0:08X} sprite {sprite:08X} applied [{}] at {x:.0},{y:.0} {far:.0} m", applied.join(" "))));
+    }
+    found.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let total = found.len();
+    let lines: Vec<String> = found.into_iter().take(most).map(|(_, l)| l).collect();
+    Ok(format!("{total} blips; nearest:\n{}", lines.join("\n")))
+}
+
+/// `blipstyle dump <handle>`: the pool's header and the slot a handle
+/// names (index = handle >> 8), as words, for checking the layout.
+fn dump_blip(handle: u32) -> Result<String, String> {
+    let base = crate::pool::title().ok_or("no title")?;
+    let pool: usize = read(base + BLIP_POOL);
+    let head: Vec<String> = (0..0x40).step_by(8).map(|o| format!("+{o:X}={:X}", read::<u64>(pool + o))).collect();
+    let (items, size): (usize, u32) = (read(pool), read(pool + 8));
+    let slot = items + (handle as usize >> 8) * size as usize;
+    let words: Vec<String> = (0..0x160).step_by(4).map(|o| format!("{o:X}:{:08X}", read::<u32>(slot + o))).collect();
+    Ok(format!("pool {pool:#x} {}\nslot {slot:#x}\n{}", head.join(" "), words.chunks(8).map(|c| c.join(" ")).collect::<Vec<_>>().join("\n")))
+}
+
+/// Blips the `blipstyle` command made, for `blipstyle clear`.
+static TRIED: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+
+/// The console's `blipstyle`, for finding the game's blip looks:
+/// `blipstyle <style>[:<sprite>] ...` (a name or `0x` hash) makes a blip of
+/// each in a row ahead of the player, labelled with its name (the game makes
+/// one for any hash: look at the map); `clear` removes those, `remove
+/// <handle> ...` any; `list [n]` gives the game's blips nearest the player
+/// with their style, sprite and what is applied; `dump <handle>` the slot.
+pub(crate) fn style_command<'a>(m: &Mod, w: impl Iterator<Item = &'a str>) -> Result<String, String> {
+    let names: Vec<&str> = w.collect();
+    if names.first() == Some(&"remove") {
+        let mut gone = 0;
+        for h in &names[1..] {
+            let Ok(mut h) = i64::from_str_radix(h.trim_start_matches("0x"), 16).map(|h| h as i32) else { continue };
+            let _ = m.call(n::REMOVE_BLIP, &Args::new().ptr(&mut h));
+            gone += 1;
+        }
+        return Ok(format!("asked to remove {gone} blips"));
+    }
+    if names.first() == Some(&"dump") {
+        let handle = names.get(1).and_then(|h| i64::from_str_radix(h.trim_start_matches("0x"), 16).ok()).ok_or("blipstyle dump <hex handle>")?;
+        return dump_blip(handle as u32);
+    }
+    if names.first() == Some(&"list") {
+        let most = names.get(1).and_then(|n| n.parse().ok()).unwrap_or(12);
+        return list_blips(m, most);
+    }
+    if names.first() == Some(&"clear") || names.is_empty() {
+        let all = std::mem::take(&mut *TRIED.lock().unwrap_or_else(|e| e.into_inner()));
+        for mut h in all.iter().copied() {
+            let _ = m.call(n::REMOVE_BLIP, &Args::new().ptr(&mut h));
+        }
+        return if names.is_empty() {
+            Err("blipstyle <style>[:<sprite>] ... | clear | remove <handle> ... | list [n] | dump <handle>".into())
+        } else {
+            Ok(format!("removed {} blips", all.len()))
+        };
+    }
+    let player = crate::game::player_ped(m).ok_or("no player")?;
+    let (mut made, mut refused) = (Vec::new(), Vec::new());
+    let hash = |s: &str| match s.strip_prefix("0x") {
+        Some(hex) => u32::from_str_radix(hex, 16).map_err(|_| format!("{s}: not a hash")),
+        None => Ok(crate::script_markers::joaat(s)),
+    };
+    for (i, full) in names.iter().enumerate() {
+        // `style:sprite` also gives it a sprite (SET_BLIP_SPRITE).
+        let (name, sprite) = match full.split_once(':') {
+            Some((a, b)) => (a, Some(hash(b)?)),
+            None => (*full, None),
+        };
+        let style = hash(name)?;
+        let (at, _) = crate::world::ahead_of(m, player, 15.0 + 15.0 * i as f32).ok_or("no player position")?;
+        let h = m
+            .call(n::BLIP_ADD_FOR_COORDS, &Args::new().int(style as i32).vector(at))
+            .map_or(0, |r| r.int());
+        let exists = h != 0 && m.call(n::DOES_BLIP_EXIST, &Args::new().int(h)).is_some_and(|r| r.bool());
+        if exists {
+            if let Some(sprite) = sprite {
+                let _ = m.call(n::SET_BLIP_SPRITE, &Args::new().int(h).int(sprite as i32).bool(true));
+            }
+            crate::playerblips::label(m, h, name);
+            TRIED.lock().unwrap_or_else(|e| e.into_inner()).push(h);
+            made.push(format!("{name}={style:08X}@{h:#x}"));
+        } else {
+            refused.push(format!("{name}={style:08X}"));
+        }
+    }
+    Ok(format!("made: {} | refused: {}", made.join(" "), refused.join(" ")))
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Mark {
@@ -100,13 +268,14 @@ pub(crate) fn mark(
         return Err("a race mark needs finite x, y and z below 100000".to_owned());
     }
     let kind = Kind::parse(kind).ok_or_else(|| {
-        format!("unknown race mark kind {kind:?}: use next, after, finish, grid or start")
+        format!("unknown race mark kind {kind:?}: use next, after, finish, grid, start or organizer")
     })?;
     let label = crate::playerblips::label_text(label.unwrap_or(match kind {
         Kind::Next | Kind::After => "Checkpoint",
         Kind::Finish => "Finish",
         Kind::Grid => "Grid",
         Kind::Start => "Race",
+        Kind::Organizer => "Race organizer",
     }));
     Ok(Mark { pos, kind, label })
 }
@@ -236,7 +405,13 @@ impl Backend for Native<'_> {
                 &Args::new().int(kind.style() as i32).vector(vec(pos)),
             )?
             .int();
-        (h != 0 && self.exists(h, kind)).then_some(h)
+        if h == 0 || !self.exists(h, kind) {
+            return None;
+        }
+        if let Some(sprite) = kind.sprite() {
+            let _ = self.m.call(n::SET_BLIP_SPRITE, &Args::new().int(h).int(sprite as i32).bool(true));
+        }
+        Some(h)
     }
     fn exists(&self, handle: i32, kind: Kind) -> bool {
         // A checkpoint made without its trigger stays until removed.
@@ -285,6 +460,7 @@ pub(crate) struct RaceMarks {
     add_failed: u32,
     /// The ground found under beam marks, by the place the script gave.
     grounds: Vec<(Pos, f32)>,
+    starts: Vec<StartMarker>,
 }
 
 /// How far below a mark the ground is looked for, and from how far above it.
@@ -315,6 +491,17 @@ fn ground_under(m: &Mod, pos: Pos) -> Option<f32> {
 
 fn d2(a: Pos, b: Pos) -> f32 {
     a.into_iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum()
+}
+
+/// The game's marker standing at each saved race's start, as each mark
+/// asked for it, and its handle.
+/// How far above the ground found the start's cylinder stands: on it
+/// exactly, its foot sinks into the road a little.
+const START_UP: f32 = 0.12;
+
+struct StartMarker {
+    at: Pos,
+    handle: Option<i32>,
 }
 
 impl RaceMarks {
@@ -367,6 +554,27 @@ impl RaceMarks {
     /// Removes every race blip (the resource stopped, leaving a server).
     pub(crate) fn clear(&mut self, m: &Mod) {
         self.drop_all(&mut Native::new(m));
+        self.drop_starts(m);
+    }
+
+    fn drop_starts(&mut self, m: &Mod) {
+        for h in self.starts.drain(..).filter_map(|s| s.handle) {
+            crate::script_markers::remove(m, h);
+        }
+    }
+
+    /// The game's pink cylinder on the ground at each saved race's start
+    /// (where a race is opened or joined), as well as its blip.
+    fn place_starts(&mut self, m: &Mod, want: &[Mark]) {
+        let wanted: Vec<Pos> = want.iter().filter(|w| w.kind == Kind::Start).map(|w| w.pos).collect();
+        if self.starts.iter().map(|s| s.at).eq(wanted.iter().copied()) {
+            return;
+        }
+        self.drop_starts(m);
+        for at in wanted {
+            let handle = crate::script_markers::model_marker(m, crate::script_markers::MODEL_CYLINDER_PINK, vec([at[0], at[1], at[2] + START_UP]), [0.0; 3]);
+            self.starts.push(StartMarker { at, handle });
+        }
     }
 
     pub(crate) fn report(&self, m: &Mod) -> String {
@@ -384,8 +592,8 @@ impl RaceMarks {
     /// points are where a player was, about a metre up; the ground under one
     /// far off is not loaded yet, so it is looked for again.
     fn probe_grounds(&mut self, m: &Mod, want: &[Mark]) {
-        self.grounds.retain(|(p, _)| want.iter().any(|w| w.kind.beam() && w.pos == *p));
-        for w in want.iter().filter(|w| w.kind.beam()) {
+        self.grounds.retain(|(p, _)| want.iter().any(|w| w.kind.grounded() && w.pos == *p));
+        for w in want.iter().filter(|w| w.kind.grounded()) {
             if !self.grounds.iter().any(|(p, _)| *p == w.pos)
                 && let Some(g) = ground_under(m, w.pos)
             {
@@ -399,7 +607,7 @@ impl RaceMarks {
         want.iter()
             .map(|w| {
                 let mut w = w.clone();
-                if w.kind.beam()
+                if w.kind.grounded()
                     && let Some((_, g)) = self.grounds.iter().find(|(p, _)| *p == w.pos)
                 {
                     w.pos[2] = *g;
@@ -426,6 +634,9 @@ impl RaceMarks {
             self.probe_grounds(m, want);
         }
         let want = self.on_ground(want);
+        if crate::script_markers::supported(m) {
+            self.place_starts(m, &want);
+        }
         if want == self.applied && !due {
             return;
         }
@@ -481,6 +692,18 @@ pub(crate) fn games_own(population: Option<i32>) -> bool {
     population.is_some_and(|t| (1..7).contains(&t))
 }
 
+/// Whether the game's own vehicles around the player are cleared: in a race
+/// as it says, elsewhere in free roam on a server with `ambient = false`.
+fn sweeps(race_traffic: Option<bool>, ambient: Option<bool>, free_roam: bool) -> bool {
+    race_traffic.map_or(free_roam && ambient == Some(false), |on| !on)
+}
+
+/// Whether a shared car may be made a ghost: one of the race's, or any
+/// where the script has not said which are.
+pub(crate) fn may_ghost(only: Option<&std::collections::HashSet<u32>>, id: u32) -> bool {
+    only.is_none_or(|cars| cars.contains(&id))
+}
+
 /// Whether another racer's car stays a ghost: while the start's ghosting is
 /// on, and after it while it was one (`was`) and is still inside (or unknown
 /// against) ours. Once let go, a pair never turns ghost again by driving close.
@@ -506,6 +729,9 @@ pub(crate) struct RaceCar {
     hold: bool,
     held: Option<larp_mod_api::Guid>,
     ghost: bool,
+    /// `race.ghost_only`: the race's cars (shared object ids), the only ones
+    /// made ghosts. None (a script from before it): every shared car here.
+    only: Option<std::collections::HashSet<u32>>,
     /// Pairs (ours, theirs) made ghosts, to make solid again.
     ghosted: Vec<(larp_mod_api::Guid, larp_mod_api::Guid)>,
     /// Since the ghosts were let go: the closest another shared car's middle
@@ -569,6 +795,12 @@ impl RaceCar {
         self.ghost = on;
     }
 
+    /// `race.ghost_only(ids)`: only these cars are ghosts to ours; nil, any
+    /// shared car here.
+    pub(crate) fn ghost_only(&mut self, cars: Option<Vec<u32>>) {
+        self.only = cars.map(|c| c.into_iter().collect());
+    }
+
     /// The resource stopped: everything solid again, nothing to seat.
     pub(crate) fn clear(&mut self, m: &Mod) {
         for (ours, other) in self.ghosted.drain(..) {
@@ -617,7 +849,11 @@ impl RaceCar {
                 self.kept = Some(v);
             }
         }
-        if lock.is_some_and(|l| !l.traffic) {
+        // Cars parked before the server's `ambient = false` came through stay:
+        // turning the game's amounts down only stops new ones.
+        let ambient = view.and_then(|v| v.world_now()).map(|w| w.ambient);
+        let free_roam = !crate::story::active(m) && crate::world::screen_faded_in(m);
+        if sweeps(lock.map(|l| l.traffic), ambient, free_roam) {
             self.sweep_traffic(m);
         }
         if self.car.is_none() && self.ghosted.is_empty() && !self.ghost && self.held.is_none() {
@@ -634,8 +870,8 @@ impl RaceCar {
         let at = ours.and_then(|g| larp_mod_api::game::coords(m, g));
         let mut now_ghosted = Vec::new();
         if let Some(ours) = ours {
-            for (_, other, _) in crate::objects::vehicles(view) {
-                if other == ours {
+            for (id, other) in crate::objects::vehicle_ids(view) {
+                if other == ours || !may_ghost(self.only.as_ref(), id) {
                     continue;
                 }
                 let gap = at.zip(larp_mod_api::game::coords(m, other)).map(|(a, b)| {
@@ -688,7 +924,8 @@ impl RaceCar {
     }
 
     /// Clears the game's own vehicles (traffic, planes, parked cars) around
-    /// the player: a race's world has none. Taken away the way sixm retires
+    /// the player: a race's world has none, nor has a server's with
+    /// `ambient = false`. The last car the player drove stays. Taken away the way sixm retires
     /// its copies (hidden and frozen now, deleted a few at a time).
     fn sweep_traffic(&mut self, m: &Mod) {
         let now = Instant::now();
@@ -724,7 +961,7 @@ impl RaceCar {
         }
         if !cleared.is_empty() {
             self.swept = self.swept.saturating_add(cleared.len() as u32);
-            m.log(&format!("race: cleared {} of the game's vehicles (model/population: {})", cleared.len(), cleared.join(" ")));
+            m.log(&format!("traffic: cleared {} of the game's vehicles (model/population: {})", cleared.len(), cleared.join(" ")));
         }
     }
 
@@ -862,7 +1099,13 @@ mod tests {
         assert!(mark(0.0, 200_000.0, 0.0, "next", None).is_err());
         assert!(mark(0.0, 0.0, 0.0, "boost", None).is_err());
         assert_eq!(mark(1.0, 2.0, 3.0, "finish", None).unwrap().label, "Finish");
+        // An organizer is a race's blip (its look) with nothing on the ground.
+        let o = mark(1.0, 2.0, 3.0, "organizer", None).unwrap();
+        assert_eq!((o.kind, o.label.as_str()), (Kind::Organizer, "Race organizer"));
+        assert_eq!((o.kind.style(), o.kind.sprite()), (Kind::Start.style(), Kind::Start.sprite()));
+        assert!(!o.kind.grounded());
         assert_eq!(
+
             mark(1.0, 2.0, 3.0, "next", Some("~Check<point> 2~"))
                 .unwrap()
                 .label,
@@ -943,7 +1186,7 @@ mod tests {
     #[test]
     fn only_the_checkpoint_to_drive_to_is_a_beam() {
         assert!(Kind::Next.beam() && Kind::Finish.beam());
-        assert!(!Kind::After.beam() && !Kind::Grid.beam() && !Kind::Start.beam());
+        assert!(!Kind::After.beam() && !Kind::Grid.beam() && !Kind::Start.beam() && !Kind::Organizer.beam());
     }
 
     #[test]
@@ -969,6 +1212,16 @@ mod tests {
     }
 
     #[test]
+    fn cars_are_cleared_in_a_race_without_traffic_or_with_ambient_off() {
+        assert!(sweeps(Some(false), Some(true), true), "a race without traffic");
+        assert!(!sweeps(Some(true), Some(false), true), "a race that wants traffic");
+        assert!(sweeps(None, Some(false), true), "ambient = false");
+        assert!(!sweeps(None, Some(false), false), "never in the story or while loading");
+        assert!(!sweeps(None, Some(true), true));
+        assert!(!sweeps(None, None, true), "not on a server");
+    }
+
+    #[test]
     fn only_the_games_own_vehicles_are_cleared() {
         assert!(games_own(Some(2)));
         assert!(games_own(Some(5)));
@@ -976,6 +1229,14 @@ mod tests {
         assert!(!games_own(Some(8)), "a script's");
         assert!(!games_own(Some(0)), "unknown");
         assert!(!games_own(None));
+    }
+
+    #[test]
+    fn only_the_races_cars_are_ghosts_once_the_script_says_which() {
+        let race: std::collections::HashSet<u32> = [4, 9].into_iter().collect();
+        assert!(may_ghost(Some(&race), 9));
+        assert!(!may_ghost(Some(&race), 5), "a car not in the race stays solid");
+        assert!(may_ghost(None, 5), "a script from before names none");
     }
 
     #[test]

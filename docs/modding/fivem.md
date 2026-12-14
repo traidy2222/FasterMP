@@ -143,3 +143,5 @@ use it, and the server reads where the admin stands instead of asking their game
 - Join with a second person. Some things only break with two.
 - `restart` it while people are in. Cars and pages should not stay behind.
 - Name the original author and licence in your README.
+
+Server resource database: MySQL query/single/scalar/insert/update/prepare/rawExecute/transaction, Async and Sync aliases, MySQL.ready and exports.oxmysql. See [database limits](database.md). These names alone do not implement ESX or QBCore.

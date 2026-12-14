@@ -253,7 +253,9 @@ source = if SIDE_SERVER then 0 else ""
 
 -- Runs `co` to its next wait. `source` is the caller's while it runs, as a
 -- FiveM handler reads it.
+local scheduled = setmetatable({}, {__mode="k"})
 local function step(co, what, src, ...)
+    scheduled[co]=true
     local before = source
     source = src
     local ok, v = resume(co, ...)
@@ -270,6 +272,14 @@ local function spawn(what, src, f, ...)
 end
 
 Citizen = {}
+if SIDE_SERVER and db and db._scheduler then
+    db._scheduler(function()
+        local co, src = running(), source
+        assert(co and scheduled[co], "db.await requires a scheduled server coroutine")
+        return function(...) step(co,"database",src,...) end, WAITING
+    end)
+    db._scheduler=nil
+end
 function Citizen.Wait(ms) yield(ms or 0) end
 function Citizen.CreateThread(f) set_timeout(0, function() spawn("thread", if SIDE_SERVER then 0 else "", f) end) end
 function Citizen.CreateThreadNow(f) spawn("thread", source, f) end

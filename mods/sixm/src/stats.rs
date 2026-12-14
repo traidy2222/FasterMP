@@ -68,6 +68,14 @@ pub fn event(line: String) {
     }
 }
 
+/// Queues a line for the server without ever waiting: it is dropped when the
+/// queue is in use or full. For what is said when the game is already slow.
+pub fn offer(line: String) {
+    if let Ok(mut out) = OUT.try_lock() && out.len() < 48 {
+        out.push(line);
+    }
+}
+
 /// The reports waiting to be sent.
 pub fn take() -> Vec<String> {
     std::mem::take(&mut OUT.lock().unwrap_or_else(PoisonError::into_inner))
@@ -135,4 +143,13 @@ impl Window {
     pub fn snapped(&mut self) {
         self.snaps += 1;
     }
+}
+
+#[test]
+fn an_offer_never_waits() {
+    let busy = OUT.lock().unwrap_or_else(PoisonError::into_inner);
+    let start = Instant::now();
+    offer("ev=offer_test_busy".into());
+    assert!(start.elapsed() < Duration::from_secs(1));
+    assert!(!busy.iter().any(|l| l == "ev=offer_test_busy"));
 }

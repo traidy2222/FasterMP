@@ -53,7 +53,7 @@ doesn't verify the server. Only join servers you trust. Read
 With the supplied chat resource, **free roam** normally uses zone 0.
 **Story mode** uses zone 1. You won't see each other across zones, even
 on one server. During a story cutscene you can also be alone temporarily.
-Check `/zone` in chat and `story` in the console. Use `story off` for free
+Check `/players` in chat and `story` in the console. Use `story off` for free
 roam or `story on` for story, then check the connection again. Changing
 zones is not a way to change game mode.
 

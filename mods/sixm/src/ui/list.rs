@@ -43,13 +43,13 @@ pub fn mode(name: &str) -> (Option<bool>, &str) {
 }
 
 pub fn full(server: &Listed) -> bool {
-    server.listing.max_players > 0
-        && server.listing.players.len() as u32 >= server.listing.max_players
+    let l = &server.listing;
+    l.max_players > 0 && l.occupancy() >= l.max_players as usize
 }
 
 fn matches(server: &Listed, filter: &Filter, version: u32) -> bool {
     let l = &server.listing;
-    if filter.hide_empty && l.players.is_empty()
+    if filter.hide_empty && l.occupancy() == 0
         || filter.hide_full && full(server)
         || filter.hide_other && l.version != version
     {
@@ -86,9 +86,8 @@ pub fn shown(servers: &[Listed], filter: &Filter, version: u32) -> Vec<usize> {
         match filter.sort {
             Sort::Players => b
                 .listing
-                .players
-                .len()
-                .cmp(&a.listing.players.len())
+                .occupancy()
+                .cmp(&a.listing.occupancy())
                 .then_with(by_name),
             Sort::Name => by_name(),
             Sort::Seen => b.seen.cmp(&a.seen).then_with(by_name),
@@ -124,6 +123,21 @@ mod tests {
             .into_iter()
             .map(|i| servers[i].listing.name.clone())
             .collect()
+    }
+
+    #[test]
+    fn a_partial_roster_is_still_full() {
+        let mut busy = server("Busy", 0, 64, 11, 20);
+        busy.listing.player_count = Some(64);
+        let servers = [busy, server("Quiet", 1, 64, 11, 20)];
+        let mut filter = Filter {
+            hide_empty: true,
+            ..Filter::default()
+        };
+        assert!(full(&servers[0]));
+        assert_eq!(names(&servers, &filter), ["Busy", "Quiet"]);
+        filter.hide_full = true;
+        assert_eq!(names(&servers, &filter), ["Quiet"]);
     }
 
     #[test]

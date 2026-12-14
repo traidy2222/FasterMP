@@ -1038,7 +1038,7 @@ impl RagdollTracker {
         if remote_ragdoll && !self.remote_was_ragdoll {
             self.remote_was_ragdoll = true;
             self.busy_until_ms = now_ms + RAGDOLL_BUSY_INITIAL_MS;
-            let trigger = if can_trigger {
+            let trigger = if can_trigger && copy_ragdoll != Some(true) {
                 self.last_trigger_ms = Some(now_ms);
                 Some((RAGDOLL_INITIAL_MIN_MS, RAGDOLL_INITIAL_MAX_MS))
             } else {
@@ -1204,6 +1204,7 @@ pub fn drive_air_and_ragdoll(
     snap: f32,
     reacting: bool,
     swinging: bool,
+    owner_bones: bool,
     steerable_age: bool,
     aiming: &mut Option<(Instant, Vector3, f32)>,
     tasked: &mut Option<(Instant, f32, f32)>,
@@ -1224,12 +1225,12 @@ pub fn drive_air_and_ragdoll(
     //    Like `TASK_JUMP` / `TASK_CLIMB`, wait until the ped is past `FRESH` (`steerable_age`)
     //    before firing NM messages; while fresh, keep the "ragdolled" hold and let the
     //    retrigger fire once the ped becomes steerable.
-    let copy_ragdoll = if down && air.ragdoll.remote_was_ragdoll && steerable_age {
+    let copy_ragdoll = if down && !owner_bones && steerable_age {
         Some(world::is_ragdoll(m, ped))
     } else {
         None
     };
-    let rag_plan = air.ragdoll.step(down, copy_ragdoll, steerable_age, now_ms);
+    let rag_plan = air.ragdoll.step(down, copy_ragdoll, steerable_age && !owner_bones, now_ms);
     if let Some((min_ms, max_ms)) = rag_plan.trigger {
         let _ = world::trigger_nm_ragdoll(m, ped, min_ms, max_ms);
     }
@@ -2229,6 +2230,15 @@ mod tests {
 
         let fb = air_fallback_xyz([0.0, 0.0, 10.0], [2.0, 0.0, 14.0], 1.0 / 60.0).unwrap();
         assert!(fb[0] > 0.0 && fb[2] > 10.0);
+    }
+
+    #[test]
+    fn existing_fall_or_owner_bones_prevent_second_onset() {
+        let mut r = RagdollTracker::default();
+        assert_eq!(r.step(true, Some(true), true, 1.).trigger, None);
+        let mut r = RagdollTracker::default();
+        assert_eq!(r.step(true, None, false, 1.).trigger, None);
+        assert_eq!(r.step(true, Some(false), false, 2000.).trigger, None);
     }
 
     #[test]

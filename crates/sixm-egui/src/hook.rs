@@ -104,9 +104,9 @@ fn u64_at(b: &[u8], at: usize) -> Option<u64> {
     Some(u64::from_le_bytes(b.get(at..at + 8)?.try_into().ok()?))
 }
 
-/// The pointer a 64-bit library's file holds at `rva`, as an offset from
-/// where the library is loaded: what a vtable slot held before any hook.
-fn in_file(file: &[u8], rva: usize) -> Option<usize> {
+/// Where in a 64-bit library's file the `len` bytes at `rva` are kept, with
+/// the address the file was linked for and the size it takes loaded.
+fn locate(file: &[u8], rva: usize, len: usize) -> Option<(usize, u64, u64)> {
     let pe = u32_at(file, 0x3C)?;
     if file.get(pe..pe + 4)? != b"PE\0\0" {
         return None;
@@ -126,26 +126,30 @@ fn in_file(file: &[u8], rva: usize) -> Option<usize> {
             u32_at(file, at + 16)?,
             u32_at(file, at + 20)?,
         );
-        if rva >= start && rva + 8 <= start + raw_size {
-            let offset = u64_at(file, raw + (rva - start))?.checked_sub(base)?;
-            return (offset < size).then_some(offset as usize);
+        if rva >= start && rva + len <= start + raw_size {
+            let offset = raw + (rva - start);
+            return (offset + len <= file.len()).then_some((offset, base, size));
         }
     }
     None
 }
 
-/// The method the library that owns the vtable slot `slot` put there,
-/// whatever hooks have been written over it since. Hooks that save "what
-/// was there" can come to call each other in a ring (ours over the host's,
-/// then the host's again over ours for the next swap chain); this is the
-/// way out of the ring.
-unsafe fn pristine(slot: *const usize) -> Option<usize> {
-    // SAFETY: plain queries about the module the slot is in.
+/// The pointer a 64-bit library's file holds at `rva`, as an offset from
+/// where the library is loaded: what a vtable slot held before any hook.
+fn in_file(file: &[u8], rva: usize) -> Option<usize> {
+    let (at, base, size) = locate(file, rva, 8)?;
+    let offset = u64_at(file, at)?.checked_sub(base)?;
+    (offset < size).then_some(offset as usize)
+}
+
+/// The library `address` is in (where it is loaded) and its file.
+unsafe fn library_file(address: usize) -> Option<(usize, Vec<u8>)> {
+    // SAFETY: plain queries about the module the address is in.
     unsafe {
         let mut module = std::ptr::null_mut();
         let flags =
             GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
-        if GetModuleHandleExW(flags, slot.cast(), &mut module) == 0 || module.is_null() {
+        if GetModuleHandleExW(flags, address as *const u16, &mut module) == 0 || module.is_null() {
             return None;
         }
         let mut path = [0u16; 1024];
@@ -154,9 +158,193 @@ unsafe fn pristine(slot: *const usize) -> Option<usize> {
             return None;
         }
         let file = std::fs::read(String::from_utf16(&path[..len]).ok()?).ok()?;
-        let offset = in_file(&file, (slot as usize).checked_sub(module as usize)?)?;
-        Some(module as usize + offset)
+        Some((module as usize, file))
     }
+}
+
+/// The method the library that owns the vtable slot `slot` put there,
+/// whatever hooks have been written over it since. Hooks that save "what
+/// was there" can come to call each other in a ring (ours over the host's,
+/// then the host's again over ours for the next swap chain); this is the
+/// way out of the ring.
+unsafe fn pristine(slot: *const usize) -> Option<usize> {
+    // SAFETY: the module the slot is in.
+    let (module, file) = unsafe { library_file(slot as usize)? };
+    let offset = in_file(&file, (slot as usize).checked_sub(module)?)?;
+    Some(module + offset)
+}
+
+/// How far into a method its first instructions are looked at for code
+/// written over them.
+const LOOK: usize = 24;
+
+/// The first instructions of a method as its library's file has them
+/// (`code`, at `ip` when loaded), enough of them to cover every byte the
+/// live code (`live`) has otherwise: their bytes, and for each one read
+/// relative to where it runs, where its displacement is, what it reads and
+/// where that instruction ends. `None` where nothing was written over them.
+/// The rest of `code` must be as `live` has it: where the loaded method is
+/// not the file's (the file replaced while the game runs), the stone would
+/// run one version's instructions and jump into the middle of the other's.
+#[allow(clippy::type_complexity)]
+fn stolen(code: &[u8], live: &[u8], ip: u64) -> Result<Option<(Vec<u8>, Vec<(usize, u64, usize)>)>, String> {
+    use iced_x86::{Decoder, DecoderOptions, FlowControl};
+    let look = LOOK.min(code.len()).min(live.len());
+    let Some(last) = (0..look).rev().find(|&i| live[i] != code[i]) else {
+        return Ok(None);
+    };
+    let mut decoder = Decoder::with_ip(64, code, ip, DecoderOptions::NONE);
+    let (mut bytes, mut fixes) = (Vec::new(), Vec::new());
+    while bytes.len() <= last {
+        if !decoder.can_decode() {
+            return Err("its first instructions run past what was read".into());
+        }
+        let ins = decoder.decode();
+        if ins.is_invalid() {
+            return Err("its first instructions do not decode".into());
+        }
+        if ins.flow_control() != FlowControl::Next {
+            return Err(format!("a jump or call among its first instructions ({:?})", ins.mnemonic()));
+        }
+        let offsets = decoder.get_constant_offsets(&ins);
+        if ins.is_ip_rel_memory_operand() {
+            if offsets.displacement_size() != 4 {
+                return Err("an unusual read among its first instructions".into());
+            }
+            fixes.push((
+                bytes.len() + offsets.displacement_offset(),
+                ins.ip_rel_memory_address(),
+                bytes.len() + ins.len(),
+            ));
+        } else if offsets.immediate_size() == 8 || offsets.displacement_size() == 8 {
+            return Err("an address among its first instructions".into());
+        }
+        let from = (ins.ip() - ip) as usize;
+        bytes.extend_from_slice(&code[from..from + ins.len()]);
+    }
+    let (taken, end) = (bytes.len(), code.len().min(live.len()));
+    if taken > end || live[taken..end] != code[taken..end] {
+        return Err("its code past the hook is not its library file's".into());
+    }
+    Ok(Some((bytes, fixes)))
+}
+
+/// `len` bytes of fresh memory within reach of a 32-bit displacement from `near`.
+unsafe fn alloc_near(near: usize, len: usize) -> Option<usize> {
+    use windows_sys::Win32::System::Memory::{MEM_FREE, MEM_RESERVE, VirtualAlloc};
+    const GRAIN: usize = 0x1_0000;
+    const REACH: usize = 0x7000_0000;
+    // SAFETY: queries, and memory asked for only where it is free.
+    unsafe {
+        let query = |at: usize| {
+            let mut region: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+            (VirtualQuery(at as *const c_void, &mut region, size_of_val(&region)) != 0).then_some(region)
+        };
+        let take = |at: usize| {
+            let p = VirtualAlloc(at as *const c_void, len, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            (!p.is_null()).then_some(p as usize)
+        };
+        let lowest = near.saturating_sub(REACH).max(GRAIN);
+        let mut at = (near & !(GRAIN - 1)).saturating_sub(GRAIN);
+        while at >= lowest {
+            let region = query(at)?;
+            if region.State == MEM_FREE {
+                if let Some(p) = take(at) {
+                    return Some(p);
+                }
+                at -= GRAIN;
+            } else {
+                at = (region.AllocationBase as usize & !(GRAIN - 1)).checked_sub(GRAIN)?;
+            }
+        }
+        let highest = near.saturating_add(REACH);
+        let mut at = (near & !(GRAIN - 1)) + GRAIN;
+        while at < highest {
+            let region = query(at)?;
+            let end = (region.BaseAddress as usize + region.RegionSize + GRAIN - 1) & !(GRAIN - 1);
+            if region.State == MEM_FREE
+                && let Some(p) = take(at)
+            {
+                return Some(p);
+            }
+            at = end.max(at + GRAIN);
+        }
+        None
+    }
+}
+
+/// A way into the method at `real` past code written over its first
+/// instructions: those instructions as its library's file has them, then a
+/// jump to the rest. `None` where nothing was written over them.
+///
+/// A hook written into the method's code (the Steam overlay's is) is not
+/// seen in any vtable: when it calls ours and ours calls the method, the
+/// method's code sends the present round again, until the stack runs out
+/// (thread 0xc00000fd on DLSS frame generation's present thread, Steam
+/// overlay and sixm calling each other; VODKA, 2026-12-14).
+unsafe fn stepping_stone(real: usize) -> Result<Option<usize>, String> {
+    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: the method's library stays loaded; its code is read only
+    // where it can be; the stone is memory of our own.
+    unsafe {
+        let (module, file) = library_file(real).ok_or("its library's file was not read")?;
+        let (at, _, _) =
+            locate(&file, real - module, 64).ok_or("its code is not in its library's file")?;
+        if readable(real, 64) < 64 {
+            return Err("its code cannot be read".into());
+        }
+        let live = std::slice::from_raw_parts(real as *const u8, 64);
+        let Some((mut bytes, fixes)) = stolen(&file[at..at + 64], live, real as u64)? else {
+            return Ok(None);
+        };
+        let resume = real + bytes.len();
+        let stone = alloc_near(real, bytes.len() + 14).ok_or("no memory near it")?;
+        for (at, reads, end) in fixes {
+            let displacement = i32::try_from(reads as i64 - (stone + end) as i64)
+                .map_err(|_| "what it reads is out of reach")?;
+            bytes[at..at + 4].copy_from_slice(&displacement.to_le_bytes());
+        }
+        // jmp [rip+0]; the address.
+        bytes.extend_from_slice(&[0xFF, 0x25, 0, 0, 0, 0]);
+        bytes.extend_from_slice(&resume.to_le_bytes());
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), stone as *mut u8, bytes.len());
+        let mut old = 0;
+        VirtualProtect(stone as *const c_void, bytes.len(), PAGE_EXECUTE_READ, &mut old);
+        FlushInstructionCache(GetCurrentProcess(), stone as *const c_void, bytes.len());
+        Ok(Some(stone))
+    }
+}
+
+/// Stepping stones made: the method, its first bytes as they were then,
+/// and the way in (the method itself where nothing was written over it).
+static STONES: Mutex<Vec<(usize, [u8; LOOK], usize)>> = Mutex::new(Vec::new());
+
+/// The way into `real` past code written over it: the method itself where
+/// there is none or no way past it was found.
+fn unhooked(real: usize) -> usize {
+    if real == 0 || readable(real, LOOK) < LOOK {
+        return real;
+    }
+    // SAFETY: readable, just checked.
+    let seen = unsafe { (real as *const [u8; LOOK]).read_unaligned() };
+    let mut stones = STONES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&(_, _, to)) = stones.iter().find(|s| s.0 == real && s.1 == seen) {
+        return to;
+    }
+    // SAFETY: a method of a loaded library.
+    let to = match unsafe { stepping_stone(real) } {
+        Ok(Some(stone)) => stone,
+        Ok(None) => real,
+        Err(e) => {
+            crate::fail(format!("egui: no way past a hook in a present's code: {e}"));
+            real
+        }
+    };
+    // An older stone may still be running: it is kept, only forgotten.
+    stones.retain(|s| s.0 != real);
+    stones.push((real, seen, to));
+    to
 }
 
 /// What a present of ours calls next. `original` is what the slot held
@@ -164,6 +352,9 @@ unsafe fn pristine(slot: *const usize) -> Option<usize> {
 /// being taken out, when this present is already inside another of ours,
 /// and when the slot now holds `original` itself: that hook was laid over
 /// us after we were laid over it, so it calls us and we must not call it.
+/// Inside another of ours, and once taken out, the real method is entered
+/// past any code written over it: a hook there that calls ours would make a
+/// ring of its own.
 fn next(
     original: &AtomicUsize,
     real: &AtomicUsize,
@@ -179,7 +370,9 @@ fn next(
     }
     // SAFETY: a slot of a vtable in a library that stays loaded.
     let now = unsafe { (slot as *const usize).read_volatile() };
-    if !outermost || OFF.load(Ordering::Acquire) || (now != hook && now == original) {
+    if !outermost || OFF.load(Ordering::Acquire) {
+        unhooked(real)
+    } else if now != hook && now == original {
         real
     } else {
         original
@@ -352,9 +545,18 @@ pub fn uninstall() {
         return;
     }
     OFF.store(true, Ordering::Release);
-    if !restore() {
-        // Someone hooked over us and still calls our functions: keep this
-        // module in the process, where they now only pass through.
+    // The slots are left as they are, holding our functions, which now only
+    // pass calls through, and this module stays in the process for them.
+    // Writing the slots again is what the Steam overlay watches for: it then
+    // writes its hook into whatever the slot holds. Put back, the slot held
+    // the system's present, whose code had Steam's hook already, and Steam
+    // laid its hook over its own and called itself until the stack ran out
+    // (a hot reload under the overlay; VODKA, 2026-12-14). The next build's
+    // hooks go over ours, a function Steam has not seen, as at the start.
+    // (A stub of our own in each slot, kept across builds, made the game
+    // hang at its start under the overlay instead.)
+    PATCHES.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    {
         let mut module = std::ptr::null_mut();
         // SAFETY: an address inside this module.
         unsafe {
@@ -579,6 +781,128 @@ unsafe extern "system" fn present1(
             outermost,
         ));
         original(chain, interval, flags, parameters)
+    }
+}
+
+#[cfg(test)]
+mod stone_tests {
+    use super::stolen;
+
+    /// mov [rsp+8],rbx; mov [rsp+10h],rsi; push rdi; sub rsp,40h;
+    /// mov rax,[rip+1000h]; then padding.
+    fn prologue() -> Vec<u8> {
+        let mut code = vec![
+            0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x40,
+            0x48, 0x8B, 0x05, 0x00, 0x10, 0x00, 0x00,
+        ];
+        code.resize(64, 0xCC);
+        code
+    }
+
+    #[test]
+    fn untouched_code_needs_no_stone() {
+        assert_eq!(stolen(&prologue(), &prologue(), 0x1000), Ok(None));
+    }
+
+    #[test]
+    fn a_five_byte_jump_takes_the_first_instruction() {
+        let mut live = prologue();
+        live[..5].copy_from_slice(&[0xE9, 0x11, 0x22, 0x33, 0x44]);
+        let (bytes, fixes) = stolen(&prologue(), &live, 0x1000).unwrap().unwrap();
+        assert_eq!(bytes, prologue()[..5]);
+        assert!(fixes.is_empty());
+    }
+
+    #[test]
+    fn a_fourteen_byte_jump_takes_whole_instructions() {
+        let mut live = prologue();
+        live[..14].copy_from_slice(&[0xFF, 0x25, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8]);
+        let (bytes, fixes) = stolen(&prologue(), &live, 0x1000).unwrap().unwrap();
+        assert_eq!(bytes, prologue()[..15]);
+        assert!(fixes.is_empty());
+    }
+
+    #[test]
+    fn a_read_relative_to_where_it_runs_is_moved_with_it() {
+        let mut live = prologue();
+        live[16] = 0x90;
+        let (bytes, fixes) = stolen(&prologue(), &live, 0x1000).unwrap().unwrap();
+        assert_eq!(bytes, prologue()[..22]);
+        // Its displacement at 18; it reads 0x1000 + 22 + 0x1000; it ends at 22.
+        assert_eq!(fixes, vec![(18, 0x2016, 22)]);
+    }
+
+    /// As the Steam overlay does: a jump written over the system's present.
+    /// The stone presents without going through it.
+    #[test]
+    fn the_stone_presents_past_a_hook_in_the_code() {
+        use super::*;
+        use std::sync::atomic::AtomicBool;
+        static TRIPPED: AtomicBool = AtomicBool::new(false);
+        unsafe extern "system" fn tripwire(_: *mut c_void, _: u32, _: u32) -> HRESULT {
+            TRIPPED.store(true, Ordering::Release);
+            HRESULT(-1)
+        }
+        // SAFETY: objects of the test's own; the code written over is put back.
+        unsafe {
+            let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+            let window = CreateWindowExW(0, class.as_ptr(), class.as_ptr(), WS_POPUP, 0, 0, 8, 8, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null());
+            let mut device: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut device).is_err() {
+                return; // No graphics card here.
+            }
+            let device = device.unwrap();
+            let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).unwrap();
+            let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+            let desc = DXGI_SWAP_CHAIN_DESC1 { Width: 8, Height: 8, Format: DXGI_FORMAT_R8G8B8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT, BufferCount: 2, SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD, ..Default::default() };
+            let chain = factory.CreateSwapChainForHwnd(&queue, HWND(window), &desc, None, None).unwrap();
+            let real = pristine((*(chain.as_raw() as *const *const usize)).add(SLOT_PRESENT)).unwrap();
+            assert_eq!(stepping_stone(real), Ok(None));
+
+            let mut patch = vec![0xFF, 0x25, 0, 0, 0, 0];
+            patch.extend_from_slice(&(tripwire as *const () as usize).to_le_bytes());
+            let was = std::slice::from_raw_parts(real as *const u8, patch.len()).to_vec();
+            let write = |bytes: &[u8]| {
+                let mut old = 0;
+                assert_ne!(VirtualProtect(real as *const c_void, bytes.len(), PAGE_EXECUTE_READWRITE, &mut old), 0);
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), real as *mut u8, bytes.len());
+                VirtualProtect(real as *const c_void, bytes.len(), old, &mut old);
+            };
+            write(&patch);
+            let stone = stepping_stone(real);
+            let through: Option<HRESULT> = stone.clone().ok().flatten().map(|stone| {
+                let present: Present = std::mem::transmute(stone);
+                present(chain.as_raw(), 0, 0)
+            });
+            write(&was);
+            DestroyWindow(window);
+            let stone = stone.expect("a stone");
+            assert!(stone.is_some(), "the jump was seen");
+            assert!(!TRIPPED.load(Ordering::Acquire), "the stone went through the hook");
+            assert_eq!(through.unwrap(), HRESULT(0));
+            assert_eq!(unhooked(real), real, "the code is as it was again");
+        }
+    }
+
+    /// The loaded method and its library's file are not the same version:
+    /// past the hook their code differs too.
+    #[test]
+    fn code_unlike_the_file_past_the_hook_is_not_moved() {
+        let mut live = prologue();
+        live[..5].copy_from_slice(&[0xE9, 0x11, 0x22, 0x33, 0x44]);
+        live[30] = 0x90;
+        assert!(stolen(&prologue(), &live, 0x1000).is_err());
+        // Read only as far as the hook goes, nothing past it to compare.
+        assert!(stolen(&prologue(), &live[..5], 0x1000).is_ok());
+    }
+
+    #[test]
+    fn a_jump_among_the_first_instructions_is_not_moved() {
+        let mut code = prologue();
+        code[..2].copy_from_slice(&[0xEB, 0x10]);
+        let mut live = code.clone();
+        live[0] = 0xCC;
+        assert!(stolen(&code, &live, 0x1000).is_err());
     }
 }
 

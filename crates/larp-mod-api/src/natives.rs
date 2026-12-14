@@ -2621,7 +2621,9 @@ pub mod ped {
     pub const _GET_PED_BLACKBOARD_FLOAT: u64 = 0xee704ba1a91a72b2;
     /// `Any _GET_PED_BLACKBOARD_HASH(Ped p0, int p1)`
     pub const _GET_PED_BLACKBOARD_HASH: u64 = 0x4406f5c340a186e4;
-    /// `int _GET_PED_BRAWLING_STYLE(Ped p0)`
+    /// `int _GET_PED_BRAWLING_STYLE(Ped ped)`
+    ///
+    /// Live 189: own character 0x1f1bec15; created humans differed by model.
     pub const _GET_PED_BRAWLING_STYLE: u64 = 0xbba013ae1394a641;
     /// `bool _GET_PED_COMBAT_ATTRIBUTE(Ped p0, int p1)`
     pub const _GET_PED_COMBAT_ATTRIBUTE: u64 = 0x91d61b1c33d4dfa6;
@@ -2761,7 +2763,9 @@ pub mod ped {
     pub const _SET_PED_BLACKBOARD_HASH: u64 = 0x30e9a1f2589d3629;
     /// `void _SET_PED_BLACKBOARD_INT(Ped p0, int p1, int p2, int p3)`
     pub const _SET_PED_BLACKBOARD_INT: u64 = 0xb3c09450a0acfef3;
-    /// `void _SET_PED_BRAWLING_STYLE(Ped p0, int p1)`
+    /// `void _SET_PED_BRAWLING_STYLE(Ped ped, int style)`
+    ///
+    /// Live 189: restoring the original style restored melee action twice (0/12 to 8/12 each time).
     pub const _SET_PED_BRAWLING_STYLE: u64 = 0xd7732a927457c33b;
     /// `void _SET_PED_CAN_BE_LASSOED(Ped p0, int p1)`
     pub const _SET_PED_CAN_BE_LASSOED: u64 = 0x20881bb60296bc49;

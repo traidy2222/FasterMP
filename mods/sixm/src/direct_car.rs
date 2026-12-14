@@ -262,11 +262,17 @@ fn trace(seq: u64, phase: &str) {
 struct Row { seq: u64, model: u64, since: Instant, seen: u64, dropped: bool }
 #[derive(Default)]
 struct Book {
+    // Independent of the bounded diagnostics ring. Only a live claimant
+    // can pin a sequence, and a repeated handle revokes it immediately.
+    leases: HashMap<Guid,(u64,u64,crate::puppets::VehicleKey)>,
     rows: HashMap<u32, Row>,
     cars: std::collections::VecDeque<(Guid,u64,u64,Instant)>,
     extra: u64, unknown: u64, early: u64, lost: u64,
 }
 impl Book {
+    fn proven(&self, g: Guid) -> Option<(u64,u64)> {
+        self.cars.iter().find(|r| r.0 == g && r.1 != 0 && r.2 != 0).map(|r| (r.1,r.2))
+    }
     fn ask(&mut self, id: u32, seq: u64, model: u64, pending: bool, now: Instant) {
         let ambiguous = pending || self.rows.contains_key(&id);
         if ambiguous { trace(seq,"unknown reason=id_reused"); }
@@ -300,7 +306,7 @@ impl Book {
     }
     fn delivered(&mut self, (mut seq,model): (u64,u64), g: Option<Guid>) {
         if let Some(g) = g {
-            if self.cars.iter().any(|r|r.0==g) {
+            if self.leases.remove(&g).is_some() || self.cars.iter().any(|r|r.0==g) {
                 self.cars.retain(|r|r.0!=g);
                 trace(seq,"unknown reason=handle_repeated");
                 seq=0;
@@ -314,10 +320,52 @@ impl Book {
         } else { trace(seq,"refused reason=unresolved"); }
     }
 }
+pub(crate) fn forget_session() {
+    answers(|a| a.book.leases.clear());
+}
+
+pub(crate) fn receipt(g: Guid) -> Option<(u64,u64)> {
+    answers(|a| a.book.leases.get(&g).map(|&(seq,model,_)| (seq,model)))
+}
+
+pub(crate) fn for_slot(g: Guid, key: crate::puppets::VehicleKey) -> bool {
+    answers(|a| a.book.leases.get(&g).is_some_and(|r| r.2 == key))
+}
+
+pub(crate) fn pin(g: Guid, key: crate::puppets::VehicleKey, id: u32, model: u64) -> bool {
+    answers(|a| {
+        let Some((seq,expected)) = a.book.proven(g) else { return false };
+        if expected != model || !a.book.rows.get(&id).is_some_and(|r|
+            r.seq == seq && r.seen == 1 && !r.dropped) { return false; }
+        a.book.leases.insert(g,(seq,model,key));
+        true
+    })
+}
+
+#[test]
+fn repeated_handle_and_unknown_request_are_not_car_proof() {
+    let mut book = Book::default();
+    let g = Guid { low: 3, high: 4 };
+    let other = Guid { low: 3, high: 5 };
+    book.delivered((1,77),Some(g));
+    assert_eq!(book.proven(g),Some((1,77)));
+    book.leases.insert(g,(1,77,crate::puppets::VehicleKey::Player(1)));
+    for n in 1..=701 { book.delivered((n,88),Some(Guid { low: 8, high: n })); }
+    assert_eq!(book.proven(g),None);
+    assert_eq!(book.leases[&g].0,1);
+    assert_eq!(book.proven(other),None);
+    book.delivered((2,77),Some(g));
+    assert!(!book.leases.contains_key(&g));
+    assert_eq!(book.proven(g),None);
+    book.delivered((0,77),Some(other));
+    assert_eq!(book.proven(other),None);
+}
+
 pub(crate) fn dropped(id: u32, site: &str) {
     answers(|a| a.book.dropped(id,site));
 }
 pub(crate) fn disposition(g: Guid, phase: &str, gone: bool) {
+    if gone { answers(|a| { a.book.leases.remove(&g); }); }
     answers(|a| a.book.cars.retain(|&(car,seq,_,_)| {
         if car != g { return true; }
         if seq!=0 { trace(seq, phase); }
@@ -451,9 +499,13 @@ fn drain() {
 
 /// What request `id` got: `None` still on its way, `Some(None)` no car,
 /// `Some(Some(guid))` the car, live in the pool. Taken once.
-pub(crate) fn take(id: u32) -> Option<Option<Guid>> {
+pub(crate) fn take(id: u32, story: bool, accept: impl FnOnce(Guid) -> bool) -> Option<Option<Guid>> {
     drain();
     let (car, _, stamp) = answers(|a| { let got = a.got.remove(&id); if got.is_some() { a.asked.remove(&id); } got })?;
+    if story && !answers(|a| a.book.rows.get(&id).is_some_and(|row|
+        row.seq != 0 && row.seq == stamp.0 && row.seen == 1 && !row.dropped)) {
+        return Some(None);
+    }
     if car == 0 {
         trace(stamp.0,"refused reason=no_car");
         count(3);
@@ -463,9 +515,14 @@ pub(crate) fn take(id: u32) -> Option<Option<Guid>> {
     // SAFETY: the game thread, outside the native lock; the car was just
     // made for us (a mission car of owner 6) and nothing else removes it.
     let guid = unsafe { crate::pool::guid_for_created(crate::pool::CreatedKind::Vehicle, car) };
-    if guid.is_some() { count(2); if register(car) { count(6); } }
-    if guid.is_none() { count(4); crate::stats::event("ev=direct_car phase=unresolved".to_string()); }
+    // Resolve duplicates before accepting ownership. No book lock is held
+    // across the caller's claim check. Never defer or retain the raw answer.
     answers(|a| a.book.delivered(stamp,guid));
+    if let Some(g) = guid {
+        count(2);
+        if story && !accept(g) { return Some(None); }
+        if register(car) { count(6); }
+    } else { count(4); crate::stats::event("ev=direct_car phase=unresolved".to_string()); }
     Some(guid)
 }
 
@@ -514,6 +571,8 @@ pub(crate) fn tick(m: &larp_mod_api::Mod) {
     let stale = answers(|a| stale_answers(a,Instant::now()));
     for (id, car, stamp) in stale {
         dropped(id,"stale_tick");
+        // No live claimant: do not register or retire a delayed raw answer in story.
+        if !crate::story::free(m) { continue; }
         if car == 0 { trace(stamp.0,"refused reason=no_car"); continue; }
         register(car);
         // SAFETY: as in [`take`].
@@ -533,6 +592,7 @@ pub(crate) fn tick(m: &larp_mod_api::Mod) {
 static TEST: Mutex<Option<(u32, Instant, Option<Guid>)>> = Mutex::new(None);
 
 pub(crate) fn test(m: &larp_mod_api::Mod) -> String {
+    if !crate::story::free(m) { return "direct test disabled in story".into(); }
     let Some(player) = crate::game::player_ped(m) else { return "no player".into() };
     let Some((at, _)) = crate::world::ahead_of(m, player, 6.0) else { return "no position".into() };
     let model = crate::world::DEFAULT_CAR;
@@ -549,8 +609,9 @@ pub(crate) fn test(m: &larp_mod_api::Mod) -> String {
 fn test_tick(m: &larp_mod_api::Mod) {
     let mut t = TEST.lock().unwrap_or_else(|e| e.into_inner());
     let Some((id, since, car)) = t.as_mut() else { return };
+    if !crate::story::free(m) { *t = None; return; }
     match car {
-        None => match take(*id) {
+        None => match take(*id, !crate::story::free(m), |_| false) {
             Some(Some(g)) => {
                 let ours = m.call(larp_mod_api::natives::DOES_ENTITY_BELONG_TO_THIS_SCRIPT, &larp_mod_api::Args::new().guid(g).bool(false)).is_some_and(|r| r.bool());
                 m.log(&format!("direct car test: request {id} made {g}; belongs to our script: {ours}"));

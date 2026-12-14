@@ -37,12 +37,29 @@ pub struct Listing {
     pub port: u16,
     #[serde(default)]
     pub players: Vec<String>,
+    /// Total when only some names fit in the reply. Absent on older lists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub player_count: Option<u32>,
     pub max_players: u32,
     /// The server certificate's SHA-256 (hex): a game joining from the list
     /// checks it, so a server can't be stood in for.
     pub fingerprint: String,
     /// The protocol it speaks ([`crate::proto::VERSION`]).
     pub version: u32,
+}
+
+impl Listing {
+    /// A partial list of names is still a lower bound on occupancy.
+    pub fn occupancy(&self) -> usize {
+        let reported = self.player_count.unwrap_or(0).min(self.max_players);
+        self.players.len().max(reported as usize)
+    }
+
+    /// Send the count only when it adds information to the names.
+    pub(crate) fn count_for(&self, names: usize) -> Option<u32> {
+        let total = self.occupancy().min(self.max_players as usize);
+        (total > names).then_some(total as u32)
+    }
 }
 
 /// A listing as signed: the listing, whose it is, and when.
@@ -90,9 +107,36 @@ fn api(list: &str, path: &str) -> String {
 /// The body of a heartbeat for `listing`, signed with `identity`, at `time`
 /// (unix seconds).
 pub fn beat_body(identity: &Identity, listing: &Listing, time: u64) -> Result<String, Error> {
-    let payload = serde_json::to_string(&Signed { listing: listing.clone(), key: identity.public_hex(), time })?;
-    let sig = identity.sign_hex(payload.as_bytes());
-    Ok(serde_json::to_string(&Beat { payload, sig })?)
+    // The list shows at most 256 names. Cap before signing so a full
+    // 1024-slot server can still fit its heartbeat in the list's 32 KiB.
+    let mut signed = Signed {
+        listing: listing.clone(),
+        key: identity.public_hex(),
+        time,
+    };
+    signed.listing.players.truncate(256);
+    loop {
+        let names = signed.listing.players.len();
+        signed.listing.player_count = listing.count_for(names);
+        let payload = serde_json::to_string(&signed)?;
+        let sig = identity.sign_hex(payload.as_bytes());
+        let body = serde_json::to_string(&Beat { payload, sig })?;
+        // Multibyte names and escaping inside the signed JSON can still
+        // overflow the byte budget. Never cut a name or change the count.
+        if body.len() <= 32 * 1024 || names == 0 {
+            return Ok(body);
+        }
+        let mut excess = body.len() - 32 * 1024;
+        while excess > 0
+            && let Some(name) = signed.listing.players.pop()
+        {
+            // The payload is itself a JSON string. Discount the outer
+            // quotes and include the comma if another name precedes it.
+            let quoted = serde_json::to_string(&serde_json::to_string(&name)?)?;
+            let comma = usize::from(!signed.listing.players.is_empty());
+            excess = excess.saturating_sub(quoted.len() - 2 + comma);
+        }
+    }
 }
 
 fn now() -> u64 {
@@ -144,6 +188,51 @@ pub fn fetch(list: &str) -> Result<Vec<Listed>, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn occupancy_respects_names_and_capacity() {
+        let mut l = Listing {
+            players: vec!["a".into(), "b".into()],
+            max_players: 8,
+            ..Default::default()
+        };
+        for (count, want) in [(None, 2), (Some(1), 2), (Some(5), 5), (Some(u32::MAX), 8)] {
+            l.player_count = count;
+            assert_eq!(l.occupancy(), want);
+        }
+        l.max_players = 0;
+        assert_eq!(l.occupancy(), 2);
+    }
+
+    #[test]
+    fn full_servers_fit_a_signed_heartbeat() {
+        let id = Identity::generate().unwrap();
+        for name in ["a".repeat(32), "🚗".repeat(32), "\"".repeat(32)] {
+            let listing = Listing {
+                name: "full".into(),
+                players: vec![name.clone(); 1024],
+                max_players: 1024,
+                fingerprint: "ab".repeat(32),
+                ..Default::default()
+            };
+            let body = beat_body(&id, &listing, 1234).unwrap();
+            assert!(body.len() <= 32 * 1024);
+            let beat: Beat = serde_json::from_str(&body).unwrap();
+            assert!(crate::identity::verify(
+                &id.public_hex(),
+                beat.payload.as_bytes(),
+                &beat.sig
+            ));
+            let signed: Signed = serde_json::from_str(&beat.payload).unwrap();
+            let got = signed.listing;
+            assert_eq!(got.occupancy(), 1024);
+            assert!((200..=256).contains(&got.players.len()));
+            assert_eq!(got.players, listing.players[..got.players.len()]);
+            if name.starts_with('a') {
+                assert_eq!(got.players.len(), 256);
+            }
+        }
+    }
 
     #[test]
     fn a_beat_is_signed_by_its_key() {

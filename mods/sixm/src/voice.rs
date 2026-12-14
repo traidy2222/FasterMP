@@ -5,7 +5,7 @@ use larp_net::{Client, proto::{LEGACY_VOICE_LEN, MAX_OPUS_VOICE, OPUS_VOICE_MARK
 use opus_pure::{Application, OpusEncoder, OpusDecoder};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering}, mpsc::{self, Receiver, SyncSender}},
+    sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering}, mpsc::{self, Receiver, SyncSender}},
     io::{self, ErrorKind},
     path::Path,
     thread::{self, JoinHandle},
@@ -35,13 +35,14 @@ static OUTPUT_GAIN: AtomicU32 = AtomicU32::new(DEFAULT_OUTPUT as u32);
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Preferences {
     pub enabled: bool,
+    pub hot_mic: bool,
     pub noise_suppression: bool,
     pub mic: u16,
     pub output: u16,
 }
 
 impl Default for Preferences {
-    fn default() -> Self { Self { enabled: true, noise_suppression: true, mic: DEFAULT_MIC, output: DEFAULT_OUTPUT } }
+    fn default() -> Self { Self { enabled: true, hot_mic:false, noise_suppression: true, mic: DEFAULT_MIC, output: DEFAULT_OUTPUT } }
 }
 
 /// The microphone's level (percent) can be set from 50 to 400.
@@ -62,6 +63,7 @@ fn valid(p: Preferences) -> bool {
 pub fn preferences() -> Preferences {
     Preferences {
         enabled: ENABLED.load(Ordering::Acquire),
+        hot_mic: HOT.load(Ordering::Acquire),
         noise_suppression: NOISE_SUPPRESSION.load(Ordering::Relaxed),
         mic: MIC_GAIN.load(Ordering::Relaxed) as u16,
         output: OUTPUT_GAIN.load(Ordering::Relaxed) as u16,
@@ -69,6 +71,8 @@ pub fn preferences() -> Preferences {
 }
 
 fn apply(p: Preferences) {
+    if !p.hot_mic || !p.enabled { clear_badge(); }
+    HOT.store(p.hot_mic, Ordering::Release);
     NOISE_SUPPRESSION.store(p.noise_suppression, Ordering::Relaxed);
     MIC_GAIN.store(p.mic.into(), Ordering::Relaxed);
     OUTPUT_GAIN.store(p.output.into(), Ordering::Relaxed);
@@ -76,11 +80,12 @@ fn apply(p: Preferences) {
 }
 
 fn encode(p: Preferences) -> serde_json::Value {
-    serde_json::json!({"enabled":p.enabled,"noiseSuppression":p.noise_suppression,"mic":p.mic,"output":p.output})
+    serde_json::json!({"enabled":p.enabled,"hotMic":p.hot_mic,"noiseSuppression":p.noise_suppression,"mic":p.mic,"output":p.output})
 }
 
 fn decode(v: &serde_json::Value) -> Option<Preferences> {
     let p = Preferences { enabled:v["enabled"].as_bool()?,
+        hot_mic: v.get("hotMic").map_or(Some(false), |x| x.as_bool())?,
         // Older settings did not store this flag. Preserve their other preferences.
         noise_suppression: match v.get("noiseSuppression") { Some(x) => x.as_bool()?, None => true },
         mic:u16::try_from(v["mic"].as_u64()?).ok()?,
@@ -95,6 +100,9 @@ pub fn settings_model() -> serde_json::Value {
 
 pub fn save_settings(m: &Mod, body: &serde_json::Value) -> Result<(), String> {
     if !crate::resources::voice_running() { return Err("This server isn't running the voice resource.".into()); }
+    if body["previousHot"].as_bool() != Some(HOT.load(Ordering::Acquire)) {
+        return Err("Voice settings changed. Reopen settings.".into());
+    }
     let p = decode(body).ok_or("Invalid or out-of-range voice settings.")?;
     set_preferences(m, p)
 }
@@ -106,8 +114,18 @@ pub fn set_preferences(m: &Mod, p: Preferences) -> Result<(), String> {
     if !valid(p) {
         return Err("Invalid or out-of-range voice settings.".into());
     }
-    save_preferences(&m.data_dir(), p)
-        .map_err(|err| format!("Could not save voice settings: {err}"))?;
+    let changed = p.hot_mic != HOT.load(Ordering::Acquire);
+    if let Err(err) = save_preferences(&m.data_dir(), p) {
+        if !p.enabled || (changed && !p.hot_mic) {
+            apply(p);
+            stop();
+            crate::ui::notify(m, "Voice preference not saved. Check it again next start.", 5000);
+        }
+        return Err(format!("Could not save voice settings: {err}"));
+    }
+    if changed {
+        crate::ui::notify(m, hot_label(p.hot_mic), 3000);
+    }
     apply(p);
     if !p.enabled {
         stop();
@@ -117,8 +135,115 @@ pub fn set_preferences(m: &Mod, p: Preferences) -> Result<(), String> {
 
 type Pcm = [f32; SAMPLES];
 type MicPcm = [f32; MIC_SAMPLES];
-type Capture = (Instant, MicPcm);
-type Encoded = (Instant, Vec<u8>);
+type Capture = (u32, Instant, MicPcm);
+type Encoded = (u32, Instant, Vec<u8>);
+
+static HOT: AtomicBool = AtomicBool::new(false);
+static BADGE: AtomicBool = AtomicBool::new(false);
+static DRAWN: AtomicU64 = AtomicU64::new(u64::MAX);
+static SEEN_AT: AtomicU64 = AtomicU64::new(0);
+static SENDING: AtomicBool = AtomicBool::new(false);
+
+pub fn badge() -> bool { BADGE.load(Ordering::Acquire) }
+pub fn transmitting() -> bool { SENDING.load(Ordering::Acquire) }
+// First badge submission establishes a floor, never permission. Wait until the
+// renderer itself has made progress; do not renew by merely submitting again.
+pub fn submitted(drawn: u64) {
+    let _ = DRAWN.compare_exchange(u64::MAX, drawn, Ordering::AcqRel, Ordering::Acquire);
+}
+fn clear_badge() {
+    BADGE.store(false, Ordering::Release);
+    DRAWN.store(u64::MAX, Ordering::Release);
+    SEEN_AT.store(0, Ordering::Release);
+}
+fn indicator(front: bool, hot: bool, m: &Mod) -> bool {
+    if !front || !hot || !crate::ui::usable(m) {
+        clear_badge();
+        return false;
+    }
+    BADGE.store(true, Ordering::Release);
+    let last = DRAWN.load(Ordering::Acquire);
+    if last == u64::MAX { return false; }
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let now = START.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1;
+    let drawn = sixm_egui::status().drawn;
+    if drawn > last {
+        DRAWN.store(drawn, Ordering::Release);
+        SEEN_AT.store(now, Ordering::Release);
+    }
+    let seen = SEEN_AT.load(Ordering::Acquire);
+    seen != 0 && now.saturating_sub(seen) < HOLD.as_millis() as u64
+}
+
+fn hot_label(on: bool) -> &'static str {
+    if on { "Hot mic on" } else { "Hot mic off" }
+}
+
+fn switch(m: &Mod, word: Option<&str>) -> Result<String,String> {
+    let p = toggled(preferences(), word)?;
+    set_preferences(m,p)?;
+    Ok(hot_label(p.hot_mic).into())
+}
+
+fn toggled(mut p: Preferences, word: Option<&str>) -> Result<Preferences,String> {
+    p.hot_mic = match word {
+        Some("on") => true,
+        Some("off") => false,
+        None => !p.hot_mic,
+        _ => return Err("voice hotmic [on|off]".into()),
+    };
+    if p.hot_mic && !p.enabled { return Err("Turn voice chat on first.".into()); }
+    Ok(p)
+}
+
+const PRE: usize = 5; // 5 x 20 ms
+const HANG: Duration = Duration::from_millis(400);
+const SPEECH: f32 = 0.60;
+const MAX_TX: usize = 60;
+const AUTO: u32 = 1;
+const PUSH: u32 = 2;
+
+fn want(key: bool, hot: bool, ui: bool, front: bool, enabled: bool) -> u32 {
+    if !front || !enabled { return 0; }
+    u32::from(hot) * AUTO | u32::from(key && !ui) * PUSH
+}
+
+#[derive(Default)]
+struct SpeechGate {
+    pending: VecDeque<(Instant, Pcm)>,
+    last: Option<Instant>,
+}
+
+impl SpeechGate {
+    fn feed(&mut self, at: Instant, frame: Pcm, speech: f32, mode: u32,
+            mut send: impl FnMut(Instant, Pcm)) {
+        if mode & AUTO != 0 && speech >= SPEECH { self.last = Some(at); }
+        let speaking = self.last.is_some_and(|t| at.saturating_duration_since(t) <= HANG);
+        if mode & PUSH != 0 || speaking {
+            for (time, pcm) in self.pending.drain(..) {
+                // Preserve actual capture time. Never make expired audio look new.
+                if at.saturating_duration_since(time) <= HOLD { send(time,pcm); }
+            }
+            send(at,frame);
+        } else if mode & AUTO != 0 {
+            if self.pending.len() == PRE { self.pending.pop_front(); }
+            self.pending.push_back((at,frame));
+        }
+    }
+}
+
+#[derive(Default)]
+struct Budget(VecDeque<Instant>);
+impl Budget {
+    fn admit(&mut self, now: Instant) -> bool {
+        while self.0.front().is_some_and(|t| now.saturating_duration_since(*t) >= Duration::from_secs(1)) {
+            self.0.pop_front();
+        }
+        if self.0.len() >= MAX_TX { return false; }
+        self.0.push_back(now);
+        true
+    }
+}
 type Play = (u32, u32, Arc<[u8]>, Instant);
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
@@ -229,7 +354,12 @@ impl Diagnostic {
 
 struct Audio {
     stop: Arc<AtomicBool>,
-    capture: Arc<AtomicBool>,
+    capture: Arc<AtomicU32>,
+    epoch: u32,
+    mode: u32,
+    budget: Budget,
+    warned: bool,
+    last_tx: Option<Instant>,
     lease: Arc<Mutex<Option<Instant>>>,
     input: Arc<AtomicU8>,
     output: Arc<AtomicU8>,
@@ -294,6 +424,7 @@ impl Resampler {
 // Denoise before mic gain and normalization so quiet room noise isn't boosted.
 // The model and its scratch buffers live on the voice worker, never the audio callback.
 struct CaptureFilter {
+    speech: f32,
     model: Option<Box<nnnoiseless::DenoiseState<'static>>>,
     residual_gain: f32,
     previous: f32,
@@ -302,13 +433,14 @@ struct CaptureFilter {
 
 impl Default for CaptureFilter {
     fn default() -> Self {
-        Self { model: None, residual_gain: 1.0, previous: 0.0, high_pass: 0.0 }
+        Self { speech:0.0, model: None, residual_gain: 1.0, previous: 0.0, high_pass: 0.0 }
     }
 }
 
 impl CaptureFilter {
-    fn process(&mut self, mut frame: MicPcm, suppress: bool, gain: u32) -> Pcm {
-        if suppress {
+    fn process(&mut self, mut frame: MicPcm, suppress: bool, gain: u32, detect: bool) -> Pcm {
+        self.speech = 0.0;
+        if suppress || detect {
             let model = self.model.get_or_insert_with(nnnoiseless::DenoiseState::new);
             let mut input = [0.0; MODEL_FRAME];
             let mut clean = [0.0; MODEL_FRAME];
@@ -317,6 +449,8 @@ impl CaptureFilter {
                     *out = sample * 32767.0;
                 }
                 let speech = model.process_frame(&mut clean, &input);
+                self.speech = self.speech.max(speech);
+                if !suppress { continue; }
                 // Taper residual noise between words, not a hard gate. Open quickly
                 // for speech and close slowly enough to keep word endings intact.
                 let target = 0.24 + 0.76 * ((speech - 0.08) / 0.36).clamp(0.0, 1.0);
@@ -470,7 +604,7 @@ impl Mixer {
     }
 }
 
-fn mic(send: SyncSender<Capture>, gate: Arc<AtomicBool>, status: Arc<AtomicU8>) -> Option<cpal::Stream> {
+fn mic(send: SyncSender<Capture>, gate: Arc<AtomicU32>, status: Arc<AtomicU8>) -> Option<cpal::Stream> {
     let device = crate::microphones::device()?;
     let supported = device.default_input_config().ok()?;
     let config = supported.config();
@@ -478,13 +612,16 @@ fn mic(send: SyncSender<Capture>, gate: Arc<AtomicBool>, status: Arc<AtomicU8>) 
     let rate = config.sample_rate;
     if ch == 0 || rate < 8000 { return None; }
     fn build<T: SizedSample>(device: &cpal::Device, config: &cpal::StreamConfig,
-        ch: usize, rate: u32, send: SyncSender<Capture>, gate: Arc<AtomicBool>, status: Arc<AtomicU8>) -> Option<cpal::Stream>
+        ch: usize, rate: u32, send: SyncSender<Capture>, gate: Arc<AtomicU32>, status: Arc<AtomicU8>) -> Option<cpal::Stream>
     where f32: FromSample<T> {
+        let mut stamp = 0;
         let mut enc = Resampler::new();
         let mut channel = 0;
         let mut levels = vec![0.0_f32; ch];
         device.build_input_stream(config, move |buf: &[T], _| {
-            if !gate.load(Ordering::Acquire) { enc = Resampler::new(); return; }
+            let permission = gate.load(Ordering::Acquire);
+            if stamp != permission { stamp = permission; enc = Resampler::new(); }
+            if permission == 0 || !crate::controller::foreground() { enc = Resampler::new(); return; }
             if ch > 1 {
                 levels.fill(0.0);
                 for channels in buf.chunks_exact(ch) {
@@ -499,7 +636,7 @@ fn mic(send: SyncSender<Capture>, gate: Arc<AtomicBool>, status: Arc<AtomicU8>) 
                 let mono = f32::from_sample(channels[channel]);
                 if let Some(frame) = enc.push(mono, rate) {
                     CAPTURED.fetch_add(1, Ordering::Relaxed);
-                    let _ = send.try_send((Instant::now(), frame));
+                    let _ = send.try_send((permission, Instant::now(), frame));
                 }
             }
         }, move |_| {
@@ -561,7 +698,7 @@ fn speakers(shared: Arc<Mutex<Mixer>>, status: Arc<AtomicU8>) -> Option<cpal::St
 impl Audio {
     fn new() -> std::io::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
-        let capture = Arc::new(AtomicBool::new(false));
+        let capture = Arc::new(AtomicU32::new(0));
         let lease = Arc::new(Mutex::new(None::<Instant>));
         let input = Arc::new(AtomicU8::new(0));
         let output = Arc::new(AtomicU8::new(0));
@@ -579,34 +716,52 @@ impl Audio {
             let mut decoders = Decoders::default();
             let mut mic_level = VoiceLevel::default();
             let mut capture_filter = CaptureFilter::default();
+            let mut speech = SpeechGate::default();
+            let mut epoch = 0;
             while !stopped.load(Ordering::Acquire) {
                 let now = Instant::now();
-                let wanted = active.lock().ok().and_then(|lease| *lease).is_some_and(|until| now <= until);
-                if wanted && !attempted {
-                    attempted = true;
+                // Invalidate even when focus changes between two game ticks.
+                // No Windows call under the lease lock.
+                let focused = gate.load(Ordering::Acquire) != 0 && crate::controller::foreground();
+                let permission = if let Ok(mut lease) = active.lock() {
+                    if !focused || lease.is_none_or(|until| now > until) {
+                        *lease = None;
+                        gate.store(0, Ordering::Release);
+                    }
+                    gate.load(Ordering::Acquire)
+                } else { 0 };
+                let wanted = permission != 0;
+                if permission >> 2 != epoch || (!wanted && attempted) {
+                    epoch = permission >> 2;
+                    speech = SpeechGate::default();
+                    capture_filter = CaptureFilter::default();
+                    mic_level = VoiceLevel::default();
+                    codec = None;
+                }
+                if wanted && (!attempted || (stream.is_some() && codec.is_none())) {
                     codec = OpusEncoder::new(RATE as i32, 1, Application::Voip).ok();
                     if let Some(c) = &mut codec { c.bitrate_bps = 24_000; }
-                    mic_level = VoiceLevel::default();
-                    capture_filter = CaptureFilter::default();
-                    gate.store(true, Ordering::Release);
+                }
+                if wanted && !attempted {
+                    attempted = true;
                     stream = mic(send.clone(), gate.clone(), ins.clone());
                     if stream.is_some() { MIC_OPENED.fetch_add(1, Ordering::Relaxed); }
                     else { MIC_ERRORS.fetch_add(1, Ordering::Relaxed); }
                     ins.store(if stream.is_some() { 1 } else { 2 }, Ordering::Release);
-                } else if wanted && stream.is_some() {
-                    gate.store(true, Ordering::Release);
                 } else if !wanted && attempted {
-                    gate.store(false, Ordering::Release);
+                    speech = SpeechGate::default();
                     drop(stream.take());
                     attempted = false;
                     ins.store(0, Ordering::Release);
                 }
-                for (at, frame) in captured.try_iter().take(8) {
-                    if wanted && now.saturating_duration_since(at) <= HOLD {
-                        let mut pcm = capture_filter.process(frame, NOISE_SUPPRESSION.load(Ordering::Relaxed), MIC_GAIN.load(Ordering::Relaxed));
+                for (stamp, at, frame) in captured.try_iter().take(8) {
+                    if wanted && stamp >> 2 == epoch && now.saturating_duration_since(at) <= HOLD {
+                        let mut pcm = capture_filter.process(frame, NOISE_SUPPRESSION.load(Ordering::Relaxed), MIC_GAIN.load(Ordering::Relaxed), stamp & AUTO != 0);
                         mic_level.frame(&mut pcm);
-                        let enc = if crate::resources::wideband_voice() { codec.as_mut() } else { None };
-                        let _ = wire.try_send((at, encode_frame(&pcm, enc)));
+                        speech.feed(at, pcm, capture_filter.speech, stamp, |time, samples| {
+                            let enc = if crate::resources::wideband_voice() { codec.as_mut() } else { None };
+                            let _ = wire.try_send((epoch, time, encode_frame(&samples, enc)));
+                        });
                     }
                 }
                 for (id, seq, frame, at) in inbound.try_iter().take(8) {
@@ -618,9 +773,9 @@ impl Audio {
                 }
                 thread::sleep(Duration::from_millis(5));
             }
-            gate.store(false, Ordering::Release);
+            gate.store(0, Ordering::Release);
         })?;
-        Ok(Self { stop, capture, lease, input, output, play, heard, announced:false, worker })
+        Ok(Self { epoch:0, mode:0, budget:Budget::default(), warned:false, last_tx:None, stop, capture, lease, input, output, play, heard, announced:false, worker })
     }
 }
 
@@ -653,9 +808,11 @@ pub fn start(m: &Mod) {
 }
 
 pub fn stop() {
+    clear_badge();
+    SENDING.store(false, Ordering::Release);
     let old = AUDIO.lock().unwrap_or_else(|e| e.into_inner()).take();
     if let Some(a) = old {
-        a.capture.store(false, Ordering::Release);
+        a.capture.store(0, Ordering::Release);
         a.stop.store(true, Ordering::Release);
         let _ = a.worker.join();
     }
@@ -705,6 +862,7 @@ fn a_talk_key_held_over_a_menu_has_to_be_pressed_again() {
 
 fn voice_tick(m: &Mod, client: Option<&Client>, mut counts: Option<&mut TickCounts>) -> u8 {
     let Some(c) = client.filter(|c| ENABLED.load(Ordering::Acquire) && c.joined() && crate::resources::voice_running()) else {
+        crate::keys::hot_toggle(m, false);
         if let Some(c) = client { drop(c.take_voice()); }
         stop();
         return 0;
@@ -713,17 +871,24 @@ fn voice_tick(m: &Mod, client: Option<&Client>, mut counts: Option<&mut TickCoun
     static TALKING: AtomicBool = AtomicBool::new(false);
     let key = crate::keys::talk_held(m, TALKING.load(Ordering::Relaxed));
     TALKING.store(key, Ordering::Relaxed);
-    let front = key && crate::controller::foreground();
+    let front = crate::controller::foreground();
     let ui = crate::console::is_open() || crate::resources::holding_input()
         || crate::menu::is_open() || crate::nui::captures_game_input();
     static WITH_UI: AtomicBool = AtomicBool::new(false);
     let with_ui = still_the_uis(key, ui, WITH_UI.load(Ordering::Relaxed));
     WITH_UI.store(with_ui, Ordering::Relaxed);
-    let want = front && !with_ui;
+    if crate::keys::hot_toggle(m, !ui && front)
+        && let Err(err) = switch(m, None) {
+        crate::ui::notify(m, &err, 4000);
+    }
+    let hot = HOT.load(Ordering::Acquire);
+    let visible = indicator(front, hot, m);
+    let mode = want(key, visible, with_ui, front, ENABLED.load(Ordering::Acquire));
+    let want = mode != 0;
     if let Some(d) = counts.as_deref_mut() {
         d.key += u32::from(key);
         d.focus_block += u32::from(key && !front);
-        d.ui_block += u32::from(front && !want);
+        d.ui_block += u32::from(front && key && with_ui);
         d.talk += u32::from(want);
     }
     let mut lock = AUDIO.lock().unwrap_or_else(|e| e.into_inner());
@@ -738,10 +903,29 @@ fn voice_tick(m: &Mod, client: Option<&Client>, mut counts: Option<&mut TickCoun
         c.emit("sixm:voice:wideband", Vec::new());
         a.announced = true;
     }
-    if !want { a.capture.store(false, Ordering::Release); }
-    if let Ok(mut lease) = a.lease.lock() { *lease = want.then_some(now + HOLD); }
-    for (at, frame) in a.heard.try_iter().take(8) {
-        if want && now.saturating_duration_since(at) <= HOLD {
+    if hot && !a.warned {
+        crate::ui::notify(m, if front && !badge() {
+            "Hot mic paused: the in-game indicator is unavailable."
+        } else { "Hot mic is on: players near you hear you." }, 5000);
+    }
+    a.warned = true;
+    if let Ok(mut lease) = a.lease.lock() {
+        if mode == 0 || (mode ^ a.mode) & AUTO != 0 || lease.is_none_or(|until| now > until) {
+            a.epoch = (a.epoch + 1) & 0x3fff_ffff;
+            a.last_tx = None;
+        }
+        a.mode = mode;
+        *lease = want.then_some(now + HOLD);
+        a.capture.store(if want { a.epoch << 2 | mode } else { 0 }, Ordering::Release);
+    } else {
+        a.capture.store(0, Ordering::Release);
+        return 0;
+    }
+    for (epoch, at, frame) in a.heard.try_iter().take(8) {
+        if want && epoch == a.epoch && now.saturating_duration_since(at) <= HOLD
+            && a.capture.load(Ordering::Acquire) != 0
+            && crate::controller::foreground() && a.budget.admit(now) {
+            a.last_tx = Some(now);
             if let Some(d) = counts.as_deref_mut() {
                 d.tx += 1;
                 d.signal += u32::from(frame[1..WIRE].iter().any(|x| x.abs_diff(128) > 10));
@@ -750,6 +934,7 @@ fn voice_tick(m: &Mod, client: Option<&Client>, mut counts: Option<&mut TickCoun
             *SENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
         }
     }
+    SENDING.store(a.last_tx.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(100)), Ordering::Release);
     let muted = MUTED.lock().unwrap_or_else(|e| e.into_inner());
     let mut heard = HEARD.lock().unwrap_or_else(|e| e.into_inner());
     for frame in c.take_voice() {
@@ -768,11 +953,13 @@ fn voice_tick(m: &Mod, client: Option<&Client>, mut counts: Option<&mut TickCoun
 
 /// `Hold N to talk.`, with the key the player chose.
 fn how(m: &Mod) -> String {
+    if HOT.load(Ordering::Acquire) { return "Hot mic enabled. Look for HOT MIC on screen.".into(); }
     crate::keys::talk_name(m).map_or_else(|| "Choose a talk key in Settings, under Controls.".into(), |k| format!("Hold {k} to talk."))
 }
 
 pub fn command(m: &Mod, arg: Option<&str>, id: Option<&str>) -> Result<String, String> {
     match arg {
+        Some("hotmic") => switch(m, id),
         Some("diag") => {
             *DIAG.lock().unwrap_or_else(|e| e.into_inner()) = Some(Diagnostic::new(Instant::now()));
             Ok(format!("Voice test runs for 30 seconds. Counts go to the server log, not audio. Close F9 and speak. {}", how(m)))
@@ -807,13 +994,50 @@ pub fn command(m: &Mod, arg: Option<&str>, id: Option<&str>) -> Result<String, S
                 "Voice on (nearby). Mic: {}; output: {}. {}",
                 device(a.input.load(Ordering::Acquire)), device(a.output.load(Ordering::Acquire)), how(m))))
         }
-        _ => Err("voice [on|off|status|diag|mute <id>|unmute <id>]".into()),
+        _ => Err("voice [on|off|hotmic [on/off]|status|diag|mute <id>|unmute <id>]".into()),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn hot_mic_modes() {
+        for bits in 0..32 {
+            let b = |n: i32| bits & (1 << n) != 0;
+            let mode = want(b(0),b(1),b(2),b(3),b(4));
+            assert_eq!(mode & AUTO != 0, b(1) && b(3) && b(4));
+            assert_eq!(mode & PUSH != 0, b(0) && !b(2) && b(3) && b(4));
+        }
+    }
+
+    #[test]
+    fn speech_uses_only_recent_silence_and_hangs_for_twenty_frames() {
+        let mut gate = SpeechGate::default();
+        let start = Instant::now();
+        let mut times = Vec::new();
+        for i in 0..=31 {
+            let t = start + Duration::from_millis(i*20);
+            gate.feed(t, [0.5; SAMPLES], if i == 10 { SPEECH } else { 0.05 }, AUTO,
+                |at,_| { assert!(t.duration_since(at) <= HOLD); times.push(at); });
+            if i < 10 { assert!(times.is_empty()); }
+        }
+        assert_eq!(times, (5..=30).map(|i| start + Duration::from_millis(i*20)).collect::<Vec<_>>());
+        gate.feed(start+Duration::from_secs(1), [0.;SAMPLES], 0., PUSH|AUTO, |at,_| times.push(at));
+        assert_eq!(times.len(),27); // the 620 ms frame is stale
+        let mut rate = Budget::default();
+        for _ in 0..60 { assert!(rate.admit(start)); }
+        assert!(!rate.admit(start+Duration::from_millis(999)));
+        assert!(rate.admit(start+Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn detecting_without_suppression_does_not_change_the_audio() {
+        let frame = [0.03; MIC_SAMPLES];
+        assert_eq!(CaptureFilter::default().process(frame, false, 100, true),
+                   CaptureFilter::default().process(frame, false, 100, false));
+    }
+
     #[test]
     fn diagnostic_reports_window_deltas() {
         let now = Instant::now();
@@ -840,7 +1064,10 @@ mod tests {
         std::fs::create_dir_all(&dir)?;
         std::fs::write(dir.join(OFF_FILE), b"legacy")?;
         assert!(!load_preferences(&dir)?.enabled);
-        let p = Preferences { enabled:true, noise_suppression:false, mic:325, output:175 };
+        let old = Preferences { enabled:true, hot_mic:false, noise_suppression:false, mic:325, output:175 };
+        let p = toggled(old,None).unwrap();
+        assert!(p.hot_mic);
+        assert_eq!(toggled(p,Some("off")).unwrap(), old);
         save_preferences(&dir, p)?;
         assert_eq!(load_preferences(&dir)?, p);
         save_preferences(&dir, Preferences { enabled:false, ..p })?;
@@ -868,7 +1095,7 @@ mod tests {
         let mut frames = Vec::new();
         for _ in 0..960 { if let Some(frame) = enc.push(0.3, 48000) { frames.push(frame); } }
         assert_eq!(frames.len(), 1);
-        let pcm = CaptureFilter::default().process(frames[0], false, 100);
+        let pcm = CaptureFilter::default().process(frames[0], false, 100, false);
         let bytes=encode_frame(&pcm,None);
         assert_eq!(bytes[0], MARKER);
         assert_eq!(bytes.len(), WIRE);
@@ -901,7 +1128,7 @@ mod tests {
     fn legacy_preferences_enable_suppression_without_changing_levels() {
         let old = serde_json::json!({"enabled": false, "mic": 400, "output": 125});
         assert_eq!(decode(&old), Some(Preferences {
-            enabled: false, noise_suppression: true, mic: 400, output: 125
+            enabled: false, hot_mic:false, noise_suppression: true, mic: 400, output: 125
         }));
     }
 
@@ -916,8 +1143,8 @@ mod tests {
                 seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
                 (seed as f32 / u32::MAX as f32 - 0.5) * 0.025
             });
-            let clean = denoise.process(noise, true, 250);
-            let raw = bypass.process(noise, false, 250);
+            let clean = denoise.process(noise, true, 250, true);
+            let raw = bypass.process(noise, false, 250, true);
             assert!(clean.iter().all(|x| x.is_finite()));
             if frame_no >= 25 {
                 total_clean += clean.iter().map(|x| x*x).sum::<f32>();

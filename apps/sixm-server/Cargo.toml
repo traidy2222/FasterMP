@@ -16,6 +16,7 @@ serde_json = "1.0.157"
 serde = { version = "1.0.229", features = ["derive"] }
 mlua = { version = "0.12.3", features = ["luau", "serialize"] }
 sixm-script = { version = "0.1.0", path = "../../crates/sixm-script" }
+rusqlite = { version = "0.43.0", default-features = false, features = ["backup", "bundled", "cache", "column_decltype", "functions", "hooks", "limits"] }
 
 [lints]
 workspace = true

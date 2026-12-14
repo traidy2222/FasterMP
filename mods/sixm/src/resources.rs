@@ -25,8 +25,11 @@
 //!   "backspace", "up", "down", "left", "right", "pageup", "pagedown",
 //!   "home", "end", "slash", "f1".."f12");
 //! - `me()` (`{id, name}`), `players()`, `player(id)` (`{id, name, pos}`);
+//! - `commands()`: the running resources' own commands here (`{name, help,
+//!   usage, details, resource}`), for the chat's suggestions and help;
 //! - `skin.set(hex)`, `skin.reset()`, `skin.current()`, `teleport.to(x, y, z)`: play as another ped, and be yourself
-//!   again;
+//!   again; `teleport.player(who)`: go to a player, as `/tp who` does. A
+//!   resource that registers `tp` gets every `/tp`, the console's too;
 //! - `files.read(path)`: a file the resource sent;
 //! - events `tick` (each frame), `player_joined(p)`, `player_left(p)`,
 //!   `server_notice(text)`, `resource_started(name)`.
@@ -168,6 +171,13 @@ fn menu_rows_are_scoped_and_expire() {
 }
 
 /// What a resource's functions share with the runtime (not the VMs).
+/// A `race.menu` call, applied on the game's thread.
+enum MenuAsk {
+    Open(Vec<String>, usize),
+    Highlight(usize),
+    Close,
+}
+
 #[derive(Default)]
 struct Shared {
     menu: MenuPages,
@@ -202,16 +212,41 @@ struct Shared {
     player_blips: bool,
     /// What the race resource asked the map to show (`race.marks`).
     race_marks: Vec<crate::race::Mark>,
+    /// The organizers the race resource asked for (`race.organizers`).
+    race_organizers: Vec<crate::race_organizers::Want>,
+    /// The words of the game's interaction on each organizer
+    /// (`race.organizer_prompt`), and the organizer (from 1) whose
+    /// interaction was pressed since the script last looked.
+    race_organizer_words: Option<String>,
+    race_organizer_pressed: Option<usize>,
+    race_organizer_states: Vec<&'static str>,
     /// `race.seat` and `race.ghost` since the last frame.
     race_seat: Option<Option<u32>>,
     race_ghost: Option<bool>,
+    /// `race.ghost_only` since the last frame: Some(None) clears it.
+    race_ghost_only: Option<Option<Vec<u32>>>,
     race_hold: Option<bool>,
+    /// `race.menu` calls since the last frame, and whether the last open failed.
+    race_menu: Vec<MenuAsk>,
+    race_menu_failed: bool,
+    /// The organizer focused on (from 1), the prompt asked for, and the
+    /// presses of it and of the menu's buttons since the script last looked.
+    race_focus: Option<usize>,
+    race_prompt: Option<Option<(String, u32)>>,
+    race_prompt_pressed: bool,
+    race_menu_pressed: Option<&'static str>,
     /// `race.respawn(point, now)`, to hand the race's car; and its resets so
     /// far (done, wrecked) for `race.resets()`.
     race_respawn: Option<(Option<([f32; 3], f32)>, bool)>,
     race_resets: (u32, u32),
+    /// `ui.game_notice` calls, to post on the game's thread: resource, kind,
+    /// title, line, seconds.
+    game_notices: Vec<(String, &'static crate::game_notice::Kind, String, String, Option<f32>)>,
     car_tool: Option<String>,
     repair: Option<crate::damage::tools::Pending>,
+    /// The running resources' own commands, with the resource each is from,
+    /// for `commands()`.
+    commands: Vec<(sixm_script::CommandInfo, String)>,
 }
 
 impl Shared {
@@ -248,6 +283,12 @@ impl Shared {
 
     fn holding(&self, owner: &str) -> bool {
         self.capture.contains_key(owner) || self.text.contains_key(owner)
+    }
+
+    /// Whether a resource other than `owner` holds the keys or a text box
+    /// (a panel of its own open, say over the game's menu).
+    fn others_hold(&self, owner: &str) -> bool {
+        self.capture.keys().chain(self.text.keys()).any(|o| o != owner)
     }
 
     /// Whether `owner` holds the keys under a resource that took them since.
@@ -495,10 +536,22 @@ struct Running {
     hash: String,
 }
 
+/// A player's slot in a group move, and the centre everybody's is around.
+type GroupSpot = (u8, [f32; 3]);
+
+/// Reads `5 1.5 -20 3.25` (`group_code` in larp-net).
+fn group_spot(code: &str) -> Option<GroupSpot> {
+    let mut words = code.split(' ');
+    let slot = words.next()?.parse::<u8>().ok().filter(|s| *s < 64)?;
+    let mut centre = [0f32; 3];
+    for n in &mut centre { *n = words.next()?.parse::<f32>().ok().filter(|n| n.is_finite())?; }
+    words.next().is_none().then_some((slot, centre))
+}
+
 #[derive(Default)]
 struct Runtime {
     intent: Option<(u32, String, std::time::Instant, larp_mod_api::Guid)>,
-    visit: Option<(u32,u32,[Option<(u32,u32)>;3])>,
+    visit: Option<(u32,u32,[Option<(u32,u32)>;3],Option<GroupSpot>)>,
     running: BTreeMap<String, Running>,
     /// Resources asked for: name -> the hash expected.
     wanted: BTreeMap<String, String>,
@@ -512,7 +565,15 @@ struct Runtime {
     engine_gate: Option<bool>,
     player_blips: crate::playerblips::PlayerBlips,
     race_marks: crate::race::RaceMarks,
+    race_organizers: crate::race_organizers::Organizers,
+    /// The game prompt shown for the race resource (handle, words), and how
+    /// the focused organizer was last seen.
+    race_prompt: Option<(i32, (String, u32))>,
+    race_focus_how: Option<&'static str>,
     race_car: crate::race::RaceCar,
+    /// The last game notice each resource posted of each kind: a new one
+    /// takes its place.
+    notice_ids: BTreeMap<(String, &'static str), u32>,
     /// Frames the keys have waited to go back to the game for a key to be up.
     releasing: crate::focus_release::Release,
 }
@@ -661,12 +722,12 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<View>) {
             }
             rt.wanted.clear();
         }
-        if let Some((id,stamp,anchors)) = rt.visit.take() && let Some(c) = client {
+        if let Some((id,stamp,anchors,slot)) = rt.visit.take() && let Some(c) = client {
             let v = c.view();
             let result = if v.id.is_some() && live_ped(m).is_some() && !crate::tp::pending()
                 && crate::net::sample_clock().wrapping_sub(stamp) < 2000
                 && v.history.get(&id).is_some_and(|h| h.iter().any(|(s,_)| anchors.contains(&Some((s.time,s.seq))))) {
-                crate::tp::visit(m,&v,id,String::new(),true).map(|_| "Admin visit starting.".to_string())
+                crate::tp::visit(m,&v,id,String::new(),true,slot).map(|_| "Admin travel starting.".to_string())
             } else { Err("Admin visit unavailable. Try again in Free Roam.".into()) };
             crate::ui::notify(m,&result.unwrap_or_else(|e| e),4000);
         }
@@ -732,17 +793,83 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<View>) {
         {
             let s = rt.shared.borrow();
             let enabled = s.player_blips && rt.running.contains_key(crate::playerblips::RESOURCE);
-            rt.player_blips.tick(m, enabled, s.view.as_ref());
+            crate::low_fps::span("blips", || rt.player_blips.tick(m, enabled, s.view.as_ref()));
             rt.race_marks.tick(m, rt.running.contains_key(crate::race::RESOURCE), &s.race_marks);
+            rt.race_organizers.tick(m, rt.running.contains_key(crate::race::RESOURCE), &s.race_organizers, s.race_organizer_words.as_deref());
         }
         {
             let mut s = rt.shared.borrow_mut();
             if let Some(car) = s.race_seat.take() { rt.race_car.seat(car); }
             if let Some(on) = s.race_ghost.take() { rt.race_car.ghost(on); }
+            if let Some(cars) = s.race_ghost_only.take() { rt.race_car.ghost_only(cars); }
             if let Some(on) = s.race_hold.take() { rt.race_car.hold(on); }
+            let focus = rt.race_organizers.focused(m);
+            if focus.map(|f| f.1) != rt.race_focus_how {
+                if let Some((i, how)) = focus {
+                    m.log(&format!("race: focused on organizer {} ({how})", i + 1));
+                }
+                rt.race_focus_how = focus.map(|f| f.1);
+            }
+            s.race_focus = focus.map(|f| f.0 + 1);
+            if let Some(i) = rt.race_organizers.take_pressed() {
+                s.race_organizer_pressed = Some(i + 1);
+            }
+            s.race_organizer_states = rt.race_organizers.states(s.race_organizer_words.is_some());
+            if let Some(want) = s.race_prompt.take()
+                && want.as_ref() != rt.race_prompt.as_ref().map(|p| &p.1)
+            {
+                if let Some((h, _)) = rt.race_prompt.take() {
+                    crate::game_prompt::delete(m, h);
+                }
+                if let Some((words, action)) = want {
+                    match crate::game_prompt::create(m, &words, action) {
+                        Some(h) => rt.race_prompt = Some((h, (words, action))),
+                        None => m.log("race: the game's prompt could not be made"),
+                    }
+                }
+            }
+            if let Some((h, _)) = rt.race_prompt
+                && crate::game_prompt::pressed(m, h)
+            {
+                s.race_prompt_pressed = true;
+            }
+            // The menu's buttons are the game's: while chat or another of
+            // sixm's pages has the keyboard, what is typed there is not for it.
+            let elsewhere = s.text_switched
+                || s.others_hold(crate::race::RESOURCE)
+                || s.typist().is_some_and(|t| t != crate::race::RESOURCE)
+                || s.covered(crate::race::RESOURCE)
+                || crate::console::is_open()
+                || crate::menu::is_open()
+                || crate::nui::captures_game_input();
+            if let Some(b) = crate::list_menu::pressed(m)
+                && !elsewhere
+            {
+                s.race_menu_pressed = Some(b);
+            }
+            for ask in std::mem::take(&mut s.race_menu) {
+                match ask {
+                    MenuAsk::Open(rows, hl) => {
+                        if let Err(e) = crate::list_menu::open(m, &rows, hl, None) {
+                            m.log(&format!("race: the game's list menu did not open: {e}"));
+                            s.race_menu_failed = true;
+                        }
+                    }
+                    MenuAsk::Highlight(row) => crate::list_menu::highlight(m, row),
+                    MenuAsk::Close => crate::list_menu::close(m),
+                }
+            }
             if let Some((at, now)) = s.race_respawn.take() { rt.race_car.respawn(at, now); }
             rt.race_car.tick(m, s.view.as_ref());
             s.race_resets = rt.race_car.resets();
+            for (owner, kind, title, line, seconds) in std::mem::take(&mut s.game_notices) {
+                if let Some(old) = rt.notice_ids.remove(&(owner.clone(), kind.name)) {
+                    crate::game_notice::clear(m, kind, old);
+                }
+                if let Some(id) = crate::game_notice::post(kind, &title, &line, seconds) {
+                    rt.notice_ids.insert((owner, kind.name), id);
+                }
+            }
         }
         // Keep pre-sample callback/expiry switches through every tick handler.
         // A switch during a tick must not suppress next frame's fresh keys.
@@ -754,6 +881,14 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<View>) {
             HOLDING.store(true, std::sync::atomic::Ordering::Relaxed);
         }
     });
+}
+
+/// Whether a running resource has its own `/tp`, which the console's `tp`
+/// then goes through, so the server's rules for it hold there too.
+pub fn takes_tp() -> bool {
+    let mut takes = false;
+    with_rt(|rt| takes = rt.takes_tp());
+    takes
 }
 
 /// Runs a command line as a resource's `execute` would (`mod sixm execute`).
@@ -796,7 +931,13 @@ pub fn stop_all(m: &Mod) {
         }
         rt.player_blips.clear(m);
         rt.race_marks.clear(m);
+        rt.race_organizers.clear(m);
         rt.race_car.clear(m);
+        crate::list_menu::close(m);
+        if let Some((h, _)) = rt.race_prompt.take() {
+            crate::game_prompt::delete(m, h);
+        }
+        crate::ui::show_race_hud(m, None);
         crate::race::set_lock(None);
         rt.wanted.clear();
         rt.queue.clear();
@@ -811,9 +952,15 @@ pub fn stop_all(m: &Mod) {
     });
 }
 
+/// Sixm unloading: every resource stopped, and nothing left for a next tick.
+pub fn unload(m: &Mod) {
+    stop_all(m);
+    with_rt(|rt| rt.race_organizers.unload(m));
+}
+
 /// What runs, for `mod sixm resources`.
 pub fn player_blips_report(m: &Mod) -> String {
-    with_rt(|rt| format!("{} | {} | {}", rt.player_blips.report(m, rt.shared.borrow().player_blips), rt.race_marks.report(m), rt.race_car.report()))
+    with_rt(|rt| format!("{} | {} | {} | {}", rt.player_blips.report(m, rt.shared.borrow().player_blips), rt.race_marks.report(m), rt.race_organizers.report(), rt.race_car.report()))
 }
 
 pub fn report() -> String {
@@ -993,7 +1140,15 @@ impl Runtime {
             serde_json::from_value::<(String,String,u32,u32,[Option<(u32,u32)>;3])>(Json::Array(args)) else { return };
         if matches!(op.as_str(),"goto" | "bring") && self.intent.take().is_some_and(|(target,expected,_,_)|
             target == id && expected == code && (op == "goto") == code.is_empty()) {
-            self.visit = Some((id,stamp,anchors));
+            self.visit = Some((id,stamp,anchors,None));
+        }
+        // A request, not an arrival. The visit checks readiness and safety.
+        if op == "summon" && code.is_empty() {
+            self.visit = Some((id, stamp, anchors,None));
+        }
+        // Separate operation: old clients ignore it rather than stack at one point.
+        if op == "summon_group" && let Some(spot) = group_spot(&code) {
+            self.visit = Some((id, stamp, anchors,Some(spot)));
         }
     }
 
@@ -1111,6 +1266,7 @@ impl Runtime {
     fn stop(&mut self, m: &Mod, name: &str) {
         if name == "moderation" { self.check_intent(None); }
         let Some(r) = self.running.remove(name) else { return };
+        self.refresh_commands();
         if name == larp_net::server::VOICE_RESOURCE {
             VOICE_RUNNING.store(false, std::sync::atomic::Ordering::Release);
             VOICE_WIDEBAND.store(false, std::sync::atomic::Ordering::Release);
@@ -1128,15 +1284,39 @@ impl Runtime {
         }
         if name == crate::race::RESOURCE {
             s.race_marks.clear();
+            s.race_organizers.clear();
+            s.race_organizer_words = None;
+            s.race_organizer_pressed = None;
+            s.race_organizer_states.clear();
+            s.race_menu_pressed = None;
             s.race_seat = None;
             s.race_ghost = None;
+            s.race_ghost_only = None;
             s.race_hold = None;
             s.race_respawn = None;
+            s.race_menu.clear();
+            crate::list_menu::close(m);
+            s.race_prompt = None;
+            s.race_focus = None;
+            if let Some((h, _)) = self.race_prompt.take() {
+                crate::game_prompt::delete(m, h);
+            }
+            crate::ui::show_race_hud(m, None);
             self.race_marks.clear(m);
+            self.race_organizers.clear(m);
             self.race_car.clear(m);
             crate::race::set_lock(None);
         }
         if name == "car-tools" { s.car_tool = None; s.repair = None; }
+        // Its notices go with it: one asked for a long time (a tip held
+        // while a menu is open) would otherwise stay with nothing to end it.
+        s.game_notices.retain(|(owner, ..)| owner != name);
+        let posted: Vec<(String, &'static str)> = self.notice_ids.keys().filter(|(owner, _)| owner == name).cloned().collect();
+        for key in posted {
+            if let (Some(id), Some(kind)) = (self.notice_ids.remove(&key), crate::game_notice::kind(key.1)) {
+                crate::game_notice::clear(m, kind, id);
+            }
+        }
         s.release_input(name);
         let ks: Vec<u32> = s.panels.keys().copied().collect();
         for k in ks {
@@ -1226,6 +1406,7 @@ impl Runtime {
                 let voice = name == larp_net::server::VOICE_RESOURCE;
                 self.running.insert(name, Running { vm, hash: b.hash });
                 if voice { VOICE_RUNNING.store(true, std::sync::atomic::Ordering::Release); }
+                self.refresh_commands();
             }
             Err(e) => {
                 // A script can ask for input before a later load fails.
@@ -1363,6 +1544,25 @@ impl Runtime {
         }
     }
 
+    /// Keeps the running resources' commands for `commands()`.
+    fn refresh_commands(&self) {
+        let all = self
+            .running
+            .iter()
+            .flat_map(|(rname, r)| r.vm.commands().into_iter().map(|c| (c, rname.clone())))
+            .collect();
+        self.shared.borrow_mut().commands = all;
+    }
+
+    /// Whether a running resource has its own `/tp`: then it decides what
+    /// `/tp` does (the server's rules: to the waypoint, to a player, or an
+    /// admin moving others), and `teleport.player` does the rest.
+    fn takes_tp(&self) -> bool {
+        self.running
+            .values()
+            .any(|r| r.vm.command_info("tp").is_some())
+    }
+
     /// A command line: a client resource's command, else the server's.
     fn execute(&self, m: &Mod, line: &str) {
         let line = line.trim().trim_start_matches('/');
@@ -1374,7 +1574,7 @@ impl Runtime {
             crate::menu::open_rebinds(m,name.eq_ignore_ascii_case("rebinds"));
             return;
         }
-        if name.eq_ignore_ascii_case("tp") {
+        if name.eq_ignore_ascii_case("tp") && !self.takes_tp() {
             // Not now: the connection is locked while resources run.
             crate::tp::ask(&args.join(" "));
             return;
@@ -1534,6 +1734,104 @@ impl Runtime {
                 shared.borrow_mut().race_marks = marks;
                 Ok(true)
             })?;
+            // `race.organizers(list)`: a person standing at each
+            // {x, y, z, heading, model} (a hex hash, else a raceway visitor).
+            let shared = self.shared.clone();
+            vm.function("race", "organizers", move |_, list: Table| {
+                let want = crate::race_organizers::parse(&list)?;
+                if !supported { return Ok(false); }
+                let mut sh = shared.borrow_mut();
+                // A press not yet read is the old list's number: dropped
+                // when the list changes.
+                if sh.race_organizers != want {
+                    sh.race_organizer_pressed = None;
+                    sh.race_organizer_states.clear();
+                    sh.race_menu_pressed = None;
+                }
+                sh.race_organizers = want;
+                Ok(true)
+            })?;
+            // `race.organizer_prompt(words)`: the game's own interaction on
+            // each organizer, with these words (nil takes them off). False
+            // where this build cannot make one.
+            let shared = self.shared.clone();
+            vm.function("race", "organizer_prompt", move |_, words: Option<String>| {
+                if !crate::game_interaction::supported() {
+                    return Ok(false);
+                }
+                shared.borrow_mut().race_organizer_words = words.filter(|w| !w.trim().is_empty());
+                Ok(true)
+            })?;
+            // `race.organizer_states()`: each organizer asked for, in order:
+            // "ready" (standing, with its interaction where one is asked
+            // for), "failed", or "waiting" (not made yet).
+            let shared = self.shared.clone();
+            vm.function("race", "organizer_states", move |_, ()| Ok(shared.borrow().race_organizer_states.clone()))?;
+            // `race.organizer_pressed()`: the organizer (its place in
+            // `race.organizers`' list, from 1) whose interaction was pressed
+            // since the last call, or nil.
+            let shared = self.shared.clone();
+            vm.function("race", "organizer_pressed", move |_, ()| Ok(shared.borrow_mut().race_organizer_pressed.take()))?;
+            // `race.menu({row, ...}, highlight)`: the game's own list menu
+            // with these rows (at most 12), the highlight from 1; nil closes
+            // it. False when this build cannot show it, or an open failed
+            // (then the caller draws its own).
+            let shared = self.shared.clone();
+            vm.function("race", "menu", move |_, (rows, hl): (Option<Vec<String>>, Option<usize>)| {
+                let mut s = shared.borrow_mut();
+                if !crate::list_menu::supported() || s.race_menu_failed {
+                    return Ok(false);
+                }
+                s.race_menu.push(match rows {
+                    Some(rows) if !rows.is_empty() && rows.len() <= crate::list_menu::MOST_ROWS => {
+                        MenuAsk::Open(rows, hl.unwrap_or(1).saturating_sub(1))
+                    }
+                    Some(_) => return Ok(false),
+                    None => MenuAsk::Close,
+                });
+                Ok(true)
+            })?;
+            // `race.focused()`: the organizer the player is focused on (its
+            // place in `race.organizers`' list, from 1), or nil.
+            let shared = self.shared.clone();
+            vm.function("race", "focused", move |_, ()| Ok(shared.borrow().race_focus))?;
+            // `race.prompt(words, button)`: the game's own prompt with these
+            // words, on its "use" button or (`"focus"`) the one that focuses
+            // on a person; nil takes it down. False where this build cannot
+            // show one.
+            let shared = self.shared.clone();
+            vm.function("race", "prompt", move |_, (words, button): (Option<String>, Option<String>)| {
+                if !crate::game_prompt::supported() {
+                    return Ok(false);
+                }
+                let action = match button.as_deref() {
+                    None | Some("use") => crate::game_prompt::USE,
+                    Some("focus") => crate::game_prompt::FOCUS,
+                    Some(_) => return Err(mlua::Error::runtime("race.prompt: button is \"use\" or \"focus\"")),
+                };
+                shared.borrow_mut().race_prompt = Some(words.filter(|w| !w.trim().is_empty()).map(|w| (w, action)));
+                Ok(true)
+            })?;
+            // `race.prompt_pressed()`: whether the prompt's button went down
+            // since the last call.
+            let shared = self.shared.clone();
+            vm.function("race", "prompt_pressed", move |_, ()| Ok(std::mem::take(&mut shared.borrow_mut().race_prompt_pressed)))?;
+            // `race.menu_pressed()`: the game's menu button pressed since the
+            // last call while the menu is open ("up", "down", "accept",
+            // "back"), or nil.
+            let shared = self.shared.clone();
+            vm.function("race", "menu_pressed", move |_, ()| Ok(shared.borrow_mut().race_menu_pressed.take()))?;
+            // `race.menu_ok()`: false once an open of the game's menu failed.
+            let shared = self.shared.clone();
+            vm.function("race", "menu_ok", move |_, ()| Ok(!shared.borrow().race_menu_failed))?;
+            // `race.menu_highlight(row)`: moves the open menu's highlight
+            // (from 1).
+            let shared = self.shared.clone();
+            vm.function("race", "menu_highlight", move |_, row: usize| {
+                let mut s = shared.borrow_mut();
+                s.race_menu.push(MenuAsk::Highlight(row.saturating_sub(1)));
+                Ok(!s.race_menu_failed)
+            })?;
             // `race.seat(object)`: put the player in that shared car (the
             // race's) once it is here; nil forgets it.
             let shared = self.shared.clone();
@@ -1546,6 +1844,16 @@ impl Runtime {
             let shared = self.shared.clone();
             vm.function("race", "ghost", move |_, on: bool| {
                 shared.borrow_mut().race_ghost = Some(on);
+                Ok(true)
+            })?;
+            // `race.ghost_only(ids)`: the race's cars (shared object ids),
+            // the only ones `race.ghost` makes ghosts; nil, any here.
+            let shared = self.shared.clone();
+            vm.function("race", "ghost_only", move |_, cars: Option<Vec<u32>>| {
+                shared.borrow_mut().race_ghost_only = Some(cars.map(|mut c| {
+                    c.truncate(64);
+                    c
+                }));
                 Ok(true)
             })?;
             // `race.hold(on)`: the race's car held still (until GO).
@@ -1576,6 +1884,59 @@ impl Runtime {
             // many of those found the car wrecked.
             let shared = self.shared.clone();
             vm.function("race", "resets", move |_, ()| Ok(shared.borrow().race_resets))?;
+            // `race.hud{progress, place, racers, ms, running?}` or nil: the
+            // race's numbers in the look of the game's race HUD. False where
+            // sixm draws no such thing: show them another way.
+            let mm = m.clone();
+            vm.function("race", "hud", move |_, t: Option<Table>| {
+                let hud = match t {
+                    None => None,
+                    Some(t) => {
+                        let progress: f32 = t.get::<Option<f32>>("progress")?.unwrap_or(0.0);
+                        let ms: f64 = t.get::<Option<f64>>("ms")?.unwrap_or(0.0);
+                        Some(crate::ui::race_hud::RaceHud {
+                            progress: if progress.is_finite() { progress.clamp(0.0, 1.0) } else { 0.0 },
+                            place: t.get::<Option<u32>>("place")?.unwrap_or(1).clamp(1, 999),
+                            racers: t.get::<Option<u32>>("racers")?.unwrap_or(1).clamp(1, 999),
+                            ms: if ms.is_finite() { ms.clamp(0.0, 360_000_000.0) as u64 } else { 0 },
+                            running: t.get::<Option<bool>>("running")?.unwrap_or(false),
+                            at: std::time::Instant::now(),
+                            lobby: false,
+                            title: String::new(),
+                            total_ms: 0,
+                        })
+                    }
+                };
+                Ok(crate::ui::show_race_hud(&mm, hud))
+            })?;
+            // `race.lobby{title, racers, ms?, total?}` or nil: before the
+            // start, a box at the top right: the race, how many racers are
+            // in, and a meter filling to the start `ms` away (of `total` the
+            // lobby is open), counting down by itself; none without `ms`.
+            let mm = m.clone();
+            vm.function("race", "lobby", move |_, t: Option<Table>| {
+                let hud = match t {
+                    None => None,
+                    Some(t) => {
+                        let ms: Option<f64> = t.get("ms")?;
+                        let ms = ms.filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 3_600_000.0) as u64);
+                        let total: Option<f64> = t.get("total")?;
+                        let title: String = t.get::<Option<String>>("title")?.unwrap_or_default();
+                        Some(crate::ui::race_hud::RaceHud {
+                            progress: 0.0,
+                            place: 1,
+                            racers: t.get::<Option<u32>>("racers")?.unwrap_or(1).clamp(1, 999),
+                            ms: ms.unwrap_or(0),
+                            running: ms.is_some(),
+                            at: std::time::Instant::now(),
+                            lobby: true,
+                            title: title.chars().filter(|c| !c.is_control()).take(32).collect(),
+                            total_ms: total.filter(|v| v.is_finite()).map_or(0, |v| v.clamp(0.0, 3_600_000.0) as u64),
+                        })
+                    }
+                };
+                Ok(crate::ui::show_race_hud(&mm, hud))
+            })?;
             // `race.world{hour, minute, weather?, traffic?}` or nil: this
             // game's own time, weather and traffic while in a race.
             vm.function("race", "world", move |_, t: Option<Table>| {
@@ -1603,6 +1964,23 @@ impl Runtime {
             Ok(())
         })?;
 
+        // `ui.game_notice(kind, title, line?, seconds?)`: the game's own
+        // notice (banner, big, tip, toast or card). True when this build has
+        // them (it is posted next frame, in place of this resource's last one
+        // of that kind); false: show it another way.
+        let (shared, owner) = (self.shared.clone(), name.clone());
+        vm.function("ui", "game_notice", move |_, (kind, title, line, seconds): (String, String, Option<String>, Option<f32>)| {
+            let k = crate::game_notice::kind(&kind).ok_or_else(|| mlua::Error::runtime("ui.game_notice: kind is banner, big, tip, toast or card"))?;
+            if !crate::game_notice::supported() {
+                return Ok(false);
+            }
+            let mut sh = shared.borrow_mut();
+            // A runaway script fills no queue.
+            if sh.game_notices.len() < 16 {
+                sh.game_notices.push((owner.clone(), k, title, line.unwrap_or_default(), seconds));
+            }
+            Ok(true)
+        })?;
         let (shared, mm, owner) = (self.shared.clone(), m.clone(), name.clone());
         vm.function("ui", "show", move |_, (surf, columns, rows): (String, u16, Table)| {
             let s = surface(&surf)?;
@@ -1751,6 +2129,13 @@ impl Runtime {
             None => Ok(Value::Nil),
         })?;
         let shared = self.shared.clone();
+        vm.function("", "commands", move |lua, ()| {
+            let list: Vec<Json> = shared.borrow().commands.iter().filter(|(c, _)| !c.restricted)
+                .map(|(c, resource)| serde_json::json!({"name": c.name, "help": c.help, "usage": c.usage, "details": c.details, "complete": c.complete, "resource": resource}))
+                .collect();
+            to_lua(lua, &Json::Array(list))
+        })?;
+        let shared = self.shared.clone();
         vm.function("", "players", move |lua, ()| {
             let s = shared.borrow();
             let mut list: Vec<Json> = Vec::new();
@@ -1817,6 +2202,15 @@ impl Runtime {
             Ok(())
         })?;
         vm.function("teleport", "busy", move |_, ()| Ok(crate::tp::pending()))?;
+        // Going to a player, as `/tp <name or #id>` does: for a resource that
+        // has its own `/tp`.
+        vm.function("teleport", "player", move |_, who: String| {
+            if who.trim().is_empty() || who.len() > 200 {
+                return Err(mlua::Error::runtime("name a player"));
+            }
+            crate::tp::ask(&who);
+            Ok(())
+        })?;
         if b.name == "car-tools" {
             let shared = self.shared.clone();
             vm.function("", "car_tool", move |_, action: String| {
@@ -1836,6 +2230,19 @@ impl Runtime {
 #[cfg(test)]
 mod input_tests {
     #[test]
+    fn the_games_menu_counts_no_key_another_resource_holds() {
+        let mut s = super::Shared::default();
+        assert!(!s.others_hold("race"));
+        s.capture.insert("race".into(), super::Claim::default());
+        assert!(!s.others_hold("race"), "its own hold is no one else's");
+        s.capture.insert("pedpicker".into(), super::Claim::default());
+        assert!(s.others_hold("race"), "a panel over the menu has the keys");
+        s.capture.clear();
+        s.text.insert("chat".into(), super::Claim::default());
+        assert!(s.others_hold("race"));
+    }
+
+    #[test]
     fn movement_never_crosses_lives_or_connections() {
         let mut rt = super::Runtime::default();
         let ped = larp_mod_api::Guid { low: 1, high: 0 };
@@ -1850,13 +2257,29 @@ mod input_tests {
         }
         rt.intent = arm(); rt.check_intent(Some(ped));
         rt.movement(event());
-        let (id,stamp,anchors) = rt.visit.take().unwrap();
+        let (id,stamp,anchors,slot) = rt.visit.take().unwrap();
+        assert_eq!(slot, None);
         assert_eq!((id,stamp),(7,1));
         assert!(anchors.contains(&Some((0,9))) && !anchors.contains(&Some((0,8))));
         rt.movement(event()); assert!(rt.visit.is_none());
         rt.intent = Some((7,String::new(),std::time::Instant::now(),ped));
         let mut go = event(); go[0] = "goto".into(); go[1] = "".into();
-        rt.movement(go); assert_eq!(rt.visit.take(),Some((7,1,anchors)));
+        rt.movement(go); assert_eq!(rt.visit.take(),Some((7,1,anchors,None)));
+        // An admin's move needs no intent here; a visit or invitation still does.
+        let mut summon = event();
+        summon[0] = "summon".into();
+        summon[1] = "".into();
+        rt.movement(summon.clone());
+        assert_eq!(rt.visit.take(), Some((7, 1, anchors, None)));
+        let mut go = event();
+        go[0] = "goto".into();
+        go[1] = "".into();
+        rt.movement(go);
+        rt.movement(event());
+        assert!(rt.visit.is_none());
+        summon[1] = "42".into();
+        rt.movement(summon);
+        assert!(rt.visit.is_none());
     }
 
     #[test]
@@ -2257,4 +2680,12 @@ fn only_the_oldest_bundles_go_when_they_take_too_much() {
     assert!(written.exists() && !new.exists());
     assert!(others.iter().all(|p| p.exists()), "nothing else is touched");
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_group_spot_is_a_slot_and_a_centre() {
+    assert_eq!(group_spot("5 1.5 -20 3.25"), Some((5, [1.5, -20.0, 3.25])));
+    for bad in ["", "5", "64 1 2 3", "-1 1 2 3", "5 1 2", "5 1 2 3 4", "5 1 NaN 3", "5 1 inf 3"] {
+        assert_eq!(group_spot(bad), None, "{bad}");
+    }
 }

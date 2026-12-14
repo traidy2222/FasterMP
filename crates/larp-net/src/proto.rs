@@ -166,6 +166,32 @@ impl WeatherSegment {
     pub fn dominant(self) -> u32 { if self.fraction() < 0.5 { self.from } else { self.to } }
 }
 
+/// A finite fraction, including both endpoints. Private so Eq excludes NaN.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "f64")]
+pub struct Density(f64);
+
+impl Eq for Density {}
+
+impl TryFrom<f64> for Density {
+    type Error = &'static str;
+    fn try_from(value: f64) -> Result<Self, Self::Error> {
+        if (0.0..=1.0).contains(&value) { Ok(Self(value)) }
+        else { Err("expected a number from 0 to 1") }
+    }
+}
+
+impl std::str::FromStr for Density {
+    type Err = &'static str;
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Self::try_from(text.parse::<f64>().map_err(|_| "expected a number from 0 to 1")?)
+    }
+}
+
+impl Density {
+    pub fn value(self) -> f64 { self.0 }
+}
+
 /// The world every player shares, set by the server: the time of day (its
 /// clock runs on, `ms_per_minute` real milliseconds a game minute), the
 /// weather and whether the game's own people and traffic are about.
@@ -181,11 +207,15 @@ pub struct World {
     pub ambient: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weather_segment: Option<WeatherSegment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traffic: Option<Density>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub people: Option<Density>,
 }
 
 impl Default for World {
     fn default() -> Self {
-        World { hour: 12, minute: 0, second: 0, ms_per_minute: 2000, weather: 0, ambient: true, weather_segment: None }
+        World { hour: 12, minute: 0, second: 0, ms_per_minute: 2000, weather: 0, ambient: true, weather_segment: None, traffic: None, people: None }
     }
 }
 
@@ -2206,10 +2236,15 @@ mod weather_compat {
         let old = r#"{"hour":9,"minute":1,"second":2,"ms_per_minute":0,"weather":2,"ambient":false}"#;
         let mut w: World = serde_json::from_str(old).unwrap();
         assert!(w.weather_segment.is_none());
+        assert_eq!((w.traffic, w.people), (None, None));
+        w.traffic = Some(Density::try_from(0.6).unwrap());
+        w.people = Some(Density::try_from(1.0).unwrap());
         w.weather_segment = Some(WeatherSegment { epoch:3, revision:1, from:1, to:2,
             start_ms:500, duration_ms:1000, sample_ms:250 });
         let v = serde_json::to_value(w).unwrap();
         assert_eq!(serde_json::from_value::<World>(v.clone()).unwrap(), w);
+        assert_eq!(v["traffic"], 0.6);
+        assert_eq!(v["people"], 1.0);
         let l: Legacy = serde_json::from_value(v).unwrap();
         assert_eq!((l.weather,l.hour,l.minute,l.second,l.ms_per_minute,l.ambient),(2,9,1,2,0,false));
         assert_eq!(w.weather_segment.unwrap().fraction(),0.0);

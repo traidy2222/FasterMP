@@ -75,7 +75,9 @@ end
 
 register_command("weapon", function(id, args)
     request(id, if #args > 1 then false else args[1] or "")
-end, {help="List or choose equipment: /weapon [name]"})
+end, {help="List or choose equipment: /weapon [name]", usage="/weapon [kind or name]",
+    details={"nothing: the kinds", "kind: what it has, e.g. /weapon pistols", "name: part of a name to take it", "the server may keep it for admins"},
+    complete = {table.move(names, 1, #names, #kinds + 1, table.clone(kinds))}})
 -- Local server events only. Clients cannot supply a target.
 on("weapons:script", function(id, name) request(id, name) end)
 net.on("weapons:list", function(id, ...)

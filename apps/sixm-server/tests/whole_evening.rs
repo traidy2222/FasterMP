@@ -285,10 +285,10 @@ fn whole_evening() {
     p.seats[2] = 1;
     p.check("driver and two riders");
 
-    p.client(5).command("zone 7");
+    h.console(&format!("zone #{} 7", p.ids[5]));
     p.away = Some(5);
     p.check("isolated zone");
-    p.client(5).command("zone 0");
+    h.console(&format!("zone #{} 0", p.ids[5]));
     p.away = None;
     p.check("zone restored");
 
@@ -345,6 +345,52 @@ fn whole_evening() {
         });
         p.check("menu and resource lifecycle");
     }
+
+    // An admin moves a player at once (/tp <who> <to> is /move on the
+    // server). Both must be in Free Roam; a player who isn't an admin can't.
+    for i in 0..3 {
+        p.client(i).emit("sixm:mode", vec![false.into()]);
+    }
+    h.console(&format!("admin add #{}", p.ids[0]));
+    h.output("fixture0 is an admin");
+    // Made an admin while in: their game is told, without a rejoin.
+    let (mut told, mut listed) = (false, false);
+    until(deadline, "a new admin is told", || {
+        for e in p.client(0).events() {
+            if let Event::Script { name, args } = e {
+                told |=
+                    name == "waypoint:access" && args.first().is_some_and(|r| r["admin"] == true);
+                listed |= name == "chat:suggestions"
+                    && args
+                        .first()
+                        .and_then(|l| l.as_array())
+                        .is_some_and(|l| l.iter().any(|c| c["name"] == "time"));
+            }
+        }
+        told && listed
+    });
+    p.check("free roam");
+    p.client(2).command(&format!("move #{} @s", p.ids[1]));
+    until(deadline, "only an admin moves others", || {
+        p.client(2)
+            .events()
+            .iter()
+            .any(|e| matches!(e, Event::Notice(t) if t.to_lowercase().contains("only an admin")))
+    });
+    p.check("refused");
+    p.client(0).command(&format!("move #{} @s", p.ids[1]));
+    until(deadline, "moved at once", || {
+        p.client(1).events().iter().any(|e| {
+            matches!(e, Event::Script { name, args } if name == "moderation:move"
+            && args.first().and_then(|a| a.as_str()) == Some("summon")
+            && args.get(3).and_then(serde_json::Value::as_f64) == Some(f64::from(p.ids[0])))
+        })
+    });
+    until(deadline, "dispatch is reported without claiming arrival", || {
+        p.client(0).events().iter().any(|e| matches!(e, Event::Notice(text)
+            if text == "Move request sent. Arrival is not confirmed."))
+    });
+    p.check("move requested");
 
     // A fresh server process must preserve policy, not transient cars or seats.
     drop(h);

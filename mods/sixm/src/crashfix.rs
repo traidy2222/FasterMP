@@ -193,9 +193,53 @@ pub fn apply(m: &Mod) {
     }
 }
 
+// #209: a type-4 task can outlive its movement. Reject that clone at
+// dispatch, BEFORE allocating either object. The ordinary default returns
+// no clone; never construct a partial one or overwrite its failure flag.
+const CLONE: usize = 0x19E_3406;
+const CLONE_HEAD: [u8; 18] = [
+    0x8B, 0x81, 0x28, 1, 0, 0, 0x48, 0x89, 0xCE, // eax = kind; rsi = this
+    0x83, 0xF8, 2, 0x0F, 0x85, 0xBA, 0, 0, 0, // cmp eax,2; jne dispatch
+];
+const NO_CLONE: usize = 0x19E_34C3;
+const DISPATCH: usize = 0x19E_34D2;
+
+fn clone_context(base: usize) -> bool {
+    let matches = |at: usize, bytes: &[u8]| {
+        let mut got = vec![0; bytes.len()];
+        crate::pool::copy(base + at, &mut got) && got == bytes
+    };
+    matches(CLONE - 6, &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x28])
+        && matches(NO_CLONE, &[0x48, 0x89, 0xF8, 0x48, 0x83, 0xC4, 0x28, 0x5F, 0x5E, 0xC3])
+        && matches(DISPATCH, &[0x31, 0xFF, 0x83, 0xC0, 0xFD, 0x83, 0xF8, 0x2B, 0x77, 0xE7])
+        && matches(0x19E_353E, &[
+            0xE8, 0xCD, 0x94, 0x92, 0xFF, 0x48, 0x85, 0xC0, 0x74, 0x86,
+            0x48, 0x8B, 0x96, 0x48, 1, 0, 0, 0x48, 0x89, 0xC1, 0x48, 0x89, 0xC7,
+            0xE8, 0xC6, 0xCE, 0xB0, 1,
+        ])
+}
+
+fn clone_guard(base: usize) -> Vec<u8> {
+    let mut stub = CLONE_HEAD[..9].to_vec();
+    stub.extend_from_slice(&[
+        0x83, 0xF8, 4, 0x75, 26, // other kind: original comparison
+        0x48, 0x83, 0xBE, 0x48, 1, 0, 0, 0, // cmp qword [rsi+148h],0
+        0x75, 16, // present: original comparison
+        0x31, 0xFF, // edi = 0 as on the default path
+    ]);
+    stub.extend_from_slice(&jump(base + NO_CLONE));
+    stub.extend_from_slice(&[0x83, 0xF8, 2, 0x75, 14]);
+    stub.extend_from_slice(&jump(base + CLONE + CLONE_HEAD.len()));
+    stub.extend_from_slice(&jump(base + DISPATCH));
+    stub
+}
+
 /// Found from crash reports on 2026-12-12; each at its own place in
 /// `native_guards.rs`.
 fn later_guards(base: usize, put: &dyn Fn(&str, usize, &[u8], &[u8])) {
+    if clone_context(base) {
+        put("missing movement", base + CLONE, &CLONE_HEAD, &clone_guard(base));
+    }
     let after = |at: usize, bytes: &[u8]| base + at + bytes.len();
     // SAFETY: memory of our own, zeroed, for as long as the game runs.
     let locks = unsafe { VirtualAlloc(std::ptr::null(), guards::CONTACTS_LOCKS * 4, COMMIT_RESERVE, 4) } as usize;
@@ -316,6 +360,7 @@ pub(crate) fn install(what: &str, at: usize, expect: &[u8], len: usize, stub: &[
             "world unload" => "guard_destroy",
             "vehicle contact surface" => "guard_contact",
             "contacts given back" => "guard_contacts",
+            "missing movement" => "guard_movement",
             "held object" => "guard_held",
             "vehicle piece" => "guard_piece",
             "missing list" => "guard_list",
@@ -389,6 +434,25 @@ mod tests {
                 let f: extern "system" fn(usize, usize) -> usize = std::mem::transmute(base + at);
                 f(a, b)
             };
+            assert!(clone_context(base));
+            assert!(leads_to(base + CLONE, &clone_guard(base)));
+            let mut task = [0u64; 64];
+            for kind in [4, 0, 47] {
+                task[0x128 / 8] = kind;
+                assert_eq!(call(CLONE - 6, task.as_ptr() as usize, 0), 0);
+            }
+            // In the private test image only, make the two normal destinations
+            // return distinct sentinels without touching a pool or calling out.
+            for (at, marker) in [(CLONE + CLONE_HEAD.len(), 1u8), (DISPATCH, 2)] {
+                let mut end = vec![0xBF, marker, 0, 0, 0]; // mov edi,marker
+                end.extend_from_slice(&jump(base + NO_CLONE));
+                p.add(at).copy_from_nonoverlapping(end.as_ptr(), end.len());
+            }
+            task[0x148 / 8] = 1;
+            for (kind, answer) in [(4, 2), (2, 1), (3, 2)] {
+                task[0x128 / 8] = kind;
+                assert_eq!(call(CLONE - 6, task.as_ptr() as usize, 0), answer);
+            }
             assert_eq!(call(guards::HANDBRAKE_AT, 0, 1), 0);
             assert_eq!((call(guards::CONTROL_AT, 0, 5 << 32), call(guards::BLIP_AT, 0, 16)), (0, 0));
             // What an animation works on: none without a context or a number.

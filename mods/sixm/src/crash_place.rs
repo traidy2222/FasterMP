@@ -531,7 +531,15 @@ mod tests {
         let _working = (how == "working").then(Working::now);
         match how.as_str() {
             "stack" => std::process::exit(forever(0) as i32),
-            "wild" => std::process::exit(deeper(3, 0x7FFF_1234_0000) as i32),
+            "wild" => {
+                use windows_sys::Win32::System::Memory::{MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+                // Reserved, never committed: a fixed address can be in use,
+                // by a DLL the system put there.
+                // SAFETY: a reservation of its own.
+                let at = unsafe { VirtualAlloc(std::ptr::null(), 0x10000, MEM_RESERVE, PAGE_READWRITE) };
+                assert!(!at.is_null());
+                std::process::exit(deeper(3, at as usize) as i32)
+            }
             // SAFETY: the game's own asserts end so.
             "assert" => unsafe { std::arch::asm!("int3") },
             _ => std::process::exit(deeper(3, 0x30) as i32),

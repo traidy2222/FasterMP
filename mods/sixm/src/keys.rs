@@ -22,7 +22,6 @@ pub enum Action {
     CommandChat,
     Roster,
     Talk,
-    VoiceMap,
     Up,
     Down,
     Left,
@@ -33,10 +32,12 @@ pub enum Action {
     Tertiary,
     PageUp,
     PageDown,
+    HotMic,
+    VoiceMap,
 }
 use Action::*;
 
-const N: usize = 19;
+const N: usize = 20;
 const ACTIONS: [(Action, &str, &str, u32, u32); N] = [
     (
         Menu,
@@ -76,7 +77,6 @@ const ACTIONS: [(Action, &str, &str, u32, u32); N] = [
         pad::RIGHT_SHOULDER | pad::DOWN,
     ),
     (Talk, "talk", "Proximity chat (hold to talk)", b'N' as u32, 0),
-    (VoiceMap, "voicemap", "Voice range map", vk::F11, 0),
     (Up, "up", "Move up", vk::UP, pad::UP),
     (Down, "down", "Move down", vk::DOWN, pad::DOWN),
     (Left, "left", "Move left", vk::LEFT, pad::LEFT),
@@ -93,6 +93,8 @@ const ACTIONS: [(Action, &str, &str, u32, u32); N] = [
     (Tertiary, "tertiary", "Third action", b'M' as u32, pad::Y),
     (PageUp, "page_up", "Previous page / tab", vk::PAGE_UP, pad::LEFT_SHOULDER),
     (PageDown, "page_down", "Next page / tab", vk::PAGE_DOWN, pad::RIGHT_SHOULDER),
+    (HotMic, "hotmic", "Hot mic on / off", 0, 0),
+    (VoiceMap, "voicemap", "Voice range map", vk::F11, 0),
 ];
 const KEYS: &[(&str, u32)] = &[
     ("Enter", vk::ENTER),
@@ -226,7 +228,7 @@ fn index(id: &str) -> Option<Action> {
     ACTIONS.iter().find(|r| r.1 == id).map(|r| r.0)
 }
 fn modal(action: Action) -> bool {
-    action as usize >= Up as usize
+    (Up as usize..=PageDown as usize).contains(&(action as usize))
 }
 
 fn code(name: &str) -> Option<u32> {
@@ -475,6 +477,18 @@ pub fn pressed(m: &Mod, a: Action) -> bool {
     let k = of(m, a);
     (k != 0 && m.key_pressed(k) && !reserved(k, |key| m.key_down(key))) || pad_pressed(m, a)
 }
+/// Ignore repeats, UI dismissal, and keys already held on focus or join.
+pub fn hot_toggle(m: &Mod, allowed: bool) -> bool {
+    static READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !allowed {
+        READY.store(false, Ordering::Relaxed);
+        return false;
+    }
+    let b = all(m)[HotMic as usize];
+    let held = b.key != 0 && down(m, b.key) || pad_held(m, HotMic);
+    let edge = pressed(m, HotMic);
+    READY.swap(!held, Ordering::Relaxed) && edge
+}
 /// Whether the talk key or button is held. `was`: it was last time, so letting
 /// go of nothing but pressing LB or RB too does not cut a sentence off.
 pub fn talk_held(m: &Mod, was: bool) -> bool {
@@ -649,6 +663,11 @@ fn moved(saved_layout: u64, mut p: Profile) -> Profile {
 const ADDED: [Action; 2] = [Talk, VoiceMap];
 
 fn parse_saved(mut body: Value) -> Result<Profile, String> {
+    if let Some(rows) = body["rows"].as_array_mut()
+        && !rows.iter().any(|r| r["id"] == "hotmic")
+    {
+        rows.push(json!({"id":"hotmic","key":0,"pad":0}));
+    }
     if let Some(rows) = body["rows"].as_array_mut()
         && rows.len() < N
         && rows.len() + ADDED.len() >= N
@@ -986,6 +1005,14 @@ mod tests {
         let mut malformed = disk;
         malformed["rows"][1]["id"] = json!("menu");
         assert!(parse_rows(&malformed).is_err());
+    }
+    #[test]
+    fn old_profile_has_no_hot_mic_binding() {
+        let rows: Vec<_> = ACTIONS.iter().filter(|r| r.0 != HotMic)
+            .map(|r| json!({"id":r.1,"key":r.3,"pad":r.4})).collect();
+        let p = parse_saved(json!({"layout":3,"rows":rows})).unwrap();
+        let b = p[HotMic as usize];
+        assert_eq!((b.key,b.pad,p[Talk as usize].key),(0,0,b'N' as u32));
     }
     #[test]
     fn bindings_from_before_the_talk_key_are_kept() {

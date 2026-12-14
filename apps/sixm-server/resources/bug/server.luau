@@ -55,7 +55,8 @@ register_command("bug", function(src: number, args: { string }, raw: string)
 	-- The reporter's game sends what it saw just before (its flight recorder).
 	net.emit(src, "sixm:flightreq", tostring(n))
 	print("bug #" .. n .. " from #" .. src .. ": " .. text)
-end, { help = "report a bug: /bug <what happened>" })
+end, { help = "report a bug: /bug <what happened>", usage = "/bug <what happened>",
+	details = { "what happened: up to 300 characters, e.g. /bug the car sank into the road", "one report every 20 seconds" } })
 
 register_command("bugs", function(src: number, args: { string })
 	local count = store.get("count") or 0
@@ -69,4 +70,5 @@ register_command("bugs", function(src: number, args: { string })
 	if count == 0 then
 		print("no bug reports")
 	end
-end, { help = "the latest bug reports", restricted = true })
+end, { help = "the latest bug reports", restricted = true, usage = "/bugs",
+	details = { "prints the ten latest reports in the server log" } })

@@ -447,7 +447,7 @@ fn sorted(mut servers: Vec<Listed>, story: bool) -> Vec<Listed> {
         old(a)
             .cmp(&old(b))
             .then(other(a).cmp(&other(b)))
-            .then(b.listing.players.len().cmp(&a.listing.players.len()))
+            .then(b.listing.occupancy().cmp(&a.listing.occupancy()))
             .then(a.listing.name.cmp(&b.listing.name))
     });
     servers
@@ -499,7 +499,7 @@ fn directory_model(m: &Mod, servers: &[Listed], reading: bool, error: bool) -> s
             "description": directory_text(&s.listing.description, 150),
             "tags": s.listing.tags.iter().take(4).map(|v| directory_text(v, 19)).collect::<Vec<_>>(),
             "mode": match mode { Some(true) => "story", Some(false) => "free", _ => "other" },
-            "players": s.listing.players.len(), "capacity": s.listing.max_players,
+            "players": s.listing.occupancy(), "capacity": s.listing.max_players,
             "compatible": s.listing.version == larp_net::proto::VERSION,
         })
     }).collect();
@@ -1517,7 +1517,7 @@ pub fn resume(m: &Mod, server: &Listed) {
 fn draw(m: &Mod, servers: &[Listed], reading: bool, error: Option<String>) {
     let (at, joining, note) = with(|s| (s.at, s.joining.clone(), s.note.clone()));
     let mut p = Panel::new(COLUMNS);
-    let online: usize = servers.iter().map(|s| s.listing.players.len()).sum();
+    let online: usize = servers.iter().map(|s| s.listing.occupancy()).sum();
     let count = format!("{} servers  {online} playing", servers.len());
     p.row(
         Band::Title,
@@ -1570,8 +1570,8 @@ fn draw(m: &Mod, servers: &[Listed], reading: bool, error: Option<String>) {
             Some(false) => ("ONLINE", Tone::Value),
             None => ("ANY MODE", Tone::Dim),
         };
-        let players = format!("{} / {} players", l.players.len(), l.max_players);
-        let busy = if l.players.is_empty() {
+        let players = format!("{} / {} players", l.occupancy(), l.max_players);
+        let busy = if l.occupancy() == 0 {
             Tone::Dim
         } else {
             Tone::Good
@@ -1592,7 +1592,7 @@ fn draw(m: &Mod, servers: &[Listed], reading: bool, error: Option<String>) {
                 (COLUMNS - 1 - end.len() as u16, end, Tone::Heading),
             ],
         );
-        let fill = l.players.len() as f32 / l.max_players.max(1) as f32;
+        let fill = (l.occupancy() as f32 / l.max_players.max(1) as f32).min(1.0);
         p.row(
             Band::Meter {
                 fill,
@@ -1618,8 +1618,16 @@ fn draw(m: &Mod, servers: &[Listed], reading: bool, error: Option<String>) {
         if !l.description.is_empty() {
             p.row(Band::Plain, [(1, cut(&l.description, 50), Tone::Text)]);
         }
-        let who = if l.players.is_empty() {
+        let who = if l.occupancy() == 0 {
             "Nobody is in. Be the first.".to_owned()
+        } else if l.players.is_empty() {
+            "Player names unavailable.".to_owned()
+        } else if l.occupancy() > l.players.len() {
+            format!(
+                "In now (+{} more): {}",
+                l.occupancy() - l.players.len(),
+                l.players.join(", ")
+            )
         } else {
             format!("In now: {}", l.players.join(", "))
         };

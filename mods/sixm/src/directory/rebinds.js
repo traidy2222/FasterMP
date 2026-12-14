@@ -12,7 +12,7 @@ function showTalk(){
 }
 const named=(list,id)=>list.find(x=>x[0]===id)?.[1]||'Unbound';
 const keysFor=row=>model.holdKeys?.[row.id]||model.keys;
-const voiceFields=['voiceEnabled','voiceNoise','voiceMic','voiceOutput'];
+const voiceFields=['voiceEnabled','voiceHot','voiceNoise','voiceMic','voiceOutput'];
 function fill(id,min,max,defaultValue){
   const picker=$(id);picker.replaceChildren();
   for(let n=min;n<=max;n+=25){
@@ -20,10 +20,10 @@ function fill(id,min,max,defaultValue){
     picker.append(option);
   }
 }
-const voiceSnapshot=()=>({enabled:$('voiceEnabled').value==='on',noiseSuppression:$('voiceNoise').value==='on',mic:Number($('voiceMic').value),output:Number($('voiceOutput').value)});
+const voiceSnapshot=()=>({hotMic:$('voiceHot').checked,enabled:$('voiceEnabled').value==='on',noiseSuppression:$('voiceNoise').value==='on',mic:Number($('voiceMic').value),output:Number($('voiceOutput').value)});
 const voiceDirty=()=>!!voiceSaved&&Object.entries(voiceSnapshot()).some(([key,value])=>value!==voiceSaved[key]);
 function loadVoice(p){
-  $('voiceEnabled').value=p.enabled?'on':'off';$('voiceNoise').value=p.noiseSuppression===false?'off':'on';$('voiceMic').value=p.mic;$('voiceOutput').value=p.output;
+  $('voiceHot').checked=p.hotMic===true;$('voiceEnabled').value=p.enabled?'on':'off';$('voiceNoise').value=p.noiseSuppression===false?'off':'on';$('voiceMic').value=p.mic;$('voiceOutput').value=p.output;
 }
 function selectSection(next){
   listen(null);section=next;
@@ -34,7 +34,10 @@ function selectSection(next){
   buttons();
 }
 function text(message){status.textContent=message;}
-function buttons(){ $('bindReset').disabled=pending;$('voiceSave').disabled=pending||!voiceDirty();$('voiceReset').disabled=pending||!voiceSaved;$('voiceTab').disabled=!voiceSaved||pending;$('controlsTab').disabled=pending;for(const id of voiceFields)$(id).disabled=pending||!voiceSaved; }
+function buttons(){ $('bindReset').disabled=pending;$('voiceSave').disabled=pending||!voiceDirty();$('voiceReset').disabled=pending||!voiceSaved;$('voiceTab').disabled=!voiceSaved||pending;$('controlsTab').disabled=pending;for(const id of voiceFields)$(id).disabled=pending||!voiceSaved;
+  $('voiceHot').disabled ||= $('voiceEnabled').value!=='on';
+  $('voiceHint').textContent=$('voiceHot').checked&&$('voiceEnabled').value==='on'?'Hot mic is on: players near you hear you when you speak.':'Hold the talk key to speak.';
+}
 function draw(){
   body.replaceChildren();let group;
   for(const row of draft){
@@ -119,7 +122,7 @@ $('talkChange').onclick=()=>{
 $('voiceSave').onclick=async()=>{
   if(!voiceDirty())return;
   const payload=voiceSnapshot();
-  if(await request('voice-save',payload)){voiceSaved=payload;text('Voice settings saved.');buttons();}
+  if(await request('voice-save',{...payload,previousHot:voiceSaved.hotMic})){voiceSaved=payload;text('Voice settings saved.');buttons();}
 };
 $('voiceReset').onclick=()=>{loadVoice(model.voice.defaults);text('Defaults selected. Save to apply them.');buttons();};
 window.addEventListener('keydown',e=>{

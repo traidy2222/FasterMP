@@ -47,7 +47,7 @@
     <div class="guide-grid">
       <section><h2>Getting online</h2><p>Choose a character name, then pick a server. Online is one shared city. Story Mode uses your story session. Choose the server that matches your current mode.</p>
       <h2>What you share</h2><p>Players, outfits, traffic, people, fights, time and weather. Police, car damage, explosions and fires still run separately in each player&rsquo;s game.</p>
-      <h2>Voice</h2><p>Hold <kbd data-talk-key>N</kbd> to talk. Your microphone stays off until you do. <code>/voicerange</code> sets whisper, normal or shout. Volume and noise suppression are in Settings.</p>
+      <h2>Voice</h2><p>Hold <kbd data-talk-key>N</kbd> to talk. Hot mic is optional and off by default. <code>/voicerange</code> sets whisper, normal or shout. Volume and noise suppression are in Settings.</p>
       <h2>Updates</h2><p>SixM updates itself when you leave a server or next start the game, never while you&rsquo;re connected.</p>
       <h2>House rules</h2><p>Respect other players. No harassment, griefing, cheats or exploits. Check the rules on the server you join.</p>
       <h2>Community</h2><p>Help, bug reports and news: <strong>fluxer.gg/z3CLmZFE</strong></p></section>
@@ -61,9 +61,10 @@
     <header class="bindHero"><div><span class="bindBrand">SixM</span><h1 id="bindTitle">Settings</h1><p>Set how you sound and how you play. Changes stay on this PC.</p></div><div class="bindMotif" aria-hidden="true"></div></header>
     <div class="settingsNav" role="group" aria-label="Settings section"><button id="voiceTab" type="button" aria-pressed="true" aria-controls="voicePanel">Voice</button><button id="controlsTab" type="button" aria-pressed="false" aria-controls="controlsPanel">Controls</button><button id="settingsClose" class="quiet" type="button">Close <kbd>Esc</kbd></button></div>
     <section id="voicePanel" class="settingsVoice" aria-label="Voice settings">
-      <p class="voiceLead">Hold <kbd data-talk-key>N</kbd> to talk to players within 30 m. Your microphone stays off until you press it.</p>
+      <p class="voiceLead">Hold <kbd data-talk-key>N</kbd> to talk to players within 30 m. Hot mic needs the in-game indicator.</p>
       <div class="voiceSetting"><div><label for="talkChange">Talk key</label><small>Hold it to talk. Use a key, a mouse side button or a controller button.</small></div><button id="talkChange" type="button"><kbd data-talk-key>N</kbd> Change</button></div>
       <div class="voiceSetting"><div><label for="voiceEnabled">Proximity voice</label><small>Turn nearby voice chat on or off.</small></div><select id="voiceEnabled"><option value="on">On</option><option value="off">Off</option></select></div>
+      <div class="voiceSetting"><div><label for="voiceHot">Hot mic (talk without a key)</label><small id="voiceHint"></small></div><input type="checkbox" id="voiceHot"></div>
       <div class="voiceSetting"><div><label for="voiceNoise">Noise suppression</label><small>Reduce fan noise and keyboard sounds before sending your voice.</small></div><select id="voiceNoise"><option value="on">On</option><option value="off">Off</option></select></div>
       <div class="voiceSetting"><div><label for="voiceMic">Microphone boost</label><small>How loud you sound to others.</small></div><select id="voiceMic"></select></div>
       <div class="voiceSetting"><div><label for="voiceOutput">Voice playback</label><small>How loud nearby players sound to you.</small></div><select id="voiceOutput"></select></div>

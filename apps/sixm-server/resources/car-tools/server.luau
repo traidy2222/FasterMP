@@ -25,6 +25,8 @@ local function tool(name)
         net.emit(src, "car-tools:use", name)
     end
 end
-register_command("fix", tool("fix"), {help="Repair the car you are driving."})
-register_command("flip", tool("flip"), {help="Turn your overturned car upright."})
+register_command("fix", tool("fix"), {help="Repair the car you are driving.", usage="/fix",
+	details={"no values: repairs the car you are driving"}})
+register_command("flip", tool("flip"), {help="Turn your overturned car upright.", usage="/flip",
+	details={"no values: turns the car you are in upright"}})
 on("player_left", function(p) last[p.id], pages[p.id] = nil, nil end)

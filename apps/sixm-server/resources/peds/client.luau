@@ -475,6 +475,7 @@ register_command("ped", function(_, args)
 	else
 		show(not open)
 	end
-end, { help = "vehicles and peds (F3); /ped reset" })
+end, { help = "vehicles and peds (F3); /ped reset", usage = "/ped [reset]",
+	details = { "nothing: opens or closes the menu of vehicles and peds (F3)", "reset: be yourself again" }, complete = { { "reset" } } })
 
 on("resource_stopping", function() show(false) end)

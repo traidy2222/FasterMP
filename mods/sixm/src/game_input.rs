@@ -151,7 +151,10 @@ pub fn set_blocked(on: bool) {
         return;
     }
     #[cfg(windows)]
-    win::blocked_changed(on);
+    {
+        if on { crate::pad_keys::release(); }
+        win::blocked_changed(on);
+    }
 }
 
 #[cfg(windows)]
@@ -251,17 +254,14 @@ mod win {
             let got =
                 std::mem::transmute::<usize, XInputFn>(XINPUT.load(Ordering::Acquire))(pad, state);
             if got == 0 && !state.is_null() {
-                if BLOCKED.load(Ordering::Acquire) {
-                    std::ptr::write_bytes(state.add(4), 0, 12);
-                } else {
-                    // wButtons: a sixm shortcut's button, while its modifier is held, is not the game's.
-                    let buttons = state.add(4).cast::<u16>();
-                    let held = std::ptr::read_unaligned(buttons);
-                    let kept = crate::pad_source::xinput_kept(held);
-                    if kept != 0 {
-                        std::ptr::write_unaligned(buttons, held & !kept);
-                    }
-                }
+                // The successful call filled this caller-owned XINPUT_STATE.
+                // Mix only into this return value, never the physical reader.
+                let slot = state.cast::<windows_sys::Win32::UI::Input::XboxController::XINPUT_STATE>();
+                let mut value = slot.read_unaligned();
+                crate::pad_keys::xbox(pad, &mut value);
+                slot.write_unaligned(value);
+            } else {
+                crate::pad_keys::disconnected(pad);
             }
             got
         }
@@ -510,6 +510,7 @@ mod win {
 
     /// Puts the imports back and waits for calls in our hooks to leave.
     pub fn uninstall() {
+        crate::pad_keys::release();
         super::set_blocked(false);
         let mut kept = false;
         for (entry, hook, was) in PATCHES

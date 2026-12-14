@@ -100,7 +100,8 @@ if type(RegisterNUICallback) == "function" then
         if ok then update() end
     end)
 end
-register_command("roster", toggle, {help="shows players and IDs in this session"})
+register_command("roster", toggle, {help="shows players and IDs in this session", usage="/roster",
+    details={"no values: opens or closes the list of players and their #ids"}})
 on("tick", function()
     if open then
         if type(IsNuiFocused) == "function" and not IsNuiFocused() then close(); return end

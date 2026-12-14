@@ -39,7 +39,8 @@ register_command("announce", function(src, args)
 	next_at[src] = at + 5
 	print("announce #" .. src .. ": broadcast")
 	net.emit(-1, "chat:add", { kind = "server", text = "An admin: " .. text })
-end, { restricted = true, help = "public notice: /announce <message>" })
+end, { restricted = true, help = "public notice: /announce <message>", usage = "/announce <message>",
+	details = { "message: 1 to 160 characters, shown to everyone as from an admin; one every 5 seconds" } })
 
 on("player_left", function(p)
 	next_at[p.id] = nil
@@ -79,11 +80,13 @@ register_command("kick", function(src, args)
 		end
 	end
 	target(src, args, "kick")
-end, {restricted=true, help="Remove a player: /kick #id [reason]"})
+end, {restricted=true, help="Remove a player: /kick #id [reason]", usage="/kick #id [reason]",
+	details={"#id: the player's number, from /players", "reason: up to 160 characters, shown to them", "/kick list: who was kicked lately"}, complete={{"list"}}})
 
 register_command("ban", function(src, args)
 	target(src, args, "ban")
-end, {restricted=true, help="Ban a player: /ban #id [reason]"})
+end, {restricted=true, help="Ban a player: /ban #id [reason]", usage="/ban #id [reason]",
+	details={"#id: the player's number, from /players", "reason: up to 160 characters, shown to them", "/bans lists bans, /unban <number> lifts one"}})
 
 local function number(src, args, action)
 	local n = tonumber(string.match(args[1] or "", "^%d+$") or "")
@@ -98,12 +101,16 @@ end
 
 register_command("whitelist", function(src, args)
 	run(src, "whitelist", 0, table.concat(args, " "))
-end, {restricted=true, help="Manage invitations: /whitelist [on|off|add|remove|refused]"})
+end, {restricted=true, help="Manage invitations: /whitelist [on|off|add|remove|refused]",
+	usage="/whitelist [on | off | add <who> [name] | remove <number> | refused | <after number>]",
+	details={"nothing: the invitations; a number shows those after it", "on: only invited players may join (everyone in now is invited)",
+		"off: anyone may join", "add: invite #id, a key, or r<number> from refused, with a name", "remove: take back invitation <number>",
+		"refused: who was turned away lately"}, complete={{"on", "off", "add", "remove", "refused"}}})
 
 register_command("bans", function(src, args) number(src, args, "bans") end,
-	{restricted=true, help="Show bans: /bans [after number]"})
+	{restricted=true, help="Show bans: /bans [after number]", usage="/bans [number]", details={"number: show the bans after it"}})
 register_command("unban", function(src, args) number(src, args, "unban") end,
-	{restricted=true, help="Remove a ban: /unban <number>"})
+	{restricted=true, help="Remove a ban: /unban <number>", usage="/unban <number>", details={"number: the ban's number, from /bans"}})
 
 local function movement(src, args, action)
 	local accept = action == "acceptbring"
@@ -120,6 +127,84 @@ local function movement(src, args, action)
 	if reply ~= "" then notice(src, reply) end
 end
 
-register_command("goto", function(s,a) movement(s,a,"goto") end, {restricted=true, help="Visit a player: /goto #id"})
-register_command("bring", function(s,a) movement(s,a,"bring") end, {restricted=true, help="Invite a player: /bring #id"})
-register_command("acceptbring", function(s,a) movement(s,a,"acceptbring") end, {help="Accept an invitation: /acceptbring #id code"})
+-- Admins moving players at once (/tp <who> <to>, which the waypoint
+-- resource's /tp turns into /move): "admin", or "off" for nobody.
+local moves = "admin"
+
+-- The players `word` names, for `src`: #id or a selector
+-- (@s you, @p the nearest, which can be you, @r anyone else). Nil and why when it names nobody.
+local function pick(src: number, word: string): ({ any }?, string?)
+	local here = {}
+	for _, p in players() do
+		if p.zone == 0 then table.insert(here, p) end
+	end
+	local me = player(src)
+	local s = string.lower(word)
+	if s == "@s" then
+		return if me then { me } else nil, "You aren't in the game."
+	elseif s == "@r" then
+		local all = {}
+		for _, p in here do
+			if p.id ~= src then table.insert(all, p) end
+		end
+		return if #all > 0 then { all[math.random(#all)] } else nil, "Nobody else is here."
+	elseif s == "@p" then
+		local at = me and me.pos
+		if not at then return nil, "Your position isn't known yet." end
+		local best, gap = nil, math.huge
+		for _, p in here do
+			if p.pos then
+				local d = (p.pos.x-at.x)^2 + (p.pos.y-at.y)^2 + (p.pos.z-at.z)^2
+				if d < gap then best, gap = p, d end
+			end
+		end
+		return if best then { best } else nil, "Nobody is near."
+	elseif string.sub(s, 1, 1) == "@" then
+		return nil, "Use @s (you), @p (the nearest), @r (anyone) or @a (everyone)."
+	end
+	local id = tonumber(string.match(word, "^#(%d+)$") or "")
+	if id then
+		local p = player(id)
+		return if p and p.zone == 0 then { p } else nil, "Nobody here has the number #" .. id .. "."
+	end
+	return nil, "Use a player #id or selector, not a name."
+end
+
+local function step_group()
+	if step_move_group(moves == "admin") then set_timeout(500, step_group) end
+end
+
+register_command("move", function(src, args)
+	if src == 0 then return print("Use this command in Free Roam.") end
+	if moves ~= "admin" then return notice(src, "This server has turned off moving other players.") end
+	if not is_admin(src) then return notice(src, "Only an admin can move other players.") end
+	if now() < (ready[src] or 0) then return notice(src, "Please wait a moment before trying again.") end
+	ready[src] = now() + 1
+	if #args ~= 2 then return notice(src, "Use /move <who> <to>, e.g. /move #5 @s.") end
+	local from, target = string.lower(args[1]), string.lower(args[2])
+	if from == "@s" then return notice(src, "You can't move yourself with /move. Use /tp to visit.") end
+	if target == "@a" then return notice(src, "Choose just one destination player.") end
+	local to, where = pick(src, target)
+	if not to then return notice(src, where or "Nowhere to go.") end
+	local dest = to[1]
+	if from == "@a" then
+		local reply = moderate(src, "tp_group", dest.id, "")
+		if reply == "Group move queued; arrival is not confirmed." then set_timeout(500, step_group) end
+		return notice(src, reply)
+	end
+	local who, why = pick(src, from)
+	if not who then return notice(src, why or "Nobody to move.") end
+	if who[1].id == src then return notice(src, "That selects you. Use /tp to visit.") end
+	if who[1].id == dest.id then return notice(src, "That's the same player.") end
+	notice(src, moderate(src, "tp", who[1].id, tostring(dest.id)))
+end, {restricted=true, help="Request to move other players",
+	usage="/move <who> <to>",
+	details={"who: #id, @p (nearest), @r (someone else) or @a (everyone else except admins)",
+		"to: #id, @s (you), @p or @r, e.g. /move @a @s"}})
+
+register_command("goto", function(s,a) movement(s,a,"goto") end, {restricted=true, help="Visit a player: /goto #id",
+	usage="/goto #id", details={"#id: the player to go to, from /players; they are told"}})
+register_command("bring", function(s,a) movement(s,a,"bring") end, {restricted=true, help="Invite a player: /bring #id",
+	usage="/bring #id", details={"#id: the player to invite over; they choose to come (/tp #id @s requests a move without consent)"}})
+register_command("acceptbring", function(s,a) movement(s,a,"acceptbring") end, {help="Accept an invitation: /acceptbring #id code",
+	usage="/acceptbring #id <code>", details={"#id and code: as the admin's invitation says"}})

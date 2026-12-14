@@ -20,7 +20,7 @@ At `fd1c37c`, [proto.rs](../../crates/larp-net/src/proto.rs) defines **protocol 
 
 ## Visibility and authority
 
-Players start in zone 0 unless returning to a retained zone. A zone change looks like departures and arrivals. The [bundled chat resource](../../apps/sixm-server/resources/chat/server.luau) assigns story players to zone 1 and can temporarily isolate a story scene. This is resource policy, not an extra protocol. The server can show separate list entries without running two simulations.
+Players start in zone 0 after a full departure. Only a connection taking over a still-held place inherits its zone; resources can then move a player. A zone change looks like departures and arrivals. The [bundled chat resource](../../apps/sixm-server/resources/chat/server.luau) assigns story players to zone 1 and can temporarily isolate a story scene. This is resource policy, not an extra protocol. The server can show separate list entries without running two simulations.
 
 An object's zone follows its owner. The server tracks ownership; a client simulates its assigned objects. When the owner leaves a zone, `give_up` can transfer an object to an eligible peer in the old zone or remove it. Check owner changes before interpreting gaps in an object's history. Relevance is not a zone boundary: the server uses a 400 m relevance radius and a one-second far update interval for state. Voice has separate range checks.
 

@@ -41,7 +41,8 @@ pub struct About(Arc<Mutex<Inner>>);
 
 #[derive(Default)]
 struct Inner {
-    entries: Vec<Listed>,
+    /// Fingerprint and ready-to-send datagram for each mode.
+    entries: Vec<(String, Arc<str>)>,
     /// Addresses it is reached at from outside (`1.2.3.4:30120`).
     known: Vec<String>,
 }
@@ -50,13 +51,15 @@ impl About {
     /// Each of `listings` with its key (one, or free roam and story mode
     /// apart), joined on `port` here.
     pub fn set(&self, listings: &[(Listing, String)], port: u16) {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).entries = listings
+        // Prepare each reply once per heartbeat, outside the lock.
+        let entries = listings
             .iter()
-            .map(|(l, key)| {
-                let listing = Listing { port, address: None, ..l.clone() };
-                Listed { listing, key: key.clone(), join: String::new(), seen: 0 }
-            })
+            .filter_map(|(l, key)| Some((l.fingerprint.clone(), packet(l, key, port)?)))
             .collect();
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entries = entries;
     }
 
     pub fn known_as(&self, address: &str) {
@@ -66,27 +69,94 @@ impl About {
         }
     }
 
-    fn answers(&self, what: &str) -> Vec<String> {
+    fn answers(&self, what: &str) -> Vec<Arc<str>> {
         let i = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let named = i.known.iter().any(|k| k.eq_ignore_ascii_case(what));
+        let all = what == "*" || i.known.iter().any(|k| k.eq_ignore_ascii_case(what));
         i.entries
             .iter()
-            .filter(|e| what == "*" || named || crate::meet::means(what, &e.listing.fingerprint))
-            .filter_map(|e| {
-                let mut e = e.clone();
-                loop {
-                    let text = format!("{ANSWER}{}", serde_json::to_string(&e).ok()?);
-                    if text.len() <= MOST {
-                        return Some(text);
-                    }
-                    // Too long for a datagram: the description goes, then players.
-                    if std::mem::take(&mut e.listing.description).is_empty() {
-                        e.listing.players.pop()?;
-                    }
-                }
-            })
+            .filter(|(fingerprint, _)| all || crate::meet::means(what, fingerprint))
+            .map(|(_, packet)| Arc::clone(packet))
             .collect()
     }
+}
+
+/// A LAN reply borrows the roster for this heartbeat. The address comes from
+/// the datagram, and older readers already default a missing description.
+#[derive(serde::Serialize)]
+struct Reply<'a> {
+    name: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    description: &'a str,
+    tags: &'a [String],
+    port: u16,
+    players: &'a [String],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    player_count: Option<u32>,
+    max_players: u32,
+    fingerprint: &'a str,
+    version: u32,
+    key: &'a str,
+    join: &'static str,
+    seen: u64,
+}
+
+fn packet(listing: &Listing, key: &str, port: u16) -> Option<Arc<str>> {
+    let mut reply = Reply {
+        name: &listing.name,
+        description: &listing.description,
+        tags: &listing.tags,
+        port,
+        players: &listing.players,
+        player_count: listing.count_for(listing.players.len()),
+        max_players: listing.max_players,
+        fingerprint: &listing.fingerprint,
+        version: listing.version,
+        key,
+        join: "",
+        seen: 0,
+    };
+    // Stop serializing as soon as a packet fills, even for a huge roster.
+    let mut buffer = [0; MOST];
+    buffer[..ANSWER.len()].copy_from_slice(ANSWER.as_bytes());
+    let encode = |reply: &Reply, buffer: &mut [u8]| {
+        let mut space = &mut buffer[ANSWER.len()..];
+        serde_json::to_writer(&mut space, reply).ok()?;
+        Some(MOST - space.len())
+    };
+    let len = encode(&reply, &mut buffer)
+        .or_else(|| {
+            if reply.description.is_empty() {
+                return None;
+            }
+            reply.description = "";
+            encode(&reply, &mut buffer)
+        })
+        .or_else(|| {
+            // Keep the largest prefix of complete names, accounting for JSON
+            // escapes and separators. Only a shortened roster needs the count.
+            let players = reply.players;
+            reply.player_count = listing.count_for(0);
+            reply.players = &[];
+            let base = encode(&reply, &mut buffer)?;
+            let mut space = &mut buffer[base..];
+            let mut kept = 0;
+            for name in players {
+                if kept != 0 {
+                    let Some(rest) = space.get_mut(1..) else {
+                        break;
+                    };
+                    space = rest;
+                }
+                if serde_json::to_writer(&mut space, name).is_err() {
+                    break;
+                }
+                kept += 1;
+            }
+            reply.players = &players[..kept];
+            reply.player_count = listing.count_for(kept);
+            encode(&reply, &mut buffer)
+        })?;
+    std::str::from_utf8(&buffer[..len]).ok().map(Arc::from)
 }
 
 /// Answers for a server that listens on `ip`, until the runtime ends. False: no
@@ -260,6 +330,66 @@ mod tests {
         let mut all: Vec<_> = ask("*").into_iter().map(|s| s.listing.name).filter(|n| n == "one" || n == "two").collect();
         all.sort();
         assert_eq!(all, ["one", "two"]);
+    }
+
+    #[test]
+    fn a_short_roster_keeps_its_total_and_only_whole_names() {
+        let mut l = Listing {
+            name: "local".into(),
+            description: "d".repeat(MOST),
+            players: vec!["a\"\\\n東京".into(); 256],
+            fingerprint: "ab".repeat(32),
+            max_players: 256,
+            ..Default::default()
+        };
+        let text = packet(&l, "k", 4).unwrap();
+        assert!(text.len() <= MOST);
+        let parsed: Listed = serde_json::from_str(text.strip_prefix(ANSWER).unwrap()).unwrap();
+        let got = parsed.listing;
+        assert_eq!(got.occupancy(), 256);
+        assert!(got.description.is_empty());
+        assert!(!got.players.is_empty() && got.players.len() < 256);
+        assert_eq!(got.players, l.players[..got.players.len()]);
+        assert!(text.len() + 1 + serde_json::to_vec(&l.players[0]).unwrap().len() > MOST);
+
+        l.players[0] = "x".repeat(MOST);
+        let text = packet(&l, "k", 4).unwrap();
+        let parsed: Listed = serde_json::from_str(text.strip_prefix(ANSWER).unwrap()).unwrap();
+        assert!(parsed.listing.players.is_empty());
+        assert_eq!(parsed.listing.occupancy(), 256);
+        l.name = "x".repeat(MOST);
+        assert!(packet(&l, "k", 4).is_none());
+    }
+
+    #[test]
+    fn a_heartbeat_replaces_every_reply_and_small_rosters_need_no_count() {
+        let a = about("first", "ab");
+        let old = a.answers("*").pop().unwrap();
+        let mut l = Listing {
+            name: "second".into(),
+            description: "description".into(),
+            tags: vec!["test".into()],
+            address: Some("host".into()),
+            port: 1,
+            players: vec!["p".into()],
+            fingerprint: "cd".repeat(32),
+            version: 11,
+            max_players: 8,
+            ..Default::default()
+        };
+        a.set(&[(l.clone(), "k".into())], 4);
+        assert!(a.answers(&"ab".repeat(32)).is_empty());
+        let text = a.answers(&l.fingerprint).pop().unwrap();
+        assert_ne!(old, text);
+        assert!(!text.contains("player_count"));
+        let parsed: Listed = serde_json::from_str(text.strip_prefix(ANSWER).unwrap()).unwrap();
+        l.port = 4;
+        l.address = None;
+        assert_eq!(parsed.listing, l);
+        assert_eq!(parsed.listing.occupancy(), 1);
+        assert_eq!(parsed.key, "k");
+        a.set(&[], 4);
+        assert!(a.answers("*").is_empty());
     }
 
     #[test]

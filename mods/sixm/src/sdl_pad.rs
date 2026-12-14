@@ -93,7 +93,7 @@ fn put_back(patches: &[(&AtomicUsize, usize, usize)]) -> bool {
 }
 
 #[cfg(windows)]
-pub use win::{read, take_note, uninstall};
+pub use win::{discover, read, take_note, uninstall};
 
 #[cfg(not(windows))]
 pub fn read() -> Option<RawPad> {
@@ -182,7 +182,9 @@ mod win {
             }
         }
         // SAFETY: as above.
-        unsafe { real(pad, button) }
+        let down = unsafe { real(pad, button) };
+        let bit = BUTTONS.iter().find(|&&(b, _)| b == button).map_or(0, |&(_, bit)| bit);
+        crate::pad_keys::button(pad as usize, button, bit, down)
     }
 
     /// The runner's SDL_GetGamepadAxis, at rest while sixm holds the input.
@@ -195,7 +197,8 @@ mod win {
             return 0;
         }
         // SAFETY: as above.
-        unsafe { std::mem::transmute::<usize, Axis>(real)(pad, axis) }
+        let value = unsafe { std::mem::transmute::<usize, Axis>(real)(pad, axis) };
+        crate::pad_keys::axis(pad as usize, axis, value)
     }
 
     fn note(text: String) {
@@ -209,6 +212,10 @@ mod win {
 
     /// SDL3 in this process, once the runner has loaded it; its entries
     /// swapped the first time it is found.
+    pub fn discover() {
+        let _ = sdl();
+    }
+
     fn sdl() -> Option<Sdl> {
         let mut held = SDL.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: a lookup of a module already loaded; no reference is taken.

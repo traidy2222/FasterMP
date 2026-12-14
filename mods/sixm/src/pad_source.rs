@@ -3,7 +3,7 @@ use larp_mod_api::{Mod, RawPad, pad};
 // XInput uses 0x0004/0x0008 for D-pad Left/Right. The mod
 // API uses those same two bits for A/B. Translate before routing.
 #[cfg(any(windows, test))]
-const MAP: [(u16, u32); 14] = [
+pub(crate) const MAP: [(u16, u32); 14] = [
     (0x0001, pad::UP), (0x0002, pad::DOWN), (0x0004, pad::LEFT), (0x0008, pad::RIGHT),
     (0x0010, pad::MENU), (0x0020, pad::VIEW), (0x0040, pad::LEFT_STICK),
     (0x0080, pad::RIGHT_STICK), (0x0100, pad::LEFT_SHOULDER), (0x0200, pad::RIGHT_SHOULDER),
@@ -106,8 +106,15 @@ mod physical {
     }
     fn poll() {
         let mut active = None;
+        let mut discover = std::time::Instant::now();
         let mut taps = Taps::default();
         while RUN.load(Ordering::Acquire) {
+            // A pad may also be visible to XInput even though the runner
+            // takes its input from SDL. Discover SDL in that case too.
+            if active.is_some_and(|slot| slot != SDL_SLOT) && std::time::Instant::now() >= discover {
+                crate::sdl_pad::discover();
+                discover = std::time::Instant::now() + Duration::from_millis(400);
+            }
             let previous = active;
             let next = if let Some(slot) = previous {
                 read(slot).map(|p| (slot, p))
@@ -182,6 +189,8 @@ pub fn begin_frame() {
 pub fn sample(m: &Mod) -> Option<RawPad> {
     #[cfg(windows)]
     if let Some(p) = physical::frame().raw { return Some(p); }
+    #[cfg(windows)]
+    if crate::pad_keys::raw_only() { return None; }
     m.pad()
 }
 /// Whether LB or RB in `mask` was tapped since the last tick: pressed and let
@@ -205,6 +214,8 @@ pub fn pressed(m: &Mod, mask: u32) -> bool {
         let frame = physical::frame();
         if frame.raw.is_some() { return frame.edges & mask != 0; }
     }
+    #[cfg(windows)]
+    if crate::pad_keys::raw_only() { return false; }
     m.pad_pressed(mask)
 }
 

@@ -485,13 +485,13 @@ pub(crate) fn draw(m: &Mod, view: &View) {
         }
         rects_left -= needed;
         let mut available = true;
-        plate.draw(&label, &badge, |x, y, w, h, ink| {
+        crate::low_fps::span("plate_fallback", || plate.draw(&label, &badge, |x, y, w, h, ink| {
             if available {
                 let [r, g, b, a] = color(ink, opacity);
                 available =
                     script::draw::draw_rect_rt(m, -1, x, y, w, h, 0.0, r, g, b, a).is_some();
             }
-        });
+        }));
         if !available {
             break;
         }

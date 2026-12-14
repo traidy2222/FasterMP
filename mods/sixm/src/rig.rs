@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 
 #[cfg(windows)]
-mod direct;
+pub(crate) mod direct;
 #[cfg(windows)]
 mod test_log;
 #[cfg(windows)]

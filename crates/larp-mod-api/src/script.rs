@@ -4604,9 +4604,9 @@ pub mod ped {
     pub fn get_ped_blackboard_hash(m: &Mod, p0: Guid, p1: i32) -> Option<u64> {
         m.call(crate::natives::ped::_GET_PED_BLACKBOARD_HASH, &Args::new().guid(p0).int(p1)).map(|r| r.0[0])
     }
-    /// `int _GET_PED_BRAWLING_STYLE(Ped p0)`
-    pub fn get_ped_brawling_style(m: &Mod, p0: Guid) -> Option<i32> {
-        m.call(crate::natives::ped::_GET_PED_BRAWLING_STYLE, &Args::new().guid(p0)).map(|r| r.int())
+    /// `int _GET_PED_BRAWLING_STYLE(Ped ped)`
+    pub fn get_ped_brawling_style(m: &Mod, ped: Guid) -> Option<i32> {
+        m.call(crate::natives::ped::_GET_PED_BRAWLING_STYLE, &Args::new().guid(ped)).map(|r| r.int())
     }
     /// `bool _GET_PED_COMBAT_ATTRIBUTE(Ped p0, int p1)`
     pub fn get_ped_combat_attribute(m: &Mod, p0: Guid, p1: i32) -> Option<bool> {
@@ -4878,9 +4878,9 @@ pub mod ped {
     pub fn set_ped_blackboard_int(m: &Mod, p0: Guid, p1: i32, p2: i32, p3: i32) -> Option<()> {
         m.call(crate::natives::ped::_SET_PED_BLACKBOARD_INT, &Args::new().guid(p0).int(p1).int(p2).int(p3)).map(|_| ())
     }
-    /// `void _SET_PED_BRAWLING_STYLE(Ped p0, int p1)`
-    pub fn set_ped_brawling_style(m: &Mod, p0: Guid, p1: i32) -> Option<()> {
-        m.call(crate::natives::ped::_SET_PED_BRAWLING_STYLE, &Args::new().guid(p0).int(p1)).map(|_| ())
+    /// `void _SET_PED_BRAWLING_STYLE(Ped ped, int style)`
+    pub fn set_ped_brawling_style(m: &Mod, ped: Guid, style: i32) -> Option<()> {
+        m.call(crate::natives::ped::_SET_PED_BRAWLING_STYLE, &Args::new().guid(ped).int(style)).map(|_| ())
     }
     /// `void _SET_PED_CAN_BE_LASSOED(Ped p0, int p1)`
     pub fn set_ped_can_be_lassoed(m: &Mod, p0: Guid, p1: i32) -> Option<()> {

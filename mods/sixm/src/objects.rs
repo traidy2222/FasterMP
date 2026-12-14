@@ -367,6 +367,7 @@ fn legacy_and_denied_street_cars_are_not_pending_grants() {
 
 pub fn left_street_driver(){street_book().active=None;}
 pub fn enroll_driver(m:&Mod,c:&Client,ped:Guid,car:Guid,s:&larp_net::PlayerState)->bool {
+    if !crate::story::free(m) { return false; }
     let Some(session)=c.enrollment_session() else {return false};
     if s.seat!=-1 || s.vehicle==0 || world::seat_occupant(m,car,-1)!=Some(Some(ped)) {return false}
     // No claim against mission/script cars, existing parking grants, or locally generated replicas.
@@ -439,6 +440,12 @@ pub fn paint_vehicle(view: &View, id: u32) -> Option<(Guid, u64)> {
 
 /// Shared objects' vehicles here with their owners and models, for puppets
 /// to sit in.
+/// Each shared car here: its object id and the game's car.
+pub fn vehicle_ids(view: &View) -> Vec<(u32, Guid)> {
+    let o = objects();
+    view.objects.values().filter_map(|n| o.by_id.get(&n.id).and_then(|l| l.slot.guid()).map(|g| (n.id, g))).collect()
+}
+
 pub fn vehicles(view: &View) -> Vec<(u32, Guid, u64)> {
     let o = objects();
     view.objects.values().filter_map(|n| o.by_id.get(&n.id).and_then(|l| l.slot.guid()).map(|g| (n.owner, g, n.model))).collect()
@@ -459,12 +466,19 @@ pub fn unbound_cars(view: &View) -> BTreeMap<u32, Vec<(u64, Vector3)>> {
 }
 
 /// Deletes every object's vehicle here (disconnected, or the mod going).
+pub(crate) fn forget_session() {
+    objects().by_id.clear();
+    *street_book() = StreetBook::default();
+    crate::parked::clear();
+}
+
 pub fn clear(m: &Mod) {
     *street_book()=StreetBook::default(); crate::parked::clear();
     let all: Vec<Local> = std::mem::take(&mut objects().by_id).into_values().collect();
     for mut l in all {
         // A parked car we run is the game's own: it stays.
         if let Some(g) = l.slot.guid() {
+            if !crate::story::free(m) && !puppets::story_car(m,g) { continue; }
             l.copied.stop_horn_and_reset_lights(m, g);
             crate::vehicle_lights::forget_vehicle(g);
             if !l.street_native && !(l.parked_native && l.parked && l.doing == "ours") {
@@ -669,6 +683,7 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
     let gone_n = gone.len();
     for mut l in gone {
         if let Some(g) = l.slot.guid() {
+            if !crate::story::free(m) && !puppets::story_car(m,g) { continue; }
             l.copied.stop_horn_and_reset_lights(m, g);
             crate::vehicle_lights::forget_vehicle(g);
             if !l.street_native && !(l.parked_native && l.parked && l.owner == me) {
@@ -686,6 +701,8 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
     {
         let locals = objects();
         for (id, net) in tick_vehicles(&view.objects, only) {
+            // No native street/parked claims, even from older peers.
+            if !crate::story::free(m) && (!manual(net) || net.street.is_some() || net.claims_local_parked(me,view.street_session)) { continue; }
             let parked = net.tag & larp_net::PARKED_TAG != 0 && net.street.is_none()
                 && !driven_by_owner(view, *id, net.owner);
             let priority = if manual(net) { 0 } else if !parked { 1 } else { 2 };
@@ -718,6 +735,9 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
             outer_parked += 1;
         }
         let kept = objects().by_id.remove(id);
+        if !crate::story::free(m) && kept.as_ref().and_then(|l| l.slot.guid())
+            .is_some_and(|g| !crate::direct_car::for_slot(g,puppets::VehicleKey::Manual(*id))
+                || !puppets::story_car(m,g)) { continue; }
         // An empty car we shared and no longer know (answered too late): taken
         // off the list. Making it would put a second one on top of the first.
         let mut original=None;
@@ -844,7 +864,7 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
         let background = !manual(net) && net.street.is_none() && !owner_driving;
         // Its spot is searched only when it may be asked for now
         // (puppets::vehicle_turn_open): drive_slot turns it away otherwise.
-        if matches!(l.slot, Slot::None) && puppets::vehicle_turn_open(key, background) {
+        if matches!(l.slot, Slot::None) && crate::low_fps::span("car_gate", || puppets::vehicle_turn_open(key, background)) {
             let now = Instant::now();
             let waiting = l.blocked_until.is_some_and(|until| now < until);
             if waiting || world::closest_vehicle(m, at, 2.5, 0).is_some_and(|g| {
@@ -871,7 +891,7 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
         if l.copied.far_tier.is_none() && let Some(car) = l.slot.guid() {
             crate::far_cars::forget(m, car);
         }
-        puppets::drive_slot(m, &mut l.slot, Some(key), net.model, at, heading, None, background);
+        crate::low_fps::span("car_slot", || puppets::drive_slot(m, &mut l.slot, Some(key), net.model, at, heading, None, background));
         let Some(veh) = l.slot.guid() else {
             l.settle = None;
             if manual(net) && !l.bound
@@ -924,13 +944,13 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
             // retained owner appearance with a newly generated local copy.
             let now = Instant::now();
             let active_driver = player.is_some_and(|p| {
-                world::vehicle_of(m, p) == Some(veh) && world::seat_of(m, p, veh) == Some(-1)
+                crate::low_fps::span("car_vehicle", || world::vehicle_of(m, p)) == Some(veh) && crate::low_fps::span("car_seat", || world::seat_of(m, p, veh)) == Some(-1)
             });
             // Work our copy's remote fit still owed (a siren muted by a lightbar
             // it sent) goes with the car into the handover.
             l.looks_sender.carry_owed(l.looks_receiver.take_owed());
             if view.vehicle_looks {
-                crate::vehicle_looks::drive_local(
+                crate::low_fps::span("car_looks", || crate::vehicle_looks::drive_local(
                     m,
                     client,
                     &mut l.looks_sender,
@@ -939,7 +959,7 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
                     net.model,
                     net.looks.as_ref(),
                     active_driver,
-                );
+                ));
             } else if let Some(epoch) = net.paint_epoch
                 && net.paint.is_none() && l.bound && now >= l.next_paint_read
             {
@@ -949,17 +969,17 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
                 }
             }
             let driving_here = player.is_some_and(|p| {
-                world::vehicle_of(m, p) == Some(veh) && world::seat_of(m, p, veh) == Some(-1)
+                crate::low_fps::span("car_vehicle", || world::vehicle_of(m, p)) == Some(veh) && crate::low_fps::span("car_seat", || world::seat_of(m, p, veh)) == Some(-1)
             });
-            let read_switches = |driver_ped: Option<Guid>| crate::vehicle_lights::VehicleSwitchSample {
+            let read_switches = |driver_ped: Option<Guid>| crate::low_fps::span("car_switches", || crate::vehicle_lights::VehicleSwitchSample {
                 doors: world::open_doors(m, veh),
                 engine: world::engine_running(m, veh),
                 lights: crate::vehicle_lights::sample_local(m, veh, driver_ped, now),
-            };
+            });
             let post_exit_sample = if driving_here {
                 None
             } else {
-                let other_driver = matches!(world::seat_occupant(m, veh, -1), Some(Some(_)));
+                let other_driver = matches!(crate::low_fps::span("car_seat", || world::seat_occupant(m, veh, -1)), Some(Some(_)));
                 l.local_sync.poll_post_exit(veh, other_driver, now, || read_switches(None))
             };
             // A parked car standing still says so once a second, unless post-exit grace
@@ -972,7 +992,7 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
                 seen.elapsed() <= Duration::from_secs(2) && s.seat_parent == *id
                     && s.flags & larp_net::flags::IN_VEHICLE != 0
             });
-            let waiting_ground = settling(m, veh, net.model, remote, &mut l.settle, Instant::now());
+            let waiting_ground = crate::low_fps::span("car_settle", || settling(m, veh, net.model, remote, &mut l.settle, Instant::now()));
             if send_due && !waiting_ground
                 && let Some(c) = game::coords(m, veh)
             {
@@ -1004,7 +1024,7 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
                         s.heading = r.z.rem_euclid(360.0);
                     }
                 }
-                s.aim = crate::damage::of(m, veh);
+                s.aim = crate::low_fps::span("car_damage", || crate::damage::of(m, veh));
                 if driving_here {
                     s.aim[1] = crate::drive::read(m);
                     s.driver_inputs = crate::drive::read_inputs(m, veh, net.model);
@@ -1023,7 +1043,7 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
                 o.seq = o.seq.wrapping_add(1);
                 s.seq = o.seq;
                 drop(o);
-                client.send_object_state(*id, s);
+                crate::low_fps::span("car_send", || client.send_object_state(*id, s));
                 l.last_sent = Some(now);
             }
         } else {
@@ -1053,7 +1073,7 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
             }
             // Someone else's: in its driver's seat, ask for it; else follow
             // its owner's states.
-            let driving = player.is_some_and(|p| world::vehicle_of(m, p) == Some(veh) && world::seat_of(m, p, veh) == Some(-1))
+            let driving = player.is_some_and(|p| crate::low_fps::span("car_vehicle", || world::vehicle_of(m, p)) == Some(veh) && crate::low_fps::span("car_seat", || world::seat_of(m, p, veh)) == Some(-1))
                 && !crate::ride::is_remotely_driven(m, view, veh, Some(*id));
             if driving {
                 crate::drive::release(m, veh, false);
@@ -1123,6 +1143,10 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
 pub fn apply(m: &Mod, impact: &Impact) -> bool {
     let EntityRef::Object(id) = impact.target else { return false };
     let Some(car) = objects().by_id.get(&id).filter(|l| l.doing == "ours").and_then(|l| l.slot.guid()) else { return false };
+    // Combat dispatch can precede the ordinary object reconciliation pass.
+    if !crate::story::free(m) && (!crate::story::active(m)
+        || !crate::direct_car::for_slot(car,puppets::VehicleKey::Manual(id))
+        || !puppets::story_car(m,car)) { return false; }
     crate::damage::hurt(m, car, impact.damage);
     m.log(&format!("objects: {id} ({car}) took {} damage", impact.damage));
     true

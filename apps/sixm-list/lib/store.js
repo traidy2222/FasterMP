@@ -8,6 +8,8 @@
 
 import { readLimits, DEFAULT_MAX_SERVERS, DEFAULT_MAX_SERVERS_PER_IP, TOKEN_UNITS, refillUnitsPerMs } from "./limits.js";
 
+import { deploymentSeed, publicHints } from "./seed.js";
+
 const URL_ = process.env.UPSTASH_REDIS_REST_URL || process.env.KV_REST_API_URL;
 const TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN || process.env.KV_REST_API_TOKEN;
 
@@ -669,11 +671,12 @@ return result
 `;
 
 export function createSyncedStore({ url, token, fetchImpl = fetch, now = () => Date.now(),
-  prefix = DEFAULT_PREFIX, limits = readLimits() }) {
+  prefix = DEFAULT_PREFIX, limits = readLimits(), seed, waitMs }) {
   const { maxServers, maxServersPerIp } = limits;
   // Reserve room for ten minutes of departures without charging them as live.
   const limit = maxServers + Math.max(maxServers, 2000);
   const memory = createMemoryStore({ now });
+  const hints = publicHints({ now, maxServers, seed, waitMs });
   const changed = new Map();
   const gone = new Map();
   // A shared snapshot must not spend this instance's pending allowance.
@@ -721,6 +724,7 @@ export function createSyncedStore({ url, token, fetchImpl = fetch, now = () => D
       const rows = [];
       for (let i = 0; i < result.length; i += 2) rows.push([result[i], JSON.parse(result[i+1])]);
       // This snapshot includes our writes and excludes entries refused by caps.
+      hints.reset();
       memory.clearRecords();
       gone.clear();
       changed.clear();
@@ -728,6 +732,9 @@ export function createSyncedStore({ url, token, fetchImpl = fetch, now = () => D
       for (const [k, m] of rows) {
         if (m.gone) gone.set(k, m);
         else memory.merge(k, m);
+      }
+      for (const row of await memory.all()) {
+        hints.remember(row);
       }
       next = now() + SYNC_EVERY_MS;
     } catch (e) {
@@ -741,10 +748,21 @@ export function createSyncedStore({ url, token, fetchImpl = fetch, now = () => D
     now,
     get: (key) => queue(async () => { await sync(); return memory.get(key); }),
     all: () => queue(async () => { await sync(); return memory.all(); }),
+    async display(probe) {
+      await queue(() => sync());
+      // Never hold the mutation queue across a peer request. A peer GET cannot
+      // start another GET, even when the deployment routes us back to ourselves.
+      if (!probe && now() < pause) await hints.refresh(gone);
+      return queue(async () => {
+        const servers = await memory.all();
+        return now() < pause ? hints.show(servers) : { servers, cacheable: true };
+      });
+    },
     put: (key, value, seconds, opts = {}) => queue(async () => {
       if (gone.get(key)?.value.time >= value.time) return { ok: false, reason: "old" };
       const done = await memory.put(key, value, seconds, { maxServers, maxServersPerIp, ...opts, beatTime: value.time });
       if (done.ok) {
+        hints.remember(value);
         gone.delete(key);
         unseen.delete(key);
         const m = memory.record(key);
@@ -766,6 +784,7 @@ export function createSyncedStore({ url, token, fetchImpl = fetch, now = () => D
       if (done.ok) {
         const m = { gone: true, value: { key, time }, owner: "", until: now() + 600_000 };
         if (!seen && !gone.has(key)) unseen.add(key);
+        hints.forget(key);
         gone.set(key, m);
         changed.set(key, m);
         const ms = now();
@@ -781,7 +800,7 @@ export function createSyncedStore({ url, token, fetchImpl = fetch, now = () => D
   };
 }
 
-const defaultStore = URL_ && TOKEN ? createSyncedStore({ url: URL_, token: TOKEN }) : createMemoryStore();
+const defaultStore = URL_ && TOKEN ? createSyncedStore({ url: URL_, token: TOKEN, seed: deploymentSeed() }) : createMemoryStore();
 let active = defaultStore;
 
 export let kind = active.kind;
@@ -802,3 +821,4 @@ export const remove = (key, opts) => active.remove(key, opts);
 export const all = () => active.all();
 /** Consume one per-IP rate-limit token. */
 export const takeToken = (bucket, ip, ratePerMin, burst) => active.takeToken(bucket, ip, ratePerMin, burst);
+export const display = async probe => active.display ? active.display(probe) : { servers: await active.all(), cacheable: true };

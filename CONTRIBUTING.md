@@ -10,9 +10,12 @@ Windows, Rust (the version in `rust-toolchain.toml` installs itself with rustup)
 build tools.
 
 ```
-cargo build --release -p sixm-server -p sixm
+cargo build --release -p sixm-server -p sixm -p sixm-host
 cargo test -p larp-net -p sixm-script -p sixm-server -p sixm
 ```
+
+To try your build in the game, copy both `sixm.dll` and `sixm_host.dll` from `target/release` into your runner's
+mods folder.
 
 The tests need no game. Anything that needs the running game (natives, spawning, replication) cannot be
 tested in CI: say in your pull request what you checked in the game and what you did not.

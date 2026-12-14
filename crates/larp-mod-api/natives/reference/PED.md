@@ -317,7 +317,7 @@
 | 4DDFB6DC7BD01457 |  | slots `v i` -> `q` |  | title+0x4bcbf10 |
 | BF1794B1E83F8039 | GET_PED_BONE_COORDS | Vector3 GET_PED_BONE_COORDS(Ped ped, int boneTag, Vector3 offset) | ours | title+0x4BCBF70. A bone TAG, looked up safely: an unknown tag gives the entity's own position (no fault). GTA V's head tag 31086 is unknown here; 21030 (RDR2's head) resolves to a bone but moved under 2 cm between crouched and standing, so it is not a crouch signal. |
 | 41A551CEC0BD72F7 | GET_PED_BONE_INDEX | int GET_PED_BONE_INDEX(Ped ped, int boneTag) | ours | title+0x4BCBFF0. -1 for an unknown tag (31086 is unknown). |
-| BBA013AE1394A641 | _GET_PED_BRAWLING_STYLE | int _GET_PED_BRAWLING_STYLE(Ped p0) | db | title+0x4bcc070 |
+| BBA013AE1394A641 | _GET_PED_BRAWLING_STYLE | int _GET_PED_BRAWLING_STYLE(Ped ped) | ours | Live 189: own character 0x1f1bec15; created humans differed by model. |
 | 4D2D23A6E9001BD5 | GET_PED_CAUSE_OF_DEATH | Any GET_PED_CAUSE_OF_DEATH(Ped p0) | db | title+0x4bcc0f0 |
 | 376D4AEC811ACEE7 | GET_PED_CONFIG_FLAG | bool GET_PED_CONFIG_FLAG(Ped p0, int p1) | db | title+0x4bcc150 |
 | 294D59B6750719B8 |  | slots `v q q` -> `q` |  | title+0x4bcc1b0 |
@@ -641,7 +641,7 @@
 | B3C09450A0ACFEF3 | _SET_PED_BLACKBOARD_INT | void _SET_PED_BLACKBOARD_INT(Ped p0, int p1, int p2, int p3) | db | title+0x4bd7d20 |
 | A65DE3A60F3447F0 |  | slots `v i i` -> `-` |  | title+0x4bd7d80 |
 | F7BC525D02CEA2CF |  | slots `q q f` -> `-` |  | title+0x4bd7de0 |
-| D7732A927457C33B | _SET_PED_BRAWLING_STYLE | void _SET_PED_BRAWLING_STYLE(Ped p0, int p1) | db | title+0x4bd7e70 |
+| D7732A927457C33B | _SET_PED_BRAWLING_STYLE | void _SET_PED_BRAWLING_STYLE(Ped ped, int style) | ours | Live 189: restoring the original style restored melee action twice (0/12 to 8/12 each time). |
 | EC4B37BE93C4B292 | SET_PED_CAN_ARM_IK | void SET_PED_CAN_ARM_IK(Ped p0, int p1) | db | title+0x4bd7ef0 |
 | 2753BEA2BB08AA07 |  | slots `q q i` -> `-` |  | title+0x4bd7f70 |
 | 20881BB60296BC49 | _SET_PED_CAN_BE_LASSOED | void _SET_PED_CAN_BE_LASSOED(Ped p0, int p1) | db | title+0x4bd7ff0 |

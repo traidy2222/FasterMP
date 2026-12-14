@@ -111,10 +111,10 @@ select their Free Roam listing and confirm the mode change only when
 ready to reload. A long load can cancel a pending join; once the world
 is visible, check `players` and select the listing again if needed. A direct address does not carry that listing's mode.
 
-Compare `/players` with `/roster` and F9 `players`. Check `/zone` and F9
+Compare `/players` with `/roster` and F9 `players`. Check the zones in `/players` and F9
 `story` on both clients. Wait for story cutscenes to end. Free roam
 normally uses 0, story uses 1. If both in free roam but in different
-zones, return to `/zone 0`. If you turned player copies off, use F9
+zones, ask an admin to use `/zone #id 0`. If you turned player copies off, use F9
 `puppets on`. `/blips on` affects markers, not who shares your zone.
 
 ## No sound or microphone

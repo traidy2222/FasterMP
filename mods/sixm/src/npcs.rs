@@ -181,30 +181,113 @@ fn no_observer(at: Vector3, positions: impl Iterator<Item = ([f32; 3], Duration)
     !positions.into_iter().any(|(p, age)| age <= OBSERVER_GRACE && (p[0] - at.x).hypot(p[1] - at.y) < SEEN)
 }
 
-/// The ambient caps last written: (people held, traffic held). `None` after a
-/// load, so the first tick writes the state whatever an earlier copy of the
-/// mod left.
-static HELD: Mutex<Option<(bool, bool)>> = Mutex::new(None);
-
-/// Keeps the game from making its own people or traffic where another
-/// player's world is shown instead ([`world::ambient_caps`]), and gives them
-/// back the moment it is not. The per-frame densities stay as well: they
-/// cover the frame the cap changes in.
-fn hold_population(m: &Mod, people: bool, traffic: bool) {
-    let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
-    if *held == Some((people, traffic)) { return; }
-    *held = Some((people, traffic));
-    world::ambient_caps(m, if traffic { 0.0 } else { 1.0 }, if people { 0.0 } else { 1.0 });
-    m.log(&format!("npcs: the game's own people {}, traffic {}",
-        if people { "held" } else { "on" }, if traffic { "held" } else { "on" }));
+// Effective (traffic, people), not just the two hold flags: hosts can
+// change either ceiling while we stay on the same population source.
+type Caps = (f32, f32);
+const STOCK: Caps = (1.0, 1.0);
+#[derive(Clone, Copy)]
+struct Lane {
+    sent: Option<f32>,
+    failed: Option<(f32, Instant)>,
 }
 
-/// Gives the game its own population back (disconnected or unloading).
-pub fn release_population(m: &Mod) {
+impl Lane {
+    const NEW: Self = Self { sent: None, failed: None };
+
+    fn due(&self, target: f32, now: Instant, force: bool) -> bool {
+        self.sent != Some(target) && (force || self.failed.is_none_or(|(value, at)|
+            value != target || now.saturating_duration_since(at) >= Duration::from_millis(250)))
+    }
+
+    fn record(&mut self, target: f32, now: Instant, dispatched: bool) {
+        self.sent = dispatched.then_some(target);
+        self.failed = (!dispatched).then_some((target, now));
+    }
+}
+
+static HELD: Mutex<[Lane; 2]> = Mutex::new([Lane::NEW; 2]);
+
+fn population_caps(free: bool, world: Option<larp_net::World>, traffic: bool, people: bool) -> Caps {
+    if !free { return STOCK; }
+    let w = world.unwrap_or_default();
+    if !w.ambient { return (0.0, 0.0); }
+    (
+        if traffic { 0.0 } else { w.traffic.map_or(1.0, |d| d.value() as f32) },
+        if people { 0.0 } else { w.people.map_or(1.0, |d| d.value() as f32) },
+    )
+}
+
+fn hold_population(m: &Mod, next: Caps, force: bool) {
     let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
-    if held.is_some_and(|h| h == (false, false)) { return; }
-    *held = Some((false, false));
-    world::ambient_caps(m, 1.0, 1.0);
+    let now = Instant::now();
+    let targets = [next.0, next.1];
+    let request = [0, 1].map(|i| held[i].due(targets[i], now, force).then_some(targets[i]));
+    if request == [None, None] { return; }
+    let result = world::ambient_caps(m, request[0], request[1]);
+    for (lane, value) in result.into_iter().enumerate() {
+        if let Some(ok) = value {
+            held[lane].record(targets[lane], Instant::now(), ok);
+        }
+    }
+}
+
+/// Disconnect and unload get one immediate attempt, even during backoff.
+pub fn release_population(m: &Mod) {
+    hold_population(m, STOCK, true);
+}
+
+pub fn stock_tick(m: &Mod) {
+    hold_population(m, STOCK, false);
+}
+
+pub fn retry_restore(m: &Mod) {
+    let pending = HELD.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|l| l.failed.is_some());
+    if pending { stock_tick(m); }
+}
+
+#[test]
+fn density_precedence_and_lifetime() {
+    for free in [false, true] {
+        for ambient in [false, true] {
+            for traffic in [false, true] {
+                for people in [false, true] {
+                    for (t, p) in [(0.0, 1.0), (0.6, 0.4), (1.0, 0.0)] {
+                        let w = larp_net::World { ambient,
+                            traffic: Some(larp_net::proto::Density::try_from(t).unwrap()),
+                            people: Some(larp_net::proto::Density::try_from(p).unwrap()),
+                            ..Default::default() };
+                        let want = if !free { STOCK } else {
+                            (if ambient && !traffic { t as f32 } else { 0.0 },
+                             if ambient && !people { p as f32 } else { 0.0 })
+                        };
+                        assert_eq!(population_caps(free, Some(w), traffic, people), want);
+                    }
+                }
+            }
+        }
+    }
+    let legacy = population_caps(true, Some(Default::default()), false, false);
+    assert_eq!(legacy, STOCK);
+    let now = Instant::now();
+    let mut traffic = Lane::NEW;
+    let mut people = Lane::NEW;
+    traffic.record(0.0, now, true);
+    people.record(0.8, now, true);
+    assert!(traffic.due(0.5, now, false));
+    traffic.record(0.5, now, true);
+    assert!(!traffic.due(0.5, now, false));
+    traffic.record(0.0, now, false);
+    assert!(!traffic.due(0.0, now + Duration::from_millis(249), false));
+    assert!(traffic.due(0.0, now + Duration::from_millis(250), false));
+    assert!(!people.due(0.8, now + Duration::from_millis(250), false));
+    assert!(traffic.due(1.0, now, false));
+    traffic.record(1.0, now, false);
+    assert!(!traffic.due(1.0, now, false));
+    assert!(traffic.due(1.0, now, true));
+    assert!(traffic.due(1.0, now + Duration::from_millis(250), false));
+    traffic.record(1.0, now, true);
+    assert!(!traffic.due(1.0, now, false));
+    assert!(traffic.due(0.5, now, false));
 }
 
 /// Forgets every share (disconnected). The people stay: they are the game's.
@@ -253,7 +336,7 @@ pub fn riders(m: &Mod) -> String {
     let Some(all) = crate::pool::peds() else { return "this build's ped list is not known".into() };
     let mut said = Vec::new();
     for &g in &all {
-        let Some(car) = world::vehicle_of(m, g) else { continue };
+        let Some(car) = crate::low_fps::span("npc_vehicle", || world::vehicle_of(m, g)) else { continue };
         let far = game::coords(m, g).map_or(-1.0, |c| c.distance(here));
         said.push(format!("{far:.0}m {} {:.0}m/s", if world::ped_in_seat(m, car, -1) == Some(g) { "driver" } else { "rider" }, world::speed(m, car)));
     }
@@ -318,8 +401,8 @@ fn state_of(m: &Mod, g: Guid, seq: u32, time: u32) -> Option<PlayerState> {
     if game::in_any_vehicle(m, g)? {
         // A transient vehicle/seat lookup must not publish an on-foot sample
         // or turn a passenger into another network driver.
-        let car = world::vehicle_of(m, g)?;
-        if world::seat_occupant(m, car, -1) != Some(Some(g)) { return None; }
+        let car = crate::low_fps::span("npc_vehicle", || world::vehicle_of(m, g))?;
+        if crate::low_fps::span("npc_seat", || world::seat_occupant(m, car, -1)) != Some(Some(g)) { return None; }
         let at = game::coords(m, car)?;
         let v = world::velocity(m, car);
         s.pos = [at.x, at.y, at.z];
@@ -329,7 +412,7 @@ fn state_of(m: &Mod, g: Guid, seq: u32, time: u32) -> Option<PlayerState> {
         s.vehicle = world::model_of(m, car)?;
         s.flags = flags::IN_VEHICLE | flags::DRIVER | flags::ENGINE | (s.flags & flags::DEAD);
         s.seat = -1;
-        s.aim = crate::damage::of(m, car);
+        s.aim = crate::low_fps::span("npc_damage", || crate::damage::of(m, car));
         if let Some(r) = world::rotation(m, car) {
             (s.pitch, s.roll) = (r.x, r.y);
         }
@@ -439,7 +522,7 @@ fn realized_population(m: &Mod, view: &View, now: Instant) -> RealizedPopulation
                 && seen_cars.insert(car) {
                 cars.push((model, at));
                 if state.flags & flags::DRIVER != 0
-                    && world::seat_occupant(m, car, -1) == Some(Some(ped))
+                    && crate::low_fps::span("npc_seat", || world::seat_occupant(m, car, -1)) == Some(Some(ped))
                 {
                     by_id.insert(id, (MOVING, at));
                 }
@@ -521,6 +604,7 @@ fn moving_scan_keeps_the_original_boundary() {
 
 /// Every tick while connected.
 pub fn tick(m: &Mod, client: &Client, view: &View) {
+    if !crate::story::free(m) { return; }
     let Some(me) = view.id else { return };
     if !world::screen_faded_in(m) {
         return;
@@ -560,7 +644,8 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
     if lanes[FOOT] { world::ambient_ped_density(m, 0.0); }
     if lanes[MOVING] { world::ambient_moving_density(m, 0.0); }
     if lanes[PARKED] { world::ambient_parked_density(m, 0.0); }
-    hold_population(m, lanes[FOOT], lanes[MOVING] || lanes[PARKED]);
+    hold_population(m, population_caps(true, view.world_now().map(crate::race::locked),
+        lanes[MOVING] || lanes[PARKED], lanes[FOOT]), false);
 
     // Our objects: shares answered, NPCs handed to us, and what went.
     let ours: Vec<(u32, u32)> = view.objects.values().filter(|o| o.kind == ObjectKind::Ped && o.owner == me).map(|o| (o.id, o.tag)).collect();
@@ -647,9 +732,9 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
         }));
         let dead = world::is_dead(m, g);
         let stale = dead && dead_since.is_some_and(|t| t.elapsed() > DEAD_KEEP);
-        let car = world::vehicle_of(m, g);
+        let car = crate::low_fps::span("npc_vehicle", || world::vehicle_of(m, g));
         // In a car it is shared only as its driver, with traffic on.
-        let riding = car.is_some_and(|c| !traffic() || world::ped_in_seat(m, c, -1).is_some_and(|d| d != g));
+        let riding = car.is_some_and(|c| !traffic() || crate::low_fps::span("npc_seat", || world::ped_in_seat(m, c, -1)).is_some_and(|d| d != g));
         // Distance-based migration belongs to the server. Removing an NPC
         // earlier here would also remove it for an observer right beside it.
         if unwanted || stale || riding {
@@ -671,7 +756,7 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
             && let Some(mut sender) = with(|s| s.mine.get_mut(&id).map(|x| std::mem::take(&mut x.looks_sender)))
         {
             let baseline = view.objects.get(&id).and_then(|o| o.looks.as_ref());
-            crate::vehicle_looks::drive_local(m, client, &mut sender, id, car, car_model, baseline, false);
+            crate::low_fps::span("npc_looks", || crate::vehicle_looks::drive_local(m, client, &mut sender, id, car, car_model, baseline, false));
             with(|s| s.mine.get_mut(&id).map(|x| x.looks_sender = sender));
         }
         if last_sent.is_none_or(|t| t.elapsed() >= every) {
@@ -679,8 +764,8 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
                 s.seq = s.seq.wrapping_add(1);
                 s.seq
             });
-            if let Some(state) = state_of(m, g, seq, start.elapsed().as_millis() as u32) {
-                client.send_object_state(id, state);
+            if let Some(state) = crate::low_fps::span("npc_state", || state_of(m, g, seq, start.elapsed().as_millis() as u32)) {
+                crate::low_fps::span("npc_send", || client.send_object_state(id, state));
             }
             with(|s| s.mine.get_mut(&id).map(|x| x.last_sent = Some(now)));
         }
@@ -723,7 +808,7 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
     // People on foot.
     let mut cleared = 0;
     let mut new_foot = 0;
-    for g in people_around(m, here, turn) {
+    for g in crate::low_fps::span("npc_scan", || people_around(m, here, turn)) {
         if !ambient(m, g, player) {
             continue;
         }

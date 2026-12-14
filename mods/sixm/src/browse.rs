@@ -131,7 +131,7 @@ fn show(servers: &[Listed]) -> String {
         let l = &s.listing;
         let tags = if l.tags.is_empty() { String::new() } else { format!(" [{}]", l.tags.join(", ")) };
         let old = if l.version == larp_net::proto::VERSION { "" } else { " (another protocol)" };
-        lines.push(format!("{}. {} - {}/{}{tags}{old}", i + 1, l.name, l.players.len(), l.max_players));
+        lines.push(format!("{}. {} - {}/{}{tags}{old}", i + 1, l.name, l.occupancy(), l.max_players));
     }
     lines.join("\n")
 }

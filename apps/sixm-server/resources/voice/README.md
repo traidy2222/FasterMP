@@ -10,6 +10,11 @@ FiveM script or a TeamSpeak plugin. No extra client install or voice port.
 - Set autostart = false in resource.toml to leave voice off at boot.
 - Players hold N to talk (or the key they choose in Settings), use /voice for settings and
   /voicerange whisper, /voicerange normal, or /voicerange shout.
+- Hot mic is off by default. Enable it in Voice chat settings, bind Hot mic on / off,
+  or use `voice hotmic on` in F9 (use `off` to stop, or omit to toggle).
+  HOT MIC means listening; SENDING means speech is going out. Menus do not mute it.
+  Switching windows or losing the indicator closes automatic capture. Holding
+  talk sends even quiet sounds. Speech detection can mistake background sounds for speech.
 - The default ranges are 8, 30 and 60 metres. Edit the [voice] table and
   restart the resource to configure them. Each new session starts in normal mode.
 

@@ -49,7 +49,8 @@ register_command("time", function(src, args)
 	if src ~= 0 then
 		notice(src, "It's " .. clock() .. " now.")
 	end
-end, { restricted = true, help = "the time for everyone: /time 21:30, /time freeze, /time run" })
+end, { restricted = true, help = "the time for everyone: /time 21:30, /time freeze, /time run", usage = "/time [hh:mm | freeze | run]",
+	details = { "nothing: the time now", "hh:mm: set it, e.g. /time 21:30", "freeze: stop the clock; run: start it again" }, complete = { { "freeze", "run" } } })
 
 register_command("weather", function(src, args)
 	if not is_admin(src) then
@@ -78,4 +79,12 @@ register_command("weather", function(src, args)
 	else
 		notice(src, "Weather: " .. name .. (if instant then "." else ", changing over half a minute."))
 	end
-end, { restricted = true, help = "the weather for everyone: /weather rain, /weather rain now, /weather cycle" })
+end, { restricted = true, help = "the weather for everyone: /weather rain, /weather rain now, /weather cycle",
+	usage = "/weather [name [now] | cycle | none]",
+	details = { "nothing: the weather now", "name: sunny, clear, clouds, overcast, fog, drizzle, rain, thunder (or hurricane); changes over half a minute",
+		"now: at once, e.g. /weather rain now", "cycle: it changes by itself; none: every player has their own" },
+	-- The weathers the server knows (`world.set_weather`), then when.
+	complete = {
+		{ "sunny", "clear", "clouds", "overcast", "fog", "drizzle", "rain", "thunder", "hurricane", "cycle", "none" },
+		{ "now" },
+	} })

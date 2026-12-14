@@ -13,8 +13,15 @@ use. Plain files, no dependencies: `public/index.html` (the browser), `routes/he
 - A server started with `sixm-server --list <site> --name "..."` sends a heartbeat every 30 s:
   its name, description, tags, players, max players, port, protocol and certificate fingerprint,
   signed (Ed25519) with the server's own key (`sixm-server.key`). Only that key can change its
-  listing. A server is dropped 3 minutes after its last heartbeat, or at once when it stops
-  (`gone`).
+  listing. While Redis sync is paused, copies can display rows for 6 minutes from the original
+  heartbeat instead of 3. On Vercel production, the first list GET per minute in this state
+  tries the deployment's own public list (VERCEL_PROJECT_PRODUCTION_URL, 400 ms, 1 MiB).
+  This is best effort: it may reach the same copy. Preview, local and unconfigured hosts
+  do not fetch. Display hints confer no ownership and are discarded on successful sync.
+  Normally a server is dropped 3 minutes after its last heartbeat, or at once when it stops
+  (`gone`). A server sends up to 256 names. When the roster is shortened, `player_count`
+  gives the total, bounded by the names shown and `max_players`. Without that field,
+  clients count the names as before.
 - A server is listed at the address its heartbeats come from, unless it gives
   `--public host[:port]` (a tunnel's address, such as playit.gg's).
 - `GET /api/servers` returns the list (cached 5 s at the edge). The page reads it every 15 s.

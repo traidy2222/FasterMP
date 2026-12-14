@@ -438,8 +438,6 @@ struct Hub {
     /// who comes back (a game reloaded, crashed or lost its network) gets
     /// the same id, so the others' puppets, hits and objects stay theirs.
     ids: std::collections::HashMap<String, u32>,
-    /// Each player's zone, by key, kept as their id is.
-    zones: std::collections::HashMap<String, u32>,
     peers: BTreeMap<u32, Peer>,
     /// The world as set, and when: the clock has run on since.
     world: World,
@@ -588,7 +586,6 @@ impl Hub {
         if let Some(view)=self.peers.get_mut(&id).and_then(|p|p.things.as_mut()) {
             for (id,rev) in std::mem::take(view) { let _=tx.send(ServerMsg::ThingGone{id,rev}); }
         }
-        self.zones.insert(info.key.clone(), zone);
         // What was seen there goes from their game, and they from the others'.
         let seen: Vec<u32> = self.objects.values().filter(|o| self.zone_of(o.owner) == old).map(|o| o.id).collect();
         self.release_cars((id, self.peers[&id].conn.stable_id()), old);
@@ -1331,7 +1328,6 @@ pub async fn start_with_rules(options: ServerOptions, file: Option<std::path::Pa
         own_peds: false,
         next_id: 1,
         ids: std::collections::HashMap::new(),
-        zones: std::collections::HashMap::new(),
         peers: BTreeMap::new(),
         world: options.world,
         world_at: Instant::now(),
@@ -1808,6 +1804,33 @@ fn object_msg(shared: &Shared, id: u32, msg: ClientMsg) -> (String, Option<Serve
     result
 }
 
+// A bad optional push never vetoes otherwise valid damage.
+fn bounded_fall(mut impact: Impact) -> Impact {
+    let [x,y,z] = impact.impulse;
+    if impact.ragdoll && !(impact.kind == ImpactKind::Melee && impact.damage > 0
+        && matches!(impact.target,EntityRef::Player(_))
+        && z == 0.0 && x.hypot(y) <= 2.001)
+    {
+        impact.ragdoll = false;
+        impact.impulse = [0.;3];
+    }
+    impact
+}
+
+#[test]
+fn optional_fall_rejects_invalid_motion_without_losing_damage() {
+    let mut i = Impact::hit(1,ImpactKind::Melee,8,0,[0.;3]);
+    i.ragdoll = true;
+    assert!(bounded_fall(i).ragdoll);
+    for delta in [[3.,0.,0.],[f32::NAN,0.,0.],[0.,0.,1.]] {
+        i.impulse = delta;
+        let result = bounded_fall(i);
+        assert!(!result.ragdoll);
+        assert_eq!(result.damage,8);
+        assert_eq!(result.impulse,[0.;3]);
+    }
+}
+
 /// Whose `impact` from player `from` is, or why it goes no further (an
 /// empty reason: dropped without a word, as an impact on one's own entity).
 fn check_impact(h: &Hub, from: u32, impact: &Impact) -> (u32, Option<String>) {
@@ -2106,7 +2129,10 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
         }
         // Only metadata can make the snapshot impossible. Check it before
         // claiming a name, allocating an ID or disturbing a reconnect.
-        let zone = h.zones.get(&key).copied().unwrap_or(0);
+        // Only a still-held peer can pass its zone to its replacement.
+        // The numeric ID outlives a real departure; the zone must not.
+        let held = h.ids.get(&key).and_then(|id| h.peers.get(id));
+        let zone = join_zone(&key, held.map(|p| (p.info.key.as_str(), p.zone)));
         let others: Vec<PlayerInfo> = h.peers.values().filter(|p| p.announced && p.info.key != key && p.zone == zone).map(|p| p.info.clone()).collect();
         let count = others.len() + 1;
         let resources = h.resources.values().map(Bundle::reference).collect::<Vec<_>>();
@@ -2393,6 +2419,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                         if !impacts.take() {
                             continue;
                         }
+                        let mut impact = bounded_fall(impact);
                         let (owner, problem) = check_impact(&hub(&shared), id, &impact);
                         if let Some(problem) = problem {
                             if !problem.is_empty() {
@@ -2404,11 +2431,16 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                         if let Some(s) = scripts() {
                             let (tx, rx) = tokio::sync::oneshot::channel();
                             s.impact(id, impact, tx);
-                            if let Ok(Ok(false)) = tokio::time::timeout(IMPACT_WAIT, rx).await {
-                                continue;
+                            match tokio::time::timeout(IMPACT_WAIT, rx).await {
+                                Ok(Ok(false)) => continue,
+                                Ok(Ok(true)) => (),
+                                _ => {
+                                    // Preserve existing damage behaviour but not optional motion.
+                                    impact.ragdoll = false;
+                                    impact.impulse = [0.;3];
+                                }
                             }
                         }
-                        let mut impact = impact;
                         impact.damage = impact.damage.clamp(0, 10_000);
                         if send_to(&shared, owner, ServerMsg::Impact { from: id, impact }) && impact.damage > 0 {
                             log(format!("#{id} hit {} for {} ({:?})", impact.target, impact.damage, impact.kind));
@@ -2736,6 +2768,13 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
     Ok(())
 }
 
+fn join_zone(key: &str, held: Option<(&str, u32)>) -> u32 {
+    match held {
+        Some((owner, zone)) if owner == key => zone,
+        _ => 0,
+    }
+}
+
 // Check the connection and remove its slot in the same critical section.
 fn take_if_current<T>(peers: &mut BTreeMap<u32,T>, id: u32, current: impl FnOnce(&T) -> bool) -> Option<T> {
     if peers.get(&id).is_some_and(current) { peers.remove(&id) } else { None }
@@ -2752,7 +2791,6 @@ fn depart(shared: &Shared, me: &PlayerInfo, connection: usize, log: &Log) -> boo
         let zone = peer.zone;
         if me.is_guest() {
             h.ids.remove(&me.key);
-            h.zones.remove(&me.key);
         }
         h.release_cars((id, connection), zone);
         let (handed, removed) = h.give_up(id, zone);
@@ -2962,4 +3000,12 @@ mod object_window_tests {
         bump(&mut pair, ObjectKind::Vehicle);
         assert_eq!(pair, [u64::MAX, 1]);
     }
+}
+
+#[test]
+fn reusing_the_same_id_cannot_pass_a_scene_to_another_identity() {
+    let held = Some(("original", 1007));
+    assert_eq!(join_zone("original", held), 1007);
+    assert_eq!(join_zone("replacement", held), 0);
+    assert_eq!(join_zone("original", None), 0);
 }

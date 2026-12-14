@@ -336,6 +336,11 @@ const CRIMINAL: u32 = 0xB94F_C338;
 /// (relationship 0) they lock on and land (2026-12-07: 30, 30, 19 and a
 /// knockout relayed). The game's AI then fights the player (melee combat,
 /// 40 health off): the puppets clear that every tick ([`in_combat`]).
+pub fn make_fightable(m: &Mod, ped: Guid) {
+    m.call(n::SET_PED_CONFIG_FLAG, &Args::new().guid(ped).int(FLAG_COMPANION_FRIENDLY).bool(false));
+    m.call(n::SET_PED_RELATIONSHIP_GROUP_HASH, &Args::new().guid(ped).uint(CRIMINAL));
+}
+
 /// `IS_PED_IN_COMBAT(ped, nobody)` or `IS_PED_IN_MELEE_COMBAT(ped)`.
 pub fn in_combat(m: &Mod, ped: Guid) -> bool {
     combat_read(m, ped).unwrap_or(false)
@@ -406,9 +411,15 @@ pub(crate) fn repair_friend(m: &Mod, ped: Guid) -> u8 {
     changed
 }
 
-pub fn make_fightable(m: &Mod, ped: Guid) {
-    m.call(n::SET_PED_CONFIG_FLAG, &Args::new().guid(ped).int(FLAG_COMPANION_FRIENDLY).bool(false));
-    m.call(n::SET_PED_RELATIONSHIP_GROUP_HASH, &Args::new().guid(ped).uint(CRIMINAL));
+/// The ragdoll a bullet starts (`SET_RAGDOLL_BLOCKING_FLAGS`). Checked live
+/// 2026-12-14 on a player's copy: 15 of 15 bullets in 3.3 s landed with it,
+/// and bits 2 and 4 made no difference. Blows and cars still knock it over.
+const RAGDOLL_BULLET: i32 = 1;
+
+/// Change only the bullet bit. The caller owns the matching rollback.
+pub fn bullet_block(m: &Mod, ped: Guid, on: bool) -> bool {
+    let native = if on { n::SET_RAGDOLL_BLOCKING_FLAGS } else { n::CLEAR_RAGDOLL_BLOCKING_FLAGS };
+    m.call(native, &Args::new().guid(ped).int(RAGDOLL_BULLET)).is_some()
 }
 
 /// `TASK_GO_STRAIGHT_TO_COORD(ped, struct)`: +0 target, +10h speed (1 walk,
@@ -477,7 +488,11 @@ pub fn melee(m: &Mod, ped: Guid, target: Guid) -> Option<()> {
 /// (`IS_PED_PERFORMING_MELEE_ACTION(ped, -1, 0)`: with flags below zero
 /// title+0x4BE73C0 asks only whether there is an action).
 pub fn in_melee_action(m: &Mod, ped: Guid) -> bool {
-    m.call(n::IS_PED_PERFORMING_MELEE_ACTION, &Args::new().guid(ped).int(-1).int(0)).is_some_and(|r| r.bool())
+    melee_level(m, ped).unwrap_or(false)
+}
+
+pub(crate) fn melee_level(m: &Mod, ped: Guid) -> Option<bool> {
+    m.call(n::IS_PED_PERFORMING_MELEE_ACTION, &Args::new().guid(ped).int(-1).int(0)).map(|r| r.bool())
 }
 
 /// Who `ped`'s melee is aimed at (`GET_MELEE_TARGET_FOR_PED`).
@@ -495,15 +510,36 @@ pub fn ai_melee_damage(m: &Mod, share: Option<f32>) {
     };
 }
 
+/// The bit of `SET_ENTITY_PROOFS(entity, bits, false)` against blows. Checked
+/// live 2026-12-14: a copy left to fight back took 10 a blow without it and
+/// nothing with it, and went on stumbling under ours; what
+/// `APPLY_DAMAGE_TO_PED` takes (a player's relayed hit) still goes through.
+const PROOF_MELEE: i32 = 16;
+
+/// Makes `ped` safe from the game's own blows, or not; its other proofs stay.
+/// None: failed, Some(false): already so, Some(true): we changed it.
+pub fn blow_proof(m: &Mod, ped: Guid, on: bool) -> Option<bool> {
+    let now = m.call(n::_GET_ENTITY_PROOFS, &Args::new().guid(ped))?.int();
+    let want = if on { now | PROOF_MELEE } else { now & !PROOF_MELEE };
+    if want == now { return Some(false); }
+    m.call(n::SET_ENTITY_PROOFS, &Args::new().guid(ped).int(want).bool(false))?;
+    Some(true)
+}
+
 /// Whether `CRIMINAL` peds (the puppets, see [`make_fightable`]) can hurt
 /// `ped`. A replayed swing is a real game punch: with only the AI melee
 /// modifier at 0 one took 50 health (2026-12-07, 70 to 15 with a relayed
-/// hit of 5). With this off the relayed hits alone count (5 a hit).
-pub fn puppets_can_hurt(m: &Mod, ped: Guid, can: bool) {
+/// hit of 5).
+///
+/// Off only while one is replayed ([`crate::protection::accepted`]): the game
+/// pairs no fight with a ped that cannot hurt the player. It took shoves
+/// without stumbling and the blows never followed, in whichever group was
+/// named here, and in no other (6 groups, fresh copies, live 2026-12-14).
+pub fn puppets_can_hurt(m: &Mod, ped: Guid, can: bool) -> bool {
     m.call(
         n::SET_ENTITY_CAN_BE_DAMAGED_BY_RELATIONSHIP_GROUP,
         &Args::new().guid(ped).bool(can).uint(CRIMINAL),
-    );
+    ).is_some()
 }
 
 /// Ends `ped`'s tasks the ordinary way (`CLEAR_PED_TASKS(ped, false, 0)`):
@@ -931,7 +967,7 @@ pub fn shooting(m: &Mod, ped: Guid) -> bool {
 
 /// Bare hands, and the pistol shown when a shooter's weapon is not known
 /// (weapon hashes from the title's weapon table, `tools/natives/weapons.txt`).
-const UNARMED: u64 = 0x5595_784f;
+pub(crate) const UNARMED: u64 = 0x5595_784f;
 const PISTOL: u64 = 0x362c_337e;
 
 /// A shot that is only seen and heard: from `ped`'s chest to `at`, with no
@@ -1119,9 +1155,9 @@ pub fn max_health(m: &Mod, entity: Guid) -> Option<i32> {
 /// weapon, negative for the game's default 0x4C9EF866; `source` as the
 /// inflictor) and queues it, which is what a ped reacts to. Weapon 0 is not
 /// "none": it makes an event with weapon 0.
-pub fn apply_damage(m: &Mod, ped: Guid, amount: i32, bone: i32, source: Option<Guid>, weapon: u64) {
+pub fn apply_damage(m: &Mod, ped: Guid, amount: i32, bone: i32, source: Option<Guid>, weapon: u64) -> bool {
     let weapon = if weapon == 0 { -1 } else { weapon as u32 as i32 };
-    m.call(n::APPLY_DAMAGE_TO_PED, &Args::new().guid(ped).int(amount).int(bone).guid(source.unwrap_or(Guid::NONE)).bool(false).int(weapon));
+    m.call(n::APPLY_DAMAGE_TO_PED, &Args::new().guid(ped).int(amount).int(bone).guid(source.unwrap_or(Guid::NONE)).bool(false).int(weapon)).is_some()
 }
 
 pub fn is_dead(m: &Mod, ped: Guid) -> bool {
@@ -1226,11 +1262,14 @@ pub(crate) fn ambient_parked_density(m: &Mod, value: f32) {
 /// parked together) and people, 0..1. Unlike the `*_THIS_FRAME` multipliers,
 /// which the game puts back to 1 every frame (a call landing before that reset
 /// is lost, and the game spawned cars sixm then had to delete), these stay
-/// until set again. Set on change only, and always put back to 1 when sixm
-/// stops following another player's world.
-pub(crate) fn ambient_caps(m: &Mod, traffic: f32, people: f32) {
-    m.call(n::_SET_VEHICLE_DENSITY_MULTIPLIER_CAP, &Args::new().float(traffic));
-    m.call(n::_SET_MAX_AMBIENT_PED_DENSITY_MULTIPLIER, &Args::new().float(people));
+/// until set again. Return to the host ceiling when no longer
+/// following another player's world. Restore 1 on leave or in story.
+pub(crate) fn ambient_caps(m: &Mod, traffic: Option<f32>, people: Option<f32>) -> [Option<bool>; 2] {
+    // Success means dispatched, not a readback. Try both even if one fails.
+    [
+        traffic.map(|v| m.call(n::_SET_VEHICLE_DENSITY_MULTIPLIER_CAP, &Args::new().float(v)).is_some()),
+        people.map(|v| m.call(n::_SET_MAX_AMBIENT_PED_DENSITY_MULTIPLIER, &Args::new().float(v)).is_some()),
+    ]
 }
 
 #[path = "ped_task_gate.rs"]

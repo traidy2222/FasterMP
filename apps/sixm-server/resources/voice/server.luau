@@ -20,7 +20,8 @@ register_command("voicerange", function(src, args)
         net.emit(src, "voice:range", label, metres)
         notice(src, string.format("Voice range: %s (%g m). Hold your talk key to speak.", label, metres))
     end
-end, {help = "proximity voice distance: /voicerange whisper | normal | shout"})
+end, {help = "proximity voice distance: /voicerange whisper | normal | shout", usage = "/voicerange <whisper | normal | shout>",
+    details = {"whisper, normal, shout: how far your voice carries"}, complete = {{"whisper", "normal", "shout"}}})
 
 -- The range map asks for its circle: the player's own mode again, which
 -- changes nothing, answers with its distance. At most once a second.

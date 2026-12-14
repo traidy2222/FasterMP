@@ -48,7 +48,7 @@ unsafe extern "C" {
     fn sixm_di_close(controller: Handle);
 }
 
-pub(super) fn foreground(window: usize) -> bool {
+pub(crate) fn foreground(window: usize) -> bool {
     let h = window as Handle;
     let mut pid = 0;
     // SAFETY: only window queries, with valid local storage for process id.

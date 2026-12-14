@@ -238,6 +238,24 @@ mod tests {
             assert!((HOLD_MIN * 60..=HOLD_MAX * 60).contains(&h));
         }
     }
+
+    #[test]
+    fn tab_offers_the_weathers_this_server_knows() {
+        // The stock world resource's /weather lists them for the chat's Tab.
+        let (_, source) = crate::config::bundled_files()
+            .iter()
+            .find(|(p, _)| *p == "world/server.luau")
+            .expect("the world resource");
+        let vm = sixm_script::Vm::new("world", sixm_script::Limits::SERVER, |_| {}).unwrap();
+        vm.load("server.luau", source).unwrap();
+        let words = vm.command_info("weather").unwrap().complete;
+        let mut known: Vec<&str> = names().chain(["cycle", "none"]).collect();
+        let mut listed: Vec<&str> = words[0].iter().map(String::as_str).collect();
+        known.sort_unstable();
+        listed.sort_unstable();
+        assert_eq!(listed, known);
+        assert_eq!(words[1], ["now"]);
+    }
 }
 
 #[cfg(test)]

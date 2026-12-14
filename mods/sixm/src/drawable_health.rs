@@ -129,6 +129,10 @@ pub(super) fn sample() -> Result<String, String> {
         s.used, s.capacity, s.capacity - s.used))
 }
 
+// Lowest valid free count since the previous successful health report.
+// Only observe existing reads; never inspect the pool in an exception filter.
+static LOW: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+
 /// How full the movements are.
 pub(super) fn movement_sample() -> Result<String, String> {
     let s = read_slots(&MOVEMENTS)?;
@@ -137,7 +141,9 @@ pub(super) fn movement_sample() -> Result<String, String> {
         Pressure::PlayersOnly => "players_only",
         Pressure::Hold => "hold",
     };
-    Ok(format!("ev=movement_pool used={} capacity={} slots_left={} copies={state}", s.used, s.capacity, s.capacity - s.used))
+    let free = s.capacity - s.used;
+    let low = LOW.swap(u32::MAX, std::sync::atomic::Ordering::Relaxed).min(free);
+    Ok(format!("ev=movement_pool used={} capacity={} slots_left={} copies={state} sampled_low={low}", s.used, s.capacity, free))
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -160,7 +166,13 @@ fn look(pool: &Pool, cache: &Cached) -> Pressure {
         c.0 = Some(Instant::now());
         // Unknown at startup preserves the original gates. Never reopen a
         // previously pressured pool on a transient inconsistent read.
-        if let Ok(s) = read_slots(pool) { c.1 = pressure(pool, c.1, s.capacity - s.used); }
+        if let Ok(s) = read_slots(pool) {
+            let free = s.capacity - s.used;
+            if std::ptr::eq(pool, &MOVEMENTS) {
+                LOW.fetch_min(free, std::sync::atomic::Ordering::Relaxed);
+            }
+            c.1 = pressure(pool, c.1, free);
+        }
     }
     c.1
 }

@@ -53,6 +53,11 @@ impl CopyState {
 
     fn switch(&mut self, m: &Mod, now: Instant, want: bool) {
         if self.on == want || !self.due(now) { return; }
+        if !crate::story::free(m) && !crate::puppets::story_car(m,self.car) {
+            self.on = false;
+            self.releasing = true;
+            return;
+        }
         match world::existence(m, self.car) {
             Some(false) => { self.on = false; self.releasing = true; return; }
             None => { self.result(now, want, false); return; }
@@ -115,6 +120,8 @@ pub(crate) fn count() -> usize { fleet().cars.iter().filter(|c| c.on).count() }
 /// How far `at` is from our player, once a car was observed in this frame.
 pub(crate) fn from_us(at: Vector3) -> Option<f32> { fleet().here.flatten().map(|here| here.distance(at)) }
 pub(crate) fn active(car: Guid) -> bool { fleet().cars.iter().any(|c| c.car == car && c.on) }
+
+pub(crate) fn forget_session() { fleet().cars.clear(); }
 
 pub(crate) fn forget(m: &Mod, car: Guid) {
     let mut f = fleet();
