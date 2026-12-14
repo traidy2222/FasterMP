@@ -64,7 +64,8 @@ fn the_map_shows_who_is_near_turned_with_the_player_and_takes_nothing() {
             if p and id == 1 then return {id=1, name=p.name, pos=p.pos, heading=heading} end
             return p
         end
-        function IsNuiReady() return true end
+        nui_ready = true
+        function IsNuiReady() return nui_ready end
         function SendNUIMessage(m) table.insert(messages, m); return true end
         function SetNuiFocus() error("the map takes no focus") end
         input = {action_pressed=function(id) return id == "voicemap" and pressed end}
@@ -81,6 +82,12 @@ fn the_map_shows_who_is_near_turned_with_the_player_and_takes_nothing() {
     };
     tick(0.0);
     assert_eq!(vm.eval("return #messages").unwrap(), json!(0), "off until asked");
+    // Without the browser UI, F11 says why instead of doing nothing.
+    vm.load("no_nui", "nui_ready = false; pressed = true").unwrap();
+    tick(0.05);
+    assert_eq!(vm.eval("return notes[#notes]").unwrap(), json!("The voice range map needs SixM's browser UI (F9: nui status)."));
+    vm.load("nui", "nui_ready = true; pressed = false").unwrap();
+    tick(0.06);
     // F11.
     vm.load("press", "pressed = true").unwrap();
     tick(0.1);

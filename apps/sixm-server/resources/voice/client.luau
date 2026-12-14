@@ -138,8 +138,9 @@ register_command("voicemap", function(_, args: {string})
 end, {help = "shows who is around you and inside your voice range: /voicemap [on|off|status]"})
 
 on("tick", function()
-    if type(input.action_pressed) == "function" and input.action_pressed("voicemap") then
-        set_shown(not shown)
+    if type(input.action_pressed) == "function" and input.action_pressed("voicemap")
+        and not set_shown(not shown) then
+        ui.notify("The voice range map needs SixM's browser UI (F9: nui status).", 4500)
     end
     if not shown then return end
     -- Not over the game's own map and menus.
