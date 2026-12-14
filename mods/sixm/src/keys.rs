@@ -22,6 +22,7 @@ pub enum Action {
     CommandChat,
     Roster,
     Talk,
+    VoiceMap,
     Up,
     Down,
     Left,
@@ -35,7 +36,7 @@ pub enum Action {
 }
 use Action::*;
 
-const N: usize = 18;
+const N: usize = 19;
 const ACTIONS: [(Action, &str, &str, u32, u32); N] = [
     (
         Menu,
@@ -75,6 +76,7 @@ const ACTIONS: [(Action, &str, &str, u32, u32); N] = [
         pad::RIGHT_SHOULDER | pad::DOWN,
     ),
     (Talk, "talk", "Proximity chat (hold to talk)", b'N' as u32, 0),
+    (VoiceMap, "voicemap", "Voice range map", vk::F11, 0),
     (Up, "up", "Move up", vk::UP, pad::UP),
     (Down, "down", "Move down", vk::DOWN, pad::DOWN),
     (Left, "left", "Move left", vk::LEFT, pad::LEFT),
@@ -641,14 +643,24 @@ fn moved(saved_layout: u64, mut p: Profile) -> Profile {
     p
 }
 
+/// Shortcuts added after the first saved bindings, oldest first: a file from
+/// before one has no row for it. It gets its default key, or none if the
+/// player gave that key to another shortcut.
+const ADDED: [Action; 2] = [Talk, VoiceMap];
+
 fn parse_saved(mut body: Value) -> Result<Profile, String> {
     if let Some(rows) = body["rows"].as_array_mut()
-        && rows.len() == N - 1
-        && !rows.iter().any(|r| r["id"] == "talk")
+        && rows.len() < N
+        && rows.len() + ADDED.len() >= N
     {
-        let default = ACTIONS[Talk as usize].3;
-        let taken = rows.iter().any(|r| r["key"] == default && r["id"].as_str().and_then(index).is_some_and(|a| !modal(a)));
-        rows.push(json!({"id":"talk","key":if taken { 0 } else { default },"pad":0}));
+        for a in ADDED {
+            let (_, id, _, default, _) = ACTIONS[a as usize];
+            if rows.iter().any(|r| r["id"] == id) {
+                continue;
+            }
+            let taken = rows.iter().any(|r| r["key"] == default && r["id"].as_str().and_then(index).is_some_and(|o| !modal(o)));
+            rows.push(json!({"id":id,"key":if taken { 0 } else { default },"pad":0}));
+        }
     }
     let layout = body["layout"].as_u64().unwrap_or(1);
     parse_rows(&body).map(|p| moved(layout, p))
@@ -990,6 +1002,25 @@ mod tests {
         // N was given to something else: theirs stays, talking waits for a key.
         let p = old(&[(Ride, b'N' as u32)]);
         assert_eq!((p[Ride as usize].key, p[Talk as usize].key), (b'N' as u32, 0));
+    }
+    #[test]
+    fn bindings_from_before_the_voice_map_are_kept() {
+        let old = |without: &[Action], edit: &[(Action, u32)]| {
+            let rows = ACTIONS
+                .iter()
+                .filter(|r| !without.contains(&r.0))
+                .map(|(a, id, _, key, pad)| json!({"id":id,"key":edit.iter().find(|e| e.0 == *a).map_or(*key, |e| e.1),"pad":pad}))
+                .collect::<Vec<_>>();
+            parse_saved(json!({"rows":rows})).unwrap()
+        };
+        let p = old(&[VoiceMap], &[(Chat, b'U' as u32)]);
+        assert_eq!((p[Chat as usize].key, p[VoiceMap as usize].key), (b'U' as u32, vk::F11));
+        // F11 was given to another shortcut: theirs stays, the map waits for a key.
+        let p = old(&[VoiceMap], &[(Spawn, vk::F11)]);
+        assert_eq!((p[Spawn as usize].key, p[VoiceMap as usize].key), (vk::F11, 0));
+        // From before both: each gets its default.
+        let p = old(&[Talk, VoiceMap], &[(Chat, b'U' as u32)]);
+        assert_eq!((p[Chat as usize].key, p[Talk as usize].key, p[VoiceMap as usize].key), (b'U' as u32, b'N' as u32, vk::F11));
     }
     #[test]
     fn only_talking_takes_the_hold_keys() {

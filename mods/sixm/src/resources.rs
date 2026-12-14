@@ -1451,6 +1451,14 @@ impl Runtime {
                 crate::menu::open_rebinds(&settings, false);
                 Ok(())
             })?;
+            // Who talked a moment ago, for the range map: player `id`, or
+            // this one with none. Only what the Players list already shows;
+            // someone this player muted is not lit, as there.
+            vm.function("voice", "talking", |_, id: Option<u32>| {
+                Ok(voice_running()
+                    && crate::voice::talking(id)
+                    && !id.is_some_and(|id| crate::voice::mutes().contains(&id)))
+            })?;
         }
         // The player list's microphone buttons. Who this player muted is theirs
         // to say: no other resource can read or change it.
@@ -1760,8 +1768,11 @@ impl Runtime {
             let pos = |p: [f32; 3]| serde_json::json!({"x": p[0], "y": p[1], "z": p[2]});
             let j = match &s.me {
                 Some((me, name)) if *me == id => {
-                    let at = game::player_ped(&mm).and_then(|ped| game::coords(&mm, ped)).map(|v| pos([v.x, v.y, v.z]));
-                    Some(serde_json::json!({"id": id, "name": name, "pos": at}))
+                    let ped = game::player_ped(&mm);
+                    let at = ped.and_then(|ped| game::coords(&mm, ped)).map(|v| pos([v.x, v.y, v.z]));
+                    // Which way this player faces, for maps that turn with them.
+                    let heading = ped.and_then(|ped| crate::world::heading(&mm, ped));
+                    Some(serde_json::json!({"id": id, "name": name, "pos": at, "heading": heading}))
                 }
                 _ => s.view.as_ref().and_then(|v| {
                     v.players.get(&id).map(|p| serde_json::json!({"id": id, "name": p.name, "pos": v.states.get(&id).map(|(st, _)| pos(st.pos))}))

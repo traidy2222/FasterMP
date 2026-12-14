@@ -1,0 +1,112 @@
+use serde_json::{Value as Json, json};
+use sixm_script::{Limits, Vm};
+
+const SERVER: &str = include_str!("../../../apps/sixm-server/resources/voice/server.luau");
+const CLIENT: &str = include_str!("../../../apps/sixm-server/resources/voice/client.luau");
+
+fn vm(limits: Limits, fixture: &str, script: &str) -> Vm {
+    let vm = Vm::new("voice", limits, |_| {}).unwrap();
+    vm.load("fixture", fixture).unwrap();
+    vm.load("script", script).unwrap();
+    vm
+}
+
+#[test]
+fn the_server_tells_each_player_their_range_without_changing_it() {
+    let vm = vm(Limits::SERVER, r#"
+        clock, sent, set = 0, {}, {}
+        local metres = {[0]=8, [1]=30, [2]=60}
+        function now() return clock end
+        function notice() end
+        voice = {set_mode=function(id, mode) table.insert(set, {id, mode}); return metres[mode] end}
+        function net.emit(...) table.insert(sent, {...}) end
+    "#, SERVER);
+    let ask = |clock: u32, from: u32| {
+        vm.load("time", &format!("clock = {clock}")).unwrap();
+        let errors = vm.fire_net("voice:ask", Some(from), &[]);
+        assert!(errors.is_empty(), "{errors:?}");
+    };
+    // A new session is in normal: asking keeps it there.
+    ask(0, 4);
+    assert_eq!(vm.eval("return {set[1], sent[1]}").unwrap(), json!([[4, 1], [4, "voice:range", "normal", 30]]));
+    // Choosing shout tells the map at once; asking again keeps shout.
+    vm.command("voicerange", 4, &["shout".into()], "voicerange shout").unwrap().unwrap();
+    assert_eq!(vm.eval("return sent[2]").unwrap(), json!([4, "voice:range", "shout", 60]));
+    ask(5, 4);
+    assert_eq!(vm.eval("return {set[#set], sent[3]}").unwrap(), json!([[4, 2], [4, "voice:range", "shout", 60]]));
+    // At most once a second.
+    ask(5, 4);
+    assert_eq!(vm.eval("return #sent").unwrap(), json!(3));
+    // Gone, and back in a new session: normal again.
+    assert!(vm.fire("player_left", &[json!({"id":4})]).is_empty());
+    ask(9, 4);
+    assert_eq!(vm.eval("return sent[4]").unwrap(), json!([4, "voice:range", "normal", 30]));
+}
+
+#[test]
+fn the_map_shows_who_is_near_turned_with_the_player_and_takes_nothing() {
+    let vm = vm(Limits::CLIENT, r#"
+        clock, messages, asked, pressed, notes = 0, {}, 0, false, {}
+        heading = 90
+        talking_ids = {[2]=true}
+        local people = {
+            [1]={id=1, name="Me", pos={x=0, y=0, z=0}},
+            [2]={id=2, name="West", pos={x=-10, y=0, z=0}},
+            [3]={id=3, name="North", pos={x=0, y=40, z=0}},
+            [4]={id=4, name="Far away", pos={x=500, y=0, z=0}},
+            [5]={id=5, name="Nowhere"},
+        }
+        function now() return clock end
+        function me() return {id=1, name="Me"} end
+        function players() return {people[1], people[2], people[3], people[4], people[5]} end
+        function player(id)
+            local p = people[id]
+            if p and id == 1 then return {id=1, name=p.name, pos=p.pos, heading=heading} end
+            return p
+        end
+        function IsNuiReady() return true end
+        function SendNUIMessage(m) table.insert(messages, m); return true end
+        function SetNuiFocus() error("the map takes no focus") end
+        input = {action_pressed=function(id) return id == "voicemap" and pressed end}
+        input.action_key = function(id) return if id == "voicemap" then "F11" else nil end
+        voice = {talking=function(id) return if id == nil then false else talking_ids[id] == true end}
+        ui = {notify=function(t) table.insert(notes, t) end}
+        function net.emit(name) if name == "voice:ask" then asked += 1 end end
+        function last() return messages[#messages] end
+    "#, CLIENT);
+    let tick = |clock: f64| {
+        vm.load("time", &format!("clock = {clock}")).unwrap();
+        let errors = vm.fire("tick", &[]);
+        assert!(errors.is_empty(), "{errors:?}");
+    };
+    tick(0.0);
+    assert_eq!(vm.eval("return #messages").unwrap(), json!(0), "off until asked");
+    // F11.
+    vm.load("press", "pressed = true").unwrap();
+    tick(0.1);
+    vm.load("release", "pressed = false").unwrap();
+    assert_eq!(vm.eval("return asked").unwrap(), json!(1), "it asks the server for the range");
+    let map = vm.eval("return last().map").unwrap();
+    assert_eq!(map["metres"], Json::Null);
+    // The server answers: normal, 30 m.
+    assert!(vm.fire_net("voice:range", None, &[json!("normal"), json!(30)]).is_empty());
+    tick(0.4);
+    let map = vm.eval("return last().map").unwrap();
+    assert_eq!((map["mode"].clone(), map["metres"].clone(), map["key"].clone()), (json!("normal"), json!(30), json!("F11")));
+    let rows = map["rows"].as_array().unwrap();
+    // 500 m away and without a position: not on it. Nearest first.
+    assert_eq!(rows.iter().map(|r| r["name"].clone()).collect::<Vec<_>>(), [json!("West"), json!("North")]);
+    // Facing west (90): the one to the west is straight ahead, north is to the right.
+    assert_eq!((rows[0]["x"].clone(), rows[0]["y"].clone(), rows[0]["inside"].clone(), rows[0]["talking"].clone()), (json!(0), json!(10), json!(true), json!(true)));
+    assert_eq!((rows[1]["x"].clone(), rows[1]["y"].clone(), rows[1]["inside"].clone()), (json!(40), json!(0), json!(false)));
+    // Nothing moved: nothing sent again.
+    let count = vm.eval("return #messages").unwrap();
+    tick(0.7);
+    assert_eq!(vm.eval("return #messages").unwrap(), count);
+    // Off with the command.
+    vm.command("voicemap", 0, &[], "voicemap").unwrap().unwrap();
+    assert_eq!(vm.eval("return last().type").unwrap(), json!("sixm-voicemap-hide"));
+    tick(1.0);
+    assert_eq!(vm.eval("return last().type").unwrap(), json!("sixm-voicemap-hide"));
+    assert_eq!(vm.eval("return notes[#notes]").unwrap(), json!("Voice range map is off."));
+}

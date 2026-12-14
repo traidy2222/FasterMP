@@ -13,6 +13,16 @@ FiveM script or a TeamSpeak plugin. No extra client install or voice port.
 - The default ranges are 8, 30 and 60 metres. Edit the [voice] table and
   restart the resource to configure them. Each new session starts in normal mode.
 
+Players see who is around them and inside their range with F11 (or the key
+they choose in Settings) or /voicemap: a small map in the corner that turns
+with them, lights whoever is talking, and lists the nearest. It only draws;
+it takes no focus and no input. The server tells each player their range when
+they change it, or when the map asks. It needs SixM's browser UI (WebView2). On
+an older client it opens only with /voicemap, keeps north up and does not
+show who is talking. An existing
+server gets it only once this whole folder is copied over the old one: `init`
+leaves files that are already there.
+
 Players mute someone with the microphone next to their name in the player list
 (needs the `roster` resource), or with `voice mute <id>` in F9. It is theirs
 alone: the one muted is not told, and it ends with the session.

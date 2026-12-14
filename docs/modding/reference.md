@@ -86,7 +86,7 @@ A server player has `id`, `name`, `key`, `zone` and, when known, `pos={x,y,z}` a
 |---|---|---|---|
 | `me` | none | Local `{id,name}` or nil. | `me()` |
 | `players` | none | List of `{id,name}` only: self when available plus players in view. | `players()` |
-| `player` | `id` | Record or nil. Adds `pos={x,y,z}` when known. | `player(id)` |
+| `player` | `id` | Record or nil. Adds `pos={x,y,z}` when known; your own also `heading`, 0–360 degrees as `GetEntityHeading` gives it. | `player(id)` |
 | `roster_session` | none | Table: `mode` (story/free at VM setup), optional `latency` (round trip ms, capped at 99999). | `roster_session()` |
 | `net.emit` | `name, ...` | Void. Queues an event to server listeners; sender supplied automatically. | `net.emit("demo:count", 2)` |
 | `execute` | `line` | Void. Queues `settings`, `rebinds` or `tp` locally, then for other names tries client commands before server. Not a general F9 console. | `execute("settings")` |
@@ -138,6 +138,7 @@ The first six functions below are limited to the named resources. The rest requi
 |---|---|---|---|
 | `voice.wideband` | none | Void. Windows `voice` only; flags wideband support. | `voice.wideband()` |
 | `voice.settings` | none | Void. Windows `voice` only; opens settings. | `voice.settings()` |
+| `voice.talking` | `id?` | Windows `voice` only. Boolean: that player (yourself without `id`) talked a moment ago; false for someone you muted or without voice. | `voice.talking(3)` |
 | `voice.mutes` | none | Windows `roster` only. Sorted muted ID list, nil without voice. | `voice.mutes()` |
 | `voice.mute` | `id, muted` | Windows `roster` only. Boolean success; requires voice and a player in view. Session only. | `voice.mute(id, true)` |
 | `playerblips.enable` | `on` | Only `playerblips`. Boolean success; false if unsupported. Nearby players as a group, not custom coordinates. | `playerblips.enable(true)` |
