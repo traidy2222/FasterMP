@@ -16,7 +16,8 @@ function draw(m){
   // The range ring sits at 3/4 of the map, so some of who is just outside shows too.
   const scale=(metres?RANGE/metres:RANGE/30);
   const rows=Array.isArray(m.rows)?m.rows:[];
-  const inside=rows.filter(r=>r.inside).length;
+  // All inside, also those past the rows the map has room for.
+  const inside=Number.isInteger(m.inside)?m.inside:rows.filter(r=>r.inside).length;
   $('mode').textContent=m.mode?'Voice · '+m.mode:'Voice';
   $('summary').textContent=metres?fmt(metres)+' · '+inside+' in range':'range unknown';
   const parts=[el('circle',{r:OUTER,class:'ring'})];

@@ -72,10 +72,17 @@ local function snapshot()
         end
     end
     table.sort(rows, function(a, b) return a.d < b.d end)
+    -- Counted before the nearest are kept: on a full server more are
+    -- inside than fit on the map.
+    local inside = 0
+    for _, r in rows do
+        if r.inside then inside += 1 end
+    end
     while #rows > MAX_ROWS do table.remove(rows) end
     return {
         mode = if range then range.label else nil,
         metres = metres,
+        inside = inside,
         turned = heading ~= nil,
         talking = talking(nil),
         key = key_hint(),
@@ -105,7 +112,7 @@ local function draw()
         r.y = math.floor(r.y * 2 + 0.5) / 2
         r.d = math.floor(r.d + 0.5)
     end
-    local parts = {tostring(data.mode), tostring(data.metres), tostring(data.turned), tostring(data.talking), tostring(data.key)}
+    local parts = {tostring(data.mode), tostring(data.metres), tostring(data.turned), tostring(data.talking), tostring(data.key), tostring(data.inside)}
     for _, r in data.rows do
         -- Inside and the distance too: a move only up or down changes them,
         -- not x or y.

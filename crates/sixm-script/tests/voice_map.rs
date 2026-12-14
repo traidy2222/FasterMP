@@ -223,3 +223,43 @@ fn the_map_sends_again_only_what_would_draw_differently() {
     tick(1.9);
     assert_eq!(vm.eval("return last().type").unwrap(), json!("sixm-voicemap"));
 }
+
+#[test]
+fn the_count_inside_is_everyone_not_only_the_rows_that_fit() {
+    let vm = vm(Limits::CLIENT, r#"
+        clock, messages, pressed = 0, {}, false
+        people = {{id=1, name="Me", pos={x=0, y=0, z=0}}}
+        -- 30 inside 30 m, 5 past it: more than the 24 rows the map draws.
+        for i = 2, 36 do
+            table.insert(people, {id=i, name="P" .. i, pos={x=if i <= 31 then i * 0.5 else 40, y=0, z=0}})
+        end
+        function now() return clock end
+        function me() return {id=1, name="Me"} end
+        function players() return people end
+        function player(id)
+            local p = people[id]
+            if p and id == 1 then return {id=1, name=p.name, pos=p.pos, heading=0} end
+            return p
+        end
+        function IsNuiReady() return true end
+        function SendNUIMessage(m) table.insert(messages, m); return true end
+        input = {action_pressed=function(id) return id == "voicemap" and pressed end}
+        input.action_key = function() return "F11" end
+        voice = {talking=function() return false end}
+        ui = {notify=function() end}
+        function net.emit() end
+        function last() return messages[#messages] end
+    "#, CLIENT);
+    let tick = |clock: f64| {
+        vm.load("time", &format!("clock = {clock}")).unwrap();
+        let errors = vm.fire("tick", &[]);
+        assert!(errors.is_empty(), "{errors:?}");
+    };
+    vm.load("press", "pressed = true").unwrap();
+    tick(0.1);
+    vm.load("release", "pressed = false").unwrap();
+    assert!(vm.fire_net("voice:range", None, &[json!("normal"), json!(30)]).is_empty());
+    tick(0.4);
+    let map = vm.eval("return last().map").unwrap();
+    assert_eq!((map["rows"].as_array().unwrap().len(), map["inside"].clone()), (24, json!(30)));
+}
