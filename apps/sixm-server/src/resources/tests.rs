@@ -127,7 +127,7 @@ fn voice_resource_controls_range_and_live_start_stop() {
     let opts = ServerOptions { bind:"127.0.0.1:0".parse().unwrap(), max_players:8, ..Default::default() };
     let server = rt.block_on(start(opts, |_| {})).unwrap();
     let host = Resources::start(&server, shipped(), Admins::default(), |l| eprintln!("{l}"));
-    assert!(host.console("resources").contains("voice 1.1: running, sent to players"));
+    assert!(host.console("resources").contains("voice 1.2: running, sent to players"));
     let join = |name, x| {
         let c = Client::connect(&server.addr.to_string(), name, Identity::generate().unwrap()).unwrap();
         let events = wait(&c, 350);
