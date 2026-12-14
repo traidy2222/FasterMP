@@ -354,30 +354,41 @@ Delete that folder to go back to the image's build.
 
 `apps/sixm-server/systemd/sixm-server@.service` runs one server per folder
 under `/srv/sixm`, as the user `sixm`; `sixm-server@one` is the folder
-`/srv/sixm/one`. On the machine:
+`/srv/sixm/one`. Releases hold the Windows program only, so build the server
+from this repository first (as part 9 does in Docker). On the machine:
+
+```
+sudo apt-get install -y build-essential git curl
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+. ~/.cargo/env
+git clone https://github.com/traidy2222/sixm && cd sixm
+cargo build --locked --release -p sixm-server
+```
+
+Then, still in `sixm`:
 
 ```
 sudo useradd --system --user-group --home-dir /srv/sixm --shell /usr/sbin/nologin sixm
-sudo mkdir -p /srv/sixm/one && cd /srv/sixm/one
-sudo curl -fL -o sixm-server https://github.com/traidy2222/sixm/releases/latest/download/sixm-server-linux-x86_64
-sudo chmod 755 sixm-server && sudo ./sixm-server init
-sudo chown -R sixm:sixm /srv/sixm/one
-sudo curl -fL -o /etc/systemd/system/sixm-server@.service https://raw.githubusercontent.com/traidy2222/sixm/main/apps/sixm-server/systemd/sixm-server@.service
+sudo install -d -o sixm -g sixm /srv/sixm/one
+sudo install -o sixm -g sixm -m 755 target/release/sixm-server /srv/sixm/one/
+sudo cp apps/sixm-server/systemd/sixm-server@.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now sixm-server@one
 ```
 
-Change `who` and the `[list]` part in `/srv/sixm/one/server.toml` as in
-part 9, then `sudo systemctl restart sixm-server@one`. For a second server,
-a second folder (`/srv/sixm/two`, the same steps) with its own UDP port in
-`bind`. Each start runs `sixm-server init`, which only writes missing files.
+The first start writes `server.toml`, `admins.txt` and the resources. Change
+`who` and the `[list]` part in `/srv/sixm/one/server.toml` as in part 9, then
+`sudo systemctl restart sixm-server@one`. For a second server, a second
+folder (`/srv/sixm/two`: the two `install` lines and `enable --now
+sixm-server@two`) with its own UDP port in `bind`. Each start runs
+`sixm-server init`, which only writes missing files.
 
 | | |
 |---|---|
 | `journalctl -u sixm-server@one -f` | what it says |
 | `sudo systemctl restart sixm-server@one` | restart it; `systemctl stop` and `restart` stop it cleanly, off the list first |
 | `sudo systemctl disable --now sixm-server@one` | stop it, also after a reboot |
-| stop it, download `sixm-server` again as above, `chown`, start it | update it |
+| in `sixm`: `git pull`, the `cargo build` line, `sudo systemctl stop sixm-server@one`, the `install ... target/release/sixm-server` line, `sudo systemctl start sixm-server@one` | update it |
 
 A service has no console: add admins in `admins.txt` (part 5) and restart.
 Run the program in a terminal instead when you need the console.
