@@ -105,6 +105,8 @@ pub fn read(m: &Mod) -> f32 {
     if !crate::controller::foreground() || crate::resources::holding_input() || crate::console::is_open()
         || crate::menu::is_open() || crate::nui::captures_game_input() { return 0.0; }
     let frame=m.pad();
+    #[cfg(all(windows, feature = "wheelcar-probe"))]
+    crate::rig::wheelcar::pad(frame);
     let stick = frame.map_or(0.0, |p| p.left_x);
     let keys = f32::from(u8::from(m.key_down(vk::key('D')))) - f32::from(u8::from(m.key_down(vk::key('A'))));
     let steer = if keys != 0.0 { keys } else if stick.abs() > DEAD { stick } else { 0.0 };

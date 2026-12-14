@@ -18,6 +18,10 @@ use std::{
 };
 
 static DIR: OnceLock<PathBuf> = OnceLock::new();
+#[cfg(all(windows, feature = "wheelcar-probe"))]
+pub(super) fn probe_dir() -> Option<PathBuf> {
+    Some(DIR.get()?.join("wheel-test"))
+}
 pub(super) fn directory(dir: &Path) {
     DIR.get_or_init(|| dir.to_owned());
 }

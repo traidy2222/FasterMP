@@ -717,7 +717,12 @@ pub(crate) fn player_state(m: &Mod, time: u32, enrolling:Option<&Client>) -> Opt
     match world::vehicle_of(m, player) {
         Some(v) => {
             let at = game::coords(m, v)?;
+            #[cfg(not(all(windows, feature = "wheelcar-probe")))]
             let vel = world::velocity(m, v);
+            #[cfg(all(windows, feature = "wheelcar-probe"))]
+            let observed = world::velocity_read(m, v);
+            #[cfg(all(windows, feature = "wheelcar-probe"))]
+            let vel = observed.unwrap_or(larp_mod_api::Vector3::new(0., 0., 0.));
             s.pos = [at.x, at.y, at.z];
             s.heading = world::heading(m, v)?;
             s.speed = world::speed(m, v);
@@ -744,8 +749,17 @@ pub(crate) fn player_state(m: &Mod, time: u32, enrolling:Option<&Client>) -> Opt
                 s.flags |= flags::DRIVER;
                 s.doors = world::open_doors(m, v);
                 s.aim = crate::damage::of(m, v);
+                #[cfg(all(windows, feature = "wheelcar-probe"))]
+                crate::rig::wheelcar::begin(v, seat == Some(-1) && !remote_protected && !dead
+                    && player.is_some() && s.vehicle != 0 && observed.is_some()
+                    && enrolling.is_some_and(Client::joined) && !crate::game_input::blocked()
+                    && !crate::modeswitch::busy() && !crate::console::is_open()
+                    && !crate::menu::is_open() && !crate::resources::holding_input()
+                    && !crate::nui::captures_game_input() && crate::controller::foreground());
                 s.aim[1] = crate::drive::read(m);
                 s.driver_inputs = crate::drive::read_inputs(m, v, s.vehicle);
+                #[cfg(all(windows, feature = "wheelcar-probe"))]
+                crate::rig::wheelcar::finish(player, observed, s.heading, s.driver_inputs);
                 if world::engine_running(m, v) {
                     s.flags |= flags::ENGINE;
                 }

@@ -275,6 +275,8 @@ fn main(m: Mod) {
     limp_guard::init_trace();
     #[cfg(windows)]
     m.on_unload(rig::drive::unload);
+    #[cfg(all(windows, feature = "wheelcar-probe"))]
+    m.on_unload(rig::wheelcar::stop);
     pad_source::start();
     m.on_unload(pad_source::stop);
     microphones::start(&m);
@@ -550,6 +552,8 @@ pub(crate) fn command(m: &Mod, line: &str) -> Result<String, String> {
     match w.next().unwrap_or("help") {
         "help" => Ok(HELP.into()),
         "held" => held::command(m, &w.collect::<Vec<_>>()),
+        #[cfg(all(windows, feature = "wheelcar-probe"))]
+        "wheelcar" => rig::wheelcar::command(&w.collect::<Vec<_>>()),
         "things" => things::command(m, &w.collect::<Vec<_>>()),
         "peoplestate" => {
             let line = format!("peoplestate stalled={:?} ped_drained={:?} {} {}",

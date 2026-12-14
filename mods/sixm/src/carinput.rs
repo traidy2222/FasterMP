@@ -467,6 +467,8 @@ unsafe fn resolve_road_comp(base: usize, veh: Guid) -> CompLookup {
     if !pool::readable(comp, 0x30) {
         return CompLookup::Unavailable;
     }
+    #[cfg(all(windows, feature = "wheelcar-probe"))]
+    crate::rig::wheelcar::observe(base, veh, entity, entity_id, comp, class);
     CompLookup::Ready(class, entity_id, comp)
 }
 

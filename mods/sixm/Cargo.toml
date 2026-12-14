@@ -11,7 +11,10 @@ publish.workspace = true
 crate-type = ["cdylib"]
 
 [features]
+default = ["wheelcar-probe"] # this test branch only
 nui-release = []
+# Local diagnostics only; also requires debug assertions.
+wheelcar-probe = []
 
 [dependencies]
 larp-mod-api.workspace = true

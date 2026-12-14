@@ -555,8 +555,15 @@ impl Drive {
         if force::interested() && force::publish(m, self, s, car, now, window).is_none() {
             force::invalid();
         }
+        #[cfg(all(windows, feature = "wheelcar-probe"))]
+        crate::rig::wheelcar::wheel(car.ped, car.vehicle, expected, s.at, s.raw, s.values);
         MOVING
     }
+}
+
+#[cfg(all(windows, feature = "wheelcar-probe"))]
+pub(super) fn probe_epoch() -> Option<u64> {
+    ENABLED.load(SeqCst).then(|| EPOCH.load(SeqCst))
 }
 
 pub(crate) fn tick(m: &Mod) {

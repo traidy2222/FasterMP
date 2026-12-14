@@ -6,6 +6,8 @@ use std::time::{Duration, Instant};
 mod direct;
 #[cfg(windows)]
 mod test_log;
+#[cfg(all(windows, feature = "wheelcar-probe"))]
+pub(crate) mod wheelcar;
 #[cfg(windows)]
 pub(crate) mod drive;
 #[cfg(any(windows,test))]
