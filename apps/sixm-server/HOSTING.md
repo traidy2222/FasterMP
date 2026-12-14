@@ -354,15 +354,16 @@ Delete that folder to go back to the image's build.
 
 `apps/sixm-server/systemd/sixm-server@.service` runs one server per folder
 under `/srv/sixm`, as the user `sixm`; `sixm-server@one` is the folder
-`/srv/sixm/one`. On the machine, with that file at hand:
+`/srv/sixm/one`. On the machine:
 
 ```
-sudo useradd --system --home-dir /srv/sixm --shell /usr/sbin/nologin sixm
+sudo useradd --system --user-group --home-dir /srv/sixm --shell /usr/sbin/nologin sixm
 sudo mkdir -p /srv/sixm/one && cd /srv/sixm/one
 sudo curl -fL -o sixm-server https://github.com/traidy2222/sixm/releases/latest/download/sixm-server-linux-x86_64
 sudo chmod 755 sixm-server && sudo ./sixm-server init
 sudo chown -R sixm:sixm /srv/sixm/one
-sudo cp sixm-server@.service /etc/systemd/system/ && sudo systemctl daemon-reload
+sudo curl -fL -o /etc/systemd/system/sixm-server@.service https://raw.githubusercontent.com/traidy2222/sixm/main/apps/sixm-server/systemd/sixm-server@.service
+sudo systemctl daemon-reload
 sudo systemctl enable --now sixm-server@one
 ```
 
