@@ -117,3 +117,49 @@ fn the_map_shows_who_is_near_turned_with_the_player_and_takes_nothing() {
     assert_eq!(vm.eval("return last().type").unwrap(), json!("sixm-voicemap-hide"));
     assert_eq!(vm.eval("return notes[#notes]").unwrap(), json!("Voice range map is off."));
 }
+
+#[test]
+fn someone_straight_above_is_inside_only_within_the_full_distance() {
+    let vm = vm(Limits::CLIENT, r#"
+        clock, messages, pressed = 0, {}, false
+        local people = {
+            [1]={id=1, name="Me", pos={x=0, y=0, z=0}},
+            [2]={id=2, name="Two floors up", pos={x=0, y=0, z=40}},
+            [3]={id=3, name="On the stairs", pos={x=0, y=3, z=4}},
+        }
+        function now() return clock end
+        function me() return {id=1, name="Me"} end
+        function players() return {people[1], people[2], people[3]} end
+        function player(id)
+            local p = people[id]
+            if p and id == 1 then return {id=1, name=p.name, pos=p.pos, heading=0} end
+            return p
+        end
+        function IsNuiReady() return true end
+        function SendNUIMessage(m) table.insert(messages, m); return true end
+        input = {action_pressed=function(id) return id == "voicemap" and pressed end}
+        input.action_key = function() return "F11" end
+        voice = {talking=function() return false end}
+        ui = {notify=function() end}
+        function net.emit() end
+        function last() return messages[#messages] end
+    "#, CLIENT);
+    let tick = |clock: f64| {
+        vm.load("time", &format!("clock = {clock}")).unwrap();
+        let errors = vm.fire("tick", &[]);
+        assert!(errors.is_empty(), "{errors:?}");
+    };
+    vm.load("press", "pressed = true").unwrap();
+    tick(0.1);
+    vm.load("release", "pressed = false").unwrap();
+    assert!(vm.fire_net("voice:range", None, &[json!("normal"), json!(30)]).is_empty());
+    tick(0.4);
+    let map = vm.eval("return last().map").unwrap();
+    let rows = map["rows"].as_array().unwrap();
+    // 5 m away counting height: inside. 40 m straight up: drawn on top of
+    // you, but out of a 30 m range.
+    assert_eq!(rows.iter().map(|r| (r["name"].clone(), r["x"].clone(), r["y"].clone(), r["inside"].clone())).collect::<Vec<_>>(), [
+        (json!("On the stairs"), json!(0), json!(3), json!(true)),
+        (json!("Two floors up"), json!(0), json!(0), json!(false)),
+    ]);
+}

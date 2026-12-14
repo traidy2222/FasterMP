@@ -51,7 +51,10 @@ local function snapshot()
             local other = player(p.id)
             if other and other.pos then
                 local dx, dy = other.pos.x - here.pos.x, other.pos.y - here.pos.y
-                local d = math.sqrt(dx * dx + dy * dy)
+                -- The dot is drawn flat (x, y), but the range counts height too, as the
+                -- server's voice does: someone two floors up is not inside it.
+                local dz = (other.pos.z or 0) - (here.pos.z or 0)
+                local d = math.sqrt(dx * dx + dy * dy + dz * dz)
                 if d <= reach then
                     -- GTA headings turn counter-clockwise from north.
                     table.insert(rows, {
