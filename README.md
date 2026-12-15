@@ -2,7 +2,7 @@
 
 Multiplayer for **Larp**, as a mod. Join a server, see each other, drive, fight and talk together. Each server's game is made of **resources**: Luau scripts the server sends its players. So anyone can host a server and make their own game mode.
 
-**Community:** join us on Fluxer at **https://fluxer.gg/z3CLmZFE** for help, bug reports, servers to play on and news of new builds.
+**Community:** join us on Fluxer at **https://fluxer.gg/5G405E0X** for help, bug reports, servers to play on and news of new builds.
 
 SixM needs Larp to run, and Larp isn't part of this repository. SixM is independent and not affiliated with Rockstar Games, Take-Two Interactive or FiveM.
 

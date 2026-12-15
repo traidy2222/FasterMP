@@ -212,6 +212,9 @@ struct Shared {
     player_blips: bool,
     /// What the race resource asked the map to show (`race.marks`).
     race_marks: Vec<crate::race::Mark>,
+    /// What each other resource asked the map to show (`map.marks`), by
+    /// resource name.
+    map_marks: std::collections::BTreeMap<String, Vec<crate::race::Mark>>,
     /// The organizers the race resource asked for (`race.organizers`).
     race_organizers: Vec<crate::race_organizers::Want>,
     /// The words of the game's interaction on each organizer
@@ -332,6 +335,14 @@ impl Shared {
         self.text.remove(owner);
         self.route_text(None);
         self.retyped(before);
+    }
+
+    /// What a resource whose start failed may still hold: a script can ask
+    /// for input or map marks before a later load fails, and with no running
+    /// VM stop() never releases them.
+    fn release_failed_start(&mut self, owner: &str) {
+        self.release_input(owner);
+        self.map_marks.remove(owner);
     }
 
     fn expire_pages(&mut self, generation: impl Fn(&str) -> Option<u64>) {
@@ -500,6 +511,31 @@ fn input_claims(vm: &Vm, shared: &Rc<RefCell<Shared>>) -> Result<(), String> {
     Ok(())
 }
 
+/// `map.marks(list)`: this resource's marks on the map, a list of
+/// `{x, y, z, kind, label?}` as `race.marks` takes them (`next` and `finish`
+/// also stand as the game's checkpoint beam). Nil or an empty list takes them
+/// off. All resources share the 20 the game is given. True when this build
+/// can draw them; false: show it another way.
+fn map_marks(vm: &Vm, shared: &Rc<RefCell<Shared>>, supported: bool) -> Result<(), String> {
+    let (shared, owner) = (shared.clone(), vm.name().to_owned());
+    vm.function("map", "marks", move |_, list: Option<Table>| {
+        let marks = match list {
+            Some(l) => crate::race::parse(&l)?,
+            None => Vec::new(),
+        };
+        if !supported {
+            return Ok(false);
+        }
+        let mut sh = shared.borrow_mut();
+        if marks.is_empty() {
+            sh.map_marks.remove(&owner);
+        } else {
+            sh.map_marks.insert(owner.clone(), marks);
+        }
+        Ok(true)
+    })
+}
+
 /// Only the failing handler's new claims are lost. Never undo a release.
 fn run_started(shared: &RefCell<Shared>, vm: &Vm) -> Vec<String> {
     let owner = vm.name();
@@ -565,6 +601,8 @@ struct Runtime {
     engine_gate: Option<bool>,
     player_blips: crate::playerblips::PlayerBlips,
     race_marks: crate::race::RaceMarks,
+    /// The game's blips and checkpoints for `map.marks`, all resources together.
+    map_marks: crate::race::RaceMarks,
     race_organizers: crate::race_organizers::Organizers,
     /// The game prompt shown for the race resource (handle, words), and how
     /// the focused organizer was last seen.
@@ -795,6 +833,8 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<View>) {
             let enabled = s.player_blips && rt.running.contains_key(crate::playerblips::RESOURCE);
             crate::low_fps::span("blips", || rt.player_blips.tick(m, enabled, s.view.as_ref()));
             rt.race_marks.tick(m, rt.running.contains_key(crate::race::RESOURCE), &s.race_marks);
+            let mine = crate::race::merged(&s.map_marks);
+            rt.map_marks.tick(m, !mine.is_empty(), &mine);
             rt.race_organizers.tick(m, rt.running.contains_key(crate::race::RESOURCE), &s.race_organizers, s.race_organizer_words.as_deref());
         }
         {
@@ -931,6 +971,7 @@ pub fn stop_all(m: &Mod) {
         }
         rt.player_blips.clear(m);
         rt.race_marks.clear(m);
+        rt.map_marks.clear(m);
         rt.race_organizers.clear(m);
         rt.race_car.clear(m);
         crate::list_menu::close(m);
@@ -1282,6 +1323,8 @@ impl Runtime {
             s.player_blips = false;
             self.player_blips.retire(m);
         }
+        // Its map marks go with it; the next tick takes them off the map.
+        s.map_marks.remove(name);
         if name == crate::race::RESOURCE {
             s.race_marks.clear();
             s.race_organizers.clear();
@@ -1409,9 +1452,10 @@ impl Runtime {
                 self.refresh_commands();
             }
             Err(e) => {
-                // A script can ask for input before a later load fails.
-                // No running VM means stop() will never release its claims.
-                self.shared.borrow_mut().release_input(&name);
+                // A script can ask for input or map marks before a later
+                // load fails. No running VM means stop() will never release
+                // them.
+                self.shared.borrow_mut().release_failed_start(&name);
                 if !(name.eq_ignore_ascii_case(crate::directory::OWNER) || name.eq_ignore_ascii_case(crate::console_ui::OWNER)) {
                     crate::nui::unmount(&name);
                 }
@@ -1716,6 +1760,10 @@ impl Runtime {
                 Ok("waiting")
             })?;
         }
+        // Whether this player wants IDs by names in text chat (the settings).
+        if name == crate::chat_ids::RESOURCE {
+            vm.function("chat", "show_ids", |_, ()| Ok(crate::chat_ids::shown()))?;
+        }
         if name == crate::playerblips::RESOURCE {
             let shared = self.shared.clone();
             let supported = crate::playerblips::supported(m);
@@ -1963,6 +2011,8 @@ impl Runtime {
             shared.borrow_mut().out.push(Out::Execute(line));
             Ok(())
         })?;
+
+        map_marks(vm, &self.shared, crate::race::supported(m))?;
 
         // `ui.game_notice(kind, title, line?, seconds?)`: the game's own
         // notice (banner, big, tip, toast or card). True when this build has
@@ -2306,7 +2356,8 @@ mod input_tests {
     }
 
     use super::{
-        Change, Json, Limits, Rc, RefCell, Shared, Vm, from_page, input_claims, run_started,
+        Change, Json, Limits, Rc, RefCell, Shared, Vm, from_page, input_claims, map_marks,
+        run_started,
     };
     use larp_mod_api::{Panel, Surface, Tone};
 
@@ -2382,6 +2433,48 @@ mod input_tests {
         assert!(s.capture.contains_key("menu"));
         assert!(!s.capture.contains_key("editor"));
         assert!(s.text.contains_key("editor"));
+    }
+
+    #[test]
+    fn a_failed_start_takes_its_map_marks_off() {
+        let vm = Vm::new("taxi", Limits::CLIENT, |_| {}).unwrap();
+        let shared = Rc::new(RefCell::new(Shared::default()));
+        map_marks(&vm, &shared, true).unwrap();
+        let other = crate::race::mark(5.0, 6.0, 7.0, "after", Some("Stop")).unwrap();
+        shared
+            .borrow_mut()
+            .map_marks
+            .insert("bus".into(), vec![other]);
+        // The first script puts a mark up; a later one fails to load.
+        vm.load(
+            "first",
+            r#"assert(map.marks({{x=1, y=2, z=3, kind="next", label="Pickup"}}))"#,
+        )
+        .unwrap();
+        assert!(vm.load("second", "error('bad')").is_err());
+        assert!(shared.borrow().map_marks.contains_key("taxi"));
+        shared.borrow_mut().release_failed_start("taxi");
+        let s = shared.borrow();
+        assert!(!s.map_marks.contains_key("taxi"));
+        // Another resource's marks stay.
+        let left = crate::race::merged(&s.map_marks);
+        assert_eq!(
+            left.iter().map(|w| w.label.as_str()).collect::<Vec<_>>(),
+            ["Stop"]
+        );
+    }
+
+    #[test]
+    fn map_marks_without_the_natives_keep_nothing() {
+        let vm = Vm::new("taxi", Limits::CLIENT, |_| {}).unwrap();
+        let shared = Rc::new(RefCell::new(Shared::default()));
+        map_marks(&vm, &shared, false).unwrap();
+        vm.load(
+            "first",
+            r#"assert(map.marks({{x=1, y=2, z=3, kind="next"}}) == false)"#,
+        )
+        .unwrap();
+        assert!(shared.borrow().map_marks.is_empty());
     }
 
     #[test]
