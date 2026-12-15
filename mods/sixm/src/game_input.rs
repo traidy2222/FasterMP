@@ -57,9 +57,15 @@ static SET_CURSOR: AtomicUsize = AtomicUsize::new(0);
 static CLIP_CURSOR: AtomicUsize = AtomicUsize::new(0);
 static CALL_PROC: AtomicUsize = AtomicUsize::new(0);
 static KEY_STATE: AtomicUsize = AtomicUsize::new(0);
+/// user32's own GetAsyncKeyState, for other modules' reads: the runner's
+/// original (`ASYNC_KEY`) may be another mod's wrapper.
+static OTHER_ASYNC_KEY: AtomicUsize = AtomicUsize::new(0);
 static KEYBOARD_STATE: AtomicUsize = AtomicUsize::new(0);
-/// The hook on the game window thread's messages, once set (1: could not be).
+/// The hook on the game window thread's messages, if set.
 static MESSAGE_HOOK: AtomicUsize = AtomicUsize::new(0);
+/// The thread it was set on (or last failed on): a window made again on
+/// another thread gets the hook again.
+static MESSAGE_THREAD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// Modules whose imports were looked at already.
 static LOOKED_AT: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// A line for sixm's log: which other modules had their key reads held back.
@@ -229,7 +235,8 @@ mod win {
         GetModuleHandleW,
     };
     use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
-    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::{CloseHandle, FreeLibrary, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, MODULEENTRY32W, Module32FirstW, Module32NextW, TH32CS_SNAPMODULE,
     };
@@ -292,38 +299,82 @@ mod win {
         }
     }
 
-    /// The key reads of other modules, held back with the runner's.
-    fn others_hooks() -> [(&'static str, &'static [u8], usize, &'static AtomicUsize); 3] {
-        [
-            ("user32.dll", b"GetAsyncKeyState", async_key as *const () as usize, &ASYNC_KEY),
-            ("user32.dll", b"GetKeyState", key_state as *const () as usize, &KEY_STATE),
-            ("user32.dll", b"GetKeyboardState", keyboard_state as *const () as usize, &KEYBOARD_STATE),
-        ]
+    unsafe extern "system" fn other_async_key(key: i32) -> i16 {
+        let _call = Call::enter();
+        if BLOCKED.load(Ordering::Acquire) {
+            return 0;
+        }
+        // SAFETY: user32's own method.
+        unsafe { std::mem::transmute::<usize, AsyncKeyFn>(OTHER_ASYNC_KEY.load(Ordering::Acquire))(key) }
+    }
+
+    /// user32's own export `name`, or 0.
+    fn user32(name: &[u8]) -> usize {
+        let module: Vec<u16> = "user32.dll\0".encode_utf16().collect();
+        let mut name = name.to_vec();
+        name.push(0);
+        // SAFETY: a loaded system module and a NUL-ended name.
+        unsafe {
+            let module = GetModuleHandleW(module.as_ptr());
+            if module.is_null() {
+                return 0;
+            }
+            GetProcAddress(module, name.as_ptr()).map_or(0, |f| f as usize)
+        }
+    }
+
+    /// The key reads of other modules, held back with the runner's. Only
+    /// entries that call user32's own methods are taken: one that already
+    /// goes to another mod's wrapper is left to it, so nothing is skipped,
+    /// held or not.
+    fn others_hooks() -> Option<[Hook; 3]> {
+        let methods: [(&'static [u8], usize, &'static AtomicUsize); 3] = [
+            (b"GetAsyncKeyState", other_async_key as *const () as usize, &OTHER_ASYNC_KEY),
+            (b"GetKeyState", key_state as *const () as usize, &KEY_STATE),
+            (b"GetKeyboardState", keyboard_state as *const () as usize, &KEYBOARD_STATE),
+        ];
+        let mut hooks = Vec::new();
+        for (name, hook, real) in methods {
+            let own = user32(name);
+            if own == 0 {
+                return None;
+            }
+            real.store(own, Ordering::Release);
+            hooks.push(("user32.dll", name, hook, real, own));
+        }
+        hooks.try_into().ok()
     }
 
     /// While sixm takes the input: the message hook on the game window's
     /// thread (once), and the key reads of modules loaded since last time.
     pub(super) fn hold_others() {
-        if MESSAGE_HOOK.load(Ordering::Acquire) == 0
-            && let Some(window) = our_window()
-        {
+        if let Some(window) = our_window() {
             // SAFETY: a hook on a thread of this process, taken off in `uninstall`.
             unsafe {
                 let mut process = 0;
                 let thread = GetWindowThreadProcessId(window, &mut process);
-                let hook = if thread != 0 {
-                    SetWindowsHookExW(WH_GETMESSAGE, Some(held_message), std::ptr::null_mut(), thread)
-                } else {
-                    std::ptr::null_mut()
-                };
-                MESSAGE_HOOK.store(if hook.is_null() { 1 } else { hook as usize }, Ordering::Release);
-                note(if hook.is_null() {
-                    "input: key presses cannot be held back from the message loop".into()
-                } else {
-                    "input: key presses held back from every message loop while sixm holds the input".into()
-                });
+                let set = MESSAGE_HOOK.load(Ordering::Acquire);
+                let same = MESSAGE_THREAD.load(Ordering::Acquire) == thread;
+                // Set on this thread already: nothing to do. Failed on it
+                // before: tried again, but said only once.
+                if thread != 0 && !(set != 0 && same) {
+                    if set != 0 {
+                        UnhookWindowsHookEx(set as _);
+                    }
+                    let hook = SetWindowsHookExW(WH_GETMESSAGE, Some(held_message), std::ptr::null_mut(), thread);
+                    MESSAGE_HOOK.store(hook as usize, Ordering::Release);
+                    MESSAGE_THREAD.store(thread, Ordering::Release);
+                    if !hook.is_null() {
+                        note("input: key presses held back from every message loop while sixm holds the input".into());
+                    } else if !same {
+                        note("input: key presses cannot be held back from the message loop".into());
+                    }
+                }
             }
         }
+        let Some(hooks) = others_hooks() else {
+            return;
+        };
         let mut found = Vec::new();
         // SAFETY: lists this process's modules; the images stay loaded.
         unsafe {
@@ -352,11 +403,18 @@ mod win {
                 let path = text(&m.szExePath).to_ascii_lowercase();
                 if !looked.contains(&base) {
                     looked.push(base);
+                    // A reference held while we patch it, and kept if we did:
+                    // the module is not unloaded under entries we will put back.
+                    let mut held = std::ptr::null_mut();
                     if base != own as usize && base != main && !path.starts_with(&system) && !keeps_its_keys(&name)
-                        && let Ok(n) = patch_imports(base, &others_hooks())
-                        && n > 0
+                        && GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, base as *const u16, &mut held) != 0
                     {
-                        found.push(format!("{name} ({n})"));
+                        match patch_imports(base, &hooks) {
+                            Ok(n) if n > 0 => found.push(format!("{name} ({n})")),
+                            _ => {
+                                FreeLibrary(held);
+                            }
+                        }
                     }
                 }
                 more = Module32NextW(all, &mut m);
@@ -541,13 +599,20 @@ mod win {
         }
     }
 
+    /// An import to take: its DLL, its name, our method, where the one it
+    /// called is kept, and the only method it may call to be taken (0: any).
+    type Hook = (&'static str, &'static [u8], usize, &'static AtomicUsize, usize);
+
     /// Writes `hook` into an import entry, keeping what it held in `real`.
-    unsafe fn patch(entry: *mut usize, hook: usize, real: &AtomicUsize) -> bool {
+    unsafe fn patch(entry: *mut usize, hook: usize, real: &AtomicUsize, only: usize) -> bool {
         // SAFETY: an entry of a loaded module's import address table.
         unsafe {
             let was = entry.read_volatile();
             if was == hook || was == 0 {
                 return was == hook;
+            }
+            if only != 0 && was != only {
+                return false;
             }
             let mut old = 0;
             if VirtualProtect(entry.cast(), 8, PAGE_READWRITE, &mut old) == 0 {
@@ -567,37 +632,42 @@ mod win {
         }
     }
 
-    fn hooks() -> [(&'static str, &'static [u8], usize, &'static AtomicUsize); 5] {
+    fn hooks() -> [Hook; 5] {
         [
             (
                 "user32.dll",
                 b"GetRawInputData",
                 raw_input as *const () as usize,
                 &RAW_INPUT,
+                0,
             ),
             (
                 "user32.dll",
                 b"GetAsyncKeyState",
                 async_key as *const () as usize,
                 &ASYNC_KEY,
+                0,
             ),
             (
                 "user32.dll",
                 b"SetCursorPos",
                 set_cursor as *const () as usize,
                 &SET_CURSOR,
+                0,
             ),
             (
                 "user32.dll",
                 b"ClipCursor",
                 clip_cursor as *const () as usize,
                 &CLIP_CURSOR,
+                0,
             ),
             (
                 "xinput1_4.dll",
                 b"XInputGetState",
                 xinput as *const () as usize,
                 &XINPUT,
+                0,
             ),
         ]
     }
@@ -622,18 +692,19 @@ mod win {
                     b"CallWindowProcW",
                     call_window_proc as *const () as usize,
                     &CALL_PROC,
+                    0,
                 )],
             )?;
         }
         Ok(patched)
     }
 
-    /// Patches `hooks` into the imports of the module at `base`.
-    fn patch_imports(
-        base: usize,
-        hooks: &[(&str, &[u8], usize, &'static AtomicUsize)],
-    ) -> Result<usize, String> {
-        // SAFETY: the module's headers and import tables, as the loader laid them out.
+    /// Patches `hooks` into the imports of the module at `base`. Every
+    /// offset is checked against the image first: a packed or protected
+    /// module whose tables are not as the loader lays them out is left alone.
+    fn patch_imports(base: usize, hooks: &[Hook]) -> Result<usize, String> {
+        // SAFETY: the module's headers and import tables, as the loader laid
+        // them out, each read only inside its image.
         unsafe {
             let at = |offset: usize| base + offset;
             let u16_at = |offset: usize| (at(offset) as *const u16).read_unaligned();
@@ -642,48 +713,75 @@ mod win {
                 return Err("a module is not a PE image".into());
             }
             let pe = u32_at(0x3C);
+            if pe > 0x800 || u32_at(pe) != 0x4550 {
+                return Err("a module's PE header is not where it says".into());
+            }
             let optional = pe + 24;
             if u16_at(optional) != 0x20B {
                 return Err("a module is not 64-bit".into());
             }
-            let imports = u32_at(optional + 112 + 8);
-            if imports == 0 {
+            let image = u32_at(optional + 56);
+            let fits = |offset: usize, len: usize| offset.checked_add(len).is_some_and(|end| offset != 0 && end <= image);
+            // Up to and with the import directory's entry.
+            if u32_at(optional + 108) < 2 || !fits(optional, 112 + 16) {
                 return Ok(0);
             }
+            let imports = u32_at(optional + 120);
+            let size = u32_at(optional + 124);
+            if imports == 0 || !fits(imports, size.max(20)) {
+                return Ok(0);
+            }
+            // A NUL-ended name inside the image, of at most 256 bytes.
+            let name_at = |offset: usize| -> Option<&[u8]> {
+                if !fits(offset, 1) {
+                    return None;
+                }
+                let most = (image - offset).min(256);
+                let bytes = std::slice::from_raw_parts(at(offset) as *const u8, most);
+                bytes.iter().position(|b| *b == 0).map(|end| &bytes[..end])
+            };
             let mut patched = 0;
             let mut descriptor = imports;
-            loop {
+            while fits(descriptor, 20) && (size == 0 || descriptor + 20 <= imports + size) {
                 let names = u32_at(descriptor);
                 let dll = u32_at(descriptor + 12);
                 let entries = u32_at(descriptor + 16);
                 if dll == 0 || entries == 0 {
                     break;
                 }
-                let dll_name = std::ffi::CStr::from_ptr(at(dll) as *const _)
-                    .to_string_lossy()
-                    .to_ascii_lowercase();
-                let names = if names == 0 { entries } else { names };
-                for i in 0.. {
+                descriptor += 20;
+                // Without the names' own table the entries hold addresses,
+                // not names: nothing to match.
+                let Some(dll_name) = name_at(dll) else { continue };
+                if names == 0 {
+                    continue;
+                }
+                let dll_name = String::from_utf8_lossy(dll_name).to_ascii_lowercase();
+                if !hooks.iter().any(|h| h.0 == dll_name) {
+                    continue;
+                }
+                for i in 0..65_536 {
+                    if !fits(names + i * 8, 8) || !fits(entries + i * 8, 8) {
+                        break;
+                    }
                     let thunk = (at(names + i * 8) as *const u64).read_unaligned();
                     if thunk == 0 {
                         break;
                     }
                     // By ordinal: no name to match.
-                    if thunk & (1 << 63) != 0 {
+                    if thunk & (1 << 63) != 0 || thunk > u32::MAX as u64 {
                         continue;
                     }
-                    let name =
-                        std::ffi::CStr::from_ptr(at(thunk as usize + 2) as *const _).to_bytes();
-                    for &(wanted_dll, wanted, hook, real) in hooks {
+                    let Some(name) = name_at(thunk as usize + 2) else { continue };
+                    for &(wanted_dll, wanted, hook, real, only) in hooks {
                         if dll_name == wanted_dll
                             && name == wanted
-                            && patch(at(entries + i * 8) as *mut usize, hook, real)
+                            && patch(at(entries + i * 8) as *mut usize, hook, real, only)
                         {
                             patched += 1;
                         }
                     }
                 }
-                descriptor += 20;
             }
             Ok(patched)
         }
@@ -693,8 +791,9 @@ mod win {
     pub fn uninstall() {
         crate::pad_keys::release();
         super::set_blocked(false);
+        MESSAGE_THREAD.store(0, Ordering::Release);
         let hook = MESSAGE_HOOK.swap(0, Ordering::AcqRel);
-        if hook > 1 {
+        if hook != 0 {
             // SAFETY: the hook `hold_others` set.
             unsafe { UnhookWindowsHookEx(hook as _) };
         }
