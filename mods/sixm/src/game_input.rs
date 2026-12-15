@@ -23,6 +23,19 @@
 //! screens. So the buttons are kept from it as well: a click in a sixm menu
 //! is the menu's alone, and does not also press what is behind it.
 //!
+//! Some runners (VODKA's) take key presses straight from their message
+//! loop, before any window procedure: so while sixm holds the input, a
+//! hook on the window thread's messages (`WH_GETMESSAGE`) turns each key
+//! press into nothing as it leaves the queue, for every loop and procedure,
+//! after making its character (`TranslateMessage`): the host still gets
+//! the typing (a chat box its text), and the runner no W to walk with.
+//!
+//! Other mods in the process (an overlay's menu key, say) read the keys
+//! themselves: their `GetAsyncKeyState`, `GetKeyState` and
+//! `GetKeyboardState` see nothing pressed too while sixm holds the input.
+//! Not sixm's, not the host's (it reads the keys for sixm), and not SDL3's
+//! (sixm reads the pads through it).
+//!
 //! Releases still reach the game, so a key held when a menu opens is not
 //! left down. Everything is put back when the mod is unloaded.
 
@@ -43,6 +56,19 @@ static XINPUT: AtomicUsize = AtomicUsize::new(0);
 static SET_CURSOR: AtomicUsize = AtomicUsize::new(0);
 static CLIP_CURSOR: AtomicUsize = AtomicUsize::new(0);
 static CALL_PROC: AtomicUsize = AtomicUsize::new(0);
+static KEY_STATE: AtomicUsize = AtomicUsize::new(0);
+static KEYBOARD_STATE: AtomicUsize = AtomicUsize::new(0);
+/// The hook on the game window thread's messages, once set (1: could not be).
+static MESSAGE_HOOK: AtomicUsize = AtomicUsize::new(0);
+/// Modules whose imports were looked at already.
+static LOOKED_AT: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+/// A line for sixm's log: which other modules had their key reads held back.
+static NOTE: Mutex<Option<String>> = Mutex::new(None);
+
+/// What was found since last asked, for sixm's log.
+pub fn take_note() -> Option<String> {
+    NOTE.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
 
 /// The clip the game last asked for, while it was not given: whether it
 /// asked, whether it was none (`ClipCursor(NULL)`), and the rectangle.
@@ -100,6 +126,25 @@ fn kept_from_game(message: u32, key: usize) -> bool {
     }
 }
 
+/// Whether a message leaving the queue is turned into nothing while the
+/// input is held: key presses (their characters are made first), but not
+/// Alt+F4 (Windows closes the game with it), and nothing else.
+fn held_from_everyone(message: u32, key: usize) -> bool {
+    match message {
+        WM_KEYDOWN => true,
+        WM_SYSKEYDOWN => key != VK_F4,
+        _ => false,
+    }
+}
+
+/// The modules whose own key reads are left alone: sixm's own (the host,
+/// which reads the keys for sixm, and the NUI composition), and SDL3's (sixm
+/// reads the pads through it).
+fn keeps_its_keys(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.starts_with("sixm") || name == "sdl3.dll"
+}
+
 /// The mouse buttons' "up" flags: left, right, middle, 4 and 5.
 const BUTTONS_UP: u16 = 0x0002 | 0x0008 | 0x0020 | 0x0080 | 0x0200;
 
@@ -152,7 +197,10 @@ pub fn set_blocked(on: bool) {
     }
     #[cfg(windows)]
     {
-        if on { crate::pad_keys::release(); }
+        if on {
+            crate::pad_keys::release();
+            win::hold_others();
+        }
         win::blocked_changed(on);
     }
 }
@@ -176,12 +224,19 @@ mod win {
     use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
     use windows_sys::Win32::System::LibraryLoader::{
-        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_PIN, GetModuleHandleExW,
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_PIN,
+        GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleHandleExW,
         GetModuleHandleW,
     };
     use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, MODULEENTRY32W, Module32FirstW, Module32NextW, TH32CS_SNAPMODULE,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetClientRect, GetForegroundWindow, GetWindowThreadProcessId,
+        CallNextHookEx, GetClientRect, GetForegroundWindow, GetWindowThreadProcessId, MSG,
+        SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_GETMESSAGE,
     };
 
     type RawInputFn =
@@ -191,6 +246,132 @@ mod win {
     type SetCursorFn = unsafe extern "system" fn(i32, i32) -> i32;
     type ClipCursorFn = unsafe extern "system" fn(*const RECT) -> i32;
     type CallProcFn = unsafe extern "system" fn(usize, HWND, u32, usize, isize) -> isize;
+    type KeyboardStateFn = unsafe extern "system" fn(*mut u8) -> i32;
+
+    const PM_REMOVE: usize = 1;
+    const WM_NULL: u32 = 0;
+
+    /// Each message leaving the game window thread's queue: while the input
+    /// is held, a key press becomes nothing, after its character is made.
+    unsafe extern "system" fn held_message(code: i32, removed: usize, message: isize) -> isize {
+        let _call = Call::enter();
+        // SAFETY: a WH_GETMESSAGE hook: `message` is the MSG read, ours to change.
+        unsafe {
+            if code >= 0 && removed == PM_REMOVE && message != 0 && BLOCKED.load(Ordering::Acquire) {
+                let msg = &mut *(message as *mut MSG);
+                if held_from_everyone(msg.message, msg.wParam) {
+                    // Its WM_CHAR is queued now; the loop's own TranslateMessage
+                    // of the nothing left makes none.
+                    TranslateMessage(msg);
+                    msg.message = WM_NULL;
+                }
+            }
+            CallNextHookEx(std::ptr::null_mut(), code, removed, message)
+        }
+    }
+
+    unsafe extern "system" fn key_state(key: i32) -> i16 {
+        let _call = Call::enter();
+        // SAFETY: the method as it was.
+        let got = unsafe { std::mem::transmute::<usize, AsyncKeyFn>(KEY_STATE.load(Ordering::Acquire))(key) };
+        // Held: up, but a lock key's toggle stays.
+        if BLOCKED.load(Ordering::Acquire) { got & 1 } else { got }
+    }
+
+    unsafe extern "system" fn keyboard_state(keys: *mut u8) -> i32 {
+        let _call = Call::enter();
+        // SAFETY: the method as it was, then the 256 bytes it filled.
+        unsafe {
+            let got = std::mem::transmute::<usize, KeyboardStateFn>(KEYBOARD_STATE.load(Ordering::Acquire))(keys);
+            if got != 0 && !keys.is_null() && BLOCKED.load(Ordering::Acquire) {
+                for key in std::slice::from_raw_parts_mut(keys, 256) {
+                    *key &= 1;
+                }
+            }
+            got
+        }
+    }
+
+    /// The key reads of other modules, held back with the runner's.
+    fn others_hooks() -> [(&'static str, &'static [u8], usize, &'static AtomicUsize); 3] {
+        [
+            ("user32.dll", b"GetAsyncKeyState", async_key as *const () as usize, &ASYNC_KEY),
+            ("user32.dll", b"GetKeyState", key_state as *const () as usize, &KEY_STATE),
+            ("user32.dll", b"GetKeyboardState", keyboard_state as *const () as usize, &KEYBOARD_STATE),
+        ]
+    }
+
+    /// While sixm takes the input: the message hook on the game window's
+    /// thread (once), and the key reads of modules loaded since last time.
+    pub(super) fn hold_others() {
+        if MESSAGE_HOOK.load(Ordering::Acquire) == 0
+            && let Some(window) = our_window()
+        {
+            // SAFETY: a hook on a thread of this process, taken off in `uninstall`.
+            unsafe {
+                let mut process = 0;
+                let thread = GetWindowThreadProcessId(window, &mut process);
+                let hook = if thread != 0 {
+                    SetWindowsHookExW(WH_GETMESSAGE, Some(held_message), std::ptr::null_mut(), thread)
+                } else {
+                    std::ptr::null_mut()
+                };
+                MESSAGE_HOOK.store(if hook.is_null() { 1 } else { hook as usize }, Ordering::Release);
+                note(if hook.is_null() {
+                    "input: key presses cannot be held back from the message loop".into()
+                } else {
+                    "input: key presses held back from every message loop while sixm holds the input".into()
+                });
+            }
+        }
+        let mut found = Vec::new();
+        // SAFETY: lists this process's modules; the images stay loaded.
+        unsafe {
+            let mut own = std::ptr::null_mut();
+            GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                hold_others as *const () as *const u16,
+                &mut own,
+            );
+            let main = GetModuleHandleW(std::ptr::null()) as usize;
+            let system = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into()).to_ascii_lowercase();
+            let all = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
+            if all == INVALID_HANDLE_VALUE {
+                return;
+            }
+            let mut m = MODULEENTRY32W { dwSize: size_of::<MODULEENTRY32W>() as u32, ..std::mem::zeroed() };
+            let mut more = Module32FirstW(all, &mut m);
+            let mut looked = LOOKED_AT.lock().unwrap_or_else(|e| e.into_inner());
+            while more != 0 {
+                let base = m.modBaseAddr as usize;
+                let text = |w: &[u16]| {
+                    let end = w.iter().position(|c| *c == 0).unwrap_or(w.len());
+                    String::from_utf16_lossy(&w[..end])
+                };
+                let name = text(&m.szModule);
+                let path = text(&m.szExePath).to_ascii_lowercase();
+                if !looked.contains(&base) {
+                    looked.push(base);
+                    if base != own as usize && base != main && !path.starts_with(&system) && !keeps_its_keys(&name)
+                        && let Ok(n) = patch_imports(base, &others_hooks())
+                        && n > 0
+                    {
+                        found.push(format!("{name} ({n})"));
+                    }
+                }
+                more = Module32NextW(all, &mut m);
+            }
+            CloseHandle(all);
+        }
+        if !found.is_empty() {
+            note(format!("input: other modules' key reads held back too: {}", found.join(", ")));
+        }
+    }
+
+    fn note(line: String) {
+        let mut n = NOTE.lock().unwrap_or_else(|e| e.into_inner());
+        *n = Some(match n.take() { Some(was) => format!("{was}\n{line}"), None => line });
+    }
 
     unsafe extern "system" fn call_window_proc(
         procedure: usize,
@@ -512,6 +693,11 @@ mod win {
     pub fn uninstall() {
         crate::pad_keys::release();
         super::set_blocked(false);
+        let hook = MESSAGE_HOOK.swap(0, Ordering::AcqRel);
+        if hook > 1 {
+            // SAFETY: the hook `hold_others` set.
+            unsafe { UnhookWindowsHookEx(hook as _) };
+        }
         let mut kept = false;
         for (entry, hook, was) in PATCHES
             .lock()
@@ -597,6 +783,26 @@ mod tests {
         );
         assert_eq!(u16::from_le_bytes([d[HEADER + 4], d[HEADER + 5]]), 0x0008);
         assert_eq!(&d[HEADER + 12..HEADER + 20], &[0; 8]);
+    }
+
+    #[test]
+    fn every_loop_misses_key_presses_but_not_their_characters() {
+        assert!(held_from_everyone(WM_KEYDOWN, b'W' as usize), "W walks no one");
+        assert!(held_from_everyone(WM_SYSKEYDOWN, b'W' as usize));
+        assert!(!held_from_everyone(WM_SYSKEYDOWN, VK_F4), "Alt+F4 still closes the game");
+        for message in [WM_CHAR, WM_SYSCHAR, WM_KEYUP, WM_SYSKEYUP, WM_MOUSEWHEEL, 0x0201] {
+            assert!(!held_from_everyone(message, b'W' as usize), "{message:#x} goes on");
+        }
+    }
+
+    #[test]
+    fn only_sixm_and_sdl3_keep_their_own_key_reads() {
+        for name in ["sixm_host.dll", "SIXM.DLL", "sixm-nui-composition.dll", "SDL3.dll"] {
+            assert!(keeps_its_keys(name), "{name}");
+        }
+        for name in ["MFGUnlocker.dll", "sl.interposer.dll", "larp_freemode.dll"] {
+            assert!(!keeps_its_keys(name), "{name}");
+        }
     }
 
     #[test]

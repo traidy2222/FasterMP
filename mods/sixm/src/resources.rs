@@ -1432,6 +1432,9 @@ impl Runtime {
             // Where the runner's capture does not keep the input from the
             // game (the stock runner with sixm_host), this does.
             crate::game_input::set_blocked(keep);
+            if let Some(note) = crate::game_input::take_note() {
+                for line in note.lines() { m.log(line); }
+            }
             self.capturing = keep;
         }
         if keep {
