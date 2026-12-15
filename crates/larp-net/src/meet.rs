@@ -21,7 +21,7 @@
 //! stays the same when the host's address changes, and holds no address.
 
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -44,6 +44,8 @@ const STUN: [&str; 2] = ["stun.cloudflare.com:3478", "stun.l.google.com:19302"];
 const KEEP_OPEN: Duration = Duration::from_secs(20);
 const ANSWER_IN: Duration = Duration::from_secs(5);
 const MOST_HOSTS: usize = 4096;
+/// The most that sign in from one address (an IPv6 network is one): one address alone can't fill the table.
+const HOSTS_PER_ADDRESS: usize = 8;
 /// Introductions to one host: so many at once, then so many a second.
 const MOST_VISITS: f32 = 40.0;
 const VISITS_A_SECOND: f32 = 8.0;
@@ -162,6 +164,18 @@ fn is_public(at: SocketAddr) -> bool {
         && !(a == 100 && (64..128).contains(&b))
         && a != 0
         && a < 224
+}
+
+/// What a limit per address counts by: the address itself; for IPv6 one network, its first 64 bits
+/// (one machine has a whole range of its own); an IPv4 address written as IPv6 is that address.
+pub fn one_address(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => {
+            let [a, b, c, d, ..] = v6.segments();
+            IpAddr::V6(Ipv6Addr::new(a, b, c, d, 0, 0, 0, 0))
+        }
+        v4 => v4,
+    }
 }
 
 async fn within<T>(f: impl Future<Output = Result<T, Error>>) -> Result<T, Error> {
@@ -357,10 +371,26 @@ fn signed(cert: &[u8], nonce: &str, signature: &str) -> bool {
 
 struct Known {
     at: SocketAddr,
+    /// The network it signed in from ([`one_address`]).
+    address: IpAddr,
     tell: mpsc::Sender<Say>,
     /// Which sign-in this is: an older one ending leaves a newer alone.
     sign_in: u64,
     visits: (f32, Instant),
+}
+
+/// Whether the server `fingerprint` may sign in from `address`: one address brings at most
+/// [`HOSTS_PER_ADDRESS`] servers, and there are at most [`MOST_HOSTS`] in all. A server already in
+/// is not one more.
+fn room(known: &HashMap<String, Known>, fingerprint: &str, address: IpAddr) -> Result<(), Error> {
+    let again = known.contains_key(fingerprint);
+    if !again && known.values().filter(|h| h.address == address).count() >= HOSTS_PER_ADDRESS {
+        return Err(Error::Refused("too many hosts from one address".into()));
+    }
+    if known.len() >= MOST_HOSTS && !again {
+        return Err(Error::Refused("too many hosts".into()));
+    }
+    Ok(())
 }
 
 /// The servers signed in here.
@@ -414,22 +444,21 @@ impl Introducer {
                 if !signed(&cert, &nonce, &signature) || !self.fit(at) {
                     return Err(Error::Protocol("a host's certificate or address is no good".into()));
                 }
-                self.keep(tls::fingerprint(&cert), at, send, recv).await
+                self.keep(tls::fingerprint(&cert), at, conn.remote_address().ip(), send, recv).await
             }
             _ => Err(Error::Protocol("neither a host nor a game".into())),
         }
     }
 
-    async fn keep(&self, fingerprint: String, at: SocketAddr, mut send: quinn::SendStream, recv: quinn::RecvStream) -> Result<(), Error> {
+    async fn keep(&self, fingerprint: String, at: SocketAddr, from: IpAddr, mut send: quinn::SendStream, recv: quinn::RecvStream) -> Result<(), Error> {
         let (tell, mut visits) = mpsc::channel(64);
+        let from = one_address(from);
         let sign_in = {
             let mut k = self.known();
-            if k.0.len() >= MOST_HOSTS && !k.0.contains_key(&fingerprint) {
-                return Err(Error::Refused("too many hosts".into()));
-            }
+            room(&k.0, &fingerprint, from)?;
             k.1 += 1;
             let n = k.1;
-            k.0.insert(fingerprint.clone(), Known { at, tell, sign_in: n, visits: (MOST_VISITS, Instant::now()) });
+            k.0.insert(fingerprint.clone(), Known { at, tell, sign_in: n, visits: (MOST_VISITS, Instant::now()), address: from });
             n
         };
         let mut said = reader::<Say>(recv);

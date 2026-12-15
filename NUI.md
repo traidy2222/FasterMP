@@ -69,6 +69,88 @@ whenever it is open. F9 `nui release` clears resource focus. If the browser has 
 use Ctrl+Shift+F8 to give it back. Stopping the
 resource or disconnecting removes the pane.
 
+### One shared view, pages loaded on use
+
+Every resource page is an iframe in one transparent browser view over the
+game, each from an origin of its own (`https://sixmnui.r<pid>-<n>.localhost`),
+so a page can't read or script another page or the view around it. There is
+no fixed page limit (a safety bound of 64 pages loaded at once makes the least
+recently used idle page unload first). Pages keep the FiveM interface: the
+`message` event with `.data`, `fetch('https://<resource>/<route>')` or
+`fetch('/route')`, and `GetParentResourceName()`.
+
+A page is loaded when it is first used: `SendNUIMessage`, `SetNuiFocus(true,
+…)`, `SetNuiVisible(true)` or `SetNuiRect(…)`. Messages sent before it has
+loaded wait and arrive in order after the page's `load` event. `IsNuiReady()`
+is true for a page that can take messages: loaded, or not loaded yet but ready
+to be (it loads on use). It is false while a page loads, for a while after a
+page failed, and before the browser has started.
+
+A loaded page is unloaded again after 60 s left alone (no message, no focus,
+not shown or placed) unless it is persistent. Change the time with
+`nui-idle-seconds.txt` in the mod's data folder (`0` never unloads). A page is
+persistent when:
+
+- its resource calls `SetNuiPersistent(true)` (this also loads it now;
+  `SetNuiPersistent(false)` lets it unload again), or the page has
+  `<meta name="sixm-nui-persistent" content="true">`, which also loads it
+  when the resource starts; or
+- it is used as an overlay: given a message, shown or placed while it doesn't
+  have focus, and without taking or losing focus within 3 s of that (a HUD, a
+  phone told the player's data while closed). Messages that open or close a
+  menu around `SetNuiFocus` don't count.
+
+A page that was unloaded loads fresh: whatever it only had in memory is gone.
+SixM tells the resource: the Luau event `nui_ready` fires when its page has
+loaded, with `true` when an earlier copy was unloaded, and `nui_unloaded`
+fires when it is unloaded, so a resource can send its state again:
+
+```lua
+on("nui_ready", function(reloaded)
+    if reloaded then SendNUIMessage({ action = "setup", config = config }) end
+end)
+```
+
+(With the FiveM layer, `AddEventHandler("nui_ready", ...)` does the same.)
+
+`IsNuiReady()` is false while the page loads again, so a resource that waits
+for it to turn true (and then sends what the page needs) keeps working as is.
+
+The focused page takes the mouse and keyboard; every other page lets the mouse
+through. If a page's renderer fails, the page is
+unloaded, gives up input focus, and loads again when next used (after a short
+wait; after five failures in a row it stays off until its resource restarts).
+F8 `nui status` lists the pages registered, loaded and kept loaded.
+
+### Showing, placing and keeping a page
+
+Every page covers the whole game window by default, drawn above the pages
+before it. Three functions change that for the calling resource's page; each
+returns `true` when it was applied:
+
+- `SetNuiVisible(visible)` hides the page (`false`) without unloading it, or
+  shows it again (`true`, which also loads it). A hidden page still gets its
+  messages; it isn't drawn and takes no input.
+- `SetNuiRect(left, top, width, height, pinned)` puts the page in part of the
+  window, in fractions of the window from 0 to 1 (`SetNuiRect(0.75, 0, 0.25,
+  0.4)` is the top right corner; other numbers are refused). The rect is the page's viewport. With
+  `pinned` true the page draws above every page that isn't pinned, even the
+  focused one, but it still takes no input unless it has the focus.
+  `SetNuiRect()` without numbers makes the page full-window again.
+- `SetNuiPersistent(keep)` keeps the page loaded (`true`, which also loads it
+  now) or lets it unload again when idle (`false`); see above.
+
+```lua
+-- A small HUD in the bottom left corner, always above menus.
+SetNuiRect(0.01, 0.75, 0.2, 0.2, true)
+SetNuiPersistent(true)
+SendNUIMessage({ action = "hud", health = 100 })
+```
+
+`no-nui-stage.txt` in the mod's data folder gives each resource page a browser
+view of its own again, as in earlier builds (at most 24 at once). The F8
+console and the server browser always keep their own views.
+
 ## Try the demo
 
 On a separate test server, copy `examples/nui_demo` into its resources folder.

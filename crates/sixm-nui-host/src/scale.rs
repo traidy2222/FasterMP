@@ -128,19 +128,24 @@ impl MenuScale {
         })
     }
 
-    pub fn update(&mut self, client: (i32, i32)) {
+    /// The zoom a stock menu gets at this client size. The shared stage gives
+    /// it to a menu's iframe; a menu with a view of its own sets it on the view.
+    pub fn zoom(&self, client: (i32, i32)) -> Option<f64> {
         // Monitor scale can change without a resize. Use the controller's
         // own scale, not a guess based on the game's DPI awareness.
         let mut raster = 0.0;
-        // SAFETY: both calls run on the controller's owning STA.
-        unsafe {
-            if self.controller.RasterizationScale(&mut raster).is_ok()
-                && let Some(zoom) = menu_zoom(client, raster, self.overlay)
-                && self.last != Some(zoom)
-                && self.controller.SetZoomFactor(zoom).is_ok()
-            {
-                self.last = Some(zoom);
-            }
+        // SAFETY: runs on the controller's owning STA.
+        unsafe { self.controller.RasterizationScale(&mut raster) }.ok()?;
+        menu_zoom(client, raster, self.overlay)
+    }
+
+    pub fn update(&mut self, client: (i32, i32)) {
+        // SAFETY: runs on the controller's owning STA.
+        if let Some(zoom) = self.zoom(client)
+            && self.last != Some(zoom)
+            && unsafe { self.controller.SetZoomFactor(zoom) }.is_ok()
+        {
+            self.last = Some(zoom);
         }
     }
 }

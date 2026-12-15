@@ -18,7 +18,7 @@
 //! [`Limit`]), command lines and notices.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -382,6 +382,7 @@ struct ObjectWindow {
     share_zero_tag: [u64; 2],
     share_nonfinite: [u64; 2],
     share_follower_overlap: [u64; 2],
+    share_quiet_zone: [u64; 2],
     transferred: [u64; 2],
     removed: [u64; 2],
     // Accepted object-state packets, not counts of unique entities.
@@ -491,9 +492,34 @@ struct Hub {
     grants: BTreeMap<u32, handoff::Grant>,
     objects: BTreeMap<u32, NetObject>,
     object_relays: BTreeMap<u32, ObjectRelay>,
+    /// Zones whose games share none of their own people, traffic and parked
+    /// cars: only what players and scripts put there is seen in one.
+    quiet_zones: std::collections::BTreeSet<u32>,
 }
 
 impl Hub {
+    /// Whether the games in `zone` share their own people, traffic and
+    /// parked cars (they do unless told otherwise). Turned off, what was
+    /// shared there goes (a parked car someone sits in stays): its ids.
+    fn set_zone_ambient(&mut self, zone: u32, on: bool) -> Vec<u32> {
+        if on {
+            self.quiet_zones.remove(&zone);
+            return Vec::new();
+        }
+        if !self.quiet_zones.insert(zone) {
+            return Vec::new();
+        }
+        let gone: Vec<u32> = self.objects.values()
+            .filter(|o| ambient(o) && self.zone_of(o.owner) == zone && !occupied_parked(self, o))
+            .map(|o| o.id)
+            .collect();
+        for object in &gone {
+            if let Some(o) = self.remove_object(*object) { bump(&mut self.object_window.removed, o.kind); }
+            self.tell_zone(zone, 0, &ServerMsg::Removed { object: *object });
+        }
+        gone
+    }
+
     fn spawn_object(&mut self, id: u32, kind: ObjectKind, model: u64, pos: [f32; 3], heading: f32) -> (String, Option<ServerMsg>) {
         if self.objects.values().filter(|o| o.owner == id && !ambient(o)).count() >= MAX_OBJECTS_EACH {
             bump(&mut self.object_window.spawn_cap, kind);
@@ -681,7 +707,7 @@ impl Hub {
                 .collect();
             let objects = self.objects.values()
                 .filter(|o| o.owner != id && self.zone_of(o.owner) == zone)
-                .filter_map(|o| Some((o.id, near(o.pos)?, o.kind == ObjectKind::Ped)))
+                .filter_map(|o| Some((o.id, near(o.pos)?, o.kind == ObjectKind::Ped, !ambient(o))))
                 .collect();
             if let Some(p) = self.peers.get_mut(&id) {
                 p.feed.rank(now, players, objects);
@@ -1289,6 +1315,17 @@ impl Handle {
         moved
     }
 
+    /// Whether the games in `zone` share their own people, traffic and
+    /// parked cars with each other (they do until told otherwise). Off, a
+    /// zone shows only what players and scripts put there: a race's track
+    /// is not filled with every racer's street life. What was shared there
+    /// goes when it is turned off.
+    pub fn set_zone_ambient(&self, zone: u32, on: bool) {
+        let gone = hub(&self.hub).set_zone_ambient(zone, on);
+        (self.log)(format!("zone {zone}: the games' own people and cars are {}{}", if on { "shared" } else { "not shared" },
+            if gone.is_empty() { String::new() } else { format!(" ({} taken away)", gone.len()) }));
+    }
+
     /// A shared car `ahead` metres in front of player `owner`, theirs to
     /// run. None without their place, a model, or room for another.
     pub fn spawn_car(&self, owner: u32, model: u64, ahead: f32) -> Option<u32> {
@@ -1391,6 +1428,7 @@ pub async fn start_with_rules(options: ServerOptions, file: Option<std::path::Pa
         grants: BTreeMap::new(),
         objects: BTreeMap::new(),
         object_relays: BTreeMap::new(),
+        quiet_zones: Default::default(),
         event_limit: options.event_limit,
         character_names,
         fluxer: options.fluxer.clone().map(Arc::new),
@@ -1425,7 +1463,7 @@ pub async fn start_with_rules(options: ServerOptions, file: Option<std::path::Pa
             let introduce = options.introduce.clone();
             let roles = admins.clone();
             let serving = serving.clone();
-            let waiting = door.wait();
+            let waiting = door.wait(incoming.remote_address());
             tokio::spawn(async move {
                 let _serving = serving;
                 let from = incoming.remote_address();
@@ -1480,7 +1518,8 @@ async fn keep(shared: Shared, log: Log) {
             let zones: std::collections::BTreeSet<u32> = h.peers.values().map(|p| p.zone).collect();
             // No groups: every leader None, no followers.
             let zones = if h.own_peds { Default::default() } else { zones };
-            for zone in zones {
+            // A quiet zone has no shared population: no leader there either.
+            for zone in zones.into_iter().filter(|z| !h.quiet_zones.contains(z)) {
                 let there: Vec<(u32, [f32; 3])> = at.iter().copied().filter(|(id, _)| h.zone_of(*id) == zone).collect();
                 now.extend(populations_riding(&there, &before, &riding));
             }
@@ -1889,6 +1928,10 @@ fn object_msg(shared: &Shared, id: u32, msg: ClientMsg) -> (String, Option<Serve
             if h.object_window.reject_share(kind, have >= most, tag, &pos) {
                 return (String::new(), None);
             }
+            if (kind == ObjectKind::Ped || parked) && h.quiet_zones.contains(&h.zone_of(id)) {
+                bump(&mut h.object_window.share_quiet_zone, kind);
+                return (String::new(), None);
+            }
             if (kind == ObjectKind::Ped || parked) && follows_ambient_at(&h, id, pos) {
                 bump(&mut h.object_window.share_follower_overlap, kind);
                 return (String::new(), None);
@@ -2120,32 +2163,60 @@ const JOIN_IN: Duration = Duration::from_secs(60);
 /// longest goes: a game is in after a second or two, so whoever says nothing
 /// makes way, and nobody can keep the door shut.
 const JOINING_MOST: usize = 256;
+/// The most joining at once from one address (an IPv6 network is one): one more, and the one from
+/// there that has been at it longest goes. This machine's own and private addresses are not
+/// counted ([`counted`]).
+const JOINING_PER_ADDRESS: usize = 16;
 /// The longest proof read: two signatures and a Fluxer pass.
 const MAX_PROOF: usize = 64 * 1024;
 /// Pings and answers passed on for one player. A game pings every player every
 /// few seconds: enough for some hundreds of them.
 const PING_LIMIT: Limit = Limit { burst: 600.0, every: Duration::from_millis(5) };
 
-/// Who has connected and not joined yet, the longest waiting first.
+/// Who has connected and not joined yet, the longest waiting first: each with the address it is
+/// counted under, if it is (none: this machine's own, or a private address).
+type Places = VecDeque<(Option<IpAddr>, Arc<tokio::sync::Notify>)>;
+
 #[derive(Clone, Default)]
-struct Door(Arc<Mutex<VecDeque<Arc<tokio::sync::Notify>>>>);
+struct Door(Arc<Mutex<Places>>);
 
 impl Door {
-    fn line(&self) -> std::sync::MutexGuard<'_, VecDeque<Arc<tokio::sync::Notify>>> {
+    fn line(&self) -> std::sync::MutexGuard<'_, Places> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn wait(&self) -> Waiting {
+    fn wait(&self, from: SocketAddr) -> Waiting {
         let go = Arc::new(tokio::sync::Notify::new());
+        let from = counted(from.ip()).then(|| crate::meet::one_address(from.ip()));
         let mut line = self.line();
-        line.push_back(go.clone());
+        let from_there = line.iter().filter(|(at, _)| from.is_some() && *at == from).count();
+        // One more from there: the one that has been at it longest makes way.
+        if from_there >= JOINING_PER_ADDRESS
+            && let Some(oldest) = line.iter().position(|(at, _)| *at == from)
+            && let Some((_, first)) = line.remove(oldest)
+        {
+            first.notify_one();
+        }
+        line.push_back((from, go.clone()));
         while line.len() > JOINING_MOST {
-            if let Some(first) = line.pop_front() {
+            if let Some((_, first)) = line.pop_front() {
                 first.notify_one();
             }
         }
         drop(line);
         Waiting { door: self.clone(), go, till: tokio::time::Instant::now() + JOIN_IN }
+    }
+}
+
+/// Whether a connection from `ip` takes a place it can be counted under at the door. Not counted:
+/// this machine's own (`127.0.0.1`, `::1`: a server's bots all join at once) and private addresses
+/// (in some Docker networks every player arrives from one gateway address, and after a restart more
+/// come back at once than the limit). The rest of the loopback range is counted: a tunnel may bring
+/// every player in from an address of their own there, and one address must not hold the door.
+fn counted(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => v4 != Ipv4Addr::LOCALHOST && !v4.is_private(),
+        IpAddr::V6(v6) => v6 != Ipv6Addr::LOCALHOST && (v6.segments()[0] & 0xfe00) != 0xfc00,
     }
 }
 
@@ -2169,7 +2240,55 @@ impl Waiting {
 
 impl Drop for Waiting {
     fn drop(&mut self) {
-        self.door.line().retain(|w| !Arc::ptr_eq(w, &self.go));
+        self.door.line().retain(|(_, w)| !Arc::ptr_eq(w, &self.go));
+    }
+}
+
+/// One address has so many places at once: one more, and the one from there that has waited
+/// longest makes way. One IPv6 network is one address. This machine's own and private addresses
+/// are not counted; the rest of the loopback range is.
+#[test]
+fn the_door_holds_so_many_from_one_address() {
+    let there = |s: &str| s.parse::<SocketAddr>().unwrap();
+    let door = Door::default();
+    let in_line = |w: &Waiting| door.line().iter().any(|(_, go)| Arc::ptr_eq(go, &w.go));
+    let from = |i: usize| door.wait(there(&format!("192.0.2.1:{}", 1000 + i)));
+    let first = from(0);
+    let held: Vec<Waiting> = (1..JOINING_PER_ADDRESS).map(from).collect();
+    let other = door.wait(there("192.0.2.2:9"));
+    // One more from there: the oldest makes way, and nobody else does.
+    let latest = door.wait(there("192.0.2.1:9"));
+    assert!(!in_line(&first) && in_line(&latest), "the oldest from there");
+    assert!(held.iter().all(in_line) && in_line(&other), "the rest keep their places");
+    // An IPv4 address written as IPv6 is that address.
+    let mapped = door.wait(there("[::ffff:192.0.2.1]:9"));
+    assert!(!in_line(&held[0]) && in_line(&mapped), "the next oldest from there");
+    // One IPv6 network is one address; another is not.
+    let network = |i: usize| door.wait(there(&format!("[2001:db8:1:2::{:x}]:5", i + 1)));
+    let first_net = network(0);
+    let _rest: Vec<Waiting> = (1..JOINING_PER_ADDRESS).map(network).collect();
+    let latest_net = door.wait(there("[2001:db8:1:2:ffff::]:5"));
+    assert!(!in_line(&first_net) && in_line(&latest_net), "one network is one address");
+    assert!(in_line(&door.wait(there("[2001:db8:1:3::1]:5"))), "another network");
+    // The rest of the loopback range is counted: a tunnel may bring every player in from an address of their own there.
+    let tunnel: Vec<Waiting> = (0..JOINING_PER_ADDRESS).map(|i| door.wait(there(&format!("127.0.0.2:{}", 2000 + i)))).collect();
+    let _one_more = door.wait(there("127.0.0.2:9"));
+    assert!(!in_line(&tunnel[0]), "the oldest from one loopback address makes way");
+    // This machine's own (a server's bots) and private addresses are not counted: after a restart, more come back at once than the limit.
+    for at in ["127.0.0.1:5", "[::1]:5", "10.1.2.3:5", "172.16.0.1:5", "172.31.9.9:5", "192.168.1.4:5", "[fd00::1]:5"] {
+        let back: Vec<Waiting> = (0..JOINING_PER_ADDRESS + 1).map(|_| door.wait(there(at))).collect();
+        assert!(back.iter().all(in_line), "{at} is not counted");
+    }
+}
+
+/// What the door counts, address by address.
+#[test]
+fn the_door_leaves_out_only_this_machines_own_and_private_addresses() {
+    for free in ["127.0.0.1", "::1", "10.0.0.1", "10.255.255.254", "172.16.0.1", "172.31.255.254", "192.168.0.1", "192.168.255.254", "fd00::1", "fd12:3456:789a::1", "::ffff:127.0.0.1", "::ffff:10.1.2.3"] {
+        assert!(!counted(free.parse().unwrap()), "{free} is not counted");
+    }
+    for yes in ["127.0.0.2", "127.255.255.255", "::2", "fe80::1", "172.15.255.255", "172.32.0.1", "192.169.0.1", "169.254.1.1", "100.64.0.1", "8.8.8.8", "::ffff:127.0.0.2", "2001:db8::1"] {
+        assert!(counted(yes.parse().unwrap()), "{yes} is counted");
     }
 }
 
@@ -2883,9 +3002,13 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                                 }
                             }
                             // An old connection for the same player must not reset
-                            // the sequence filter of its live replacement.
+                            // the sequence filter of its live replacement. A
+                            // non-finite position or heading is refused for every
+                            // object: stored, it serializes to JSON null and makes
+                            // each later Welcome undecodable, so nobody could join.
                             if !h.peers.get(&id).is_some_and(|p| p.conn.stable_id() == connection)
-                                || !h.objects.get(&oid).is_some_and(|o| o.owner == id && (o.street.is_none() || (state.vehicle==o.model && state.pos.iter().all(|v|v.is_finite()) && state.heading.is_finite()))) {
+                                || !state.pos.iter().all(|v| v.is_finite()) || !state.heading.is_finite()
+                                || !h.objects.get(&oid).is_some_and(|o| o.owner == id && (o.street.is_none() || state.vehicle==o.model)) {
                                 None
                             } else if let Some(seq) = h.object_relays.entry(oid).or_default().accept(id, connection, state.seq) {
                                 state.seq = seq;

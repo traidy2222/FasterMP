@@ -116,6 +116,22 @@ pub(crate) fn script_cars() -> Option<u32> {
     }
 }
 
+/// Whether the title's cars of scripts are (all but) used up: what it
+/// refuses then is for want of room.
+pub(crate) fn full() -> bool {
+    script_cars().is_some_and(|n| near_full(n))
+}
+
+fn near_full(script_cars: u32) -> bool {
+    script_cars + 3 >= MOST_SCRIPT_CARS
+}
+
+#[test]
+fn the_title_is_full_at_its_last_few_cars() {
+    assert!(!near_full(80) && !near_full(96));
+    assert!(near_full(97) && near_full(100) && near_full(130));
+}
+
 fn leaves_room(script_cars: Option<u32>) -> bool {
     script_cars.is_none_or(|n| n < MOST_SCRIPT_CARS - KEPT_FOR_PLAYERS)
 }

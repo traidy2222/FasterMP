@@ -358,6 +358,7 @@ impl Vm {
         json.raw_set(
             "encode",
             lua.create_function(|lua, v: Value| {
+                within_json(&v)?;
                 let j: Json = lua.from_value(v)?;
                 serde_json::to_string(&j).map_err(mlua::Error::external)
             })?,
@@ -481,6 +482,7 @@ impl Vm {
     pub fn eval(&self, source: &str) -> Result<Json, String> {
         self.guarded(|| {
             let v: Value = text(&self.lua, source).set_name(format!("={}", self.name)).set_environment(self.env.clone()).eval()?;
+            within_json(&v)?;
             self.lua.from_value(v)
         })
     }
@@ -700,9 +702,49 @@ pub fn to_lua(lua: &Lua, v: &Json) -> mlua::Result<Value> {
     })
 }
 
+/// How deep a script's value may nest to cross into the host as JSON. The conversion recurses in Rust with
+/// no limit of its own, so a table nested far enough, or one that holds itself, would end the process.
+/// A page's messages are checked the same way (`nui::message`).
+const MOST_DEPTH: usize = 32;
+/// How many values it may hold, each written out wherever it is shared (so a flat list of about a million
+/// numbers, more JSON than a message carries anyway).
+const MOST_TO_JSON: usize = 1 << 20;
+
+/// Whether `v` can be turned into JSON: not nested past [`MOST_DEPTH`], and not one whose tables are shared
+/// so often that writing each out in full has no end (`local t = {1} for i = 1, 20 do t = {t, t} end`).
+/// Walked here first, within those two; what follows converts it as ever. The walk is not stopped by the
+/// time limit (it is not script): at the second limit it takes about a tenth of a second.
+fn within_json(v: &Value) -> mlua::Result<()> {
+    let mut left = MOST_TO_JSON;
+    nested(v, 0, &mut left)
+}
+
+fn nested(v: &Value, depth: usize, left: &mut usize) -> mlua::Result<()> {
+    *left = left.checked_sub(1).ok_or_else(|| mlua::Error::runtime("too much to turn into JSON"))?;
+    if depth > MOST_DEPTH {
+        return Err(mlua::Error::runtime("nested too deeply to turn into JSON"));
+    }
+    if let Value::Table(t) = v {
+        for pair in t.pairs::<Value, Value>() {
+            let (k, v) = pair?;
+            // A key is hardly ever a table; where one is, it is walked like any other.
+            if matches!(k, Value::Table(_)) {
+                nested(&k, depth + 1, left)?;
+            }
+            nested(&v, depth + 1, left)?;
+        }
+    }
+    Ok(())
+}
+
 /// A script's values (a host function's arguments) as JSON.
 pub fn to_json(lua: &Lua, args: Variadic<Value>) -> mlua::Result<Vec<Json>> {
-    args.into_iter().map(|v| if v.is_nil() { Ok(Json::Null) } else { lua.from_value(v) }).collect()
+    args.into_iter()
+        .map(|v| if v.is_nil() { Ok(Json::Null) } else {
+            within_json(&v)?;
+            lua.from_value(v)
+        })
+        .collect()
 }
 
 #[cfg(test)]

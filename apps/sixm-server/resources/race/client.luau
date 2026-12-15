@@ -27,6 +27,11 @@ local ORGANIZER_REACH = 3  -- metres from an organizer where E talks to them
 local BROWSE_REACH = 8     -- metres from an organizer their races stay open
 local SHARED_DESK = 4      -- races whose organizers stand this close share one
 local STAND_ASIDE = 3      -- metres beside the grid spot a racer is put, by their car's door
+local NEAR_GRID = 120      -- metres from the grid spot where a racer is put in the car without a move
+local MOVE_AGAIN = 2       -- seconds before a move to the grid that did not start is asked again
+local MOVE_TRIES = 6
+local SEAT_CHECK = 6       -- seconds after the car came before a racer not in it is moved to it
+local NEAR_WAIT = 3        -- seconds a racer near the grid waits for the car before being moved to it
 local engine = type(race) == "table" and type(race.marks) == "function"
 local locks = type(race) == "table" and type(race.world) == "function"
 -- A host with `race.seat` draws only the next checkpoint as a beam, so every
@@ -804,6 +809,18 @@ net.on("race:draft", function(name, checkpoints, started)
     end
 end)
 
+-- Beside the racer's grid spot, by the car's door. Asked again from the
+-- tick while it does not start (a move is refused while, say, the game has
+-- not confirmed the seat of a car the racer is in).
+local function move_to_grid(r)
+    local a, b = r.points[1], r.points[2]
+    local dx, dy = 0, 1
+    if a and b and flat(a, b) > 0.001 then dx, dy = (b.x - a.x) / flat(a, b), (b.y - a.y) / flat(a, b) end
+    r.moveTo = {x = r.grid.x - dy * STAND_ASIDE, y = r.grid.y + dx * STAND_ASIDE, z = r.grid.z}
+    r.movedAt, r.moves = now(), (r.moves or 0) + 1
+    teleport.to(r.moveTo.x, r.moveTo.y, r.moveTo.z)
+end
+
 net.on("race:track", function(serial, list, radius, grid, name, settings)
     local m = me()
     if not current or current.serial ~= serial then
@@ -819,15 +836,20 @@ net.on("race:track", function(serial, list, radius, grid, name, settings)
     current.points = points(list)
     current.radius = if type(radius) == "number" then radius else 12
     current.grid = if type(grid) == "table" then {x = grid[1], y = grid[2], z = grid[3]} else nil
-    -- Once, beside the grid spot (the driver's side): the race's car comes
-    -- on the spot itself, facing up the track.
+    -- Once: the race's car comes on the grid spot, facing up the track.
+    -- Near it (as from the organizer), the racer is put in it where they
+    -- are: a move would hold the car back until it settles (6 s), as their
+    -- game makes no shared car meanwhile. Further away, they are moved
+    -- beside it first (the driver's side).
     if current.grid and not current.placed and current.state == "lobby" then
         current.placed = true
-        local a, b = current.points[1], current.points[2]
-        local dx, dy = 0, 1
-        if a and b and flat(a, b) > 0.001 then dx, dy = (b.x - a.x) / flat(a, b), (b.y - a.y) / flat(a, b) end
-        teleport.to(current.grid.x - dy * STAND_ASIDE, current.grid.y + dx * STAND_ASIDE, current.grid.z)
-        current.movedAt = now()
+        local pos = mine()
+        if pos and flat(pos, current.grid) <= NEAR_GRID and math.abs(pos.z - current.grid.z) <= 40 then
+            current.near, current.nearAt = true, now()
+            net.emit("race:here", serial)
+        else
+            move_to_grid(current)
+        end
     end
     -- A ghost race: the cars pass through each other the whole way.
     current.ghostAll = type(settings) == "table" and settings.ghost == true
@@ -838,12 +860,23 @@ end)
 net.on("race:car", function(serial, car)
     local r = current
     if not r or r.serial ~= serial or type(car) ~= "number" or r.car == car then return end
-    r.car, r.awaitingCar = car, nil
-    -- Seated once the move to the grid has landed: putting the player in
-    -- the car during it would move them a second way at once.
-    if r.movedAt then r.seatLater = true else seat(car) end
+    r.car, r.awaitingCar, r.carAt = car, nil, now()
+    -- In it as soon as it is here: the game waits for a move to the grid
+    -- to land, and makes no shared car before (one from before this build
+    -- makes none until the move has settled).
+    seat(car)
     -- Still until GO: no jumping the start.
     if r.state ~= "running" then hold(true) end
+end)
+
+-- The server could not make the car this far off (a server program from
+-- before): moved to the grid now.
+net.on("race:move", function(serial)
+    local r = current
+    if not r or r.serial ~= serial or r.car or r.moveTo or r.state == "running"
+        or (r.goAt and now() >= r.goAt) then return end
+    r.near = nil
+    move_to_grid(r)
 end)
 
 net.on("race:cars", function(serial, cars)
@@ -934,15 +967,53 @@ on("tick", function()
     end
     offer(nil)
     local t = now()
-    -- The move to the grid has landed: the server is told (it makes the car
-    -- before our position, which is sent again only once settled, says so),
-    -- and the player is put in the car if it came meanwhile.
-    if r.movedAt and t - r.movedAt >= 0.3 and not (type(teleport.busy) == "function" and teleport.busy()) then
-        r.movedAt = nil
-        net.emit("race:here", r.serial)
-        if r.seatLater then
-            r.seatLater = nil
-            seat(r.car)
+    -- A move to the grid ends on arrival, settled or not (seated, the racer
+    -- may drive off before it settles), and at GO: one asked again later
+    -- would put them back at the start mid-race. GO counts from its moment,
+    -- before this tick switches the count to running further down.
+    local going = r.state == "running" or (r.state == "countdown" and r.goAt ~= nil and t >= r.goAt)
+    if r.moveTo and going then r.moveTo, r.seatLater = nil, nil end
+    if r.moveTo then
+        local pos = mine()
+        local there = pos and flat(pos, r.moveTo) <= 8 and math.abs(pos.z - r.moveTo.z) <= 5
+        if there then
+            r.moveTo = nil
+            if not r.here then
+                -- Landed: the server makes the car now, not when our
+                -- position next reaches it.
+                r.here = true
+                net.emit("race:here", r.serial)
+                if not r.car then say("toast", "Your car is on its way.", nil, 4000) end
+            end
+            -- Into the car again, if moved to it (the game waits for the
+            -- move to land).
+            if r.seatLater then
+                r.seatLater = nil
+                seat(r.car)
+            end
+        elseif not (type(teleport.busy) == "function" and teleport.busy()) and t - r.movedAt >= MOVE_AGAIN then
+            if r.moves < MOVE_TRIES then
+                move_to_grid(r)
+            else
+                r.moveTo = nil
+                say("tip", "You could not be moved to the grid. Type /race leave, get out of any car, then /race join again.", nil, 8000)
+            end
+        end
+    end
+    -- Near the grid with no car yet: a server from before 2026-12-14 makes
+    -- one only within 30 m of the racer, so they are moved to it.
+    if r.near and not r.car and r.nearAt and t - r.nearAt >= NEAR_WAIT and not going then
+        r.near = nil
+        move_to_grid(r)
+    end
+    -- Near the grid and put in the car where they were: if they are still
+    -- not in it a while after it came, moved to it after all.
+    if r.near and r.car and r.carAt and t - r.carAt >= SEAT_CHECK then
+        r.near = nil
+        local pos = mine()
+        if pos and r.grid and flat(pos, r.grid) > 10 and not going then
+            r.seatLater = true
+            move_to_grid(r)
         end
     end
     if r.state == "countdown" and r.goAt then

@@ -282,6 +282,29 @@ fn a_race_opened_at_its_start_runs_in_its_own_world() {
     assert!(last_said(&vm, 2).contains("No race is on"));
 }
 
+/// A race's world takes none of its racers' street life, from before the
+/// first racer is moved there until the race is over. A server without
+/// the switch (the fixture has none) runs races as before.
+#[test]
+fn a_races_world_shares_no_street_life() {
+    let vm = Vm::new("race", Limits::SERVER, |_| {}).unwrap();
+    vm.load("fixture", SERVER_FIXTURE).unwrap();
+    vm.load(
+        "switch",
+        "quiet = {} function set_zone_ambient(zone, on) table.insert(quiet, {zone, on, #zones}) end",
+    )
+    .unwrap();
+    vm.load("server.luau", SERVER).unwrap();
+    define(&vm);
+    open(&vm, 1, "airport");
+    // Off before anyone was moved there.
+    assert_eq!(vm.eval("return quiet").unwrap(), json!([[ZONE + 1, false, 0]]));
+    assert_eq!(vm.eval("return zones[1]").unwrap(), json!([1, ZONE + 1]));
+    run(&vm, 1, "end");
+    assert_eq!(vm.eval("return {quiet[2][1], quiet[2][2]}").unwrap(), json!([ZONE + 1, true]));
+    assert_eq!(vm.eval("return #quiet").unwrap(), json!(2));
+}
+
 #[test]
 fn one_race_at_a_time_and_a_racer_who_drops_comes_back_home() {
     let vm = server();
@@ -477,6 +500,8 @@ fn frame(vm: &Vm, clock: f64) {
 #[test]
 fn the_client_counts_down_marks_checkpoints_and_claims_them() {
     let vm = client(true);
+    // Joined from 700 m away: moved to the grid.
+    vm.load("p", "pos = {x=500, y=500, z=0}").unwrap();
     let track = json!([[0, 0, 0], [0, 100, 0], [0, 200, 0]]);
     tell(
         &vm,
@@ -499,12 +524,14 @@ fn the_client_counts_down_marks_checkpoints_and_claims_them() {
     tell(&vm, "race:car", &[json!(1), json!(102)]);
     tell(&vm, "race:car", &[json!(1), json!(102)]);
     tell(&vm, "race:car", &[json!(9), json!(555)]);
-    // Seated once the move to the grid has landed, and the server told so.
-    assert_eq!(vm.eval("return #seats").unwrap(), json!(0));
+    // Put in it at once (the game waits for the move to land), and the
+    // server told once the move to the grid has landed.
+    assert_eq!(vm.eval("return seats").unwrap(), json!([102]));
+    vm.load("p", "pos = {x=-3, y=-6, z=0}").unwrap();
     frame(&vm, 0.5);
     assert_eq!(vm.eval("return {seats, emitted}").unwrap(), json!([[102], [["race:here", 1]]]));
-    // (The rest of this test counts from the clock at 0.)
-    vm.load("p", "emitted = {} clock = 0").unwrap();
+    // (The rest of this test counts from the clock at 0, at the start.)
+    vm.load("p", "emitted = {} clock = 0 pos = {x=0, y=0, z=0}").unwrap();
     // Only the race's cars are ghosts to it, as the server says which they are.
     vm.load("p", "only = {} race.ghost_only = function(c) table.insert(only, c or false) return true end").unwrap();
     tell(&vm, "race:cars", &[json!(1), json!([102, 103])]);
@@ -1540,4 +1567,208 @@ fn the_start_waits_no_longer_than_twenty_seconds() {
     assert_eq!(vm.eval("return #sent_named('race:countdown')").unwrap(), json!(0));
     tick(&vm, 80.0);
     assert_eq!(vm.eval("return #sent_named('race:countdown')").unwrap(), json!(2));
+}
+
+fn join_track(vm: &Vm) {
+    tell(
+        vm,
+        "race:track",
+        &[json!(1), json!([[0, 0, 0], [0, 100, 0]]), json!(12), json!([0, -6, 0]), json!("airport"), json!({})],
+    );
+}
+
+#[test]
+fn a_racer_near_the_grid_is_put_in_the_car_where_they_are() {
+    let vm = client(true);
+    // At the organizer, 100 m from the grid spot: no move, and the server
+    // told at once.
+    vm.load("p", "pos = {x=0, y=-106, z=2}").unwrap();
+    join_track(&vm);
+    assert_eq!(vm.eval("return {#teleports, emitted}").unwrap(), json!([0, [["race:here", 1]]]));
+    // The car comes: in it at once.
+    tell(&vm, "race:car", &[json!(1), json!(102)]);
+    assert_eq!(vm.eval("return seats").unwrap(), json!([102]));
+    // Seated (at the grid): never moved.
+    vm.load("p", "pos = {x=0, y=-6, z=0}").unwrap();
+    frame(&vm, 7.0);
+    assert_eq!(vm.eval("return #teleports").unwrap(), json!(0));
+}
+
+#[test]
+fn a_racer_near_the_grid_not_in_the_car_is_moved_to_it() {
+    let vm = client(true);
+    vm.load("p", "pos = {x=0, y=-106, z=2}").unwrap();
+    join_track(&vm);
+    tell(&vm, "race:car", &[json!(1), json!(102)]);
+    frame(&vm, 5.0);
+    assert_eq!(vm.eval("return #teleports").unwrap(), json!(0));
+    // Still where they were 6 s after the car came: moved beside it, then
+    // put in it once there.
+    frame(&vm, 6.0);
+    assert_eq!(vm.eval("return teleports").unwrap(), json!([[-3, -6, 0]]));
+    vm.load("p", "pos = {x=-3, y=-6, z=0}").unwrap();
+    frame(&vm, 6.5);
+    assert_eq!(vm.eval("return seats").unwrap(), json!([102, 102]));
+}
+
+#[test]
+fn a_move_to_the_grid_that_does_not_start_is_asked_again() {
+    let vm = client(true);
+    vm.load("p", "pos = {x=500, y=500, z=0}").unwrap();
+    join_track(&vm);
+    assert_eq!(vm.eval("return #teleports").unwrap(), json!(1));
+    // Under way: not asked again.
+    vm.load("p", "teleport.busy = function() return true end").unwrap();
+    frame(&vm, 3.0);
+    assert_eq!(vm.eval("return #teleports").unwrap(), json!(1));
+    // It never started (refused): asked again every 2 s, six times in all,
+    // then the racer is told what to do.
+    vm.load("p", "teleport.busy = function() return false end").unwrap();
+    for t in [3.0, 3.5, 5.0, 7.0, 9.0, 11.0, 13.0, 15.0] {
+        frame(&vm, t);
+    }
+    assert_eq!(vm.eval("return #teleports").unwrap(), json!(6));
+    assert_eq!(
+        vm.eval("return notes[#notes]").unwrap(),
+        json!("You could not be moved to the grid. Type /race leave, get out of any car, then /race join again.")
+    );
+}
+
+#[test]
+fn a_racer_near_the_grid_with_no_car_is_moved_to_it() {
+    let vm = client(true);
+    // A server from before places a car only within 30 m: none comes.
+    vm.load("p", "pos = {x=0, y=-106, z=2}").unwrap();
+    join_track(&vm);
+    frame(&vm, 2.0);
+    assert_eq!(vm.eval("return #teleports").unwrap(), json!(0));
+    frame(&vm, 3.0);
+    assert_eq!(vm.eval("return teleports").unwrap(), json!([[-3, -6, 0]]));
+    // It comes once they are there: in it at once.
+    tell(&vm, "race:car", &[json!(1), json!(102)]);
+    assert_eq!(vm.eval("return seats").unwrap(), json!([102]));
+}
+
+#[test]
+fn a_server_program_that_will_not_place_the_car_so_far_has_the_racer_moved() {
+    let vm = server();
+    vm.load("p", "saved.races = {airport = {points = {{0, 0, 0}, {0, 100, 0}}, hour = 12, minute = 0}}").unwrap();
+    // As a server program from before: no car more than 30 m from the player.
+    vm.load("p", "function spawn_car() return nil end").unwrap();
+    vm.load("m", "at(2, 3, 2)").unwrap();
+    open(&vm, 2, "airport");
+    // At the organizer, 100 m from the grid.
+    vm.load("m", "at(2, 0, -106)").unwrap();
+    tick(&vm, 1.0);
+    tick(&vm, 2.5);
+    // Told once to move to the grid.
+    assert_eq!(vm.eval("return sent_named('race:move')").unwrap(), json!([[2, "race:move", 1]]));
+}
+
+#[test]
+fn the_client_moves_to_the_grid_when_the_server_says_so() {
+    let vm = client(true);
+    vm.load("p", "pos = {x=0, y=-106, z=2}").unwrap();
+    join_track(&vm);
+    assert_eq!(vm.eval("return #teleports").unwrap(), json!(0));
+    tell(&vm, "race:move", &[json!(1)]);
+    tell(&vm, "race:move", &[json!(1)]);
+    assert_eq!(vm.eval("return teleports").unwrap(), json!([[-3, -6, 0]]));
+}
+
+#[test]
+fn a_racer_who_arrived_while_the_move_settles_is_not_moved_back_after_go() {
+    let vm = client(true);
+    vm.load("p", "pos = {x=500, y=500, z=0}").unwrap();
+    join_track(&vm);
+    assert_eq!(vm.eval("return #teleports").unwrap(), json!(1));
+    tell(&vm, "race:car", &[json!(1), json!(102)]);
+    // There, still settling: the move is done.
+    vm.load("p", "teleport.busy = function() return true end pos = {x=-3, y=-6, z=0}").unwrap();
+    frame(&vm, 1.0);
+    // GO, and away up the track while it still settles.
+    tell(&vm, "race:countdown", &[json!(1), json!(0)]);
+    frame(&vm, 2.0);
+    vm.load("p", "pos = {x=0, y=80, z=0}").unwrap();
+    frame(&vm, 3.0);
+    // Settled: no second move.
+    vm.load("p", "teleport.busy = function() return false end").unwrap();
+    frame(&vm, 6.0);
+    frame(&vm, 9.0);
+    assert_eq!(vm.eval("return #teleports").unwrap(), json!(1));
+}
+
+#[test]
+fn a_move_still_asked_for_at_go_is_dropped() {
+    let vm = client(true);
+    vm.load("p", "pos = {x=500, y=500, z=0}").unwrap();
+    join_track(&vm);
+    // Never arrived; GO comes: no more moves to the start.
+    tell(&vm, "race:countdown", &[json!(1), json!(0)]);
+    frame(&vm, 1.0);
+    frame(&vm, 4.0);
+    frame(&vm, 7.0);
+    assert_eq!(vm.eval("return #teleports").unwrap(), json!(1));
+}
+
+#[test]
+fn a_retry_due_on_the_tick_of_go_is_not_made() {
+    let vm = client(true);
+    vm.load("p", "pos = {x=500, y=500, z=0}").unwrap();
+    join_track(&vm);
+    assert_eq!(vm.eval("return #teleports").unwrap(), json!(1));
+    // The move never started; GO falls at 2 s, the very tick the retry is
+    // due (and before this tick has made the count running).
+    vm.load("p", "roster_session = function() return {mode='free', latency=0} end").unwrap();
+    tell(&vm, "race:countdown", &[json!(1), json!(2000)]);
+    frame(&vm, 2.0);
+    frame(&vm, 5.0);
+    assert_eq!(vm.eval("return #teleports").unwrap(), json!(1));
+}
+
+fn impact(vm: &Vm, from: u32, target: Json, kind: &str) -> bool {
+    let hit = json!({"target": target, "kind": kind, "damage": 20, "weapon": 0, "bone": -1, "at": [0, 0, 0], "impulse": [0, 0, 0], "ragdoll": true});
+    let (yes, errors) = vm.ask("impact", &[json!(from), hit]);
+    assert!(errors.is_empty(), "{errors:?}");
+    yes
+}
+
+#[test]
+fn no_one_shoots_a_racer_or_a_race_car() {
+    let vm = server();
+    vm.load("p", "saved.races = {airport = {points = {{0, 0, 0}, {0, 100, 0}}, hour = 12, minute = 0}}").unwrap();
+    vm.load("m", "at(1, 3, 2) at(2, 3, 2)").unwrap();
+    open(&vm, 1, "airport");
+    run(&vm, 2, "join");
+    tick(&vm, 1.0);
+    let car = vm.eval("return #cars > 0 and cars[1][1]").unwrap();
+    assert_eq!(car, json!(1), "P1's car was asked for");
+    // P3 is not racing: neither a racer nor a race car may be hit by them.
+    assert!(!impact(&vm, 3, json!({"player": 1}), "bullet"));
+    assert!(!impact(&vm, 3, json!({"player": 1}), "vehicle"));
+    assert!(!impact(&vm, 3, json!({"object": 101}), "explosion"));
+    // Racers do not shoot each other either, but their cars bump and push.
+    assert!(!impact(&vm, 2, json!({"player": 1}), "bullet"));
+    assert!(!impact(&vm, 2, json!({"player": 1}), "melee"));
+    assert!(impact(&vm, 2, json!({"player": 1}), "vehicle"));
+    assert!(impact(&vm, 2, json!({"object": 101}), "push"));
+    // Anyone else, and anything else, is left alone.
+    assert!(impact(&vm, 1, json!({"player": 3}), "bullet"));
+    assert!(impact(&vm, 3, json!({"object": 999}), "bullet"));
+}
+
+#[test]
+fn a_player_left_in_a_races_world_is_put_back() {
+    let vm = server();
+    vm.load("p", "saved.races = {airport = {points = {{0, 0, 0}, {0, 100, 0}}, hour = 12, minute = 0}}").unwrap();
+    vm.load("m", "at(1, 3, 2)").unwrap();
+    open(&vm, 1, "airport");
+    // P2 was left in a world with the race's number (by a race before a
+    // restart of races, say); P3 is in another copy of the world.
+    vm.load("m", &format!("people[2].zone = {}", ZONE + 1)).unwrap();
+    for t in 1..=4 {
+        tick(&vm, f64::from(t) * 0.25);
+    }
+    assert_eq!(vm.eval("return {people[1].zone, people[2].zone, people[3].zone}").unwrap(), json!([ZONE + 1, 0, 1]));
+    assert!(last_said(&vm, 2).contains("back to the rest of the world"));
 }

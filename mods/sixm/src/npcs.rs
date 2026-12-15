@@ -614,7 +614,9 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
     crate::parked::note_used(m, player);
     // The server groups players near enough to see each other's world; alone
     // (or where it keeps worlds apart) ours is left as it is.
-    let together = view.population_leader.is_some() || view.population_followers > 0;
+    // A race without traffic shares none of this game's street life.
+    let quiet = crate::race::no_street_life();
+    let together = !quiet && (view.population_leader.is_some() || view.population_followers > 0);
     let now = Instant::now();
     let mut players: Vec<(u32, [f32; 3])> = view.states.iter()
         .filter(|(id, (_, at))| **id != me && now.saturating_duration_since(*at) <= OBSERVER_GRACE)
@@ -737,7 +739,7 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
         let riding = car.is_some_and(|c| !traffic() || crate::low_fps::span("npc_seat", || world::ped_in_seat(m, c, -1)).is_some_and(|d| d != g));
         // Distance-based migration belongs to the server. Removing an NPC
         // earlier here would also remove it for an observer right beside it.
-        if unwanted || stale || riding {
+        if unwanted || stale || riding || quiet {
             request_remove(id);
             continue;
         }
@@ -800,7 +802,7 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
     // Clear only inside the actual overlap, not on a separate road or deck.
     let shared_vehicle_spot = |at| new_lanes[MOVING]
         && vehicle_leader_at.is_some_and(|p| in_authoritative_vehicle_scope(here, p, at));
-    crate::parked::scan(m, client, view, together, &ours_at, &seen_by_others,
+    crate::parked::scan(m, client, view, together, quiet, &ours_at, &seen_by_others,
         &|model, at| near_replica(&replicas.cars, model, at, SAME_SPOT), &shared_vehicle_spot);
     if !together {
         return;

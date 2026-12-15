@@ -186,6 +186,9 @@ struct Shared {
     typed: String,
     capture: BTreeMap<String, Claim>,
     text: BTreeMap<String, Claim>,
+    /// `input.hide_pad`: the gamepad buttons (GameInput's bits) each
+    /// resource keeps from the game, until it gives them back or stops.
+    pad_hidden: BTreeMap<String, u32>,
     text_order: Vec<String>,
     text_switched: bool,
     start_epoch: u64,
@@ -336,6 +339,7 @@ impl Shared {
         let before = self.typist().map(str::to_owned);
         self.capture.remove(owner);
         self.text.remove(owner);
+        self.pad_hidden.remove(owner);
         self.route_text(None);
         self.retyped(before);
     }
@@ -512,6 +516,17 @@ fn input_claims(vm: &Vm, shared: &Rc<RefCell<Shared>>) -> Result<(), String> {
             Ok(())
         })?;
     }
+    let (shared, owner) = (shared.clone(), vm.name().to_owned());
+    vm.function("input", "hide_pad", move |_, (name, on): (String, bool)| {
+        let bit = pad_button(&name).ok_or_else(|| mlua::Error::runtime(format!("no pad button `{name}`")))?;
+        let mut s = shared.borrow_mut();
+        let hidden = s.pad_hidden.entry(owner.clone()).or_insert(0);
+        if on { *hidden |= bit } else { *hidden &= !bit }
+        if *hidden == 0 {
+            s.pad_hidden.remove(&owner);
+        }
+        Ok(())
+    })?;
     Ok(())
 }
 
@@ -604,6 +619,26 @@ fn health_calls(vm: &Vm, m: &Mod) -> Result<(), String> {
     let (mm, owner) = (m.clone(), vm.name().to_owned());
     vm.function("health", "hold", move |_, on: bool| {
         Ok(crate::combat::hold(&mm, &owner, on))
+    })
+}
+
+/// `input.hide_pad`'s button names: GameInput's gamepad bits (v0). Menu and
+/// view are left out: the game's own pause menu stays reachable.
+fn pad_button(name: &str) -> Option<u32> {
+    Some(match name.to_ascii_lowercase().as_str() {
+        "a" => 0x0004,
+        "b" => 0x0008,
+        "x" => 0x0010,
+        "y" => 0x0020,
+        "up" => 0x0040,
+        "down" => 0x0080,
+        "left" => 0x0100,
+        "right" => 0x0200,
+        "lb" => 0x0400,
+        "rb" => 0x0800,
+        "ls" => 0x1000,
+        "rs" => 0x2000,
+        _ => return None,
     })
 }
 
@@ -701,6 +736,8 @@ struct Runtime {
     notice_ids: BTreeMap<(String, &'static str), u32>,
     /// Frames the keys have waited to go back to the game for a key to be up.
     releasing: crate::focus_release::Release,
+    /// The gamepad buttons kept from the game now (`input.hide_pad`).
+    pad_hidden: u32,
 }
 
 /// The runtime, behind a lock: larp calls a mod's ticks from whichever
@@ -861,6 +898,31 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<View>) {
         // Never call a resource VM from the browser callback thread. Keep total
         // work bounded and let the browser expire unanswered requests.
         let start = std::time::Instant::now();
+        crate::nui::tick();
+        // A page loaded (again) or unloaded: tell its resource, so state a page
+        // only had in memory can be sent again (`nui_ready` with reloaded = true).
+        for _ in 0..16 {
+            let Some(note) = crate::nui::pop_note() else {
+                break;
+            };
+            match note {
+                crate::nui::Note::Ready { resource, reloaded } => {
+                    if let Some(r) = rt.running.get(&resource) {
+                        for e in r.vm.fire("nui_ready", &[Json::from(reloaded)]) {
+                            say(m, &format!("[{resource}] {e}"), Tone::Warn);
+                        }
+                    }
+                }
+                crate::nui::Note::Unloaded { resource } => {
+                    if let Some(r) = rt.running.get(&resource) {
+                        for e in r.vm.fire("nui_unloaded", &[]) {
+                            say(m, &format!("[{resource}] {e}"), Tone::Warn);
+                        }
+                    }
+                }
+                crate::nui::Note::Log(line) => m.log(&format!("resources: {line}")),
+            }
+        }
         for _ in 0..4 {
             let Some((owner, route, id, generation, data)) = crate::nui::pop_callback() else {
                 break;
@@ -932,7 +994,12 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<View>) {
         }
         {
             let mut s = rt.shared.borrow_mut();
-            if let Some(car) = s.race_seat.take() { rt.race_car.seat(car); }
+            if let Some(car) = s.race_seat.take() {
+                // Out of the race (left, finished): a move to its grid not
+                // yet started never comes.
+                if car.is_none() { crate::tp::drop_asked(crate::race::RESOURCE); }
+                rt.race_car.seat(car);
+            }
             if let Some(on) = s.race_ghost.take() { rt.race_car.ghost(on); }
             if let Some(cars) = s.race_ghost_only.take() { rt.race_car.ghost_only(cars); }
             if let Some(on) = s.race_hold.take() { rt.race_car.hold(on); }
@@ -1433,6 +1500,8 @@ impl Runtime {
         for e in end_scripts(&r.vm, name) {
             say(m, &format!("[{name}] {e}"), Tone::Warn);
         }
+        // A move it asked for that has not started goes with it.
+        crate::tp::drop_asked(name);
         let mut s = self.shared.borrow_mut();
         if !(name.eq_ignore_ascii_case(crate::directory::OWNER) || name.eq_ignore_ascii_case(crate::console_ui::OWNER)) {
             crate::nui::unmount(name);
@@ -1511,13 +1580,42 @@ impl Runtime {
                 return Err("Reserved SixM system UI resource name".into());
             }
             if let Some((page, assets)) = sixm_script::nui::unpack(&b.files, &b.scripts)? {
-                if let Err(e) = crate::nui::mount(&name, &page, assets) {
+                crate::nui::configure_from(&m.data_dir());
+                // Loaded into the shared browser view when first used.
+                if let Err(e) = crate::nui::register(&name, &page, assets) {
                     m.log(&format!("resources: [{name}] NUI unavailable: {e}"));
                 }
+                // Keep the page loaded (true; loads it now) or let it unload when idle (false).
+                let owner = name.clone();
+                vm.function("", "SetNuiPersistent", move |_, keep: bool| {
+                    Ok(crate::nui::set_persistent(&owner, keep).is_ok())
+                })?;
                 vm.enable_nui_callbacks()?;
                 let owner = name.clone();
                 vm.function("", "IsNuiReady", move |_, ()| {
                     Ok(crate::nui::page_ready(&owner))
+                })?;
+                // Hide a page without unloading it, so it doesn't cover the pages below it
+                // (each page is a full-window layer; only visible ones are drawn).
+                let owner = name.clone();
+                vm.function("", "SetNuiVisible", move |_, v: bool| {
+                    Ok(crate::nui::visibility(&owner, v).is_ok())
+                })?;
+                // Place the page in part of the window (fractions 0..1), on top of the others
+                // when pinned; SetNuiRect() with no numbers makes it full-window again.
+                let owner = name.clone();
+                type RectArgs = (
+                    Option<f64>,
+                    Option<f64>,
+                    Option<f64>,
+                    Option<f64>,
+                    Option<bool>,
+                );
+                vm.function("", "SetNuiRect", move |_, (l, t, w, h, pinned): RectArgs| {
+                    let Ok(rect) = crate::nui::rect_arg([l, t, w, h]) else {
+                        return Ok(false);
+                    };
+                    Ok(crate::nui::rect(&owner, rect, pinned.unwrap_or(false)).is_ok())
                 })?;
                 let owner = name.clone();
                 vm.function("", "IsNuiFocused", move |_, ()| {
@@ -1653,6 +1751,14 @@ impl Runtime {
             self.releasing.hold(std::time::Instant::now(), held_controls(m))
         };
         self.capture(m, keep);
+        let hidden = self.shared.borrow().pad_hidden.values().fold(0, |all, b| all | b);
+        if hidden != self.pad_hidden {
+            self.pad_hidden = hidden;
+            match crate::rig::title_hook::hide(hidden) {
+                Ok(()) => m.log(&format!("input: gamepad buttons kept from the game: {hidden:#06x}")),
+                Err(e) => m.log(&format!("input: cannot keep gamepad buttons from the game: {e}")),
+            }
+        }
         HOLDING.store(self.capturing || text, std::sync::atomic::Ordering::Relaxed);
         TYPING.store(
             text && !console_open && !menu_text,
@@ -2382,14 +2488,15 @@ impl Runtime {
             Value::Nil.into_lua_multi(lua)
         })?;
         // Going to a place (`crate::tp`, in stages when it is far).
+        let from = b.name.clone();
         vm.function("teleport", "to", move |_, (x, y, z, ground): (f32, f32, f32, Option<bool>)| {
             if ![x, y, z].iter().all(|v| v.is_finite() && v.abs() < 100_000.0) {
                 return Err(mlua::Error::runtime("not a place"));
             }
             if ground == Some(true) {
-                crate::tp::ask_ground(x, y);
+                crate::tp::ask_ground(x, y, &from);
             } else {
-                crate::tp::ask_at(x, y, z);
+                crate::tp::ask_at(x, y, z, &from);
             }
             Ok(())
         })?;
@@ -3044,6 +3151,20 @@ mod input_tests {
         assert!(s.holds_input(), "the other menu still holds the keys");
         s.release_input("menu");
         assert!(!s.holds_input());
+    }
+
+    /// `input.hide_pad` keeps buttons per resource until given back or the
+    /// resource stops; an unknown name raises.
+    #[test]
+    fn hidden_pad_buttons_are_the_resources_until_it_stops() {
+        let (vm, shared) = editor();
+        vm.load("hide", "input.hide_pad('up', true); input.hide_pad('A', true)").unwrap();
+        assert_eq!(shared.borrow().pad_hidden.get("editor"), Some(&(0x0040 | 0x0004)));
+        vm.load("give", "input.hide_pad('a', false)").unwrap();
+        assert_eq!(shared.borrow().pad_hidden.get("editor"), Some(&0x0040));
+        assert!(vm.load("bad", "input.hide_pad('menu', true)").is_err());
+        shared.borrow_mut().release_input("editor");
+        assert!(shared.borrow().pad_hidden.is_empty());
     }
 
     /// A panel of `text`, as the chat (its lines or box) or the spawn menu

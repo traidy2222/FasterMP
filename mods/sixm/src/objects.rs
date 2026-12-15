@@ -20,6 +20,20 @@ use crate::puppets::{self, Slot};
 use crate::world;
 
 const SEND_EVERY: Duration = Duration::from_millis(50);
+
+/// When a car's state sent at `now` counts as sent, for the next to be due
+/// [`SEND_EVERY`] later: on time, `every` after the one before, so twenty a
+/// second stay twenty whatever the frames. Counted from `now`, the next was
+/// due a frame late each time: a game at 60 frames sent every fourth frame,
+/// fifteen a second, of which the server passes on half or a third to
+/// those farther off (as players' own states are sent, `takeoff`'s
+/// `SenderThrottle`). From `now` after a gap of two turns or more.
+fn sent_at(last: Option<Instant>, now: Instant, every: Duration) -> Instant {
+    match last {
+        Some(last) if now.saturating_duration_since(last) < every * 2 => last + every,
+        _ => now,
+    }
+}
 const TAKE_EVERY: Duration = Duration::from_secs(1);
 const SPAWN_NOTICE: Duration = Duration::from_secs(8);
 const PARKED_INNER: f32 = 160.0;
@@ -281,6 +295,9 @@ struct Local {
     street_native:bool,
     /// Its driver took it far off ([`gone_far`]): our copy was taken away.
     away: bool,
+    /// Our copy was taken away to make room for a player's car
+    /// ([`make_room`]): not made again until then.
+    room_until: Option<Instant>,
     owner_epoch: u32,
     // Samples before a handover belong to a different clock and pose.
     granted_at: Option<Instant>,
@@ -391,7 +408,7 @@ fn objects() -> std::sync::MutexGuard<'static, Objects> {
 #[cfg(test)]
 pub(crate) fn bind_for_test(net: &larp_net::NetObject, car: Guid) {
     let slot = Slot::Have { guid: car, model: net.model };
-    objects().by_id.insert(net.id, Local { settle: None, slot, last_sent: None, asked_take: None, owner: net.owner, doing: "test", parked: false, parked_native: false, street_native: false, away: false, owner_epoch: net.owner_epoch, granted_at: None, steered: None, copied: Default::default(),
+    objects().by_id.insert(net.id, Local { settle: None, slot, last_sent: None, asked_take: None, owner: net.owner, doing: "test", parked: false, parked_native: false, street_native: false, away: false, room_until: None, owner_epoch: net.owner_epoch, granted_at: None, steered: None, copied: Default::default(),
         received: Instant::now(), waited: false, unconfirmed: false, queue_notice: false, spot_notice: false, bound: true, blocked_until: None, next_paint_read: Instant::now(), paint_playback: Default::default(),
         looks_sender: Default::default(), looks_receiver: Default::default(), local_sync: Default::default() });
 }
@@ -629,6 +646,44 @@ fn an_empty_slot_stays_away_until_fresh_motion_or_a_grant() {
 
 /// The same for one car alone: the one we travel in (`crate::tp`), while
 /// nothing else is made or moved.
+/// How near a car of our own that a script asked for (spawned for us, not
+/// shared by us) must be to be made while a teleport settles.
+pub(crate) const OWN_NEAR: f32 = 30.0;
+
+/// Our own cars a script asked the server for, near `at`: a race's car on
+/// its grid spot, made while the move there settles rather than 6 s later.
+pub(crate) fn own_requested<'a>(objects: impl IntoIterator<Item = (&'a u32, &'a larp_net::NetObject)>,
+    me: u32, at: Vector3) -> Vec<u32>
+{
+    objects.into_iter()
+        .filter(|(_, n)| manual(n) && n.owner == me && n.street.is_none()
+            && Vector3::new(n.pos[0], n.pos[1], n.pos[2]).distance(at) <= OWN_NEAR)
+        .map(|(id, _)| *id).collect()
+}
+
+/// Makes (or goes on with) that one car, as an ordinary tick would.
+pub(crate) fn tick_own(m: &Mod, client: &Client, view: &View, id: u32) {
+    run(m, client, view, Some(id));
+}
+
+#[test]
+fn only_our_own_asked_for_cars_near_us_are_made_mid_teleport() {
+    use larp_net::{NetObject, ObjectKind};
+    let car = |id, owner, tag, x| NetObject { id, kind: ObjectKind::Vehicle, tag, owner, model: 1,
+        pos: [x, 0.0, 0.0], heading: 0.0, parked_source: None, street: None, paint_epoch: None, paint: None, owner_epoch: 0, looks: None };
+    let mut ped = car(5, 1, 0, 0.0);
+    ped.kind = ObjectKind::Ped;
+    let objects = BTreeMap::from([
+        (1, car(1, 1, 0, 3.0)),
+        (2, car(2, 2, 0, 3.0)),
+        (3, car(3, 1, 7, 3.0)),
+        (4, car(4, 1, 0, 80.0)),
+        (5, ped),
+    ]);
+    assert_eq!(own_requested(&objects, 1, Vector3::new(0.0, 0.0, 0.0)), vec![1],
+        "not another's, not one we shared, not one far off, not a person");
+}
+
 pub(crate) fn tick_one(m: &Mod, client: &Client, view: &View, id: u32) {
     if seat_vehicle(id).is_some_and(|g| world::exists(m, g)) {
         run(m, client, view, Some(id));
@@ -661,20 +716,159 @@ fn only_the_owner_at_the_wheel_makes_a_parked_car_a_driven_one() {
 /// Whether a car's copy here is of one that is elsewhere by now: nobody has
 /// told us of the car for a while, and the states its driver sends everyone
 /// now and then have it past where others' things are shown.
-fn gone_far(unheard: Option<Duration>, driver_off: Option<f32>) -> bool {
-    unheard.is_none_or(|t| t >= Duration::from_secs(2)) && driver_off.is_some_and(|d| d > puppets::SHOWN)
+///
+/// `past` is how far that is: [`puppets::SHOWN`] for a copy not made yet,
+/// [`puppets::SHOWN_KEEP`] for one that is here.
+fn gone_far(unheard: Option<Duration>, driver_off: Option<f32>, past: f32) -> bool {
+    unheard.is_none_or(|t| t >= Duration::from_secs(2)) && driver_off.is_some_and(|d| d > past)
+}
+
+/// A copy this long without a state of its own may be far off rather than
+/// late: within reach they come every 60 to 135 ms.
+const FAR_UNHEARD: Duration = Duration::from_millis(600);
+/// Its driver's own state is used no older than this: they come once a
+/// second out there ([`larp_net::server::FAR_EVERY`]).
+const FAR_DRIVER_AGE: Duration = Duration::from_millis(1500);
+/// And only for a driver this far from us (m): short of where the server
+/// stops sending the car, which it measures from where it last had us both.
+const FAR_FROM: f32 = larp_net::server::RELEVANT - 100.0;
+
+/// Where a car past the server's reach is, by its driver's own state.
+///
+/// Past [`larp_net::server::RELEVANT`] the server sends a car's states to
+/// nobody, and its driver's own once a second: that one has the car's
+/// place, turn and velocity too. A copy kept that far (to
+/// [`puppets::SHOWN_KEEP`]) had nothing to go by and stood on the road where
+/// it last was heard, its driver 350 m on, until we drove up to it
+/// (2026-12-14). `unheard` is how long since the car's own state, `driver`
+/// its owner's newest state and that one's age. The answer is that state
+/// moved on by its age, or none when the car is to be steered as usual.
+fn far_place(id: u32, unheard: Option<Duration>, driver: Option<(&PlayerState, Duration)>, here: Option<Vector3>) -> Option<PlayerState> {
+    let ((s, age), unheard) = (driver?, unheard?);
+    if unheard < FAR_UNHEARD || age >= unheard || age > FAR_DRIVER_AGE || !at_the_wheel(s, age, id) {
+        return None;
+    }
+    let at = puppets::by_now(s, age);
+    let off = here?.distance(at);
+    (off.is_finite() && off >= FAR_FROM).then_some(PlayerState { pos: [at.x, at.y, at.z], ..*s })
+}
+
+#[test]
+fn a_car_past_the_servers_reach_goes_by_its_drivers_own_state() {
+    let ms = Duration::from_millis;
+    let here = Some(Vector3::new(0.0, 0.0, 0.0));
+    let driver = PlayerState {
+        pos: [450.0, 0.0, 10.0], velocity: [50.0, 0.0, 0.0], speed: 50.0, heading: 270.0,
+        seat_parent: 7, seat: -1, flags: larp_net::flags::DRIVER, ..Default::default()
+    };
+    // Unheard for two seconds, its driver heard 400 ms ago: where they are by now.
+    let far = far_place(7, Some(ms(2000)), Some((&driver, ms(400))), here).expect("moved by its driver's state");
+    assert_eq!(far.pos, [470.0, 0.0, 10.0]);
+    assert_eq!((far.heading, far.velocity), (270.0, [50.0, 0.0, 0.0]));
+    // Heard a moment ago: steered by its own states as ever.
+    assert!(far_place(7, Some(ms(100)), Some((&driver, ms(40))), here).is_none());
+    // Its own state is the newer of the two.
+    assert!(far_place(7, Some(ms(700)), Some((&driver, ms(900))), here).is_none());
+    // The driver's state too old to go by, or not there, or of another car.
+    assert!(far_place(7, Some(ms(5000)), Some((&driver, ms(1600))), here).is_none());
+    assert!(far_place(7, Some(ms(5000)), None, here).is_none());
+    assert!(far_place(8, Some(ms(2000)), Some((&driver, ms(400))), here).is_none());
+    // A passenger's state is not the car's.
+    let passenger = PlayerState { seat: 0, flags: 0, ..driver };
+    assert!(far_place(7, Some(ms(2000)), Some((&passenger, ms(400))), here).is_none());
+    // Within the server's reach a silence is the network's, not the distance's.
+    let near = PlayerState { pos: [200.0, 0.0, 10.0], ..driver };
+    assert!(far_place(7, Some(ms(2000)), Some((&near, ms(400))), here).is_none());
+    // Never heard at all, or we are nowhere: nothing to say.
+    assert!(far_place(7, None, Some((&driver, ms(400))), here).is_none());
+    assert!(far_place(7, Some(ms(2000)), Some((&driver, ms(400))), None).is_none());
 }
 
 #[test]
 fn a_copy_goes_only_when_its_driver_is_known_to_be_far() {
     let (old, new) = (Some(Duration::from_secs(3)), Some(Duration::from_millis(60)));
-    assert!(gone_far(old, Some(600.0)));
-    assert!(gone_far(None, Some(600.0)));
-    assert!(!gone_far(new, Some(600.0)));
-    assert!(!gone_far(old, Some(300.0)));
+    let (shown, kept) = (puppets::SHOWN, puppets::SHOWN_KEEP);
+    assert!(gone_far(old, Some(600.0), shown));
+    assert!(gone_far(None, Some(600.0), shown));
+    assert!(!gone_far(new, Some(600.0), shown));
+    assert!(!gone_far(old, Some(300.0), shown));
+    // Not made past 450 m, and one that is here kept a little past that:
+    // not made and taken away by turns as its driver crosses the one line.
+    assert!(gone_far(old, Some(shown + 1.0), shown));
+    assert!(!gone_far(old, Some(shown + 1.0), kept));
+    assert!(!gone_far(old, Some(kept), kept));
+    assert!(gone_far(old, Some(kept + 1.0), kept));
     // Nobody drives it, or the driver was not heard: it stays.
-    assert!(!gone_far(old, None));
-    assert!(!gone_far(old, Some(f32::NAN)));
+    assert!(!gone_far(old, None, shown));
+    assert!(!gone_far(old, Some(f32::NAN), shown));
+}
+
+/// Copies taken away at a time to make room for a player's car, how often,
+/// and how long one so taken away is not made again.
+const ROOM_AT_ONCE: usize = 4;
+const ROOM_EVERY: Duration = Duration::from_secs(1);
+const ROOM_HOLD: Duration = Duration::from_secs(30);
+
+/// Which copies make room: the farthest first, at most [`ROOM_AT_ONCE`].
+fn room_order(mut copies: Vec<(f32, u32)>) -> Vec<u32> {
+    copies.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    copies.into_iter().take(ROOM_AT_ONCE).map(|(_, id)| id).collect()
+}
+
+/// The title makes at most 100 cars for scripts, and every copy of another
+/// game's car is one. With the copies of a busy server's street and parked
+/// cars there was no room left: a racer's own car was refused for minutes
+/// and never came (2026-12-14). When a player's car is refused for want of
+/// room, the farthest copies of other games' street and parked cars that no
+/// one drives and we are not in are taken away, a few at a time, and not made
+/// again for [`ROOM_HOLD`]. Players' cars, ours, and what we shared stay.
+fn make_room(m: &Mod, view: &View, me: u32, here: Option<Vector3>) {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    if !puppets::room_wanted() || !crate::direct_car::full() { return; }
+    {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|t| t.elapsed() < ROOM_EVERY) { return; }
+        *last = Some(Instant::now());
+    }
+    let mut o = objects();
+    let copies: Vec<(f32, u32)> = o.by_id.iter().filter_map(|(id, l)| {
+        let net = view.objects.get(id)?;
+        if manual(net) || net.owner == me || l.street_native || l.parked_native || driven_by_owner(view, *id, net.owner) {
+            return None;
+        }
+        let g = l.slot.guid()?;
+        if !puppets::car_is_clear(m, g) { return None; }
+        let d = here.zip(game::coords(m, g)).map_or(f32::INFINITY, |(a, b)| a.distance(b));
+        Some((d, *id))
+    }).collect();
+    let mut taken = Vec::new();
+    for id in room_order(copies) {
+        let Some(l) = o.by_id.get_mut(&id) else { continue };
+        let Some(g) = l.slot.guid() else { continue };
+        l.copied.stop_horn_and_reset_lights(m, g);
+        l.slot = Slot::None;
+        l.copied = Default::default();
+        l.looks_receiver = Default::default();
+        l.paint_playback = Default::default();
+        l.room_until = Some(Instant::now() + ROOM_HOLD);
+        taken.push(g);
+    }
+    // Taken away outside the list's lock, as a car gone from the server is.
+    drop(o);
+    for &g in &taken {
+        crate::vehicle_lights::forget_vehicle(g);
+        puppets::retire_car(m, g);
+    }
+    if !taken.is_empty() {
+        m.log(&format!("objects: {} copies of street and parked cars taken away to make room for a player's car", taken.len()));
+    }
+}
+
+#[test]
+fn room_is_made_by_the_farthest_copies_first() {
+    assert_eq!(room_order(vec![(10.0, 1), (500.0, 2), (f32::INFINITY, 3), (80.0, 4), (300.0, 5), (5.0, 6)]), vec![3, 2, 5, 4]);
+    assert_eq!(room_order(vec![(10.0, 1)]), vec![1]);
+    assert!(room_order(Vec::new()).is_empty());
 }
 
 fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
@@ -740,6 +934,7 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
     }
     queue.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1))
         .then_with(|| a.2.total_cmp(&b.2)).then(a.3.cmp(b.3)));
+    if only.is_none() { make_room(m, view, me, here); }
     phases[1] = began.elapsed();
     let queued = queue.len();
     for (_, _, _, id, net, outer_new) in queue {
@@ -796,7 +991,7 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
             let own = original.or(parked_original);
             let slot = promoted.unwrap_or_else(||own.map_or(Slot::None, |guid| Slot::Have { guid, model: net.model }));
             if manual(net) { spawn_event(m, *id, net.owner == me, 0, net.model); }
-            Local { settle: None, slot, last_sent: None, asked_take: None, owner: net.owner, doing: "new", parked: false, parked_native:parked_original.is_some(), street_native:original.is_some(), away: false, owner_epoch: net.owner_epoch, granted_at: None, steered: None, copied: Default::default(),
+            Local { settle: None, slot, last_sent: None, asked_take: None, owner: net.owner, doing: "new", parked: false, parked_native:parked_original.is_some(), street_native:original.is_some(), away: false, room_until: None, owner_epoch: net.owner_epoch, granted_at: None, steered: None, copied: Default::default(),
                 received: Instant::now(), waited: false, unconfirmed: false, queue_notice: false, spot_notice: false, bound: false, blocked_until: None, next_paint_read: Instant::now(), paint_playback: Default::default(),
                 looks_sender: Default::default(), looks_receiver: Default::default(), local_sync: Default::default() }
         });
@@ -848,13 +1043,12 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
         } else {
             let unheard = motion.map(|(_, at)| at.elapsed());
             let driver_off = here.filter(|_| owner_driving).and_then(|here| view.states.get(&net.owner)
-                .map(|(s, _)| here.distance(Vector3::new(s.pos[0], s.pos[1], s.pos[2]))));
+                .map(|(s, at)| here.distance(puppets::by_now(s, at.elapsed()))));
             // Do not admit a new spawn at the last-known departure. A
             // creation already in flight keeps its ticket until resolved.
-            let far = gone_far(unheard, driver_off);
             if l.away || matches!(l.slot, Slot::None) {
-                l.away = suppress_spawn(l.away, far, unheard);
-            } else if far
+                l.away = suppress_spawn(l.away, gone_far(unheard, driver_off, puppets::SHOWN), unheard);
+            } else if gone_far(unheard, driver_off, puppets::SHOWN_KEEP)
                 && let Some(g) = l.slot.guid()
                 && puppets::car_is_clear(m, g)
             {
@@ -876,6 +1070,11 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
             }
         }
         let background = !manual(net) && net.street.is_none() && !owner_driving;
+        if matches!(l.slot, Slot::None) && l.room_until.is_some_and(|until| Instant::now() < until) {
+            l.doing = "taken away to make room for a player's car";
+            objects().by_id.insert(*id, l);
+            continue;
+        }
         // Its spot is searched only when it may be asked for now
         // (puppets::vehicle_turn_open): drive_slot turns it away otherwise.
         if matches!(l.slot, Slot::None) && crate::low_fps::span("car_gate", || puppets::vehicle_turn_open(key, background)) {
@@ -1000,6 +1199,7 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
             // spotted a door/lights change or scheduled a 250 ms settle tick.
             let every = if l.parked && world::speed(m, veh) < 0.3 { Duration::from_secs(1) } else { SEND_EVERY };
             let send_due = post_exit_sample.is_some() || l.last_sent.is_none_or(|t| t.elapsed() >= every);
+            let on_time = post_exit_sample.is_none() && every == SEND_EVERY;
             // A remote rider can be announced before their ped appears here.
             if net.owner_epoch != 0 { l.settle = None; }
             let remote = l.settle.is_some() && view.states.values().any(|(s, seen)| {
@@ -1058,7 +1258,7 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
                 s.seq = o.seq;
                 drop(o);
                 crate::low_fps::span("car_send", || client.send_object_state(*id, s));
-                l.last_sent = Some(now);
+                l.last_sent = Some(if on_time { sent_at(l.last_sent, now, every) } else { now });
             }
         } else {
             if let Some(looks) = net.looks.as_ref() {
@@ -1097,6 +1297,12 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
                     client.take(*id);
                     l.asked_take = Some(Instant::now());
                 }
+            } else if let Some(far) = far_place(*id, motion.map(|(_, at)| at.elapsed()),
+                    view.states.get(&net.owner).map(|(s, at)| (s, at.elapsed())), here)
+                && puppets::place_far(m, veh, *id, &far, &mut l.copied)
+            {
+                l.doing = "far off: moved by its driver's state";
+                l.steered = Some(Instant::now());
             } else if let Some(s) = state {
                 // Marked as parked, but its owner sits at the wheel: a player's
                 // car like any other, not street traffic.
@@ -1187,6 +1393,36 @@ pub fn report(view: Option<&View>) -> String {
 mod spawn_tests {
     use super::*;
     use larp_net::{NetObject, ObjectKind, PARKED_TAG};
+
+    /// States sent in ten seconds by a game drawing a frame every `frame`.
+    fn sent_in_ten_seconds(frame: Duration) -> usize {
+        let start = Instant::now();
+        let (mut last, mut sent, mut now) = (None::<Instant>, 0, start);
+        while now < start + Duration::from_secs(10) {
+            if last.is_none_or(|t| now.saturating_duration_since(t) >= SEND_EVERY) {
+                last = Some(sent_at(last, now, SEND_EVERY));
+                sent += 1;
+            }
+            now += frame;
+        }
+        sent
+    }
+
+    #[test]
+    fn a_car_sends_twenty_states_a_second_whatever_the_frames() {
+        for fps in [144.0, 90.0, 72.0, 60.0, 45.0, 30.0, 24.0] {
+            let sent = sent_in_ten_seconds(Duration::from_secs_f64(1.0 / fps));
+            assert!((198..=201).contains(&sent), "{fps} frames a second: {sent}");
+        }
+        // Slower than the states themselves: one a frame, never two.
+        assert_eq!(sent_in_ten_seconds(Duration::from_millis(100)), 100);
+        // After a stall the count starts again: no burst to catch up.
+        let start = Instant::now();
+        let late = start + Duration::from_millis(400);
+        assert_eq!(sent_at(Some(start), late, SEND_EVERY), late);
+        assert_eq!(sent_at(None, start, SEND_EVERY), start);
+        assert_eq!(sent_at(Some(start), start + Duration::from_millis(66), SEND_EVERY), start + SEND_EVERY);
+    }
 
     #[test]
     fn refuses_overlapping_centers_not_adjacent_spaces_or_decks() {

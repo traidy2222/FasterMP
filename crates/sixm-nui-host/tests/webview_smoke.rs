@@ -172,6 +172,11 @@ window.addEventListener('message', async ({data}) => {
                 event["op"], "error",
                 "WebView initialization failed: {event}"
             );
+            if event["op"] == "stage" {
+                // The shared view that holds resource pages reports itself first.
+                assert_eq!(event["ok"], true, "stage failed: {event}");
+                continue;
+            }
             if console_live && event["name"] == "sixm-system-console" {
                 match (event["op"].as_str(), event["route"].as_str()) {
                     (Some("ready"), _) => {

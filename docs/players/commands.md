@@ -199,10 +199,11 @@ their car (it waits up to 20 seconds more for anyone still getting there); whoev
 When you join:
 
 - You race in the race's own copy of the world: players who are not in it, the traffic, parked cars and
-  planes are gone until you leave.
+  planes are gone until you leave. Nobody can shoot, punch or blow up a racer or a race car: a race is
+  won by driving. Cars still bump.
 - The time and weather are the race's own, for you only.
-- You are moved to the grid behind the start line, the race's car appears there for you and you are put
-  in the driver's seat with the engine running. It stays still until GO, and you stay in it until you
+- The race's car appears for you on the grid behind the start line and you are put in the driver's
+  seat with the engine running; joined from further away, you are first moved to the grid. It stays still until GO, and you stay in it until you
   finish.
 - Stuck, crashed, or missed a checkpoint? Get out of the car. You are put back at the last
   checkpoint you passed (or the start), in your car, fully repaired and facing the next one. Your

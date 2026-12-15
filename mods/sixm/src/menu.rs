@@ -773,6 +773,7 @@ pub fn tick(m: &Mod) {
     // no focus or visible pane until a directory snapshot is ready to show.
     if m.seconds() >= 0.8 && !with(|s| std::mem::replace(&mut s.prewarm_checked, true)) {
         let dir = m.data_dir();
+        crate::nui::configure_from(&dir);
         if !crate::ui::usable(m) && !dir.join("no-nui-browser.txt").exists() && !dir.join("no-nui-preload.txt").exists() {
             match crate::directory::prewarm() {
                 Ok(()) => m.log("menu: starting hidden NUI preload"),

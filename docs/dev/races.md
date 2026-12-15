@@ -7,6 +7,14 @@ checkpoint beams, while the server announces the finish order. This note says wh
 races, what SixM uses of it, and how a race stays the same for everyone. Playing one is in
 [commands](../players/commands.md#races).
 
+A race's copy of the world is for its racers only. The server never passes on a hit from one copy of
+the world to another, so the race refuses the rest itself (`on("impact")`):
+- Nobody shoots, punches or blows up a racer or a race car: not a racer, and not anyone else.
+- Racers' cars still bump and push each other.
+
+Once a second, anyone in a race's copy of the world who isn't racing in it is sent back to the rest of
+the world. That covers someone left there by a restart of races, or by a return that went wrong.
+
 ## What the game offers
 
 The question was whether SixM can drive the game's own race system (the checkpoints, race blips,
@@ -99,12 +107,31 @@ States: **lobby** (racers joining), **countdown**, **running**, then it closes w
 3. **Joining.** The server notes the racer's zone and moves them to the race's own (`0x52430000` plus the
    race's number): to the network that is leaving one copy of the world for another, so the players not
    in the race, and their cars and traffic, go from the racer's game. The racer gets the track, their
-   grid spot and the race's world (`race:track`). The client moves 3 m beside the grid spot once, and
+   grid spot and the race's world (`race:track`). Within 120 m of the grid spot (as from the organizer)
+   the client stays where it is and says so at once (`race:here`): the racer is put in the car where
+   they stand (the server places a script's car up to 150 m from the player; before 2026-12-14, 30 m:
+   there the race's script finds no car made and says so, `race:move`, and the client moves to the
+   grid at once; a client still near with no car 3 s on is moved there too). A move would hold the car back until it has settled (6 s after landing), because a game
+   makes no shared thing, not even its own race car, while a teleport is under way: 10 to 12 s from E
+   to the seat on build 190, about 2 s without it. Should they still not be in the car 6 s after it came,
+   they are moved to it after all. Further away the client moves 3 m beside the grid spot. From this
+   build a game makes a car of its own that a script asked for within 30 m while the move settles
+   (once the ground has carried it), and `race.seat` waits for the move to land, so the script seats at
+   once and the car is there about 2 s after landing instead of 6 s or more. A move that
+   does not start (one asked while the game has not confirmed the seat of a car the racer is in is
+   refused, and the script is not told) is asked again every 2 s, up to six times, and then the racer
+   is told to leave and join again; on build 190 they had to do that by hand. A move ends on arrival, settled or not, and at GO: seated during the settle, a racer may drive off before it ends, and a move asked again then would put them back at the start. The client also
    holds the race's time (clock stopped), weather and no traffic through `race.world`, for that game only.
    No traffic means the game makes none, and the host takes away the game's own vehicles (traffic,
    parked cars, the airport's planes) within 300 m of the racer, up to eight a second. It keeps the last
    car the player sat in that is not shared (their own, left at the start): their own cars read the
    same population types as the game's, so the type alone does not tell them apart.
+   The race's zone also takes none of the racers' street life (`set_zone_ambient(zone, false)` when the
+   race opens, on again when it ends): the server refuses a racer's game's people, traffic and parked
+   cars there and names no one to run a shared population, and a game holding a race without traffic
+   shares none and takes back what it had shared. Until 2026-12-14 every racer's game went on sharing
+   what stood around it into the race while the host cleared it: see "Cars out of place in a full
+   race" below.
 4. **Grid and car.** Each racer has a grid spot of their own, facing the first checkpoint: two
    columns 2.5 m either side of the line through the start, the first row 6 m behind it and one
    every 8 m back. A racer gets the lowest spot nobody in the race has and keeps it, so nobody's car
@@ -119,7 +146,16 @@ States: **lobby** (racers joining), **countdown**, **running**, then it closes w
    (`spawn_car` with `handoff` and `at`) and is held by the resource; the server tells the racer which
    object it is (`race:car`). Their game puts them in the driver's seat
    (`race.seat`) and starts the engine; until GO, a racer who gets out is put back in it where it is.
-   The car is held still until GO (`race.hold`), so nobody jumps the start. From joining until 10 s
+   A game makes at most 100 cars for scripts, and each copy of another game's car is one. When a
+   game is that full and refuses a player's car (a racer's own, another racer's), it takes away the
+   farthest copies of other games' street and parked cars that nobody drives, four a second, and
+   makes those again no sooner than 30 s later. A busy server once left a racer with no car at all
+   (2026-12-14). Players' cars and the game's own shares stay.
+   The car is held still until GO (`race.hold`), so nobody jumps the start. Before it is held, the
+   host sets it down on the ground found under it, from 4 m above to 12 m below: every grid spot has
+   the start line's height, so on a bumpy track (a dirt bike course) a row behind could hang in the
+   air until GO, or sit in a bump. A car whose ground has not loaded in 3 s is held where it is. A
+   reset is put on the ground under its point the same way. From joining until 10 s
    after GO the other racers' cars are ghosts to theirs (`race.ghost`): they pass through it. Only the
    race's cars: the server sends every racer their object ids whenever they change (`race:cars`), and
    the host makes only those ghosts (`race.ghost_only`); other cars about stay solid. After
@@ -354,9 +390,155 @@ client puts a racer back before the 3 s run out, so only the tests), two clients
 countdown across real latency, the minimap (it was not on screen), and whether 60 m of slack suits fast
 cars.
 
+## Cars out of place in a full race (2026-12-14)
+
+A session on the public server with about 90 players had races of five to seven where the other cars
+were badly out of place. The client's log of one of them (four minutes, seven racers) showed the first
+of four causes; the other three are from reading the code with it, and none of the four has been
+measured in a race since. All were changed that day:
+
+1. **Street life shared into the race.** One racer's game shared 131 cars and 32 people into the race's
+   zone in those four minutes, another 130 cars, and 1,961 shared things were taken away again, up to
+   29 new ones a second. Each was made and deleted in every other racer's game, and the server sends
+   states of the nearest 40 things each time and of the rest half as often: with that many parked cars
+   and people nearer than the car ahead, the race cars were the rest. A race's zone now has no street
+   life (step 3 above), and the server puts kept cars (a player's, a script's) before a game's own
+   people and parked cars when it orders what is near a player.
+2. **Fifteen states a second, not twenty.** A car's next state was due 50 ms after the last was sent, so
+   a frame late each time: every fourth frame at 60 frames a second. It is now due 50 ms after the last
+   was due (`objects::sent_at`), as a player's own states are.
+3. **Half and a third of those farther off.** The server sent a car's states each time within 60 m,
+   every other to 150 m and every third beyond: 7.5 and 5 a second of 15, for cars that are mostly
+   60 m and more apart in a race and cover 5 m between two states at 50 m/s. With no more than 16 kept
+   cars near a player, theirs now come each time to 150 m and every other beyond. And where states are
+   thinned it is by turns as well as by time, so a game's frames or a bunched network do not cost a
+   far car another turn.
+4. **A copy left behind stayed behind.** A copy more than 12 m from its owner's car for a second was
+   put there only if a player of this game rode in it. A watched car's copy that hit something its
+   owner missed (or whose owner was put back at a checkpoint) drove after it at a few metres a second.
+   A watched car its owner drives is now put on its owner's place too, where no car and no one is in
+   the way.
+
+Checked by test: the zone switch end to end between two clients, the order and the turns of the feed,
+the twenty states a second at 24 to 144 frames, and the race script turning the switch off and on. On
+a local server a script moved two headless clients to a zone, one of them sharing 12 people as a
+game's population: turned off, the server took the 12 away and refused the 231 it asked to share in the next 35 s; turned on
+again, they were shared as before. Not checked in the game: a race of several real clients, which is
+where this showed, nor the copy put back on its owner's place.
+
+Also seen in that log: a racer's game sent its flight recorder (450 lines, for a `seat_stuck`) 19 s into
+the race, all at once, and the server answered "you are sending too much: wait a moment": it takes 60
+messages at once and 20 a second, so it kept about 60 of the lines, and anything else that game sent in
+that moment (a checkpoint claim) went the same way. A report's lines now go ten a second. They stay with the connection the report was asked on: what is left when the game leaves that server, or joins another, is dropped and none of it goes to the new one. `report` says when one is not taken (one still going, or one started in the last 30 s) instead of "sending".
+
 What the checks cannot do: every position comes from the racer's own game, so a client changed to lie
 (moving in steps under the speed limit, or claiming a car it is not in) is not caught. They catch the
 usual cheats: a menu's teleport, a swapped or spawned car, and a checkpoint reached out of the car.
+
+## Cars far off standing still (2026-12-14, the evening after)
+
+With the changes above on the public server and in the client, a race of ten was a bit better and not
+good. What follows is from that client's flight recorder (`%LOCALAPPDATA%\larp\logs\sixm-flight.txt`,
+copied every 45 s while the game ran: about 70 s out of the last 100 s of a 3:22 race, cars at 40 to 80 m/s) and its
+log. It is one game's view, the leader's, so most cars were behind it and far off.
+
+What the first changes did, as read there:
+
+- A race's world is quiet. In the 10 s before the move into it this game counted 854 shared objects
+  come and 701 go; in the race it was 1 and 0, or 3 and 0, each 10 s.
+- A race's cars come each time to 150 m (55 to 63 ms between states) and every other beyond (about
+  112 ms).
+
+What was still wrong:
+
+1. **A copy far off stood still and was put in place every two or three seconds.** One sample a player
+   every 250 ms, the owner faster than 5 m/s:
+
+   | from us   | samples | off, median | off, worst tenth | copy standing |
+   |-----------|---------|-------------|------------------|---------------|
+   | 0-30 m    | 17      | 2.4 m       | 20.6 m           | 0%            |
+   | 30-60 m   | 41      | 2.5 m       | 6.8 m            | 0%            |
+   | 60-100 m  | 9       | 3.6 m       | 5.2 m            | 0%            |
+   | 100-150 m | 64      | 1.9 m       | 4.2 m            | 0%            |
+   | past 150 m| 645     | 18.2 m      | 102.6 m          | 59%           |
+
+   The 5 s vehicle traces say the same: a car 149 to 217 m off with its ground asked for
+   (`load_collision=1`) was 0.7 to 2.1 m out at the median, and the same cars 230 to 440 m off were 37
+   to 88 m out, 100 to 200 m at the worst twentieth. In those 70 s there were 21 `frozen_far` and 9
+   `desync` placements. The game does not move a car where it has no ground loaded, and asking for the
+   ground (far_cars.rs) carries only so far at these speeds. Watched on foot after an earlier race, a
+   copy also stood for 1.4 to 2.1 s after each placement, 85 and 130 m off, with its velocity written
+   every tick: a car that was put somewhere is held for a while too.
+
+   The 20 m in the nearest row is one car that came past from 230 to 360 m behind: it arrived still out
+   of place.
+
+2. **A racer some 450 m off was taken away and made again**, a new ped and a new car each time: one
+   three times in two seconds. Shown and taken away had the one distance.
+
+Changed in the client:
+
+- **A copy the game does not move is carried** (`carry_next` in puppets.rs). A car a player drives and
+  we only watch, 60 m or more from us, that stands a quarter of a second while its owner drives, is put
+  on its owner's place, rotation and velocity every tick, so it moves as its owner does. It is let go
+  when the game's velocity for it reads as moving again (asked once a second by a tick without a
+  placement), within 30 m of us, or when its owner stops; one that stands again within a second and a
+  half of being let go is carried 3 s whatever its velocity reads. Never onto another car or someone.
+  `ev=vehicle_carry` and `ev=vehicle_carry_end` (with how long, and what the velocity read) say when.
+- **One that is shown is kept to 520 m** (`SHOWN_KEEP`), and made as before within 450 m.
+
+Checked: the rule by its tests, and a run of ticks where the game moves nothing (the copy is never more
+than two ticks' travel behind), and then a race.
+
+### A race on that build
+
+A race of seven on the public server the same evening (3:32, the flight recorder for 140 s of it, this
+game second), the same measure, beside the race before:
+
+| from us    | before: median | worst tenth | over 10 m | carried: median | worst tenth | over 10 m |
+|------------|----------------|-------------|-----------|-----------------|-------------|-----------|
+| 0-60 m     | 2.5 m          | 14.6 m      | 10%       | 1.4 m           | 3.0 m       | 1%        |
+| 60-150 m   | 2.0 m          | 4.3 m       | 6%        | 1.9 m           | 3.2 m       | 2%        |
+| 150-250 m  | 2.2 m          | 49.0 m      | 17%       | 2.1 m           | 3.7 m       | 2%        |
+| 250-400 m  | 42.5 m         | 102.8 m     | 76%       | 2.1 m           | 5.0 m       | 8%        |
+| past 400 m | 4.3 m          | 108.4 m     | 45%       | 23.6 m          | 286.9 m     | 55%       |
+
+No `frozen_far` placement and 6 `desync` ones in those 140 s (21 and 9 in 70 s before), and 18 carries.
+The 5 s traces of watched cars: 1.0 to 1.6 m out at the median and 2.4 to 3.1 m at the worst twentieth,
+at every distance to 400 m.
+
+The game does not take a carried car back. Of 38 carries that evening 3 ended with the game moving the
+car, 2 within 30 m of us, 7 with the owner stopped; the others ended 400 m off, where the car's states
+stop. They lasted 6 s at the median and 28 s at the longest: a car far off is carried for as long as it
+is far off, which is what was allowed for.
+
+### Past 400 m
+
+The last row got worse, and by the second change. The server sends a car's states to those within
+400 m of it (`RELEVANT`), and past that only its driver's own state, once a second (`FAR_EVERY`). So:
+
+- A copy kept to 520 m had nothing to go by from 400 m on and stood on the road where it was last
+  heard. One racer stayed 400 to 520 m ahead for nine seconds; their car stood 350 m behind them, we
+  drove up to it, and at 48 m it was put on its owner, 381 m off.
+- The racers were still made and taken away, one a second: a ped asked for, shown 0.2 s later and
+  taken away 6 ms after that. Kept to 520 m was not the cure, since a player in this loop was made at
+  the same distance they were taken away at, whatever it was. And the distance itself saws: to where a
+  racer *was*, heard once a second, it falls by our own speed for a second and jumps back.
+
+Changed:
+
+- **A car past the server's reach goes by its driver's own state** (`far_place` in objects.rs,
+  `place_far` in puppets.rs). That state has the car's place, turn and velocity. A copy not heard for
+  600 ms whose driver's state is newer, no older than a second and a half, and 300 m or more from us is
+  put on it, moved on by its age, every tick. `ev=vehicle_far_move` and `ev=vehicle_far_move_end`.
+- **Far is judged by where a player is by now** (`by_now`: the state moved on by its age), for players
+  and for their cars, and a player is made within 450 m and kept to 520 m (`past_shown`).
+
+Checked by their tests. Not checked in the game: between its driver's states a far car goes straight on
+for a second, so on a bend it will step sideways once a second, 400 m and more away.
+
+Not looked at: a car within 150 m is 1.4 to 2 m out at the median at these speeds (about 30 ms of
+travel), which is the playback itself.
 
 ## Next
 

@@ -37,18 +37,54 @@ fn browse() -> std::sync::MutexGuard<'static, Browse> {
 /// A list read this recently is shown as it is (and read again).
 const FRESH: Duration = Duration::from_secs(20);
 
+/// Whether a kept list that is no longer read was already said so: said once.
+static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub fn site(m: &Mod) -> String {
-    std::fs::read_to_string(m.data_dir().join("site.txt"))
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| list::DEFAULT_LIST.to_owned())
+    let Some(kept) = std::fs::read_to_string(m.data_dir().join("site.txt")).ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) else {
+        return list::DEFAULT_LIST.to_owned();
+    };
+    if site_allowed(&kept) {
+        return kept;
+    }
+    // Said once, so that it can be found: the list was over http:// from somewhere else.
+    if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        m.log(&format!("list: not read from {kept}: over http:// a list is read from this machine or its own network only; the usual list is read instead (`site <https://...>` sets another)"));
+    }
+    list::DEFAULT_LIST.to_owned()
+}
+
+/// Whether the list may be read from `url`: over `https://` from anywhere; over `http://`, only from this
+/// machine or from a private address on its own network (a list of one's own, for tests and for a LAN).
+/// From anywhere else it passes in the clear, and can be taken away or cut off on the way.
+fn site_allowed(url: &str) -> bool {
+    match url.split_once("://") {
+        Some(("https", _)) => true,
+        Some(("http", rest)) => {
+            let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+            // What stands before an `@` is a user name, and the host is what comes after it: a list
+            // is not asked for one, so such an address is not taken.
+            if authority.contains('@') {
+                return false;
+            }
+            // An IPv6 address stands in brackets, a port after them.
+            let host = match authority.rsplit_once(']') {
+                Some((address, _)) => address.trim_start_matches('['),
+                None => authority.split(':').next().unwrap_or(""),
+            };
+            host == "localhost" || host.parse::<std::net::IpAddr>().is_ok_and(larp_net::nearby::is_private)
+        }
+        _ => false,
+    }
 }
 
 pub fn set_site(m: &Mod, url: &str) -> Result<String, String> {
     let url = url.trim().trim_end_matches('/');
-    if !(url.starts_with("https://") || url.starts_with("http://")) {
+    if !url.contains("://") {
         return Err("site <https://...>".into());
+    }
+    if !site_allowed(url) {
+        return Err("a list is read over http:// from this machine or its own network only; give an https:// address".into());
     }
     std::fs::create_dir_all(m.data_dir()).map_err(|e| e.to_string())?;
     std::fs::write(m.data_dir().join("site.txt"), url).map_err(|e| e.to_string())?;
@@ -223,5 +259,15 @@ mod tests {
         assert_eq!(all.iter().map(|s| (s.key.as_str(), s.join.as_str(), s.listing.tags.len())).collect::<Vec<_>>(), [("a", "1.2.3.4:1", 0), ("b", "1.2.3.5:1", 1), ("c", "127.0.0.1:2", 1)]);
         assert!(with_near(Err("down".into()), vec![]).is_err());
         assert_eq!(with_near(Err("down".into()), vec![s("c", "x")]).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_list_is_read_over_https_or_from_this_machine() {
+        for good in ["https://sixm.example.com", "https://sixm.example.com/api", "http://127.0.0.1:3000", "http://localhost:3000/api", "http://[::1]:3000/", "http://192.168.1.4:3000", "http://10.0.0.5:3000", "https://"] {
+            assert!(site_allowed(good), "{good}");
+        }
+        for bad in ["http://sixm.example.com", "http://8.8.8.8:3000", "http://172.32.0.1:3000", "http://[2001:db8::1]:3000", "http://localhost.sixm.example.com", "http://127.0.0.1:80@sixm.example.com", "ftp://sixm.example.com", "sixm.example.com", ""] {
+            assert!(!site_allowed(bad), "{bad}");
+        }
     }
 }

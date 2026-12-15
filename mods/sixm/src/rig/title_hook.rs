@@ -1,4 +1,5 @@
-//! Where the title reads each gamepad: a place to add the wheel to it.
+//! Where the title reads each gamepad: a place to add the wheel to it, and to
+//! keep buttons from it that a server has no use for (`input.hide_pad`).
 //!
 //! The title's input update (title+0x7A4150, once per receiver) asks every
 //! device for its gamepad reading into a copy on its own stack, keeps the
@@ -195,13 +196,55 @@ pub fn start() -> Result<(), String> {
     Ok(())
 }
 
+/// The wheel's [`Merge`] ([`set`]), 0 for none.
+static WHEEL: AtomicUsize = AtomicUsize::new(0);
+/// Buttons the title is not to see ([`hide`]), GameInput's bits.
+static HIDDEN: AtomicU32 = AtomicU32::new(0);
+
+/// The one [`Merge`] the hook calls: the wheel's, then the hidden buttons
+/// taken out of every reading, so no device (a pad, or the runner's keyboard
+/// stand-in) gives them to the title.
+extern "system" fn merged(receiver: usize, pad: *mut Pad, again: bool) {
+    let wheel = WHEEL.load(Ordering::Acquire);
+    if wheel != 0 {
+        // SAFETY: a `Merge` given to `set`, which stays while it is stored.
+        unsafe { std::mem::transmute::<usize, Merge>(wheel)(receiver, pad, again) };
+    }
+    let hidden = HIDDEN.load(Ordering::Acquire);
+    if hidden != 0 && !pad.is_null() {
+        // SAFETY: the copy on the title's stack the hook hands over.
+        unsafe { (*pad).buttons &= !hidden };
+    }
+}
+
+/// Gives the hook `merged` while it has something to do, else nothing.
+fn refresh(page: usize) {
+    let busy = WHEEL.load(Ordering::Acquire) != 0 || HIDDEN.load(Ordering::Acquire) != 0;
+    give(page, busy.then_some(merged as Merge));
+}
+
 /// What changes the readings from now on; `None`: nothing. False without a hook.
 pub fn set(merge: Option<Merge>) -> bool {
+    WHEEL.store(merge.map_or(0, |f| f as usize), Ordering::Release);
     let page = PAGE.load(Ordering::Acquire);
     if page != 0 {
-        give(page, merge);
+        refresh(page);
     }
     page != 0
+}
+
+/// Keeps `buttons` (GameInput's bits) from the title from now on, from
+/// every device; 0 gives them all back. Puts the hook in when first asked.
+pub fn hide(buttons: u32) -> Result<(), String> {
+    HIDDEN.store(buttons, Ordering::Release);
+    if buttons != 0 {
+        start()?;
+    }
+    let page = PAGE.load(Ordering::Acquire);
+    if page != 0 {
+        refresh(page);
+    }
+    Ok(())
 }
 
 fn give(page: usize, merge: Option<Merge>) {
@@ -390,6 +433,20 @@ mod tests {
             assert_eq!((c.0[0x90 / 8], c.0[0xF0 / 8]), (11, 22), "its registers");
             assert_eq!(c.0[0x98 / 8], stack.as_ptr() as usize + 0xF8 + 9 * 8);
         }
+    }
+
+    /// Hidden buttons leave every reading, after the wheel's, and only those.
+    #[test]
+    fn hidden_buttons_leave_the_reading() {
+        let mut pad = Pad { buttons: 0x0040 | 0x0004, left_x: 0.5, ..Pad::default() };
+        HIDDEN.store(0x0040, Ordering::SeqCst);
+        merged(0, &mut pad, false);
+        assert_eq!(pad.buttons, 0x0004, "D-pad up gone, A kept");
+        assert_eq!(pad.left_x, 0.5, "the sticks untouched");
+        HIDDEN.store(0, Ordering::SeqCst);
+        pad.buttons = 0x0040;
+        merged(0, &mut pad, false);
+        assert_eq!(pad.buttons, 0x0040, "given back");
     }
 
     #[test]

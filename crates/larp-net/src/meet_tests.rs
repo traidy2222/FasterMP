@@ -123,13 +123,34 @@ fn only_introducers_introduce_and_not_without_end() {
     let i = Introducer::for_tests();
     let (tell, mut told) = mpsc::channel(64);
     let fp = "ab".repeat(32);
-    i.known().0.insert(fp.clone(), Known { at: "1.2.3.4:5".parse().unwrap(), tell, sign_in: 1, visits: (MOST_VISITS, Instant::now()) });
+    i.known().0.insert(fp.clone(), Known { at: "1.2.3.4:5".parse().unwrap(), tell, sign_in: 1, visits: (MOST_VISITS, Instant::now()), address: "1.2.3.4".parse().unwrap() });
     let taken = (0..100).filter(|_| matches!(i.visit(&fp, "5.6.7.8:9".parse().unwrap()), Say::Found { .. })).count();
     assert!((40..45).contains(&taken), "{taken}");
     assert!(matches!(told.try_recv(), Ok(Say::Visit { .. })));
 
     let public = |a: &str| is_public(a.parse().unwrap());
     assert!(public("8.8.8.8:1") && !public("192.168.1.1:53") && !public("127.0.0.1:1") && !public("100.80.0.1:1") && !public("239.1.1.1:1") && !public("8.8.8.8:0") && !public("[::1]:1"));
+}
+
+/// One address brings so many hosts, not all of them. One IPv6 network is one address.
+#[test]
+fn one_address_signs_in_so_many_hosts() {
+    let i = Introducer::for_tests();
+    let there: IpAddr = "192.0.2.1".parse().unwrap();
+    let mut last = String::new();
+    for n in 0..HOSTS_PER_ADDRESS {
+        last = format!("{n:064x}");
+        let (tell, _held) = mpsc::channel(1);
+        i.known().0.insert(last.clone(), Known { at: "192.0.2.1:5".parse().unwrap(), tell, sign_in: 1, visits: (MOST_VISITS, Instant::now()), address: there });
+    }
+    let fresh = "ff".repeat(32);
+    assert!(room(&i.known().0, &last, there).is_ok(), "one already in is not one more");
+    assert!(matches!(room(&i.known().0, &fresh, there), Err(Error::Refused(_))), "one more from there");
+    assert!(room(&i.known().0, &fresh, "192.0.2.2".parse().unwrap()).is_ok(), "from another address");
+    // One IPv6 network is one address; an IPv4 address written as IPv6 is that address.
+    assert_eq!(one_address("2001:db8:1:2::1".parse().unwrap()), one_address("2001:db8:1:2:ffff:ffff:ffff:ffff".parse().unwrap()));
+    assert_ne!(one_address("2001:db8:1:2::1".parse().unwrap()), one_address("2001:db8:1:3::1".parse().unwrap()));
+    assert_eq!(one_address("::ffff:192.0.2.1".parse().unwrap()), there);
 }
 
 /// What this home's router does, and whether the real introducer can be had:

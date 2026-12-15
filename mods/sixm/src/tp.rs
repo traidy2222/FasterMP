@@ -285,6 +285,20 @@ fn held() -> std::sync::MutexGuard<'static, Option<Held>> {
     HELD.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Whether a script's seat in a car waits: a move is asked for (it starts
+/// at the next tick, and would take the player out of the seat again), or
+/// is under way and has not yet landed and been carried by the ground.
+pub(crate) fn seat_waits() -> bool {
+    let asked = PLACE.lock().unwrap_or_else(PoisonError::into_inner).is_some();
+    let held = (*held()).map(|h| (h.stage, h.carried));
+    let exiting = EXIT.lock().unwrap_or_else(PoisonError::into_inner).is_some();
+    waits(asked, held, exiting)
+}
+
+fn waits(asked: bool, held: Option<(Stage, bool)>, exiting: bool) -> bool {
+    asked || held.is_some_and(|(stage, carried)| !(stage == Stage::Settling && carried)) || exiting
+}
+
 /// No trip, or one whose ground has carried the player for a moment: the
 /// sky camera may hand back then, with no fall left to see.
 pub fn grounded() -> bool {
@@ -538,8 +552,17 @@ pub fn watch(m: &Mod, view: &View) {
 pub fn underway(m: &Mod, client: &Client) {
     let Some(h) = *held() else { return };
     if h.stage != Stage::Settling { return; }
-    let Some(seat) = h.route.grant() else { return };
     let mut view = client.view();
+    // Once the ground has carried us: a car of our own that a script asked
+    // for here (a race's car on its grid spot) is made now, not once the
+    // others' things are, 6 s on.
+    let travelling = h.route.grant().map(|s| s.id);
+    if h.carried && let Some(me) = view.id && let Some(at) = game::coords(m, h.me) {
+        for id in objects::own_requested(&view.objects, me, at) {
+            if Some(id) != travelling { objects::tick_own(m, client, &view, id); }
+        }
+    }
+    let Some(seat) = h.route.grant() else { return };
     if game::player_ped(m) != Some(h.me) || Seat::read(m, &view, h.me) != Some(seat) { return; }
     objects::tick_one(m, client, &view, seat.id);
     if seat.seat >= 0 {
@@ -549,16 +572,24 @@ pub fn underway(m: &Mod, client: &Client) {
     }
 }
 
-/// A place a server's script asked for, kept for [`tick`].
-static PLACE: Mutex<Option<(Vector3, bool)>> = Mutex::new(None);
+/// A place a server's script asked for, and which resource asked, kept for
+/// [`tick`].
+static PLACE: Mutex<Option<(Vector3, bool, String)>> = Mutex::new(None);
 
-pub fn ask_at(x: f32, y: f32, z: f32) {
-    *PLACE.lock().unwrap_or_else(PoisonError::into_inner) = Some((Vector3::new(x, y, z), false));
+pub fn ask_at(x: f32, y: f32, z: f32, from: &str) {
+    *PLACE.lock().unwrap_or_else(PoisonError::into_inner) = Some((Vector3::new(x, y, z), false, from.to_owned()));
 }
 
 // Keep the map's untrusted z out of both streaming and placement.
-pub(crate) fn ask_ground(x: f32, y: f32) {
-    *PLACE.lock().unwrap_or_else(PoisonError::into_inner) = Some((Vector3::new(x, y, 0.), true));
+pub(crate) fn ask_ground(x: f32, y: f32, from: &str) {
+    *PLACE.lock().unwrap_or_else(PoisonError::into_inner) = Some((Vector3::new(x, y, 0.), true, from.to_owned()));
+}
+
+/// Drops a place `from` asked for that has not started yet: a race's move
+/// to the grid once the racer has left it, or its script stopped.
+pub(crate) fn drop_asked(from: &str) {
+    let mut place = PLACE.lock().unwrap_or_else(PoisonError::into_inner);
+    if place.as_ref().is_some_and(|p| p.2 == from) { *place = None; }
 }
 
 /// The ground below something at height `z` that reads `height` above it.
@@ -638,7 +669,7 @@ pub fn tick(m: &Mod) {
         }
     }
     let place = PLACE.lock().unwrap_or_else(PoisonError::into_inner).take();
-    if let Some((to, probe)) = place
+    if let Some((to, probe, _)) = place
         && let Err(e) = start(m, to, "a place", probe, None)
     {
         crate::ui::notify(&m, &e, 4000);
@@ -1144,6 +1175,29 @@ mod tests {
         assert!(!can_release(true, Some(4.)));
         assert!(!can_release(true, Some(f32::NAN)));
         assert!(can_release(close(Some(target), target), Some(1.)));
+    }
+
+    #[test]
+    fn a_seat_waits_for_a_move_asked_on_the_same_frame() {
+        // A fallback move to the grid asked for the frame the car came: no
+        // seat before it has started, landed and been carried.
+        assert!(waits(true, None, false), "asked, not yet started");
+        assert!(waits(false, Some((Stage::Above, false)), false));
+        assert!(waits(false, Some((Stage::Settling, false)), false));
+        assert!(!waits(false, Some((Stage::Settling, true)), false), "landed and carried");
+        assert!(waits(false, None, true), "getting out first");
+        assert!(!waits(false, None, false));
+        // The only test that touches the asked place.
+        ask_at(1., 2., 3., "race");
+        assert!(seat_waits() && pending());
+        drop_asked("another");
+        assert!(seat_waits(), "another resource's leave keeps the race's move");
+        drop_asked("race");
+        assert!(!seat_waits() && !pending(), "left the race: its queued move is gone");
+        ask_ground(1., 2., "race");
+        assert!(seat_waits());
+        drop_asked("race");
+        assert!(!pending());
     }
 
     #[test]

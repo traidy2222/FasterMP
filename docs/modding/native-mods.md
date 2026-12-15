@@ -30,6 +30,12 @@ cargo build --release
 Copy `target/release/example_native_mod.dll` into your Larp mods folder, beside
 `sixm.dll`, and start Larp with mods on. In the world, press F6.
 
+**Runners without a native-mod loader of their own** (VODKA, for one) start only
+`sixm.dll` from the mods folder. Put your mod in a folder called `sixm-mods` beside
+`sixm.dll` instead (`mods\sixm-mods\example_native_mod.dll`): SixM loads every DLL
+there after itself, and reloads one when you copy a new build over it. A mod in
+`sixm-mods` is loaded by SixM under any runner, so keep each mod in one place only.
+
 **You don't have to restart the game after a change.** Build again, copy the
 DLL over the old one, and Larp loads the new one within a second or so.
 

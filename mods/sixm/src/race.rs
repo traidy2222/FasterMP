@@ -358,6 +358,22 @@ pub(crate) fn current_lock() -> Option<Lock> {
     *LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Whether this game shares none of its own people, traffic and parked
+/// cars: in a race without traffic. Its track has only the racers on it,
+/// and what the game still has standing about is being cleared, not shown
+/// to the other racers. Each racer's game shared its street life into the
+/// race otherwise: one game put 131 cars and 32 people there in four
+/// minutes of one race (2026-12-14), each made and taken away again in the
+/// others' games, and so many things near each racer that the server sent
+/// the race cars themselves half as often.
+pub(crate) fn no_street_life() -> bool {
+    shares_nothing(current_lock().map(|l| l.traffic))
+}
+
+fn shares_nothing(race_traffic: Option<bool>) -> bool {
+    race_traffic == Some(false)
+}
+
 /// The server's world as this game should show it: the race's own while
 /// one is locked. The clock stands still at the race's time.
 pub(crate) fn locked(mut w: larp_net::World) -> larp_net::World {
@@ -494,6 +510,44 @@ fn ground_under(m: &Mod, pos: Pos) -> Option<f32> {
         )?
         .bool();
     (found && ground_fits(pos[2], z[0])).then_some(z[0])
+}
+
+/// How far above a race's car the ground is looked for, and how far below
+/// it may be: a grid spot has the start line's height, and on a bumpy track a
+/// row behind it can be well above the ground or inside a bump.
+const CAR_GROUND_UP: f32 = 4.0;
+const CAR_GROUND_DOWN: f32 = 12.0;
+/// How long a car to be held waits for its ground to load before it is held
+/// where it is.
+const CAR_GROUND_WAIT: Duration = Duration::from_secs(3);
+
+/// Whether `ground` can be the ground under a car made at height `z`.
+pub(crate) fn car_ground_fits(z: f32, ground: f32) -> bool {
+    ground.is_finite() && ground <= z + CAR_GROUND_UP && ground >= z - CAR_GROUND_DOWN
+}
+
+/// The ground under a car made at `at`, looked for from above it.
+fn car_ground(m: &Mod, at: Vector3) -> Option<f32> {
+    let mut z = [f32::NAN; 8];
+    let mut normal = [0.0f32; 8];
+    let from = Vector3::new(at.x, at.y, at.z + CAR_GROUND_UP);
+    let found = m
+        .call(
+            n::GET_GROUND_Z_AND_NORMAL_FOR_3D_COORD,
+            &Args::new().vector(from).ptr(z.as_mut_ptr()).ptr(normal.as_mut_ptr()),
+        )?
+        .bool();
+    (found && car_ground_fits(at.z, z[0])).then_some(z[0])
+}
+
+#[test]
+fn a_cars_ground_is_looked_for_above_and_below_it() {
+    assert!(car_ground_fits(10.0, 10.0));
+    assert!(car_ground_fits(10.0, 14.0), "inside a bump");
+    assert!(car_ground_fits(10.0, 0.5), "a row down a slope");
+    assert!(!car_ground_fits(10.0, 15.0), "a bridge overhead");
+    assert!(!car_ground_fits(10.0, -5.0), "nothing loaded: far below");
+    assert!(!car_ground_fits(10.0, f32::NAN));
 }
 
 fn d2(a: Pos, b: Pos) -> f32 {
@@ -735,6 +789,12 @@ pub(crate) struct RaceCar {
     /// Held still (before GO), and the car held.
     hold: bool,
     held: Option<larp_mod_api::Guid>,
+    /// A held car whose thaw failed (logged once).
+    unthawed: Option<larp_mod_api::Guid>,
+    /// The car set down on the ground before it was held, or since when
+    /// its ground is waited for.
+    grounded: Option<larp_mod_api::Guid>,
+    ground_since: Option<(larp_mod_api::Guid, Instant)>,
     ghost: bool,
     /// `race.ghost_only`: the race's cars (shared object ids), the only ones
     /// made ghosts. None (a script from before it): every shared car here.
@@ -814,16 +874,27 @@ impl RaceCar {
             solid(m, ours, other);
         }
         self.unhold(m);
-        let (swept, resets, wrecks, kept) = (self.swept, self.resets, self.wrecks, self.kept);
+        // A car still held (its thaw failed) is kept, to be let go later.
+        let (swept, resets, wrecks, kept, held) = (self.swept, self.resets, self.wrecks, self.kept, self.held);
         *self = Self::default();
-        (self.swept, self.resets, self.wrecks, self.kept) = (swept, resets, wrecks, kept);
+        (self.swept, self.resets, self.wrecks, self.kept, self.held) = (swept, resets, wrecks, kept, held);
     }
 
+    /// Lets the held car go. Its handle is kept until the game says it is
+    /// no longer frozen, or it is gone: tried again each tick, as a car
+    /// forgotten frozen stays still for good.
     fn unhold(&mut self, m: &Mod) {
-        if let Some(car) = self.held.take()
-            && crate::world::existence(m, car) == Some(true)
-        {
-            let _ = m.call(n::FREEZE_ENTITY_POSITION, &Args::new().guid(car).bool(false));
+        let Some(car) = self.held else { return };
+        let exists = crate::world::existence(m, car);
+        let thawed = exists == Some(true)
+            && m.call(n::FREEZE_ENTITY_POSITION, &Args::new().guid(car).bool(false)).is_some()
+            && larp_mod_api::script::entity::is_entity_frozen(m, car) == Some(false);
+        if let_go(exists, thawed) {
+            self.held = None;
+            self.unthawed = None;
+        } else if self.unthawed != Some(car) {
+            self.unthawed = Some(car);
+            m.log("race: the race's car did not thaw; tried again each tick");
         }
     }
 
@@ -866,7 +937,13 @@ impl RaceCar {
         if self.car.is_none() && self.ghosted.is_empty() && !self.ghost && self.held.is_none() {
             return;
         }
-        let Some(view) = view else { return };
+        let Some(view) = view else {
+            // A thaw that failed is tried again while not connected too.
+            if !self.hold {
+                self.unhold(m);
+            }
+            return;
+        };
         let mine = self.car.and_then(|id| crate::objects::paint_vehicle(view, id)).map(|(g, _)| g);
         let me = larp_mod_api::game::player_ped(m);
         self.seat_player(m, me, mine);
@@ -924,10 +1001,46 @@ impl RaceCar {
         }
         if let Some(car) = want
             && self.held.is_none()
+            && self.set_down(m, car)
             && m.call(n::FREEZE_ENTITY_POSITION, &Args::new().guid(car).bool(true)).is_some()
         {
             self.held = Some(car);
         }
+    }
+
+    /// Puts a car on the ground under it, once, before it is held still:
+    /// made at its grid spot's height, it could hang in the air until GO
+    /// (or sit in a bump). True once done, or once its ground has not loaded
+    /// in [`CAR_GROUND_WAIT`] (then it is held where it is).
+    fn set_down(&mut self, m: &Mod, car: larp_mod_api::Guid) -> bool {
+        use crate::world;
+        if self.grounded == Some(car) {
+            return true;
+        }
+        let since = match self.ground_since {
+            Some((c, t)) if c == car => t,
+            _ => {
+                let t = Instant::now();
+                self.ground_since = Some((car, t));
+                t
+            }
+        };
+        let Some(at) = larp_mod_api::game::coords(m, car) else { return false };
+        match car_ground(m, at) {
+            Some(ground) => {
+                let heading = world::heading(m, car).unwrap_or(0.0);
+                let _ = world::set_coords_heading_no_offset(m, car, Vector3::new(at.x, at.y, ground + RESET_UP), heading);
+                world::on_ground(m, car);
+                if (ground - at.z).abs() > 0.5 {
+                    m.log(&format!("race: the car set down on the ground, {:+.1} m", ground - at.z));
+                }
+            }
+            None if since.elapsed() < CAR_GROUND_WAIT => return false,
+            None => m.log("race: no ground found under the car; held where it is"),
+        }
+        self.grounded = Some(car);
+        self.ground_since = None;
+        true
     }
 
     /// Clears the game's own vehicles (traffic, planes, parked cars) around
@@ -991,7 +1104,9 @@ impl RaceCar {
             return;
         }
         let Some(me) = me else { return };
-        let out = car.is_none_or(|c| crate::world::vehicle_of(m, me) != Some(c));
+        // At its wheel: a passenger in it is not seated (and is moved over).
+        let driving = car.is_some_and(|c| drives(me, crate::world::seat_occupant(m, c, -1)));
+        let out = !driving;
         let too_soon = self.reset_at.is_some_and(|t| now.saturating_duration_since(t) < RESET_GAP);
         if let Some(at) = self.respawn
             && resets(true, self.reset_asked, self.seated && out && !crate::world::is_dead(m, me), too_soon)
@@ -1000,7 +1115,7 @@ impl RaceCar {
             return;
         }
         let Some(car) = car else { return };
-        if crate::world::vehicle_of(m, me) == Some(car) {
+        if driving {
             if !self.seated {
                 self.seated = true;
                 self.seat_until = None;
@@ -1013,7 +1128,10 @@ impl RaceCar {
             return;
         }
         self.engine = None;
-        if crate::world::is_dead(m, me) || self.seat_tried.is_some_and(|t| now.saturating_duration_since(t) < RECHECK) {
+        // Not while a move is under way: once it has landed (its car comes
+        // as it settles).
+        if crate::world::is_dead(m, me) || crate::tp::seat_waits()
+            || self.seat_tried.is_some_and(|t| now.saturating_duration_since(t) < RECHECK) {
             return;
         }
         self.seat_tried = Some(now);
@@ -1030,7 +1148,10 @@ impl RaceCar {
         self.reset_asked = false;
         self.reset_at = Some(Instant::now());
         self.resets = self.resets.saturating_add(1);
-        let to = Vector3::new(at[0], at[1], at[2] + RESET_UP);
+        // On the ground there, where it is loaded: the grid's height is the
+        // start line's, and a bumpy track's rows are above or below it.
+        let here = Vector3::new(at[0], at[1], at[2]);
+        let to = Vector3::new(at[0], at[1], car_ground(m, here).unwrap_or(at[2]) + RESET_UP);
         let car = car.filter(|&c| {
             crate::damage::fixed(m, c);
             crate::damage::alive(m, c)
@@ -1044,13 +1165,25 @@ impl RaceCar {
         crate::world::set_velocity(m, car, Vector3::new(0.0, 0.0, 0.0));
         let _ = crate::world::set_coords_heading_no_offset(m, car, to, heading);
         crate::world::on_ground(m, car);
-        if crate::world::vehicle_of(m, me) != Some(car) {
+        if crate::world::ped_in_seat(m, car, -1) != Some(me) {
             crate::world::put_in(m, me, car, -1);
         }
         crate::world::set_engine(m, car, true);
         self.engine = Some(car);
         m.log(&format!("race: put back at {:.0},{:.0},{:.0}, repaired", at[0], at[1], at[2]));
     }
+}
+
+/// Whether `me` drives the race's car, from who its driver's seat holds
+/// (None: unreadable).
+fn drives(me: larp_mod_api::Guid, driver: Option<Option<larp_mod_api::Guid>>) -> bool {
+    driver == Some(Some(me))
+}
+
+/// Whether a held car's handle may go: it thawed, or it is gone. Unknown
+/// (the game's answer refused) keeps it.
+fn let_go(exists: Option<bool>, thawed: bool) -> bool {
+    thawed || exists == Some(false)
 }
 
 #[cfg(test)]
@@ -1213,6 +1346,31 @@ mod tests {
         set_lock(None);
         assert_eq!((w.hour, w.minute, w.second, w.weather, w.ambient), (21, 30, 0, l.weather, false));
         assert_eq!(locked(server), server);
+    }
+
+    #[test]
+    fn only_the_racer_at_the_wheel_is_seated() {
+        let me = larp_mod_api::Guid { low: 1, high: 2 };
+        let other = larp_mod_api::Guid { low: 3, high: 4 };
+        assert!(drives(me, Some(Some(me))));
+        assert!(!drives(me, Some(Some(other))), "a passenger, someone else driving");
+        assert!(!drives(me, Some(None)), "a passenger, nobody at the wheel");
+        assert!(!drives(me, None), "unreadable");
+    }
+
+    #[test]
+    fn a_held_car_is_forgotten_only_once_thawed_or_gone() {
+        assert!(let_go(Some(true), true));
+        assert!(!let_go(Some(true), false), "the thaw failed: kept to try again");
+        assert!(!let_go(None, false), "unknown whether it is there");
+        assert!(let_go(Some(false), false), "gone");
+    }
+
+    #[test]
+    fn a_race_without_traffic_shares_no_street_life() {
+        assert!(shares_nothing(Some(false)), "a race without traffic");
+        assert!(!shares_nothing(Some(true)), "a race with traffic shares as free roam does");
+        assert!(!shares_nothing(None), "no race");
     }
 
     #[test]

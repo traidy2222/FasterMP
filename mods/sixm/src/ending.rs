@@ -358,9 +358,14 @@ mod tests {
         assert!(why == "the game crashed (c0000005)" && after < quick && took < quick && next.is_none());
         let (why, _, _, next) = run("left", 0, false);
         assert!(why == "said bye" && next.is_none());
-        // It cannot be said, and must not hold the crash up for long either.
-        let (_, _, took, next) = run("heap", 0, false);
-        assert!(took < Duration::from_secs(2) && next.is_some_and(|n| n.contains("how=crash code=c0000374")));
+        // Nobody can take memory: it is usually left for the next start, but
+        // now and then still said at once (or both, where the answer came too
+        // late). It is never lost, and must not hold the crash up for long.
+        let (why, _, took, next) = run("heap", 0, false);
+        assert!(took < Duration::from_secs(2), "heap: the exit took {took:?}");
+        let told = why == "the game crashed (c0000374)";
+        let left = next.as_ref().is_some_and(|n| n.contains("how=crash code=c0000374"));
+        assert!(told || left, "heap: server says {why:?}, next start says {next:?}");
         let (why, _, _, next) = run("killed", 0, true);
         assert_eq!(why, "timed out", "killed child: next={next:?}");
         assert!(next.as_ref().is_some_and(|n| n.contains("how=killed")), "killed child: next={next:?}");

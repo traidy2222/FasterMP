@@ -97,8 +97,10 @@ impl Hub {
     }
 }
 
-/// How far from its holder a placed car may be made.
-pub const PLACE_REACH: f32 = 30.;
+/// How far from its holder a placed car may be made: as far as the world is
+/// loaded around them, so a race's car comes on its grid spot while the
+/// racer is still at the organizer, 100 m off (30 m before 2026-12-14).
+pub const PLACE_REACH: f32 = 150.;
 
 impl Handle {
     /// Opt-in only. Keep the same lock through pose lookup, allocation,

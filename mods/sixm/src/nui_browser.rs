@@ -36,6 +36,11 @@ pub enum Event {
     Exited {
         message: String,
     },
+    /// The helper can take pages: in its shared view (`ok`), or else in a view each.
+    Stage {
+        ok: bool,
+        message: String,
+    },
 }
 
 pub struct Browser {
@@ -49,13 +54,19 @@ pub struct Browser {
     comp_fallback: Option<Value>,
 }
 impl Browser {
-    pub fn start(exe: &Path) -> Result<Self, String> {
+    /// `shared`: resource pages in one shared view; else a view each, as before.
+    pub fn start(exe: &Path, shared: bool) -> Result<Self, String> {
         if !exe.is_absolute() || !exe.is_file() {
             return Err("verified NUI helper missing".into());
         }
-        let mut child = Command::new(exe)
+        let mut command = Command::new(exe);
+        command
             .arg("--game-pid")
-            .arg(std::process::id().to_string())
+            .arg(std::process::id().to_string());
+        if !shared {
+            command.arg("--no-stage");
+        }
+        let mut child = command
             .creation_flags(0x08000000)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -88,6 +99,15 @@ impl Browser {
                             .to_owned(),
                     },
                     "release_focus" => Event::ReleaseFocus,
+                    "stage" => Event::Stage {
+                        ok: v["ok"] == true,
+                        message: v["message"]
+                            .as_str()
+                            .unwrap_or("")
+                            .chars()
+                            .take(200)
+                            .collect(),
+                    },
                     "ready" => Event::Ready {
                         resource,
                         generation,
@@ -152,12 +172,18 @@ impl Browser {
                 _ => "browser closed".into(),
             })
     }
+    /// Loads a page: system panes in a view of their own, resource pages in the
+    /// helper's shared view, shown or hidden and placed as last asked.
+    #[allow(clippy::too_many_arguments)]
     pub fn mount(
         &mut self,
         name: &str,
         generation: u64,
         entry: &str,
-        files: BTreeMap<String, Vec<u8>>,
+        files: &BTreeMap<String, Vec<u8>>,
+        visible: bool,
+        rect: Option<[f64; 4]>,
+        pinned: bool,
     ) -> Result<(), String> {
         if !wire::name_ok(name)
             || !wire::path_ok(entry)
@@ -170,15 +196,17 @@ impl Browser {
         }
         if name == crate::directory::OWNER && self.try_comp {
             self.try_comp = false;
-            if let Ok(pane) = composition::Pane::start(generation, &files) {
+            if let Ok(pane) = composition::Pane::start(generation, files) {
                 self.comp = Some(pane);
             }
         }
         let files = files
-            .into_iter()
-            .map(|(k, v)| (k, STANDARD.encode(v)))
+            .iter()
+            .map(|(k, v)| (k.clone(), STANDARD.encode(v)))
             .collect::<BTreeMap<_, _>>();
-        let mount = json!({"op":"mount","name":name,"hidden":matches!(name, crate::directory::OWNER | "sixm-system-console"),"gen":generation,"entry":entry,"files":files});
+        let hidden = !visible || matches!(name, crate::directory::OWNER | "sixm-system-console");
+        let mount = json!({"op":"mount","name":name,"hidden":hidden,"gen":generation,"entry":entry,
+            "files":files,"rect":rect,"pinned":pinned});
         if name == crate::directory::OWNER && self.comp.is_some() {
             self.comp_fallback = Some(mount);
             Ok(())
@@ -204,6 +232,9 @@ impl Browser {
     }
     pub fn visibility(&self, name: &str, visible: bool) -> Result<(), String> {
         self.send(json!({"op":"visibility","name":name,"value":visible}))
+    }
+    pub fn rect(&self, name: &str, value: Option<[f64; 4]>, pinned: bool) -> Result<(), String> {
+        self.send(json!({"op":"rect","name":name,"value":value,"pinned":pinned}))
     }
     pub fn suspend(&self, value: bool) -> Result<(), String> {
         self.send(json!({"op":"suspend","value":value}))

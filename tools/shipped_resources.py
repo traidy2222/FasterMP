@@ -1,5 +1,11 @@
 """Lists every version of every bundled server resource file that git history
-has, and the files as they are now: `apps/sixm-server/shipped-resources.txt`, one `<path> <sha256>` a line.
+has, the files as they are now, and what the list already had:
+`apps/sixm-server/shipped-resources.txt`, one `<path> <sha256>` a line.
+
+The list only grows. A branch's history lacks versions that reached main by
+a squash merge of another branch: made from history alone, the list lost 49
+of them on a branch twice, and a server that had those files would no longer
+have known them as stock.
 
 A server updating its bundled resources replaces a file only if it is a
 version some build shipped (or the one it recorded writing): this list lets a
@@ -27,6 +33,9 @@ def git(*args, binary=False):
 def main():
     revision = sys.argv[1] if len(sys.argv) > 1 else "HEAD"
     seen = set()
+    # What the list has stays, whatever this checkout's history holds.
+    if OUT.exists():
+        seen.update(tuple(line.split()) for line in OUT.read_text(encoding="utf-8").splitlines() if len(line.split()) == 2)
     blobs = {}
     for commit in git("rev-list", revision, "--", FOLDER).split():
         for line in git("ls-tree", "-r", commit, "--", FOLDER).splitlines():

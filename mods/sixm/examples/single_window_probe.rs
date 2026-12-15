@@ -56,8 +56,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let assets = menu_assets::bundle();
     let generation = 9;
-    let mut browser = Browser::start(&helper)?;
-    browser.mount(directory::OWNER, generation, "index.html", assets)?;
+    let mut browser = Browser::start(&helper, true)?;
+    browser.mount(
+        directory::OWNER,
+        generation,
+        "index.html",
+        &assets,
+        true,
+        None,
+        false,
+    )?;
     let end = Instant::now() + Duration::from_secs(22);
     loop {
         unsafe {

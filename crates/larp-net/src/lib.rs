@@ -1706,6 +1706,53 @@ mod tests {
         }
     }
 
+    /// A zone told to be quiet takes none of its games' street life: what
+    /// was shared there goes, nobody there leads a population, and a new
+    /// share of a ped or a parked car is refused. A player's own car is
+    /// shared as anywhere. Turned on again, it is a zone like any other.
+    #[test]
+    fn a_quiet_zone_shares_no_street_life() {
+        let (_rt, server, addr) = serve();
+        let handle = server.handle();
+        let a = Client::connect(&addr, "quiet-source", Identity::generate().unwrap()).unwrap();
+        let aid = wait_for(&a, |v| v.id.is_some()).id.unwrap();
+        let b = Client::connect(&addr, "quiet-other", Identity::generate().unwrap()).unwrap();
+        let bid = wait_for(&b, |v| v.id.is_some()).id.unwrap();
+        assert!(handle.set_zone(aid, 7) && handle.set_zone(bid, 7));
+        let place = |seq| {
+            a.send_state(PlayerState { seq, pos: [0.0, 0.0, 0.0], ..Default::default() });
+            b.send_state(PlayerState { seq, pos: [10.0, 0.0, 0.0], ..Default::default() });
+        };
+        place(1);
+        assert_eq!(wait_for(&b, |v| v.population_leader == Some(aid)).population_leader, Some(aid));
+        a.share(ObjectKind::Ped, 99, [0.0, 1.0, 0.0], 0.0, 1);
+        a.share(ObjectKind::Vehicle, 77, [-8.0, 1.0, 0.0], 0.0, crate::proto::PARKED_TAG | 2);
+        assert_eq!(wait_for(&b, |v| v.objects.len() == 2).objects.len(), 2);
+
+        handle.set_zone_ambient(7, false);
+        for c in [&a, &b] {
+            let v = wait_for(c, |v| v.objects.is_empty() && v.population_leader.is_none() && v.population_followers == 0);
+            assert!(v.objects.is_empty(), "the street life goes: {:?}", v.objects);
+            assert_eq!((v.population_leader, v.population_followers), (None, 0));
+        }
+        place(2);
+        a.share(ObjectKind::Ped, 99, [0.0, 1.0, 0.0], 0.0, 3);
+        a.share(ObjectKind::Vehicle, 77, [-8.0, 1.0, 0.0], 0.0, crate::proto::PARKED_TAG | 4);
+        a.spawn_object(ObjectKind::Vehicle, 55, [0.0, 3.0, 0.0], 0.0);
+        let v = wait_for(&b, |v| !v.objects.is_empty());
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(v.objects.values().map(|o| o.model).collect::<Vec<_>>(), vec![55]);
+        assert_eq!(b.view().objects.len(), 1, "only the car a player made");
+        std::thread::sleep(Duration::from_millis(1200));
+        assert_eq!(b.view().population_leader, None, "no leader while it is quiet");
+
+        handle.set_zone_ambient(7, true);
+        place(3);
+        assert_eq!(wait_for(&b, |v| v.population_leader == Some(aid)).population_leader, Some(aid));
+        a.share(ObjectKind::Ped, 99, [0.0, 1.0, 0.0], 0.0, 5);
+        assert_eq!(wait_for(&b, |v| v.objects.len() == 2).objects.len(), 2);
+    }
+
     #[test]
     fn overlapping_follower_does_not_publish_an_independent_ambient_population() {
         let (_rt, _server, addr) = serve();

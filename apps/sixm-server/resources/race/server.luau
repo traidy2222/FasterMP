@@ -29,6 +29,7 @@ local START_REACH = 10     -- metres from the start line where a race can be ope
 local CAR_REACH = 150      -- a racer's car comes once they are this close to their grid spot
                            -- (the world there is loaded in their game), or say they are there
 local READY_WAIT = 20      -- seconds the start waits, past the lobby, for racers still getting in
+local NEAR_PLACE = 25      -- metres within which every server program places a script's car
 local GRID_BACK = 6       -- metres behind the start line the first row is
 local GRID_ROW = 8        -- metres between rows of the grid
 local GRID_SIDE = 2.5     -- metres either side of the middle each column is
@@ -393,6 +394,15 @@ local function send_home(id)
     end
 end
 
+-- Whether the games in a race's world share their own people, traffic and
+-- parked cars with each other. A race has no traffic, so its racers' games
+-- share none: with it, every racer's street life was copied onto the track
+-- of every other (hundreds of cars a race), which cost the race cars their
+-- share of updates. A server before 2026-12-14 has no such switch.
+local function zone_ambient(zone, on)
+    if set_zone_ambient then set_zone_ambient(zone, on) end
+end
+
 local function finish_race(reason)
     local r = race
     if not r then return end
@@ -410,6 +420,7 @@ local function finish_race(reason)
         net.emit(id, "race:end", r.serial, reason)
         send_home(id)
     end
+    zone_ambient(r.zone, true)
     race = nil
     send_starts(-1)
 end
@@ -463,6 +474,7 @@ local function open(src, name, def)
     race = {serial = serial, name = name, def = def, points = def.points, zone = ZONE_BASE + serial,
         opener = src, state = "lobby", createdAt = now(), closesAt = now() + JOIN_WAIT,
         racers = {}, order = {}, finished = 0, reminded = false}
+    zone_ambient(race.zone, false)
     add_racer(src)
     shout(string.format("%s is starting the %s race! Type /race join in the next %d seconds to take part.",
         clean(p.name), name, JOIN_WAIT))
@@ -559,7 +571,14 @@ local function bring_car(r, id)
     me.carTried = now()
     me.car = spawn_car(id, r.def.car, {handoff = true, at = {g.x, g.y, g.z}, heading = g.heading})
     -- Their game puts them in it once it is there.
-    if me.car then net.emit(id, "race:car", r.serial, me.car) end
+    if me.car then
+        net.emit(id, "race:car", r.serial, me.car)
+    elseif not me.toldMove and flat(p.pos, g) > NEAR_PLACE then
+        -- A server program from before places a script's car only within
+        -- 30 m of the player: their game moves them to the grid at once.
+        me.toldMove = true
+        net.emit(id, "race:move", r.serial)
+    end
 end
 
 -- The race's cars (shared object ids) to every racer when they change: the
@@ -601,8 +620,52 @@ net.on("race:here", function(src, serial)
     r.racers[src].here = true
 end)
 
+-- Anyone in the race's world who is not racing in it is put back in free
+-- roam (or where their lost return says): a race's world is for its racers.
+-- One left there (by a race before a restart of races, whose world has the
+-- same number, or a return that went wrong) could walk onto the track and
+-- shoot the racers off their bikes.
+local function send_strays()
+    local r = race
+    if not r then return end
+    for _, p in players() do
+        if p.zone == r.zone and not r.racers[p.id] then
+            local home = lost[p.key]
+            lost[p.key] = nil
+            local back = if home and home.race == p.zone then home.zone else 0
+            if set_zone(p.id, back) then
+                tell(p.id, "You were in a race's part of the world without racing in it: back to the rest of the world.")
+            end
+        end
+    end
+end
+
+-- In a race no one shoots, hits or blows up a racer or a race car: a race is
+-- won by driving. Racers' cars still bump and push each other.
+local function racer_hit(hit)
+    local r = race
+    if not r or type(hit) ~= "table" or type(hit.target) ~= "table" then return nil end
+    local t = hit.target
+    if t.player ~= nil and r.racers[t.player] then return t.player end
+    if t.object ~= nil then
+        for id, me in r.racers do
+            if me.car == t.object then return id end
+        end
+    end
+    return nil
+end
+
+on("impact", function(from, hit)
+    if not racer_hit(hit) then return true end
+    if race.racers[from] and (hit.kind == "vehicle" or hit.kind == "push") then return true end
+    return false
+end)
+
 local timer = 0
+local strays_at = 0
 set_interval(250, function()
+    strays_at += 1
+    if strays_at % 4 == 0 then send_strays() end
     local r = race
     if not r then return end
     -- Racers who changed zone or went quiet are out.
