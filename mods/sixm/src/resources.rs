@@ -1496,7 +1496,15 @@ impl Runtime {
             m.want_text(text);
             self.texting = text;
         }
-        let typed: String = if text { m.typed().into_iter().collect() } else { String::new() };
+        // While sixm holds the input the message hook sees the typing; the
+        // host may not, with the key presses kept from everyone.
+        let ours = crate::game_input::take_typed();
+        let typed: String = if text {
+            let host: String = m.typed().into_iter().collect();
+            ours.unwrap_or(host)
+        } else {
+            String::new()
+        };
         let wheel = crate::ui::take_wheel_notches();
         if console_open {
             console::typed(m, &typed);

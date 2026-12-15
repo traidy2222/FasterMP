@@ -68,6 +68,39 @@ static MESSAGE_HOOK: AtomicUsize = AtomicUsize::new(0);
 static MESSAGE_THREAD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// Modules whose imports were looked at already.
 static LOOKED_AT: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+/// What was typed while the input was held, as the message hook saw it:
+/// with the key presses gone, the host may not see the typing itself.
+static TYPED: Mutex<(String, Option<u16>)> = Mutex::new((String::new(), None));
+
+/// Adds one UTF-16 unit of a `WM_CHAR` to `out`, pairing surrogates.
+fn push_unit(pending: &mut Option<u16>, unit: u16, out: &mut String) {
+    match unit {
+        0xD800..=0xDBFF => *pending = Some(unit),
+        0xDC00..=0xDFFF => {
+            if let Some(high) = pending.take()
+                && let Some(c) = char::decode_utf16([high, unit]).next().and_then(Result::ok)
+            {
+                out.push(c);
+            }
+        }
+        _ => {
+            *pending = None;
+            if let Some(c) = char::from_u32(u32::from(unit)) {
+                out.push(c);
+            }
+        }
+    }
+}
+
+/// What was typed since last asked, while sixm holds the input and the
+/// message hook is there to see it (then it, not the host, says what was
+/// typed); `None` otherwise.
+pub fn take_typed() -> Option<String> {
+    let mut typed = TYPED.lock().unwrap_or_else(|e| e.into_inner());
+    let text = std::mem::take(&mut typed.0);
+    (MESSAGE_HOOK.load(Ordering::Acquire) != 0 && blocked()).then_some(text)
+}
+
 /// A line for sixm's log: which other modules had their key reads held back.
 static NOTE: Mutex<Option<String>> = Mutex::new(None);
 
@@ -266,6 +299,13 @@ mod win {
         unsafe {
             if code >= 0 && removed == PM_REMOVE && message != 0 && BLOCKED.load(Ordering::Acquire) {
                 let msg = &mut *(message as *mut MSG);
+                if msg.message == WM_CHAR {
+                    let mut typed = TYPED.lock().unwrap_or_else(|e| e.into_inner());
+                    let (text, pending) = &mut *typed;
+                    if text.len() < 4096 {
+                        push_unit(pending, msg.wParam as u16, text);
+                    }
+                }
                 if held_from_everyone(msg.message, msg.wParam) {
                     // Its WM_CHAR is queued now; the loop's own TranslateMessage
                     // of the nothing left makes none.
@@ -892,6 +932,18 @@ mod tests {
         for message in [WM_CHAR, WM_SYSCHAR, WM_KEYUP, WM_SYSKEYUP, WM_MOUSEWHEEL, 0x0201] {
             assert!(!held_from_everyone(message, b'W' as usize), "{message:#x} goes on");
         }
+    }
+
+    #[test]
+    fn typed_characters_are_kept_whole() {
+        let (mut text, mut pending) = (String::new(), None);
+        for unit in "olá ".encode_utf16().chain([0xD83D, 0xDE00, 0x08, 0x0D]) {
+            push_unit(&mut pending, unit, &mut text);
+        }
+        assert_eq!(text, "olá \u{1F600}\u{8}\r", "a surrogate pair is one character; Backspace and Enter as the host says them");
+        // A lone low half is dropped, not made into a wrong character.
+        push_unit(&mut pending, 0xDE00, &mut text);
+        assert!(text.ends_with('\r'));
     }
 
     #[test]
