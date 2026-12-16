@@ -5582,6 +5582,11 @@ struct Carried {
     asked: Instant,
     /// Carried at least until then, whatever the game's velocity reads.
     hold: Option<Instant>,
+    /// A street traffic copy's: placed less often, and only a few at once
+    /// (see [`traffic_turn`]).
+    traffic: bool,
+    /// When it was last put on its owner's place.
+    placed: Option<Instant>,
 }
 
 /// What is known of a car's carrying: whether it is carried now, when it
@@ -5679,6 +5684,49 @@ const CARRY_FROM: f32 = 60.0;
 const CARRY_KEEP: f32 = 30.0;
 /// How often the game is asked whether it moves a carried copy again.
 const CARRY_ASK: Duration = Duration::from_secs(1);
+
+/// How many street traffic copies are carried at once, at most.
+const TRAFFIC_CARRIED: usize = 8;
+/// How often a carried street traffic copy is put in place: 4 times a
+/// second. Past 60 m that is a few metres a step, where it jumped 12 to 22 m
+/// every two or three seconds (192's public server: 9,762 `frozen_far` a
+/// day, 99 % street traffic, the same car again after 3 s at the median).
+const TRAFFIC_PLACE_EVERY: Duration = Duration::from_millis(250);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TrafficTurn {
+    /// Put in place this tick.
+    Place,
+    /// Carried, but not placed this tick.
+    Wait,
+    /// Not carried: too many are already.
+    No,
+}
+
+/// For a street traffic copy that [`carry_next`] would place: whether it is
+/// this tick. `new` if it isn't carried yet; `carried` street copies are.
+fn traffic_turn(new: bool, carried: usize, since_placed: Option<Duration>) -> TrafficTurn {
+    if new {
+        if carried >= TRAFFIC_CARRIED { TrafficTurn::No } else { TrafficTurn::Place }
+    } else if since_placed.is_some_and(|d| d < TRAFFIC_PLACE_EVERY) {
+        TrafficTurn::Wait
+    } else {
+        TrafficTurn::Place
+    }
+}
+
+#[test]
+fn street_traffic_is_carried_a_few_at_once_four_times_a_second() {
+    let ms = Duration::from_millis;
+    assert_eq!(traffic_turn(true, 0, None), TrafficTurn::Place);
+    assert_eq!(traffic_turn(true, TRAFFIC_CARRIED - 1, None), TrafficTurn::Place);
+    assert_eq!(traffic_turn(true, TRAFFIC_CARRIED, None), TrafficTurn::No);
+    // Already carried: the cap doesn't let it go.
+    assert_eq!(traffic_turn(false, TRAFFIC_CARRIED + 3, Some(ms(250))), TrafficTurn::Place);
+    assert_eq!(traffic_turn(false, 1, Some(ms(249))), TrafficTurn::Wait);
+    assert_eq!(traffic_turn(false, 1, Some(ms(0))), TrafficTurn::Wait);
+    assert_eq!(traffic_turn(false, 1, None), TrafficTurn::Place);
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Carry {
@@ -6417,7 +6465,9 @@ fn steer_vehicle(m: &Mod, place: Option<&mut bool>, p: &mut Puppet, veh: Guid, s
     // A copy the game is not moving is carried (see `carry_next`).
     if p.road_born.is_none_or(|(g, _)| g != veh) { p.road_born = Some((veh, now)); }
     {
-        let may = !protect && fresh_owner && (source == "player_copy" || watched)
+        // Street traffic too, since 194: a few at once, placed less often.
+        let traffic = source == "npc_copy" || source == "ambient_shared";
+        let may = !protect && fresh_owner && (source == "player_copy" || watched || traffic)
             && !crate::flight::floats(m, s.vehicle)
             && p.road_born.is_some_and(|(_, t)| now.saturating_duration_since(t) >= Duration::from_secs(1))
             && !retired(veh) && !crate::tp::busy();
@@ -6431,6 +6481,22 @@ fn steer_vehicle(m: &Mod, place: Option<&mut bool>, p: &mut Puppet, veh: Guid, s
         // The nearer of the copy and where it goes: neither is to be near us.
         let off = distance.zip(crate::far_cars::from_us(target)).map(|(a, b)| a.min(b));
         let mut step = carry_next(state, may, off, owner_mps, far, still_for, read_mps);
+        if traffic && step == Carry::Place {
+            let carried_traffic = all.iter().filter(|c| c.carried.is_some_and(|c| c.traffic)).count();
+            let since = carried.and_then(|c| c.placed).map(|t| now.saturating_duration_since(t));
+            match traffic_turn(carried.is_none(), carried_traffic, since) {
+                TrafficTurn::Place => {}
+                TrafficTurn::No => step = Carry::Leave,
+                TrafficTurn::Wait => {
+                    if let Some(i) = known { all[i].seen = now; }
+                    drop(all);
+                    p.far_since = None;
+                    p.ambient_burst = None;
+                    p.doing = "carried: the game is not moving it";
+                    return;
+                }
+            }
+        }
         // Never onto another car or someone: what is within a car's width of
         // the place but this car and who is in it.
         if step == Carry::Place && !place_clear(m, veh, driver, target) { step = Carry::Leave; }
@@ -6451,9 +6517,9 @@ fn steer_vehicle(m: &Mod, place: Option<&mut bool>, p: &mut Puppet, veh: Guid, s
                     let again = ended.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(1500));
                     crate::stats::event(format!("ev=vehicle_carry src={source} car={car_id} err_m={error:.1} owner_mps={owner_mps:.1} away_m={:.0} held={}",
                         off.unwrap_or(-1.0), u8::from(again)));
-                    Carried { since: now, asked: now, hold: again.then(|| now + Duration::from_secs(3)) }
+                    Carried { since: now, asked: now, hold: again.then(|| now + Duration::from_secs(3)), traffic, placed: None }
                 });
-                if step == Carry::Ask { c.asked = now; }
+                if step == Carry::Ask { c.asked = now; } else { c.placed = Some(now); }
                 let entry = Carrying { car: veh, carried: Some(c), ended, seen: now };
                 match known { Some(i) => all[i] = entry, None => all.push(entry) }
                 drop(all);
