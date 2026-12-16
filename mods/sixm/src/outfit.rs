@@ -55,6 +55,21 @@ const WIRE_ITEMS: usize = 32;
 /// Wire cap on `LookVariants::pairs` so older 32-cap servers and clients keep
 /// colour variants and `preset` intact instead of dropping the whole payload.
 const WIRE_VARIANT_PAIRS: usize = 32;
+/// Whether the server lets in only this build (`Welcome::same_build`). Then
+/// every reader takes [`MOST`] items, and a character drawn from more than
+/// [`WIRE_ITEMS`] pieces with nothing in its wardrobe is still sent: before,
+/// such players were seen in the model's own clothes for good.
+static SAME_BUILD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Told on every connect.
+pub fn server_same_build(same_build: Option<u32>) {
+    SAME_BUILD.store(same_build == Some(larp_net::BUILD), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Most items (and colour pairs) one look may put on the wire now.
+fn wire_items() -> usize {
+    if SAME_BUILD.load(std::sync::atomic::Ordering::Relaxed) { MOST } else { WIRE_ITEMS }
+}
 /// A puppet is looked over this often, and items not on yet are tried again.
 const AGAIN: Duration = Duration::from_secs(3);
 /// The normal colour key, put on when no key is wanted.
@@ -209,7 +224,7 @@ fn worn_slots(m: &Mod, ped: Guid) -> Option<Vec<(u32, u32)>> {
             if hash != 0 && !items.contains(&(slot, hash)) && wearing(m, ped, hash)? {
                 items.push((slot, hash));
                 // Partial wardrobes must not cause removal of omitted garments.
-                if items.len() > WIRE_ITEMS { return None; }
+                if items.len() > wire_items() { return None; }
             }
         }
     }
@@ -814,7 +829,15 @@ impl Capture {
 /// Only a positive native "not worn" for the exact previously advertised ID
 /// can revoke it. Two consecutive samples protect transient stream-out. This
 /// also works without an inventory when the renderer reported zero accessories.
+#[cfg(test)]
 fn merge_sources(inv:Option<Vec<u32>>, render:Option<&[u32]>, last:Option<&[u32]>,
+    prior_off:&[u32], wearing_now: impl FnMut(u32)->Option<bool>)
+    -> (Option<Vec<u32>>,Vec<u32>) {
+    merge_sources_within(WIRE_ITEMS,inv,render,last,prior_off,wearing_now)
+}
+
+/// [`merge_sources`] with `limit` items on the wire.
+fn merge_sources_within(limit:usize, inv:Option<Vec<u32>>, render:Option<&[u32]>, last:Option<&[u32]>,
     prior_off:&[u32], mut wearing_now: impl FnMut(u32)->Option<bool>)
     -> (Option<Vec<u32>>,Vec<u32>) {
     let previous=last.unwrap_or_default();
@@ -826,7 +849,7 @@ fn merge_sources(inv:Option<Vec<u32>>, render:Option<&[u32]>, last:Option<&[u32]
         let mut seen=items.clone();
         seen.extend_from_slice(ids);
         seen.sort_unstable(); seen.dedup();
-        if seen.len()<=WIRE_ITEMS {
+        if seen.len()<=limit {
             items=seen;
         } else if items.is_empty() {
             // Only the renderer knows these clothes, and not all fit: a part
@@ -850,7 +873,7 @@ fn merge_sources(inv:Option<Vec<u32>>, render:Option<&[u32]>, last:Option<&[u32]
     items.sort_unstable(); items.dedup();
     // Too many to send: what was seen off is kept, so that the next look, seeing
     // it off again, drops it and fits. Forgotten, every look after failed alike.
-    if items.len()>WIRE_ITEMS {return (None,off);}
+    if items.len()>limit {return (None,off);}
     (Some(items),off)
 }
 
@@ -869,15 +892,25 @@ fn confirmed_render(records: Vec<(u32,Option<u32>)>, mut wearing_now: impl FnMut
 
 fn wire_look_variants(
     model: u64,
+    pairs: Vec<(u32, u32)>,
+    preset: Option<u32>,
+) -> Option<larp_net::proto::LookVariants> {
+    wire_look_variants_within(WIRE_VARIANT_PAIRS, model, pairs, preset)
+}
+
+/// [`wire_look_variants`] with `limit` colour pairs on the wire.
+fn wire_look_variants_within(
+    limit: usize,
+    model: u64,
     mut pairs: Vec<(u32, u32)>,
     preset: Option<u32>,
 ) -> Option<larp_net::proto::LookVariants> {
     pairs.sort_unstable();
-    if pairs.len() > WIRE_VARIANT_PAIRS {
+    if pairs.len() > limit {
         // The normal colour is what a garment is given without a key.
         pairs.retain(|p| p.1 != BASE_VARIANT);
     }
-    pairs.truncate(WIRE_VARIANT_PAIRS);
+    pairs.truncate(limit);
     (!pairs.is_empty() || preset.is_some())
         .then_some(larp_net::proto::LookVariants { model, pairs, preset, knocked_off: vec![] })
 }
@@ -907,7 +940,7 @@ pub fn changed(m: &Mod) -> Option<(Vec<u32>,Option<larp_net::proto::LookVariants
         barber::include_worn(model, items, drawn);
     }
     let prior_off = if sent.1.sampled_ped==Some(ped) { &sent.1.off_evidence[..] } else { &[] };
-    let (mut sample,off)=merge_sources(inv,captured.as_ref().map(|(ids,_)| ids.as_slice()),sent.1.last.as_deref(),prior_off,|id| variants::checked_wearing(ped,model,id));
+    let (mut sample,off)=merge_sources_within(wire_items(),inv,captured.as_ref().map(|(ids,_)| ids.as_slice()),sent.1.last.as_deref(),prior_off,|id| variants::checked_wearing(ped,model,id));
     let drawn = captured.as_ref().map(|(ids,_)| ids.len());
 
     let preset_read = variants::active_preset(ped);
@@ -941,7 +974,7 @@ pub fn changed(m: &Mod) -> Option<(Vec<u32>,Option<larp_net::proto::LookVariants
     let (items,pairs)=sent.1.sampled(sample,variants).or_else(|| {
         (preset!=previous).then(|| (sent.1.last.clone().unwrap_or_default(),sent.1.keys.clone()))
     })?;
-    let mut wire = wire_look_variants(model, pairs, preset);
+    let mut wire = wire_look_variants_within(wire_items().max(WIRE_VARIANT_PAIRS), model, pairs, preset);
     if let Some(id) = absent.filter(|id| !items.contains(id)) {
         wire.get_or_insert_with(|| larp_net::proto::LookVariants {
             model, pairs: vec![], preset, knocked_off: vec![],
@@ -1180,6 +1213,20 @@ mod tests {
     /// takes the old clothes off only once every listed item is confirmed on.
     fn legacy_takes_old_clothes_off(items: &[u32]) -> bool {
         items.len() <= 32
+    }
+
+    #[test]
+    fn a_character_drawn_from_more_than_thirty_two_pieces_is_sent_where_every_reader_takes_more() {
+        // Logged on the public server: wardrobe empty, 36 pieces drawn,
+        // nothing ever sent. Others saw the model's own clothes for good.
+        let drawn: Vec<u32> = (1..=36).collect();
+        assert_eq!(merge_sources(Some(vec![]), Some(&drawn), None, &[], |_| None).0, None, "mixed builds: as before");
+        assert_eq!(merge_sources_within(MOST, Some(vec![]), Some(&drawn), None, &[], |_| None).0, Some(drawn));
+        // More than a reader takes is still not sent as if it were the whole look.
+        let huge: Vec<u32> = (1..=MOST as u32 + 1).collect();
+        assert_eq!(merge_sources_within(MOST, Some(vec![]), Some(&huge), None, &[], |_| None).0, None);
+        let pairs: Vec<(u32, u32)> = (1..=40).map(|i| (i, 1000 + i)).collect();
+        assert_eq!(wire_look_variants_within(MOST, 1, pairs, None).unwrap().pairs.len(), 40);
     }
 
     #[test]

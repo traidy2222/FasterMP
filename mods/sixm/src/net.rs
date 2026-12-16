@@ -1309,6 +1309,7 @@ pub fn tick(m: &Mod) {
                 }
                 Event::Connected { .. } => {
                     crate::update::server::joined(m, view_now.same_build);
+                    crate::outfit::server_same_build(view_now.same_build);
                     crate::ui::notify(&m, &format!("sixm: {e}"), 3000);
                     console::line_from(m, "net", &format!("{e}"), larp_mod_api::Tone::Good);
                 }
