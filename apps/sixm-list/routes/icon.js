@@ -3,6 +3,11 @@
 // POST (body: the PNG): a server gives its icon after a heartbeat answered
 // "icon": "send". Taken only when a listed server names that hash, so
 // nobody can keep other pictures here.
+//
+// The database (Upstash, 500k commands a month on the free plan) is never
+// reached for a request anyone can make up: GET reads it only for an icon a
+// listed server names, and POST writes only an icon this instance doesn't
+// already know the database has.
 
 import * as store from "../lib/store.js";
 import { fromAddress } from "../lib/listing.js";
@@ -12,7 +17,12 @@ import { HASH, ICON_MOST, checkIcon, iconBlocked, iconHash } from "../lib/icons.
 const json = (status, body, extraHeaders = {}) =>
   new Response(JSON.stringify(body), {
     status,
-    headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...extraHeaders },
+    headers: {
+      "Content-Type": "application/json",
+      "Cache-Control": "no-store",
+      "Access-Control-Allow-Origin": "*",
+      ...extraHeaders,
+    },
   });
 
 // Not there (yet: a server gives it a few seconds after it lists itself).
@@ -27,11 +37,16 @@ const missing = () =>
     },
   });
 
+// GET has its own, larger budget (a page of icons at once); POST, one a
+// server, the list's.
 async function limited(request, bucket) {
   const limits = readLimits();
   const ip = fromAddress(request, limits.trustedProxy);
   if (!ip) return null;
-  const rl = await store.takeToken(bucket, ip, limits.listRatePerMin, limits.listBurst);
+  const [rate, burst] = bucket === "icon"
+    ? [limits.iconRatePerMin, limits.iconBurst]
+    : [limits.listRatePerMin, limits.listBurst];
+  const rl = await store.takeToken(bucket, ip, rate, burst);
   return rl.ok ? null : json(429, { error: "too many requests" }, { "Retry-After": String(rl.retryAfter) });
 }
 
@@ -41,7 +56,10 @@ export async function GET(request) {
   const refused = await limited(request, "icon");
   if (refused) return refused;
   if (iconBlocked(hash)) return missing();
-  const png = await store.getIcon(hash);
+  // This instance's own copy first; the database only for an icon a listed
+  // server names, so made-up hashes cost no database command.
+  let png = await store.getIcon(hash, { stored: false });
+  if (!png && (await store.all()).some((s) => s.icon === hash)) png = await store.getIcon(hash);
   if (!png) return missing();
   return new Response(png, {
     headers: {
@@ -71,6 +89,9 @@ export async function POST(request) {
   // heartbeat answered by another instance reaches this one within a minute.
   const named = (await store.all()).some((s) => s.icon === hash);
   if (!named) return json(409, { error: "no listed server names this icon (yet)" });
-  await store.putIcon(hash, png);
+  // Given again (a copy of a listed server's icon, sent over and over): no
+  // second write while this instance knows the database has it. It asks the
+  // server again a day on, which renews the database's copy.
+  if (!(await store.hasIcon(hash))) await store.putIcon(hash, png);
   return json(200, { ok: true, icon: hash });
 }

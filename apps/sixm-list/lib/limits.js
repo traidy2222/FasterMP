@@ -15,6 +15,16 @@ export const DEFAULT_BEAT_MIN_INTERVAL = 10;
 export const DEFAULT_LIST_RATE_PER_MIN = 60;
 /** Default burst allowance for GET /api/servers per IP. */
 export const DEFAULT_LIST_BURST = 20;
+/**
+ * Default sustained GET /api/icon requests per minute per IP. The game asks
+ * for one icon per listed server (each once, then from its cache), so a cold
+ * edge (after a deploy, a new region, a self-hosted list) sees a burst of up
+ * to a page of them at once. A miss reads the database only for an icon a
+ * listed server names, so this budget costs no database commands.
+ */
+export const DEFAULT_ICON_RATE_PER_MIN = 600;
+/** Default burst allowance for GET /api/icon per IP: the game's whole page (240 servers). */
+export const DEFAULT_ICON_BURST = 300;
 
 const POSITIVE_INT = /^\d+$/;
 
@@ -60,6 +70,8 @@ export function readLimits(env = process.env) {
   const heartbeatRatePerMin = envPositiveInt(env, "HEARTBEAT_RATE_PER_MIN", defaultHbRate);
   const listRatePerMin = envPositiveInt(env, "LIST_RATE_PER_MIN", DEFAULT_LIST_RATE_PER_MIN);
   const listBurst = envPositiveInt(env, "LIST_BURST", DEFAULT_LIST_BURST);
+  const iconRatePerMin = envPositiveInt(env, "ICON_RATE_PER_MIN", DEFAULT_ICON_RATE_PER_MIN);
+  const iconBurst = envPositiveInt(env, "ICON_BURST", DEFAULT_ICON_BURST);
   const trustedProxy = parseTrustedProxy(env?.TRUSTED_PROXY || "");
   return {
     maxServers,
@@ -70,6 +82,8 @@ export function readLimits(env = process.env) {
     heartbeatBurst,
     listRatePerMin,
     listBurst,
+    iconRatePerMin,
+    iconBurst,
     trustedProxy,
   };
 }

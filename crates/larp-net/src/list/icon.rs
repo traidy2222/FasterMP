@@ -42,11 +42,14 @@ pub fn check(png: &[u8]) -> Result<u32, String> {
     let mut side = None;
     let mut pictures = 0;
     loop {
-        let head = png.get(at..at + 8).ok_or_else(broken)?;
+        // Checked sums: a length near u32::MAX must not wrap on 32-bit.
+        let body = at.checked_add(8).ok_or_else(broken)?;
+        let head = png.get(at..body).ok_or_else(broken)?;
         let len = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
         let kind = &head[4..8];
-        let data = png.get(at + 8..at + 8 + len).ok_or_else(broken)?;
-        let end = at + 8 + len + 4;
+        let data_end = body.checked_add(len).ok_or_else(broken)?;
+        let data = png.get(body..data_end).ok_or_else(broken)?;
+        let end = data_end.checked_add(4).ok_or_else(broken)?;
         if end > png.len() {
             return Err(broken());
         }
@@ -135,12 +138,17 @@ pub fn send(list: &str, png: &[u8]) -> Result<(), Error> {
 /// Blocks for the request; [`Icons`] keeps what it got.
 pub fn fetch(list: &str, hash: &str) -> Result<Vec<u8>, String> {
     let url = url(list, hash).ok_or("not an icon's hash")?;
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(8)))
-        .http_status_as_error(false)
-        .max_redirects(0)
-        .build()
-        .into();
+    // One agent for every icon: F8 asks for a page of them at once, and the
+    // agent keeps the connection (and its TLS) between them.
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    let agent = AGENT.get_or_init(|| {
+        ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(8)))
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .build()
+            .into()
+    });
     let mut r = agent.get(&url).call().map_err(|e| e.to_string())?;
     if r.status() != 200 {
         return Err(format!("status {}", r.status()));
@@ -169,6 +177,22 @@ enum Slot {
     Got(Arc<[u8]>),
     Fetching,
     Failed(Instant),
+}
+
+/// Takes away a slot still `Fetching` when dropped: after the fetch it has
+/// its answer, so this does something only when the fetch panicked.
+struct Unstick<'a>(&'a Mutex<HashMap<String, Slot>>, &'a str);
+
+impl Drop for Unstick<'_> {
+    fn drop(&mut self) {
+        let mut slots = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(slots.get(self.1), Some(Slot::Fetching)) {
+            slots.remove(self.1);
+        }
+    }
 }
 
 /// Icons already fetched, by hash, so each is downloaded once. Clones of
@@ -213,6 +237,9 @@ impl Icons {
             }
             slots.insert(hash.to_owned(), Slot::Fetching);
         }
+        // Should `fetch` panic, the slot isn't left Fetching for good (that
+        // icon would never be asked for again): asked again next time.
+        let _unstick = Unstick(&self.slots, hash);
         let got = fetch().ok().map(Arc::<[u8]>::from);
         let mut slots = self.slots.lock().ok()?;
         if slots.len() > KEPT {
@@ -389,6 +416,37 @@ pub(crate) mod tests {
         assert_eq!(url("https://list.test", "../servers"), None);
         assert!(asked(r#"{"ok":true,"icon":"send"}"#));
         assert!(!asked(r#"{"ok":true}"#) && !asked("not json") && !asked(r#"{"icon":"ok"}"#));
+    }
+
+    #[test]
+    fn a_fetch_that_panics_is_asked_again() {
+        let icons = Icons::default();
+        let good = png(8, 8, &[]);
+        let h = hash(&good);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            icons.get_with(&h, || panic!("a fetch that panics"))
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(
+            icons.get_with(&h, || Ok(good.clone())).as_deref(),
+            Some(&good[..]),
+            "not stuck as fetching"
+        );
+    }
+
+    #[test]
+    fn a_huge_chunk_length_is_broken_not_a_panic() {
+        let mut bad = png(8, 8, &[]);
+        // The IHDR's length, then a chunk claiming u32::MAX bytes after it.
+        let ihdr_end = 8 + 8 + 13 + 4;
+        bad.splice(
+            ihdr_end..ihdr_end,
+            [0xff, 0xff, 0xff, 0xff, b't', b'E', b'X', b't'],
+        );
+        assert_eq!(
+            check(&bad),
+            Err("a broken PNG (its parts don't add up)".into())
+        );
     }
 
     #[test]

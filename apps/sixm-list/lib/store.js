@@ -426,7 +426,9 @@ export function createMemoryStore({ now = () => Date.now() } = {}) {
       return { ok: true };
     },
 
-    async getIcon(hash) {
+    // `stored: false`: only what is in memory, never the database. Here
+    // memory is all there is.
+    async getIcon(hash, _opts) {
       const m = icons.get(hash);
       return m && m.until > now() ? m.png : null;
     },
@@ -617,7 +619,9 @@ export function createUpstashStore({ url, token, fetchImpl = fetch, now = () => 
       return { ok: true };
     },
 
-    async getIcon(hash) {
+    async getIcon(hash, { stored = true } = {}) {
+      // Nothing is kept in memory here: `stored: false` has nothing.
+      if (!stored) return null;
       const [v] = await redis([["GET", iconKey(hash)]]);
       return v ? Buffer.from(v, "base64") : null;
     },
@@ -888,17 +892,19 @@ export function createSyncedStore({ url, token, fetchImpl = fetch, now = () => D
       icons.set(hash, { png, known });
       return { ok: true };
     },
-    async getIcon(hash) {
+    async getIcon(hash, { stored = true } = {}) {
       const m = icons.get(hash);
       if (m) return m.png;
-      if (now() < pause) return null;
+      if (!stored || now() < pause) return null;
       try {
         const v = await command(["GET", `${prefix}icon:${hash}`]);
         if (typeof v !== "string") return null;
         // Read, not given: the database's copy may be near its end, so the
         // server is still asked for it (known 0), which renews it.
         const png = Buffer.from(v, "base64");
-        icons.set(hash, { png, known: 0 });
+        // A putIcon that finished while this read was under way knows more:
+        // its `known` stays.
+        if (!icons.get(hash)) icons.set(hash, { png, known: 0 });
         return png;
       } catch (e) {
         pause = now() + SYNC_PAUSE_MS;
@@ -935,5 +941,5 @@ export const hasIcon = (hash) => active.hasIcon(hash);
 /** Keeps the icon `hash` (a checked PNG, as a Buffer). */
 export const putIcon = (hash, png) => active.putIcon(hash, png);
 /** The icon `hash` as a Buffer, or null. */
-export const getIcon = (hash) => active.getIcon(hash);
+export const getIcon = (hash, opts) => active.getIcon(hash, opts);
 export const display = async probe => active.display ? active.display(probe) : { servers: await active.all(), cacheable: true };

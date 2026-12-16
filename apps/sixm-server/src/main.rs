@@ -391,6 +391,13 @@ fn check_config(args: &mut Args, given: &clap::ArgMatches, file: &std::path::Pat
     }
     if let Err(e) = public_address(args) { problems.push(e); }
     if let Err(e) = fluxer_options(args) { problems.push(e); }
+    // At start a refused icon is only said, and the server is listed without
+    // one; the check says it as a problem, so it is caught before then.
+    if let Some(file) = args.icon.as_deref()
+        && let Err(e) = read_icon(std::path::Path::new(file))
+    {
+        problems.push(format!("icon {file}: {e}"));
+    }
     problems.extend(resources::check_declarations(std::path::Path::new(&args.resources), args.online));
     problems
 }
@@ -1028,6 +1035,27 @@ fn an_icon_is_read_only_when_the_list_would_take_it() {
             .contains("at most 16384")
     );
     assert!(read_icon(&dir.join("missing.png")).is_err());
+
+    // --check-config says a refused icon; a good one is no problem.
+    let check = |icon: &std::path::Path| {
+        let m = Args::command()
+            .try_get_matches_from([
+                "sixm-server",
+                "--check-config",
+                "--icon",
+                icon.to_str().unwrap(),
+            ])
+            .unwrap();
+        let mut args = Args::from_arg_matches(&m).unwrap();
+        check_config(&mut args, &m, &dir.join("missing.toml"), None)
+            .into_iter()
+            .filter(|p| p.starts_with("icon "))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(check(&dir.join("dot.png")), Vec::<String>::new());
+    let refused = check(&dir.join("wide.png"));
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert!(refused[0].contains("square"), "{refused:?}");
 
     // Read at start: named in the listing by its hash, kept for the list;
     // a refused one is left out and the server is listed all the same.

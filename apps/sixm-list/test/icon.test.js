@@ -290,3 +290,92 @@ test("memory keeps a bounded number of icons", async () => {
   assert.equal(await store.getIcon(first), null, "the oldest went");
   assert.ok(await store.getIcon(iconHash(Buffer.from("599"))));
 });
+
+// A memory store that counts what would reach the database: a getIcon that
+// may read it (not `stored: false`) and every putIcon.
+function counted() {
+  const mem = createMemoryStore({ now: () => at.ms });
+  const db = { reads: 0, writes: 0 };
+  setStore({
+    ...mem,
+    kind: mem.kind,
+    getIcon: (h, o) => { if (o?.stored !== false) db.reads++; return mem.getIcon(h, o); },
+    putIcon: (h, p) => { db.writes++; return mem.putIcon(h, p); },
+  });
+  return db;
+}
+
+test("a made-up icon address costs no database read", async (t) => {
+  t.after(() => setStore(null));
+  at.ms += 60_000;
+  setBlockedIcons([]);
+  const db = counted();
+  for (let i = 0; i < 50; i++) {
+    const r = await fetchIcon(randomBytes(32).toString("hex"));
+    assert.equal(r.status, 404);
+  }
+  assert.equal(db.reads, 0, "no listed server names them");
+
+  // One a listed server names: read (it may be in the database).
+  const s = server();
+  const icon = png(20, 20);
+  const h = iconHash(icon);
+  assert.equal((await POST(beat(s, { ...listing, icon: h }))).status, 200);
+  assert.equal((await fetchIcon(h)).status, 404);
+  assert.equal(db.reads, 1);
+});
+
+test("an icon given again is written once", async (t) => {
+  t.after(() => setStore(null));
+  at.ms += 60_000;
+  setBlockedIcons([]);
+  const db = counted();
+  const s = server();
+  const icon = png(28, 28);
+  assert.equal((await POST(beat(s, { ...listing, icon: iconHash(icon) }))).status, 200);
+  for (let i = 0; i < 10; i++) assert.equal((await upload(icon)).status, 200);
+  assert.equal(db.writes, 1, "the copies replayed are not written");
+  // And it is served from this instance's copy: no read either.
+  assert.equal((await fetchIcon(iconHash(icon))).status, 200);
+  assert.equal(db.reads, 0);
+});
+
+test("a page of icons at once is not refused, and refusals carry CORS", async (t) => {
+  t.after(() => setStore(null));
+  fresh();
+  for (let i = 0; i < 250; i++) {
+    const r = await fetchIcon(randomBytes(32).toString("hex"));
+    assert.equal(r.status, 404, `icon ${i}`);
+  }
+  const bad = await fetchIcon("nope");
+  assert.equal(bad.status, 400);
+  assert.equal(bad.headers.get("access-control-allow-origin"), "*");
+});
+
+test("the synced store reads the database only when asked to", async () => {
+  const db = database();
+  const s = createSyncedStore({ url: "https://db.test", token: "t", fetchImpl: db.fetchImpl, now: () => at.ms });
+  assert.equal(await s.getIcon("ab".repeat(32), { stored: false }), null);
+  assert.deepEqual(db.calls, []);
+  assert.equal(await s.getIcon("ab".repeat(32)), null);
+  assert.deepEqual(db.calls, ["GET"]);
+});
+
+test("a read that ends after a write keeps what the write knows", async () => {
+  const icon = png(12, 12);
+  const h = iconHash(icon);
+  const kv = new Map([[`sixm:icon:${h}`, icon.toString("base64")]]);
+  let release;
+  const held = new Promise((r) => { release = r; });
+  const fetchImpl = async (_url, { body }) => {
+    const cmd = JSON.parse(body);
+    if (cmd[0] === "GET") { await held; return Response.json({ result: kv.get(cmd[1]) ?? null }); }
+    return Response.json({ result: "OK" });
+  };
+  const s = createSyncedStore({ url: "https://db.test", token: "t", fetchImpl, now: () => at.ms });
+  const reading = s.getIcon(h);
+  await s.putIcon(h, icon);
+  release();
+  assert.deepEqual(await reading, icon);
+  assert.equal(await s.hasIcon(h), true, "the write's `known` stays");
+});

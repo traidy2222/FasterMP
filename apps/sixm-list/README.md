@@ -46,7 +46,8 @@ The site doesn't name the game it runs on or any other trademark; keep it that w
 - Limits: one heartbeat per server every 10 s (`HEARTBEAT_MIN_INTERVAL_SECS`), heartbeats timed
   within 5 minutes of the list's clock, a replayed heartbeat is refused; 32 KiB heartbeat body cap
   (`MAX_BODY_BYTES`), per-IP token-bucket rate limits (`HEARTBEAT_RATE_PER_MIN`, `HEARTBEAT_BURST`,
-  `LIST_RATE_PER_MIN`, `LIST_BURST`), at most 20 active servers per IP (`MAX_SERVERS_PER_IP`) and
+  `LIST_RATE_PER_MIN`, `LIST_BURST`; icons `ICON_RATE_PER_MIN`, `ICON_BURST`, 600 a minute and 300 at
+  once by default, so a page of icons comes in one go), at most 20 active servers per IP (`MAX_SERVERS_PER_IP`) and
   2,000 globally (`MAX_SERVERS`); client IP is taken from Vercel's headers or the rightmost
   untrusted `X-Forwarded-For` hop (`TRUSTED_PROXY`); names up to 48 characters, descriptions up to
   300, 8 tags, 256 player names. All text a server sends is shown as text, never as markup.
