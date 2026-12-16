@@ -32,6 +32,7 @@ impl Report {
                 (hex.len() == 8 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
                     .then(|| hex.to_ascii_lowercase())
             })
+            .or_else(|| gpu_failure(text))
             .unwrap_or_else(|| "unknown".into());
         Some(Self { name, id, code, fatal: None })
     }
@@ -75,8 +76,40 @@ impl Delivery {
         .flatten()
     }
 }
+/// larp's end when the graphics card stops is no exception: it writes
+/// `larp: host GPU failure: ...; device removed: <Windows' text> (0x887A00..)`
+/// and ends with 887a0005. The code sent is Windows' reason, when the line
+/// has one: 887a0006 the card hung, 887a0007 it was reset, 887a0020 a driver
+/// error, 887a0005 removed. Only those eight digits leave the PC.
+fn gpu_failure(text: &str) -> Option<String> {
+    let (_, rest) = text.lines().find_map(|l| l.split_once("larp: host GPU failure:"))?;
+    let reason = rest.split_once("device removed:").and_then(|(_, r)| {
+        let r = r.to_ascii_lowercase();
+        let at = r.find("0x887a00")?;
+        let hex = r.get(at + 2..at + 10)?;
+        hex.bytes().all(|b| b.is_ascii_hexdigit()).then(|| hex.to_owned())
+    });
+    Some(reason.unwrap_or_else(|| "887a0005".into()))
+}
+
 #[cfg(test)]
 mod tests {
+    use super::gpu_failure;
+    #[test]
+    fn a_graphics_card_stop_sends_windows_reason() {
+        let hung = "unix time 1, process 2\nlarp: host GPU failure: host GPU device removed after 2 submissions sent ahead of 9 lists; \
+            device removed: The GPU will not respond to more commands (0x887A0006); no debug layer messages\ntitle said: x";
+        assert_eq!(gpu_failure(hung).as_deref(), Some("887a0006"));
+        assert_eq!(gpu_failure("larp: host GPU failure: a wait timed out").as_deref(), Some("887a0005"));
+        assert_eq!(gpu_failure("larp: host GPU failure: x; device removed: odd (0x887A00zz)").as_deref(), Some("887a0005"));
+        assert_eq!(gpu_failure("larp: unhandled exception 0xC0000005 at C:\\x"), None);
+        let p = super::Report::from_summary("crash-20261216-060548.txt".into(), hung).unwrap();
+        assert_eq!(p.code, "887a0006");
+    }
+}
+
+#[cfg(test)]
+mod receipt_tests {
     use super::*;
     fn report() -> Report {
         Report::from_summary("crash-20261208-120000.txt".into(),"larp: first-chance exception 0x80000003 at ignored\nlarp: unhandled exception 0xC0000005 at C:\\Users\\fixture\\private.exe+0x24 (read private)").unwrap()
