@@ -1,7 +1,7 @@
 //! First-party server directory. It loads hidden, then takes focus only on open.
 use serde_json::Value;
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     sync::{LazyLock, Mutex},
     time::{Duration, Instant},
 };
@@ -28,8 +28,20 @@ struct Screen {
     /// The Fluxer picture the page has: sent apart from the model, which
     /// it would push past a message's 32 KiB.
     picture: Option<Option<String>>,
+    /// Server icons the page has, by row id: the icon's hash, or None for
+    /// told it has none. Each goes in a message of its own (at most 16 KiB
+    /// of PNG, about 22 KiB as a `data:` URL); until then the page shows
+    /// the initials.
+    icons: HashMap<String, Option<String>>,
+    /// Icons asked for in the background, and when.
+    asked: HashMap<String, Instant>,
     calls: VecDeque<(String, u64, Value)>,
 }
+
+/// The icons fetched from the list: each once ([`larp_net::list::icon::Icons`]).
+static ICONS: LazyLock<larp_net::list::icon::Icons> = LazyLock::new(Default::default);
+/// Icon messages sent to the page in one frame at most.
+const ICONS_A_FRAME: usize = 4;
 static STATE: LazyLock<Mutex<Screen>> = LazyLock::new(|| Mutex::new(Screen::default()));
 fn state() -> std::sync::MutexGuard<'static, Screen> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
@@ -169,7 +181,61 @@ fn retire(s: &mut Screen) {
     s.fading = None;
     s.last = None;
     s.picture = None;
+    s.icons.clear();
     s.calls.clear();
+}
+
+/// The servers' icons for the open page: `rows` are the shown servers' row
+/// ids and their listings' icon hashes. An icon not fetched yet is fetched
+/// in the background from `site()` (the list), once; the page keeps the
+/// initials until it arrives, and for good when there is no PNG.
+pub fn icons(rows: &[(String, Option<String>)], site: impl Fn() -> String) {
+    let mut s = state();
+    if !s.activated || !crate::nui::page_ready(OWNER) {
+        return;
+    }
+    let mut sent = 0;
+    let mut list = None;
+    for (id, hash) in rows {
+        if sent == ICONS_A_FRAME {
+            break;
+        }
+        let want = hash.clone().filter(|h| larp_net::list::icon::valid_hash(h));
+        if s.icons.get(id) == Some(&want) {
+            continue;
+        }
+        let Some(h) = want else {
+            // No icon now: the page is told only if it showed one.
+            if s.icons.get(id).is_some_and(Option::is_some) {
+                if crate::nui::send(OWNER, serde_json::json!({"type":"sixm-icon","id":id,"icon":null})).is_err() {
+                    return;
+                }
+                sent += 1;
+            }
+            s.icons.insert(id.clone(), None);
+            continue;
+        };
+        if let Some(png) = ICONS.cached(&h) {
+            use base64::Engine;
+            let url = format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(&png));
+            if crate::nui::send(OWNER, serde_json::json!({"type":"sixm-icon","id":id,"icon":url})).is_err() {
+                return;
+            }
+            sent += 1;
+            s.icons.insert(id.clone(), Some(h));
+            continue;
+        }
+        // Not here yet: one download in the background, asked again only
+        // after the cache would try again (a list without the PNG: 404).
+        if s.asked.get(&h).is_some_and(|at| at.elapsed() < larp_net::list::icon::RETRY_AFTER) {
+            continue;
+        }
+        s.asked.insert(h.clone(), Instant::now());
+        let site = list.get_or_insert_with(&site).clone();
+        std::thread::spawn(move || {
+            let _ = ICONS.get(&site, &h);
+        });
+    }
 }
 
 /// The signed-in Fluxer account's picture (a `data:` URL), or none: sent to
@@ -222,6 +288,7 @@ pub fn close() {
         s.parked = Some(Instant::now());
         s.last = None;
         s.picture = None;
+        s.icons.clear();
         s.calls.clear();
     } else {
         retire(&mut s);
