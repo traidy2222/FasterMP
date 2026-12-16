@@ -28,7 +28,8 @@ pub const FROM: &str = "https://github.com/traidy2222/FasterMP/releases/latest/d
 /// the current one ([`FROM`]'s) first. GitHub sends a renamed repository's
 /// URLs on to its new name, so a redirect from one name can end under
 /// another: the SixM to FasterMP rename broke every downgrade, which
-/// looked for the release's tag under the old name only.
+/// looked for the release's tag under the old name only. The old name can
+/// go once no player runs build 194 or older, whose `FROM` still names it.
 const REPOS: &[&str] = &["traidy2222/FasterMP", "traidy2222/sixm"];
 /// The release key's public half: what signs `update.json`.
 pub const RELEASE_KEY: &str = "4ff860b1fac61cad8bddc5d74929ec740df2a81506e20d71ad8309efe26e0377";
@@ -373,18 +374,8 @@ fn http_error(name: &str, response: &ureq::http::Response<ureq::Body>) -> Failur
 /// Only the fixed canonical alias may pin to a tagged release. The signature
 /// and DLL hash are still verified even when a tag was found in redirects.
 fn tagged_release(uri: &ureq::http::Uri) -> Option<String> {
-    if uri.scheme_str() != Some("https") || uri.authority()?.as_str() != "github.com" || uri.query().is_some() {
-        return None;
-    }
-    REPOS.iter().find_map(|repo| {
-        let root = format!("/{repo}/releases/download/");
-        let tag = uri.path().strip_prefix(&root)?.strip_suffix("/update.json")?;
-        if tag.is_empty() || tag.len() > 80 || matches!(tag, "." | "..")
-            || !tag.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c)) {
-            return None;
-        }
-        Some(format!("https://github.com{root}{tag}"))
-    })
+    let (root, tag) = tag_in(std::slice::from_ref(uri), &tag_roots(FROM))?;
+    Some(format!("{root}{tag}"))
 }
 /// Limit how long a normal request can reuse an old latest-release redirect.
 /// Use a shared time bucket, not a unique URL per player, and keep conditional
@@ -578,6 +569,14 @@ fn tag_roots(from: &str) -> Vec<String> {
     roots
 }
 
+/// The first release in `redirects` that is under one of `roots`: the root
+/// it is under, and its tag.
+fn tag_in(redirects: &[ureq::http::Uri], roots: &[String]) -> Option<(String, String)> {
+    redirects.iter().find_map(|uri| {
+        roots.iter().find_map(|root| Some((root.clone(), tag_under(uri, root)?)))
+    })
+}
+
 /// The tag in `uri`, if it is `update.json` of a release under `root`. As
 /// [`tagged_release`], for any source: nothing outside the source's own
 /// releases can be named by a redirect.
@@ -659,7 +658,7 @@ fn exact_within(from: &str, key: &str, build: u32, extras: Extras, limits: Limit
     // The releases by tag are under the name the redirect ended at.
     let (root, latest_tag) = res
         .get_redirect_history()
-        .and_then(|history| history.iter().find_map(|uri| roots.iter().find_map(|root| Some((root.clone(), tag_under(uri, root)?)))))
+        .and_then(|history| tag_in(history, &roots))
         .ok_or_else(|| error("the latest release did not say its tag"))?;
     let latest = res.body_mut().with_config().limit(MOST_TEXT).read_to_vec().map_err(|e| error(e.to_string()))?;
     let newest: Manifest = serde_json::from_slice(&latest).map_err(|e| error(format!("update manifest: {e}")))?;
@@ -967,9 +966,8 @@ mod tests {
         // goes to the new name's, then to the tagged release.
         let ended = "https://github.com/traidy2222/FasterMP/releases/download/p11.199/update.json".parse().unwrap();
         for from in [FROM, "https://github.com/traidy2222/sixm/releases/latest/download"] {
-            let roots = tag_roots(from);
-            let found = roots.iter().find_map(|root| Some((root.as_str(), tag_under(&ended, root)?)));
-            assert_eq!(found, Some(("https://github.com/traidy2222/FasterMP/releases/download/", "p11.199".to_owned())), "{from}");
+            let found = tag_in(std::slice::from_ref(&ended), &tag_roots(from));
+            assert_eq!(found, Some(("https://github.com/traidy2222/FasterMP/releases/download/".to_owned(), "p11.199".to_owned())), "{from}");
         }
         assert_eq!(tagged_release(&ended).as_deref(), Some("https://github.com/traidy2222/FasterMP/releases/download/p11.199"));
         assert_eq!(tag_root(FROM).as_deref(), Some("https://github.com/traidy2222/FasterMP/releases/download/"));
