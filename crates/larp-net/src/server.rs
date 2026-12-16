@@ -78,6 +78,7 @@ impl BuildPolicy {
     }
 }
 
+mod anticheat;
 mod bans;
 mod things;
 mod host_rules;
@@ -122,6 +123,8 @@ pub struct ServerOptions {
     /// `[console]`: who may use the F9 console's tools (all, by default).
     /// The server refuses a closed `share` and `drop` itself.
     pub console: crate::proto::ConsoleAccess,
+    /// Server-side god mode detection and kick (default: on).
+    pub anticheat: bool,
 }
 
 /// How a server takes Fluxer passes. The server list's are always taken.
@@ -214,7 +217,7 @@ pub fn reach(kind: ImpactKind) -> f32 {
 
 impl Default for ServerOptions {
     fn default() -> Self {
-        ServerOptions { console: Default::default(), bind: SocketAddr::from(([0, 0, 0, 0], crate::proto::DEFAULT_PORT)), max_players: 64, builds: BuildPolicy::default(), world: World::default(), cert: None, event_limit: Some(Limit::default()), character_names: None, introduce: None, behind_router: false, held: false, wanted: true, compact_voice: true, idle: true, fluxer: None }
+        ServerOptions { console: Default::default(), bind: SocketAddr::from(([0, 0, 0, 0], crate::proto::DEFAULT_PORT)), max_players: 64, builds: BuildPolicy::default(), world: World::default(), cert: None, event_limit: Some(Limit::default()), character_names: None, introduce: None, behind_router: false, held: false, wanted: true, compact_voice: true, idle: true, fluxer: None, anticheat: true }
     }
 }
 
@@ -389,6 +392,8 @@ struct Peer {
     /// By their last state here; not before the first one.
     alive: bool,
     map_seq: u64,
+    /// Server-side god mode detector.
+    anticheat: anticheat::GodModeGuard,
 }
 
 /// How far (m) a voice carries.
@@ -687,6 +692,8 @@ struct Hub {
     object_window: ObjectWindow,
     /// Every player runs their own people: no one is told to show another's.
     own_peds: bool,
+    /// Server-side god mode detection and kick.
+    anticheat: bool,
     next_id: u32,
     /// Each player's id, by key, for as long as the server runs: a player
     /// who comes back (a game reloaded, crashed or lost its network) gets
@@ -1333,6 +1340,16 @@ impl Server {
         hub(&self.hub).own_peds = own;
     }
 
+    /// Whether server-side god mode anticheat is enabled.
+    pub fn anticheat(&self) -> bool {
+        self.handle().anticheat()
+    }
+
+    /// Turns server-side god mode anticheat on or off and clears in-flight suspicion state.
+    pub fn set_anticheat(&self, enabled: bool) {
+        self.handle().set_anticheat(enabled);
+    }
+
     /// The world now, its clock run on.
     pub fn world(&self) -> World {
         hub(&self.hub).world_now()
@@ -1869,6 +1886,20 @@ impl Handle {
         true
     }
 
+    /// Whether server-side god mode anticheat is enabled.
+    pub fn anticheat(&self) -> bool {
+        hub(&self.hub).anticheat
+    }
+
+    /// Turns server-side god mode anticheat on or off and clears in-flight suspicion state.
+    pub fn set_anticheat(&self, enabled: bool) {
+        let mut h = hub(&self.hub);
+        h.anticheat = enabled;
+        for p in h.peers.values_mut() {
+            p.anticheat.reset();
+        }
+    }
+
     /// Closes player `id`'s connection with `reason`.
     pub fn kick(&self, id: u32, reason: &str) -> bool {
         let conn = hub(&self.hub).peers.get(&id).map(|p| p.conn.clone());
@@ -1940,6 +1971,7 @@ pub async fn start_with_rules(options: ServerOptions, file: Option<std::path::Pa
         rules, bans, whitelist,
         object_window: ObjectWindow::default(),
         own_peds: false,
+        anticheat: options.anticheat,
         next_id: 1,
         ids: std::collections::HashMap::new(),
         peers: BTreeMap::new(),
@@ -3302,11 +3334,12 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
         // Passed on to the other players, for a link to the profile.
         let fluxer_id = account.as_ref().map(|a| a.id.clone()).filter(|id| crate::fluxer::valid_id(id));
         h.retire_things(id);
+        let admitted_at = Instant::now();
         let stale = h.peers.insert(id, Peer {
             mobility: Default::default(),
             claimed_key,
             fluxer: account.clone(),
-            admitted_at: Instant::now(),
+            admitted_at,
             session,
             things_ready: Some(false),
             things: things.map(|_| Default::default()),
@@ -3351,6 +3384,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
             on_foot: false,
             alive: false,
             map_seq: 0,
+            anticheat: anticheat::GodModeGuard::new(admitted_at),
         });
         // Serialize the tail and initial looks with all later zone updates.
         let tx = &h.peers[&id].tx;
@@ -3643,6 +3677,18 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                         }
                         impact.damage = impact.damage.clamp(0, 10_000);
                         if send_to(&shared, owner, ServerMsg::Impact { from: id, impact }) && impact.damage > 0 {
+                            if matches!(impact.target, EntityRef::Player(target) if target == owner) {
+                                // The admins before the hub, as a join takes them: never the other way round.
+                                let admins = roles.read().unwrap_or_else(|e| e.into_inner());
+                                let mut h = hub(&shared);
+                                if h.anticheat
+                                    && let Some(victim) = h.peers.get_mut(&owner)
+                                    && !is_admin(&admins, &victim.info.key, victim.fluxer.as_ref())
+                                {
+                                    let rtt = victim.conn.rtt();
+                                    victim.anticheat.on_impact(Instant::now(), impact.damage, rtt);
+                                }
+                            }
                             log(format!("#{id} hit {} for {} ({:?})", impact.target, impact.damage, impact.kind));
                         }
                     }
@@ -3735,6 +3781,9 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                         log(match killer { Some(k) => format!("#{id} was killed by #{k}"), None => format!("#{id} died") });
                         let mut h = hub(&shared);
                         if !h.reset_things(id, session, false) { continue; }
+                        if let Some(p) = h.peers.get_mut(&id) {
+                            p.anticheat.on_died();
+                        }
                         h.tell_zone(h.zone_of(id), id, &ServerMsg::Died { id, killer, weapon });
                         // The resources hear of it without the hub's lock.
                         // Only a real change of state, within the limit, goes on to them.
@@ -3746,6 +3795,9 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                         log(format!("#{id} respawned"));
                         let mut h = hub(&shared);
                         if !h.reset_things(id, session, true) { continue; }
+                        if let Some(p) = h.peers.get_mut(&id) {
+                            p.anticheat.on_respawned(Instant::now());
+                        }
                         h.tell_zone(h.zone_of(id), id, &ServerMsg::Respawned { id });
                         // Only after a death they were told of.
                         let heard = h.scripts.clone().filter(|_| deaths.respawned());
@@ -3869,7 +3921,9 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                         if let Some(o) = out { o.direct(&conn, Lane::Echo, bytes); } }
                     Some(Datagram::State { mut state, .. }) => {
                         moved = Some(Instant::now());
-                        let others = {
+                        let (kick, others) = {
+                            // The admins before the hub, as a join takes them: never the other way round.
+                            let admins = roles.read().unwrap_or_else(|e| e.into_inner());
                             let mut h=hub(&shared);
                             let Some(peer)=h.peers.get(&id) else { continue };
                             if peer.conn.stable_id()!=conn.stable_id() || !state.pos.iter().all(|v|v.is_finite())
@@ -3906,45 +3960,72 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                                     *n=n.saturating_add(1);
                                 }
                             }
+                            let anticheat_on = h.anticheat;
+                            let has_chat = h.resources.contains_key("chat");
                             let peer=h.peers.get_mut(&id).expect("same locked peer");
-                            peer.seat=if admitted.is_some() { state.seat } else { crate::proto::NO_SEAT };
-                            peer.on_foot=state.vehicle==0 && state.flags & crate::proto::flags::IN_VEHICLE==0 && admitted.is_none();
-                            peer.alive=map_alive(&state);
-                            peer.raw_pose=Some((raw,Instant::now()));
-                            peer.last_state_seq=Some(state.seq);
-                            peer.mobility.sample(state.time, state.flags);
-                            if peer.seat_parent != admitted || !peer.alive || state.flags & crate::proto::flags::IN_VEHICLE == 0 {
-                                peer.wanted = None;
-                            }
-                            peer.seat_parent=admitted;
-                            let driving=crate::proto::flags::IN_VEHICLE | crate::proto::flags::DRIVER;
-                            peer.driver_at=(admitted.is_some() && state.seat == -1 && state.flags & driving == driving).then(Instant::now);
-                            if let (Some(car),Some(at))=(admitted,peer.driver_at) {
-                                peer.driver_hold=Some((car,at));
-                            } else if (state.vehicle==0 && state.flags & crate::proto::flags::IN_VEHICLE==0)
-                                || (admitted.is_some() && state.seat>=0) {
-                                peer.driver_hold=None;
-                            } // An unresolved link is not proof the previous driver exited.
-                            peer.passenger_at=(admitted.is_some() && state.seat>=0).then(Instant::now);
-                            peer.car=(state.vehicle!=0 && state.flags & crate::proto::flags::IN_VEHICLE!=0)
-                                .then(|| (state.vehicle, state.seat==-1 && state.flags & driving==driving, state.seat, Instant::now()));
-                            peer.pos=Some(state.pos);
-                            peer.weapon=state.weapon;
-                            peer.heading=state.heading;
-                            let before=peer.things_ready;
-                            peer.things_ready=things::pose(before,peer.alive);
-                            if peer.things.is_some() && before!=peer.things_ready {
-                                if peer.things_ready!=Some(true) { h.retire_things(id); }
-                                h.sync_things();
-                            }
-                            // Standing still: one now and then (crate::idle). The
-                            // server's own record above is kept up all the same.
-                            let beat = match idle.state(&state, Instant::now()) {
-                                Go::Hold => continue,
-                                go => go == Go::Beat,
+                            let exempt = anticheat_on && is_admin(&admins, &peer.info.key, peer.fluxer.as_ref());
+                            drop(admins);
+                            let kick = if anticheat_on && !exempt {
+                                let rtt = peer.conn.rtt();
+                                peer.anticheat.on_state(Instant::now(), &state, rtt).and_then(|d| {
+                                    peer.anticheat.mark_kicked().then(|| (peer.conn.clone(), peer.info.name.clone(), has_chat, d))
+                                })
+                            } else {
+                                if exempt {
+                                    peer.anticheat.reset();
+                                }
+                                None
                             };
-                            h.hearing(&state,id,beat)
+                            if kick.is_some() {
+                                (kick, Vec::new())
+                            } else {
+                                peer.seat=if admitted.is_some() { state.seat } else { crate::proto::NO_SEAT };
+                                peer.on_foot=state.vehicle==0 && state.flags & crate::proto::flags::IN_VEHICLE==0 && admitted.is_none();
+                                peer.alive=map_alive(&state);
+                                peer.raw_pose=Some((raw,Instant::now()));
+                                peer.last_state_seq=Some(state.seq);
+                                peer.mobility.sample(state.time, state.flags);
+                                if peer.seat_parent != admitted || !peer.alive || state.flags & crate::proto::flags::IN_VEHICLE == 0 {
+                                    peer.wanted = None;
+                                }
+                                peer.seat_parent=admitted;
+                                let driving=crate::proto::flags::IN_VEHICLE | crate::proto::flags::DRIVER;
+                                peer.driver_at=(admitted.is_some() && state.seat == -1 && state.flags & driving == driving).then(Instant::now);
+                                if let (Some(car),Some(at))=(admitted,peer.driver_at) {
+                                    peer.driver_hold=Some((car,at));
+                                } else if (state.vehicle==0 && state.flags & crate::proto::flags::IN_VEHICLE==0)
+                                    || (admitted.is_some() && state.seat>=0) {
+                                    peer.driver_hold=None;
+                                } // An unresolved link is not proof the previous driver exited.
+                                peer.passenger_at=(admitted.is_some() && state.seat>=0).then(Instant::now);
+                                peer.car=(state.vehicle!=0 && state.flags & crate::proto::flags::IN_VEHICLE!=0)
+                                    .then(|| (state.vehicle, state.seat==-1 && state.flags & driving==driving, state.seat, Instant::now()));
+                                peer.pos=Some(state.pos);
+                                peer.weapon=state.weapon;
+                                peer.heading=state.heading;
+                                let before=peer.things_ready;
+                                peer.things_ready=things::pose(before,peer.alive);
+                                if peer.things.is_some() && before!=peer.things_ready {
+                                    if peer.things_ready!=Some(true) { h.retire_things(id); }
+                                    h.sync_things();
+                                }
+                                // Standing still: one now and then (crate::idle). The
+                                // server's own record above is kept up all the same.
+                                let beat = match idle.state(&state, Instant::now()) {
+                                    Go::Hold => continue,
+                                    go => go == Go::Beat,
+                                };
+                                (None, h.hearing(&state,id,beat))
+                            }
                         };
+                        if let Some((target_conn, name, has_chat, detection)) = kick {
+                            log(format!("#{id} kicked by anticheat: {}", detection.detail()));
+                            if has_chat {
+                                broadcast(&shared, id, &anticheat::announcement(&name));
+                            }
+                            close_kicked(&target_conn, anticheat::KICK_REASON);
+                            continue;
+                        }
                         relay_to(others, || Datagram::State { from: id, state }.encode(),
                             |o, out| o.send(Kind::State(Thing::Player(id), said(&state)), out));
                     }

@@ -32,6 +32,8 @@ first_join = false
 welcome = ""
 # Your own blocked names: one word a line in names.txt beside this file, then true.
 name_filter = false
+# Kick non-admin players detected using god mode (set false to disable).
+anticheat = true
 
 # The world, the same for everyone in it.
 time = "12:00"     # the time of day at the start, HH:MM

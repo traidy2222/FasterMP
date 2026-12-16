@@ -3198,4 +3198,116 @@ mod tests {
         assert_eq!(zone, Some(0));
     }
 
+    #[test]
+    fn anticheat_kicks_god_mode_and_can_be_disabled() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (log_tx, log_rx) = std::sync::mpsc::channel();
+        let admin_id = Identity::generate().unwrap();
+        let admins = std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashSet::from([admin_id.public_hex()])));
+        let options = server::ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), max_players: 8, anticheat: true, ..Default::default() };
+        let server = rt.block_on(server::start_with_admins(options, None, admins, move |line| { let _ = log_tx.send(line); })).unwrap();
+        server.handle().start_resource(Bundle::new("chat", vec![], Default::default()));
+        let addr = server.addr.to_string();
+
+        // Enabled by default: a non-admin absorbing PvP damage without losing HP is kicked;
+        // a legit player and an admin with god mode both stay connected.
+        let attacker = Client::connect(&addr, "attacker", Identity::generate().unwrap()).unwrap();
+        let cheater = Client::connect(&addr, "cheater", Identity::generate().unwrap()).unwrap();
+        let legit = Client::connect(&addr, "legit", Identity::generate().unwrap()).unwrap();
+        let admin = Client::connect(&addr, "admin", admin_id).unwrap();
+        let ic = wait_for(&cheater, |v| v.players.len() == 3).id.unwrap();
+        let il = wait_for(&legit, |v| v.players.len() == 3).id.unwrap();
+        let iadmin = wait_for(&admin, |v| v.players.len() == 3).id.unwrap();
+        wait_for(&attacker, |v| v.players.len() == 3);
+
+        // Wait past JOIN_GRACE (2s) while sending initial living states.
+        let mut seq = 1u32;
+        for _ in 0..5 {
+            attacker.send_state(PlayerState { seq, pos: [0.0, 0.0, 0.0], health: 200, ..PlayerState::default() });
+            cheater.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: 200, ..PlayerState::default() });
+            legit.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: 200, ..PlayerState::default() });
+            admin.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: 5000, ..PlayerState::default() });
+            seq += 1;
+            std::thread::sleep(Duration::from_millis(500));
+        }
+
+        // Hit cheater (stays at 200 HP), legit (loses HP normally), and admin (god mode + 5000 HP).
+        let mut legit_hp = 200i16;
+        for _ in 0..3 {
+            attacker.impact(Impact::hit(ic, ImpactKind::Bullet, 65, 0x1234, [2.0, 0.0, 0.0]));
+            attacker.impact(Impact::hit(il, ImpactKind::Bullet, 65, 0x1234, [2.0, 0.0, 0.0]));
+            attacker.impact(Impact::hit(iadmin, ImpactKind::Bullet, 65, 0x1234, [2.0, 0.0, 0.0]));
+            legit_hp = (legit_hp - 65).max(1);
+            for _ in 0..9 {
+                cheater.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: 200, ..PlayerState::default() });
+                legit.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: legit_hp, ..PlayerState::default() });
+                admin.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: 5000, ..PlayerState::default() });
+                seq += 1;
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+
+        // Keep streaming states until the 3rd hit settles and triggers the kick.
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        let mut kicked_reason = None;
+        while std::time::Instant::now() < deadline {
+            cheater.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: 200, ..PlayerState::default() });
+            legit.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: legit_hp, ..PlayerState::default() });
+            admin.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: 5000, ..PlayerState::default() });
+            seq += 1;
+            if let Some(why) = cheater.events().into_iter().find_map(|e| match e {
+                Event::Disconnected(why) => Some(why),
+                _ => None,
+            }) {
+                kicked_reason = Some(why);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(
+            kicked_reason.as_deref().is_some_and(|w| w.contains("god mode detected")),
+            "expected god mode kick, got {kicked_reason:?}"
+        );
+        assert!(legit.view().status.starts_with("connected"), "legit player must stay connected: {}", legit.view().status);
+        assert!(admin.view().status.starts_with("connected"), "admin must bypass anticheat: {}", admin.view().status);
+        let announced = event(&legit, |e| matches!(e, Event::Script { name, .. } if name == "chat:add"));
+        assert_eq!(
+            announced,
+            Some(Event::Script {
+                name: "chat:add".into(),
+                args: vec![serde_json::json!({ "kind": "server", "text": "cheater was kicked by anticheat for god mode" })],
+            }),
+            "other players must see the chat announcement"
+        );
+        let logs: Vec<String> = log_rx.try_iter().collect();
+        assert!(logs.iter().any(|l| l.contains("kicked by anticheat")), "server log must record anticheat kick: {logs:?}");
+
+        // Turning anticheat off lets a player stay connected even if HP never moves.
+        server.set_anticheat(false);
+        assert!(!server.anticheat());
+        let god2 = Client::connect(&addr, "god2", Identity::generate().unwrap()).unwrap();
+        let ig2 = wait_for(&god2, |v| v.players.len() >= 2).id.unwrap();
+        for _ in 0..5 {
+            god2.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: 200, ..PlayerState::default() });
+            seq += 1;
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        for _ in 0..3 {
+            attacker.impact(Impact::hit(ig2, ImpactKind::Bullet, 70, 0x1234, [2.0, 0.0, 0.0]));
+            for _ in 0..9 {
+                god2.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: 200, ..PlayerState::default() });
+                seq += 1;
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+        for _ in 0..16 {
+            god2.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: 200, ..PlayerState::default() });
+            seq += 1;
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(god2.view().status.starts_with("connected"), "disabled anticheat must not kick: {}", god2.view().status);
+
+        drop((attacker, cheater, legit, admin, god2, server));
+    }
+
 }
