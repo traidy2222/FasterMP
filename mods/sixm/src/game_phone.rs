@@ -544,8 +544,9 @@ pub fn release(owner: &str) {
 }
 
 /// `mod sixm gamephone [status|log on|off|take <app>|give <app>|events]`.
-pub fn command(_m: &larp_mod_api::Mod, args: &[&str]) -> Result<String, String> {
+pub fn command(m: &larp_mod_api::Mod, args: &[&str]) -> Result<String, String> {
     match args {
+        ["held", rest @ ..] => crate::phone_held::command(m, rest),
         ["home" | "grid" | "add" | "borrow" | "texts" | "rows" | "picture" | "icon" | "pictures" | "remove" | "hide" | "show" | "inventory" | "objects" | "deep" | "asked" | "swap" | "appended" | "mix" | "dump" | "dumpat" | "listat" | "poke" | "fieldlog", ..] => crate::game_home::command(args),
         [] | ["status"] => Ok(with(|s| {
             format!(

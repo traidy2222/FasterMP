@@ -161,7 +161,14 @@ events are sixm's own.
 F9 console, for finding labels, pictures and data of screens. They read the
 game's memory and some write it: for development only.
 
-Reading: `mod sixm gamephone status | log on|off | events | home | grid | objects | inventory on|off|save | asked on|off|list | appended on|off | deep <object> | dump <object> | dumpat <addr> | listat <addr> | fieldlog on|off`; `mod sixm gametext status | get <label> | asked on|off|list`.
+Reading: `mod sixm gamephone status | held [log on|off] | log on|off | events | home | grid | objects | inventory on|off|save | asked on|off|list | appended on|off | deep <object> | dump <object> | dumpat <addr> | listat <addr> | fieldlog on|off`; `mod sixm gametext status | get <label> | asked on|off|list`.
+
+The phone in the player's hand: `gamephone held` reads it once (state, active,
+mode, model, whether the ped can use the phone and its camera, the camera's
+lens and filter) from the MOBILE natives, and `gamephone held log on` writes a
+`phone held:` line to the log each time one of them changes. Nothing is
+written to the game. What the state numbers mean is still unchecked: see
+[the MOBILE natives](../../crates/larp-mod-api/natives/reference/MOBILE.md).
 
 Trying things without a resource: `gamephone add | borrow | texts | rows | picture | icon | remove | hide | show | take | give | capture | release | swap`; `gametext set | clear`.
 
