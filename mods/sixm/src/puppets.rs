@@ -3898,7 +3898,6 @@ struct NpcSpawnProof {
     unresolved_model: Option<u64>,
 }
 
-const NPC_PENDING_LIMIT: usize = 3;
 const NPC_PROOF_WINDOW: Duration = Duration::from_secs(12);
 const NPC_DISCOVERY_EVERY: Duration = Duration::from_millis(180);
 
@@ -3954,14 +3953,12 @@ fn drive_npc_ped(m: &Mod, p: &mut Puppet, model: u64, at: Vector3, heading: f32)
             }
         }
         Slot::None => {
-            let now = Instant::now();
             if !npc_can_submit(p.npc_spawn.unresolved_model, p.npc_spawn.failed, model, at) || pending_ped_at(model, at) {
                 return;
             }
-            let active = puppets().by_object.values().filter(|p| matches!(
-                p.ped, Slot::Asked {since, ..} if now.saturating_duration_since(since) <= SPAWN_WAIT
-            )).count();
-            if active >= NPC_PENDING_LIMIT || !world::load_model(m, model) || !ped_admission::admit_copy() {
+            // Copies the game may still be making count until found (crate::create_line).
+            let turn = crate::create_line::turn();
+            if turn == crate::create_line::Turn::Hold || !world::load_model(m, model) || !ped_admission::admit_copy() {
                 return;
             }
             let Some(all) = crate::pool::ped_snapshot() else { return };
@@ -3970,6 +3967,7 @@ fn drive_npc_ped(m: &Mod, p: &mut Puppet, model: u64, at: Vector3, heading: f32)
             let asked = world::request_ped(m, model, at, heading);
             ped_admission::returned(asked, model, at, true);
             if asked {
+                crate::create_line::asked(turn == crate::create_line::Turn::Trickle);
                 p.npc_spawn.unresolved_model = Some(model);
                 p.ped = Slot::Asked { model, at, before: None, since: Instant::now() };
             } else {
@@ -4012,6 +4010,7 @@ fn drive_npc_ped(m: &Mod, p: &mut Puppet, model: u64, at: Vector3, heading: f32)
             match vehicle_binding::resolve(candidates) {
                 Choice::Unique(guid) => {
                     ped_admission::matched();
+                    crate::create_line::found();
                     ped_admission::npc_evidence(4);
                     p.npc_spawn.unresolved_model = None;
                     p.npc_spawn.before.clear();
@@ -4030,6 +4029,8 @@ fn drive_npc_ped(m: &Mod, p: &mut Puppet, model: u64, at: Vector3, heading: f32)
                     p.ped = Slot::Have { guid, model: asked };
                 }
                 Choice::Ambiguous => {
+                    // The game made it, we can't say which: it no longer waits.
+                    crate::create_line::found();
                     p.npc_spawn.before.clear();
                     p.npc_spawn.failed = Some((asked, origin));
                     p.ped = Slot::None;

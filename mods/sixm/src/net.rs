@@ -1344,6 +1344,10 @@ pub fn tick(m: &Mod) {
                 }
             }
             if let Some(line)=puppets::ped_admission::report(crate::crash::enabled) { client.emit("sixm:stats",vec![line.into()]); }
+            if let Some(line)=crate::create_line::report() {
+                m.log(&line);
+                if crate::crash::enabled() { client.emit("sixm:stats",vec![line.into()]); }
+            }
             let mut delivery = DELIVERY.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(r) = delivery.due(Instant::now()) {
                 if let Some(f) = &r.fatal {

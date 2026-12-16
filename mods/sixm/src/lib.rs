@@ -38,6 +38,7 @@ mod fatal;
 mod ending;
 mod recorder;
 mod crashfix;
+mod create_line;
 mod code_patch;
 mod native_guards;
 mod limp_guard;
