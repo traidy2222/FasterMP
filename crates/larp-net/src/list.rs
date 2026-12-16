@@ -19,6 +19,10 @@ use crate::{Error, Identity};
 
 /// How often a server tells the list it is still up.
 pub const HEARTBEAT_EVERY: Duration = Duration::from_secs(30);
+/// The least time between two heartbeats of one server: the list refuses
+/// one sooner than 10 s after the last (429), and this leaves room for the
+/// time a request takes.
+pub const HEARTBEAT_GAP: Duration = Duration::from_secs(12);
 /// The list's address unless one is given (the deployed site's API).
 pub const DEFAULT_LIST: &str = "https://sixm-servers.vercel.app";
 
