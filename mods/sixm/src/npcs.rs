@@ -1003,7 +1003,8 @@ pub fn clear_stuck(m: &Mod, client: &Client, ids: &[u32]) -> usize {
         if world::ped_in_seat(m, car, -1) != Some(driver) { continue; }
         let aboard = occupants(m, car);
         let aboard_ok = aboard.as_ref().is_some_and(|people| people.iter().all(|&p| p != player
-            && !puppets::is_puppet(p) && !crate::is_ours(p) && !is(m, n::IS_PED_A_PLAYER, p)));
+            && !puppets::is_puppet(p) && !crate::is_ours(p)
+            && m.call(n::IS_PED_A_PLAYER, &Args::new().guid(p)).map(|r| r.bool()) == Some(false)));
         let reads = StuckReads {
             distance: here.zip(game::coords(m, car)).map(|(a, b)| a.distance(b)),
             on_screen: m.call(n::IS_ENTITY_ON_SCREEN, &Args::new().guid(car)).map(|r| r.bool()),
