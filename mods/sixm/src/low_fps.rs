@@ -8,8 +8,14 @@
 use std::{cell::RefCell, time::{Duration, Instant}};
 
 thread_local! {
+    // One tick's costs, on the thread that runs it.
     static STATE: RefCell<State> = RefCell::new(State::default());
 }
+// The frame count over all ticks. The game runs the tick on its job workers,
+// a different one from frame to frame: counted per thread, each saw a part
+// of the frames, and every player was told at 2 to 7 fps (193's public
+// server: up to 11 reports from one player in the same second).
+static SHARED: std::sync::LazyLock<std::sync::Mutex<State>> = std::sync::LazyLock::new(Default::default);
 #[derive(Default)]
 struct State {
     active: bool,
@@ -110,9 +116,48 @@ impl State {
 pub fn end(start: Option<Instant>) {
     let Some(start) = start else { return };
     let now = Instant::now();
-    if let Some(line) = STATE.with_borrow_mut(|s| s.finish(now, now - start)) {
+    let tick = STATE.with_borrow_mut(|s| {
+        s.active = false;
+        (s.joined, s.shown, s.charged, std::mem::take(&mut s.window.parts))
+    });
+    if let Some(line) = SHARED.lock().unwrap_or_else(|e| e.into_inner()).finish_tick(now, now - start, tick) {
         crate::stats::offer(line);
     }
+}
+
+type Tick = (bool, usize, Duration, Vec<(&'static str, Duration)>);
+
+impl State {
+    /// One tick, from whichever thread ran it, into the shared count.
+    fn finish_tick(&mut self, now: Instant, took: Duration, (joined, shown, charged, parts): Tick) -> Option<String> {
+        self.joined = joined;
+        self.shown = shown;
+        self.charged = charged;
+        for (name, d) in parts {
+            match self.window.parts.iter_mut().find(|p| p.0 == name) {
+                Some((_, total)) => *total += d,
+                None => self.window.parts.push((name, d)),
+            }
+        }
+        self.finish(now, took)
+    }
+}
+
+#[test]
+fn ticks_on_different_threads_are_one_frame_count() {
+    let t = Instant::now();
+    let at = |us: u64| t + Duration::from_micros(us);
+    // 60 frames a second: no report.
+    let mut shared = State::default();
+    let fast = (0..=600u64).filter(|i| shared.finish_tick(at(16_667 * i), Duration::from_millis(1),
+        (true, 0, Duration::from_micros(500), vec![("net", Duration::from_micros(500))])).is_some()).count();
+    assert_eq!(fast, 0, "60 fps is not low");
+    // 10 fps is, with the parts of every tick.
+    let mut slow = State::default();
+    let lines = (0..=60u64).filter_map(|i| slow.finish_tick(at(100_000 * i), Duration::from_millis(1),
+        (true, 0, Duration::from_micros(500), vec![("net", Duration::from_micros(500))]))).collect::<Vec<_>>();
+    assert_eq!(lines.len(), 1);
+    assert!(lines[0].contains("fps=10.00") && lines[0].contains("net=0.50"), "{}", lines[0]);
 }
 
 #[test]
