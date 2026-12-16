@@ -56,12 +56,15 @@ impl Request {
     }
 
     // Count twins even if one is unavailable. Walking onto a mark later never wins.
+    // A sighting that can't be read (no model or place yet, as for a ped the game
+    // is still making on a slow PC) isn't a first sighting: it says nowhere the ped
+    // was. Counting it spoiled the receipt for good, and the body waited 5 s.
     pub(super) fn observe(&mut self, scan: &mut Scan, g: Guid, model: Option<u64>,
                           pos: Option<Vector3>, eligible: bool) {
-        let first = self.seen.insert(g);
-        if model.is_some_and(|v| v != self.model) { return; }
-        let Some(p) = pos.filter(|p| p.x.is_finite() && p.y.is_finite())
-            else { scan.uncertain = true; return };
+        let pos = pos.filter(|p| p.x.is_finite() && p.y.is_finite());
+        let first = if model.is_some() && pos.is_some() { self.seen.insert(g) } else { !self.seen.contains(&g) };
+        if model.is_some_and(|v| v != self.model) { self.seen.insert(g); return; }
+        let Some(p) = pos else { scan.uncertain = true; return };
         if bits(p) != self.xy { return; }
         if !first || !eligible || model != Some(self.model) || scan.hit.is_some() {
             scan.uncertain = true;
@@ -174,6 +177,36 @@ mod tests {
         r.observe(&mut next, A, Some(9), Some(p), true);
         assert_eq!(next.unique(), None);
         assert!(r.expired(r.since + PLAYER_SPAWN_PROOF));
+    }
+
+    #[test]
+    fn an_unreadable_first_sighting_does_not_spoil_the_receipt() {
+        let p = Vector3::new(1., 2., 3.);
+        let mut r = Request::new(p, 9, 0.);
+        // Made but not readable yet: no receipt this round, and none lost.
+        let mut scan = Scan::default();
+        r.observe(&mut scan, A, None, Some(p), true);
+        assert_eq!(scan.unique(), None);
+        let mut scan = Scan::default();
+        r.observe(&mut scan, A, Some(9), None, true);
+        assert_eq!(scan.unique(), None);
+        let mut next = Scan::default();
+        r.observe(&mut next, A, Some(9), Some(p), true);
+        assert_eq!(next.unique(), Some(A));
+        // Seen readable somewhere else first: walking onto the mark still never wins.
+        let mut r = Request::new(p, 9, 0.);
+        let mut scan = Scan::default();
+        r.observe(&mut scan, B, Some(9), Some(Vector3::new(5., 5., 3.)), true);
+        let mut next = Scan::default();
+        r.observe(&mut next, B, Some(9), Some(p), true);
+        assert_eq!(next.unique(), None);
+        // Another character is never ours, readable place or not.
+        let mut r = Request::new(p, 9, 0.);
+        let mut scan = Scan::default();
+        r.observe(&mut scan, B, Some(8), None, true);
+        let mut next = Scan::default();
+        r.observe(&mut next, B, Some(9), Some(p), true);
+        assert_eq!(next.unique(), None);
     }
 
     #[test]
