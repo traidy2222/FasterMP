@@ -85,6 +85,7 @@ A server player has `id`, `name`, `key`, `zone` and, when known, `pos={x,y,z}` a
 | `move_refused` | `src, reason` | Only in moderation. A game's refusal of the move it was asked for (`reason` is its own text, shown plainly and shortened). Settles that player's pending move and tells the admin; does nothing when none is pending for `src`. | `move_refused(src, reason)` |
 | `kick` | `id, reason?` | Boolean success. Default reason `kicked`. | `kick(id, "Session ended")` |
 | `is_admin` | `id` | Boolean: console or current player's key in the admin set. | `is_admin(id)` |
+| `console_access` | `id` | Which families of the F9 console's tools player `id` may use here (`[console]` in server.toml): a table of booleans `cars`, `people`, `moves`, `code`, `tests`; nil for no such player. Nil on builds before 194: check `if console_access then`. | `console_access(id).cars` |
 | `chat.admin_tag` | none | Only in chat. `[admin_tag]` from server.toml: `{enabled, text, color={r,g,b}, brackets, bold, colours, length}`, with `colours` the names a tag's colour may be given by and `length` the longest word. | `chat.admin_tag().text` |
 | `commands` | none | List of resource command records `{name, help, restricted, resource, usage, details, complete}`. | `commands()` |
 | `execute` | `line` | Void. Queues a resource console line as source 0. Never forward untrusted text. | `execute("resources")` |

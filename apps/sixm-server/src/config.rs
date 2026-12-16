@@ -143,6 +143,10 @@ pub struct Config {
     fluxer: FluxerConfig,
     #[serde(default)]
     admin_tag: AdminTagConfig,
+    /// `[console]`: who may use the F9 console's tools (each family "all",
+    /// "admin" or "off"; all by default).
+    #[serde(default)]
+    console: larp_net::proto::ConsoleAccess,
 }
 
 /// `[admin_tag]`: what admins show before their name in chat.
@@ -238,6 +242,11 @@ struct ListConfig {
 }
 
 impl Config {
+    /// `[console]`: who may use the F9 console's tools.
+    pub fn console(&self) -> larp_net::proto::ConsoleAccess {
+        self.console
+    }
+
     /// `[admin_tag]` checked: a colour it can't read or a word that is
     /// empty, too long or has control characters stops the start.
     pub fn admin_tag(&self) -> Result<AdminTag, String> {

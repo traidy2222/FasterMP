@@ -128,6 +128,9 @@ pub struct View {
     pub vehicle_looks: bool,
     /// The build this server lets in and no other, if it said so in Welcome.
     pub same_build: Option<u32>,
+    /// The F9 console's tool families this player may use here
+    /// ([`crate::proto::console`] bits): all, from a server that didn't say.
+    pub console: Option<u32>,
     pub mod_bits:u32,
     /// Shared car, other occupant, stars, receipt time. Expires on the client.
     pub shared_wanted: Option<(u32, u32, u8, Instant)>,
@@ -955,10 +958,11 @@ async fn run(
         fluxer: pass.clone(),
     }).await?;
     let (id, players, shove) = match crate::proto::read_msg_within::<ServerMsg>(&mut recv, crate::proto::MAX_WELCOME).await? {
-        Some(ServerMsg::Welcome { id, players, world, objects, resources, street_session, vehicle_looks, mod_v1, things, same_build }) => {
+        Some(ServerMsg::Welcome { id, players, world, objects, resources, street_session, vehicle_looks, mod_v1, things, same_build, console }) => {
             let mut v = lock(&view);
             v.record_world(world, Instant::now());
             v.same_build = same_build;
+            v.console = console;
             v.things_enabled = offer_things && things == Some(true);
             v.street_session = street_session.filter(|_| street);
             v.mod_bits = crate::world::accepted(mod_v1).unwrap_or(0);
@@ -1653,7 +1657,7 @@ mod old_server_tests {
                 looks: None,
             })
             .collect();
-        let welcome = ServerMsg::Welcome { id: 2, players: Vec::new(), world: World::default(), objects, resources: Vec::new(), street_session: None, vehicle_looks: None, things: None, mod_v1: None, same_build: None };
+        let welcome = ServerMsg::Welcome { console: None, id: 2, players: Vec::new(), world: World::default(), objects, resources: Vec::new(), street_session: None, vehicle_looks: None, things: None, mod_v1: None, same_build: None };
         let body = serde_json::to_vec(&welcome).unwrap();
         assert!(body.len() > crate::proto::MAX_MESSAGE && body.len() < crate::proto::MAX_WELCOME);
         rt.spawn(async move {

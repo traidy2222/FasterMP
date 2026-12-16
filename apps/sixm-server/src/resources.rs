@@ -1339,6 +1339,13 @@ impl Host {
         vm.function("", "set_zone_ambient", move |_, (zone, on): (u32, bool)| { h.set_zone_ambient(zone, on); Ok(()) })?;
         let (h, admins) = (self.handle.clone(), self.admins.clone());
         vm.function("", "is_admin", move |_, id: u32| Ok(id == 0 || h.who(id, None).is_some_and(|(key, account)| admin_key(&admins, &key, account.as_ref()))))?;
+        // Which families of the F9 console's tools player `id` may use (`[console]`).
+        let (h, admins) = (self.handle.clone(), self.admins.clone());
+        vm.function("", "console_access", move |lua, id: u32| {
+            let Some((key, account)) = h.who(id, None) else { return Ok(Value::Nil) };
+            let bits = h.console().bits(admin_key(&admins, &key, account.as_ref()));
+            sixm_script::to_lua(lua, &larp_net::proto::ConsoleAccess::table(bits))
+        })?;
         // The chat resource's admin tags, as `[admin_tag]` sets them.
         if vm.name() == "chat" {
             let tag = serde_json::to_value(&self.admin_tag).map_err(|e| e.to_string())?;

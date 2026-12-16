@@ -414,6 +414,7 @@ fn main() {
     restart::remember();
     let mut rules = HostRules::default();
     let mut admin_tag = config::AdminTag::default();
+    let mut console = larp_net::proto::ConsoleAccess::default();
     if args.command.is_none() {
         // The first start, opened by hand: ask, and write the settings.
         if std::env::args_os().len() == 1 && !config_path.exists() && std::io::IsTerminal::is_terminal(&std::io::stdin()) {
@@ -434,6 +435,7 @@ fn main() {
                     Ok(t) => t,
                     Err(e) => return stop(e),
                 };
+                console = c.console();
                 config::apply(&mut args, &given, c);
             }
             Ok(None) => println!("{} no {} here: the defaults and flags (`sixm-server init` writes one)", stamp(), config_path.display()),
@@ -530,7 +532,7 @@ fn main() {
                 Ok(f) => f,
                 Err(e) => return stop(e),
             };
-            if let Some(next) = serve(args.bind, args.max_players, builds, world, (site, to), who, cert, (dir, admins, admin_tag), args.own_peds, args.held, (!args.no_wanted, !args.no_compact_voice, !args.no_idle_heartbeat), character_names, rules, fluxer) {
+            if let Some(next) = serve(args.bind, args.max_players, builds, world, (site, to), who, cert, (dir, admins, admin_tag), args.own_peds, args.held, (!args.no_wanted, !args.no_compact_voice, !args.no_idle_heartbeat), character_names, rules, fluxer, console) {
                 restart::relaunch(next, |line| println!("{} {line}", stamp()));
             }
         }
@@ -969,6 +971,7 @@ fn serve(
     character_names: Option<std::path::PathBuf>,
     rules: HostRules,
     fluxer: larp_net::server::FluxerOptions,
+    console: larp_net::proto::ConsoleAccess,
 ) -> Option<restart::Prepared> {
     // A new build that ended before it had started last time gives way.
     restart::starting();
@@ -989,7 +992,7 @@ fn serve(
         // behind a router, unless we are the one everybody can reach.
         let test = !introduce && std::env::var_os("SIXM_INTRODUCER").is_some();
         let mut server = loop {
-            let options = ServerOptions { bind: at, max_players, builds, world, cert: Some(cert.clone()), character_names: character_names.clone(), introduce: introducer.clone(), behind_router: test, held, wanted, compact_voice, idle, fluxer: Some(fluxer.clone()), ..ServerOptions::default() };
+            let options = ServerOptions { bind: at, max_players, builds, world, cert: Some(cert.clone()), character_names: character_names.clone(), introduce: introducer.clone(), behind_router: test, held, wanted, compact_voice, idle, console, fluxer: Some(fluxer.clone()), ..ServerOptions::default() };
             match start_with_rules(options, Some(admins.file.with_file_name("bans.json")), admins.keys.clone(), rules.clone(), |line| println!("{} {line}", stamp())).await {
                 Ok(s) => break s,
                 Err(_) if public.is_none() && at.port() != 0 && at.port() < bind.port().saturating_add(9) && std::net::UdpSocket::bind(at).is_err() => at.set_port(at.port() + 1),

@@ -1652,6 +1652,56 @@ mod tests {
         drop((a, server));
     }
 
+    /// `[console] cars = "admin"`: a player who isn't an admin can't share a
+    /// car or drop one made by `share`, and nobody drops a script's car; an
+    /// admin can share. The welcome says which families each may use.
+    #[test]
+    fn a_server_keeps_the_consoles_car_tools_for_its_admins() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let admin_key = Identity::generate().unwrap();
+        let roles = std::sync::Arc::new(std::sync::RwLock::new([admin_key.public_hex()].into_iter().collect()));
+        let console = proto::ConsoleAccess { cars: proto::Access::Admin, ..Default::default() };
+        let options = server::ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), max_players: 8, console, ..Default::default() };
+        let server = rt.block_on(server::start_with_admins(options, None, roles, |l| eprintln!("server: {l}"))).unwrap();
+        let (addr, handle) = (server.addr.to_string(), server.handle());
+        let admin = Client::connect(&addr, "ada", admin_key).unwrap();
+        let player = Client::connect(&addr, "pat", Identity::generate().unwrap()).unwrap();
+        let ia = wait_for(&admin, |v| v.id.is_some()).id.unwrap();
+        let ip = wait_for(&player, |v| v.id.is_some() && v.players.len() == 1).id.unwrap();
+        assert_eq!(admin.view().console, Some(proto::console::ALL));
+        assert_eq!(player.view().console, Some(proto::console::ALL & !proto::console::CARS));
+
+        // Refused, with a plain line, and nothing made.
+        player.spawn_object(ObjectKind::Vehicle, 7, [0.0; 3], 0.0);
+        let until = Instant::now() + Duration::from_secs(5);
+        let mut told = false;
+        while !told && Instant::now() < until {
+            told = player.events().iter().any(|e| matches!(e, Event::Notice(t) if t.contains("admins can use the console's car tools")));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(told, "the player is told why");
+        // The admin's car is made, and seen by both.
+        admin.spawn_object(ObjectKind::Vehicle, 8, [0.0; 3], 0.0);
+        let car = *wait_for(&player, |v| v.objects.len() == 1).objects.keys().next().unwrap();
+        assert!(player.view().objects.values().all(|o| o.owner == ia && o.model == 8), "only the admin's");
+
+        // A script's car, given to the player: they drive it, but can't drop it.
+        player.send_state(PlayerState { seq: 1, pos: [10.0, 0.0, 0.0], ..PlayerState::default() });
+        let until = Instant::now() + Duration::from_secs(5);
+        let script_car = loop {
+            if let Some(id) = handle.spawn_car(ip, 9, 6.0) { break id; }
+            assert!(Instant::now() < until, "no place for the script's car");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        wait_for(&player, |v| v.objects.contains_key(&script_car));
+        player.remove_object(script_car);
+        admin.remove_object(car);
+        wait_for(&player, |v| !v.objects.contains_key(&car));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(player.view().objects.contains_key(&script_car), "a script's car stays");
+        drop((rt, server));
+    }
+
     /// An object is its maker's; only the owner's states pass; when the
     /// owner leaves it goes to the player nearest it; a player near it can
     /// take it.

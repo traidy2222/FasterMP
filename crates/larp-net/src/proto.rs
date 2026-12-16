@@ -895,6 +895,10 @@ pub enum ServerMsg {
     },
     /// In: your id, everyone already here, and the resources to run.
     Welcome {
+        /// Which families of the F9 console's tools this player may use
+        /// here ([`console`] bits). None (an older server): all of them.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        console: Option<u32>,
         id: u32,
         players: Vec<PlayerInfo>,
         world: World,
@@ -2632,6 +2636,7 @@ mod vehicle_paint_tests {
         assert_eq!(legacy.paint, o.paint);
 
         let new_welcome = ServerMsg::Welcome {
+            console: Some(console::ALL),
             id: 1,
             players: Vec::new(),
             world: World::default(),
@@ -2657,6 +2662,7 @@ mod vehicle_paint_tests {
     #[test]
     fn the_servers_own_build_in_the_welcome_is_optional_both_ways() {
         let welcome = |same_build| ServerMsg::Welcome {
+            console: None,
             id: 1,
             players: Vec::new(),
             world: World::default(),
@@ -2833,4 +2839,87 @@ mod weather_compat {
         assert_eq!(mid.weather_segment.unwrap().fraction(),0.5);
         assert_eq!(mid.advanced(std::time::Duration::from_secs(8)).weather_segment.unwrap().fraction(),1.0);
     }
+}
+
+/// Who may use a family of the F9 console's tools on a server: `[console]`
+/// in `server.toml`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Access {
+    /// Every player (the default: as before).
+    #[default]
+    All,
+    /// Only the server's admins (`admins.txt`, as for `/kick`).
+    Admin,
+    /// Nobody.
+    Off,
+}
+
+impl Access {
+    /// Whether a player, an admin or not, may.
+    pub fn lets(self, admin: bool) -> bool {
+        match self { Access::All => true, Access::Admin => admin, Access::Off => false }
+    }
+}
+
+/// `[console]`: who may use each family of the F9 console's tools. Only
+/// `cars` reaches the server (`share` and `drop`): it refuses those itself.
+/// The rest run in the player's own game, which refuses them when told.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ConsoleAccess {
+    /// `car`, `share`, `directcars`, `drop`.
+    pub cars: Access,
+    /// `spawn`, `clone`, `walker`, `find`, `walk`, `stop`, `obey`, `health`, `del`.
+    pub people: Access,
+    /// SixM's own `tp` (a resource's `/tp` keeps its own rules), `spawnpoint`.
+    pub moves: Access,
+    /// `eval`, `execute`, `nui press`.
+    pub code: Access,
+    /// `loopback`, `fakelook`, `marker`, `notice`.
+    pub tests: Access,
+}
+
+/// The families of the F9 console's tools, as bits in `Welcome`'s `console`.
+pub mod console {
+    pub const CARS: u32 = 1;
+    pub const PEOPLE: u32 = 2;
+    pub const MOVES: u32 = 4;
+    pub const CODE: u32 = 8;
+    pub const TESTS: u32 = 16;
+    pub const ALL: u32 = CARS | PEOPLE | MOVES | CODE | TESTS;
+    /// Each family's name, as in `[console]` and `console_access()`.
+    pub const NAMES: [(u32, &str); 5] = [(CARS, "cars"), (PEOPLE, "people"), (MOVES, "moves"), (CODE, "code"), (TESTS, "tests")];
+}
+
+impl ConsoleAccess {
+    /// The families a player may use here.
+    pub fn bits(&self, admin: bool) -> u32 {
+        [(self.cars, console::CARS), (self.people, console::PEOPLE), (self.moves, console::MOVES),
+            (self.code, console::CODE), (self.tests, console::TESTS)]
+            .into_iter().filter(|(a, _)| a.lets(admin)).fold(0, |b, (_, bit)| b | bit)
+    }
+    /// `bits` as a table for scripts: each family's name, and whether it may.
+    pub fn table(bits: u32) -> serde_json::Value {
+        serde_json::Value::Object(console::NAMES.iter().map(|(bit, name)| ((*name).to_owned(), (bits & bit != 0).into())).collect())
+    }
+    /// The access a family has.
+    pub fn of(&self, family: u32) -> Access {
+        match family {
+            console::CARS => self.cars, console::PEOPLE => self.people, console::MOVES => self.moves,
+            console::CODE => self.code, _ => self.tests,
+        }
+    }
+}
+
+#[test]
+fn console_access_is_open_by_default_and_admin_only_when_set() {
+    let open = ConsoleAccess::default();
+    assert_eq!(open.bits(false), console::ALL);
+    let set: ConsoleAccess = toml_like(r#"{"cars":"admin","code":"off"}"#);
+    assert_eq!(set.bits(false), console::PEOPLE | console::MOVES | console::TESTS);
+    assert_eq!(set.bits(true), console::ALL & !console::CODE);
+    assert!(serde_json::from_str::<ConsoleAccess>(r#"{"car":"admin"}"#).is_err(), "a misspelt family is an error");
+    assert!(serde_json::from_str::<ConsoleAccess>(r#"{"cars":"admins"}"#).is_err());
+    fn toml_like(s: &str) -> ConsoleAccess { serde_json::from_str(s).unwrap() }
 }

@@ -66,6 +66,15 @@ key = "sixm-server.key"
 required = false   # true: only players signed in with Fluxer get in
 trust = []         # other signers' keys (hex) whose passes are taken, besides the list's
 
+[console]
+# Who may use each family of the F9 console's tools: "all" (as before), "admin"
+# (the keys in admins.txt) or "off". The server refuses closed share/drop itself.
+cars = "all"     # car, share, directcars, drop
+people = "all"   # spawn, clone, walker, find, walk, stop, obey, health, del
+moves = "all"    # SixM's own tp, spawnpoint
+code = "all"     # eval, execute, nui press
+tests = "all"    # loopback, fakelook, marker, notice
+
 [admin_tag]
 # What admins show before their name in chat and on their nameplate, as
 # "[Admin] Ann: hi". On by default: every player sees who is an admin. Each

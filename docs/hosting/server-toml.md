@@ -4,7 +4,7 @@
 
 Edit the file in the working folder, then restart. A matching command-line flag wins.
 Use `--config other.toml` to select a different file; it must exist. Unknown keys
-stop startup. Put top-level settings **before** `[list]`, `[fluxer]` and `[admin_tag]`.
+stop startup. Put top-level settings **before** `[list]`, `[fluxer]`, `[console]` and `[admin_tag]`.
 
 Defaults below mean **key omitted**. The [template](../../apps/sixm-server/server.toml)
 written by `sixm-server init` makes three important choices: home, **32** players
@@ -105,6 +105,29 @@ starting the new server, or have each admin type `/tag off`.
 | `admin_tag.color` | string | `"red"` | `red`, `orange`, `yellow`, `green`, `blue`, `purple`, `pink`, `white`, `grey`, or `"#rrggbb"`. | `"#3080ff"` |
 | `admin_tag.brackets` | boolean | true | true: `[Admin]`. false: `Admin`. An admin's `/tag brackets on` or `off` changes it for every admin and is kept over this; `/tag brackets default` goes back to it. | `false` |
 | `admin_tag.bold` | boolean | false | true: the tag is bold (the plain text overlay, without the browser helper, shows the colour only). | `true` |
+
+## The console's tools
+
+The optional `[console]` table: who may use each family of the F9 console's
+tools. Each is `"all"` (every player, the default: as before), `"admin"` (the
+keys in `admins.txt`, as for `/kick`) or `"off"`. Everyday commands and reads
+(`players`, `objects`, `report`, `nui status`, `ride`) always stay open.
+
+The server refuses a closed `share` and `drop` itself, whatever the game
+says, and nobody drops a car a server script made (`spawn_car`), whoever
+drives it. The other families run in the player's own game, which refuses
+them when the server says so: a changed game could still use them on its own
+screen, but nothing of theirs reaches the server. A player made an admin
+while playing gets the console's tools at their next join. Scripts read it
+with `console_access(id)` on the server and `console_access()` on the client.
+
+| Key | Type | Default | Allowed values and effect | Example value |
+| --- | --- | --- | --- | --- |
+| `console.cars` | string | `"all"` | `car`, `share`, `directcars`, `drop`. The server refuses `share` and `drop` itself. | `"admin"` |
+| `console.people` | string | `"all"` | `spawn`, `clone`, `walker`, `find`, `walk`, `stop`, `obey`, `health`, `del`. | `"admin"` |
+| `console.moves` | string | `"all"` | SixM's own `tp` (a resource's `/tp` keeps its own rules) and `spawnpoint`. | `"admin"` |
+| `console.code` | string | `"all"` | `eval`, `execute`, `nui press`. | `"off"` |
+| `console.tests` | string | `"all"` | `loopback`, `fakelook`, `marker`, `notice`. | `"admin"` |
 
 ## A welcome message and your own blocked names
 

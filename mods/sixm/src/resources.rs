@@ -2682,6 +2682,12 @@ impl Runtime {
             Ok(Value::Boolean(shared.borrow_mut().menu.publish(&owner, page)))
         })?;
         vm.function("", "IsTitleOverlayOpen", |_, ()| Ok(crate::map_visibility::open()))?;
+        // Which families of the F9 console's tools this player may use here
+        // (the server's `[console]`): all, from a server that didn't say.
+        vm.function("", "console_access", |lua, ()| {
+            let bits = crate::net::view().and_then(|v| v.console).unwrap_or(larp_net::proto::console::ALL);
+            sixm_script::to_lua(lua, &larp_net::proto::ConsoleAccess::table(bits))
+        })?;
         #[cfg(windows)]
         if name == larp_net::server::VOICE_RESOURCE {
             vm.function("voice", "wideband", move |_, ()| {

@@ -652,10 +652,64 @@ fn queue(m: &Mod, kind: Kind, model: u64, ahead: f32, walk_to: Option<Vector3>) 
     format!("{kind:?} of model {model:016x} queued; it appears when the model is in (see the log)")
 }
 
+/// The family of the F9 console's tools a line uses (`[console]` in the
+/// server's `server.toml`), if any: everyday commands and reads have none.
+fn console_family(line: &str, server_tp: bool) -> Option<u32> {
+    use larp_net::proto::console::*;
+    let mut w = line.split_whitespace();
+    Some(match (w.next()?, w.next()) {
+        ("car" | "share" | "directcars" | "drop", _) => CARS,
+        ("spawn" | "clone" | "walker" | "find" | "walk" | "stop" | "obey" | "health" | "del" | "delete", _) => PEOPLE,
+        // A resource's own /tp keeps its own rules.
+        ("tp", _) if !server_tp => MOVES,
+        ("spawnpoint", _) => MOVES,
+        ("eval" | "execute", _) | ("nui", Some("press")) => CODE,
+        ("loopback" | "fakelook" | "marker" | "notice", _) => TESTS,
+        _ => return None,
+    })
+}
+
+/// Why the console refuses `line` on this server, from the families it may
+/// use (`allowed`; None from a server that didn't say: all).
+fn console_closed(line: &str, server_tp: bool, allowed: Option<u32>) -> Option<String> {
+    let family = console_family(line, server_tp)?;
+    let allowed = allowed?;
+    if allowed & family != 0 { return None; }
+    let name = match family {
+        larp_net::proto::console::CARS => "car", larp_net::proto::console::PEOPLE => "people",
+        larp_net::proto::console::MOVES => "teleport", larp_net::proto::console::CODE => "code", _ => "test",
+    };
+    Some(format!("This server keeps the console's {name} tools for its admins (or has turned them off)."))
+}
+
+#[test]
+fn a_server_can_close_the_consoles_tool_families() {
+    use larp_net::proto::console::*;
+    assert_eq!(console_closed("car 1234", false, None), None, "an older server: all open");
+    assert_eq!(console_closed("car 1234", false, Some(ALL)), None);
+    assert!(console_closed("share", false, Some(ALL & !CARS)).is_some());
+    assert!(console_closed("drop 4", false, Some(0)).is_some());
+    assert!(console_closed("nui press a b", false, Some(ALL & !CODE)).is_some());
+    assert_eq!(console_closed("nui status", false, Some(0)), None, "reads stay open");
+    assert!(console_closed("tp 3", false, Some(ALL & !MOVES)).is_some());
+    assert_eq!(console_closed("tp 3", true, Some(0)), None, "a resource's /tp has its own rules");
+    for open in ["players", "objects", "report", "ride", "help", "outfit", "servers", "connect 1.2.3.4"] {
+        assert_eq!(console_closed(open, false, Some(0)), None, "{open}");
+    }
+    for (line, bit) in [("spawn", PEOPLE), ("del 3", PEOPLE), ("eval x print(1)", CODE), ("execute say hi", CODE),
+        ("spawnpoint here", MOVES), ("marker", TESTS), ("directcars test", CARS)] {
+        assert!(console_closed(line, false, Some(ALL & !bit)).is_some(), "{line}");
+        assert_eq!(console_closed(line, false, Some(bit)), None, "{line}");
+    }
+}
+
 pub(crate) fn command(m: &Mod, line: &str) -> Result<String, String> {
     protect_story(m);
     let mut w = line.split_whitespace();
     let player_model = || game::player_ped(m).and_then(|p| world::model_of(m, p)).unwrap_or(world::PLAYER_MODEL_FALLBACK);
+    if let Some(no) = console_closed(line, resources::takes_tp(), net::view().and_then(|v| v.console)) {
+        return Err(no.into());
+    }
     match w.next().unwrap_or("help") {
         "help" => Ok(HELP.into()),
         "held" => held::command(m, &w.collect::<Vec<_>>()),

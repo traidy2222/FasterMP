@@ -71,7 +71,14 @@ scripts; running client scripts get the next chance, then the server.
 ## F9: everyday use
 
 The [SixM console](../../mods/sixm/src/lib.rs) is local. None of its
-built-ins needs a server admin role. Commands that use a session, resource,
+built-ins needs a server admin role, unless the server keeps a family of its
+tools for its admins or turns it off (`[console]` in
+[server.toml](../hosting/server-toml.md#the-consoles-tools)): cars (`car`,
+`share`, `directcars`, `drop`), people (`spawn`, `clone`, `walker`, `find`,
+`walk`, `stop`, `obey`, `health`, `del`), moves (SixM's own `tp`,
+`spawnpoint`), code (`eval`, `execute`, `nui press`) and tests (`loopback`,
+`fakelook`, `marker`, `notice`). The console then says so in one line.
+Commands that use a session, resource,
 game character or runner feature need it available. Server rules still
 apply, including permissions on commands sent through `execute`.
 

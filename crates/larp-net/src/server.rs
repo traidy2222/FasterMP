@@ -119,6 +119,9 @@ pub struct ServerOptions {
     /// Fluxer passes: whose are taken, whether one is needed
     /// ([`crate::fluxer`]). `None`, no word of Fluxer.
     pub fluxer: Option<FluxerOptions>,
+    /// `[console]`: who may use the F9 console's tools (all, by default).
+    /// The server refuses a closed `share` and `drop` itself.
+    pub console: crate::proto::ConsoleAccess,
 }
 
 /// How a server takes Fluxer passes. The server list's are always taken.
@@ -211,7 +214,7 @@ pub fn reach(kind: ImpactKind) -> f32 {
 
 impl Default for ServerOptions {
     fn default() -> Self {
-        ServerOptions { bind: SocketAddr::from(([0, 0, 0, 0], crate::proto::DEFAULT_PORT)), max_players: 64, builds: BuildPolicy::default(), world: World::default(), cert: None, event_limit: Some(Limit::default()), character_names: None, introduce: None, behind_router: false, held: false, wanted: true, compact_voice: true, idle: true, fluxer: None }
+        ServerOptions { console: Default::default(), bind: SocketAddr::from(([0, 0, 0, 0], crate::proto::DEFAULT_PORT)), max_players: 64, builds: BuildPolicy::default(), world: World::default(), cert: None, event_limit: Some(Limit::default()), character_names: None, introduce: None, behind_router: false, held: false, wanted: true, compact_voice: true, idle: true, fluxer: None }
     }
 }
 
@@ -645,6 +648,11 @@ impl ObjectRelay {
 }
 
 struct Hub {
+    /// [`ServerOptions::console`].
+    console: crate::proto::ConsoleAccess,
+    /// Cars a server script made (`spawn_car`): no player may drop one,
+    /// whoever drives it now.
+    script_cars: std::collections::HashSet<u32>,
     held: bool,
     /// [`ServerOptions::wanted`].
     wanted: bool,
@@ -727,6 +735,7 @@ impl Hub {
     }
 
     fn remove_object(&mut self, id: u32) -> Option<NetObject> {
+        self.script_cars.remove(&id);
         self.grants.remove(&id);
         self.object_relays.remove(&id);
         self.script_looks.retain(|queued| *queued != id);
@@ -1615,6 +1624,11 @@ impl Handle {
             if gone.is_empty() { String::new() } else { format!(" ({} taken away)", gone.len()) }));
     }
 
+    /// `[console]`: who may use the F9 console's tools here.
+    pub fn console(&self) -> crate::proto::ConsoleAccess {
+        hub(&self.hub).console
+    }
+
     /// A shared car `ahead` metres in front of player `owner`, theirs to
     /// run. None without their place, a model, or room for another.
     pub fn spawn_car(&self, owner: u32, model: u64, ahead: f32) -> Option<u32> {
@@ -1628,6 +1642,7 @@ impl Handle {
         (self.log)(said);
         let msg = msg?;
         let ServerMsg::Object { object } = &msg else { return None };
+        hub(&self.hub).script_cars.insert(object.id);
         Some(object.id)
     }
 
@@ -1764,6 +1779,8 @@ pub async fn start_with_rules(options: ServerOptions, file: Option<std::path::Pa
         fluxer: options.fluxer.clone().map(Arc::new),
         resources: BTreeMap::new(),
         held: options.held,
+        console: options.console,
+        script_cars: Default::default(),
         wanted: options.wanted,
         idle: options.idle,
         compact_voice: options.compact_voice,
@@ -2413,6 +2430,42 @@ fn follows_ambient_at(h: &Hub, id: u32, at: [f32; 3]) -> bool {
         && follower.pos.zip(leader.pos).is_some_and(|(pf, pl)| follower_ambient_overlap(pf, pl, at))
 }
 
+/// Why player `id`'s `msg` is refused by `[console]`: a line for the log,
+/// and one for them. None: it goes on as before.
+///
+/// A player's `Spawn` is the console's `share` (a server script's car is
+/// made by the server, not this way). Their `Remove` of a car a script made
+/// is always refused, as is one of a car made by `share` where they may not
+/// use the car tools. Street, parked and NPC objects are untouched.
+fn console_refusal(shared: &Shared, roles: &Roles, id: u32, msg: &ClientMsg) -> Option<(String, &'static str)> {
+    if !matches!(msg, ClientMsg::Spawn { .. } | ClientMsg::Remove { .. }) { return None; }
+    // The admins before the hub, as a join takes them: never the other way round.
+    let who = hub(shared).peers.get(&id).map(|p| (p.info.key.clone(), p.fluxer.clone()));
+    let is = who.is_some_and(|(key, fluxer)| {
+        is_admin(&roles.read().unwrap_or_else(|e| e.into_inner()), &key, fluxer.as_ref())
+    });
+    let h = hub(shared);
+    let admin = || is;
+    let closed = |admin: bool| match h.console.cars {
+        crate::proto::Access::All => None,
+        crate::proto::Access::Admin if admin => None,
+        crate::proto::Access::Admin => Some("Only this server's admins can use the console's car tools."),
+        crate::proto::Access::Off => Some("This server has turned off the console's car tools."),
+    };
+    match msg {
+        ClientMsg::Spawn { .. } => closed(admin()).map(|tell| (format!("#{id} may not share a car here ([console] cars)"), tell)),
+        ClientMsg::Remove { object } if h.script_cars.contains(object) =>
+            Some((format!("#{id} may not remove object {object}: a server script's car"), "A car a server script made can't be dropped.")),
+        ClientMsg::Remove { object } => {
+            let made = h.objects.get(object).is_some_and(|o| o.kind == ObjectKind::Vehicle
+                && o.street.is_none() && o.parked_source.is_none() && o.tag == 0);
+            if !made { return None; }
+            closed(admin()).map(|tell| (format!("#{id} may not remove object {object} ([console] cars)"), tell))
+        }
+        _ => None,
+    }
+}
+
 /// Player `id` asks for something with a shared object: an answer to log,
 /// and what to tell everyone.
 fn object_msg(shared: &Shared, id: u32, msg: ClientMsg) -> (String, Option<ServerMsg>) {
@@ -2942,6 +2995,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
             guest_key(&nonce, h.character_names.is_some() || h.whitelist.requires_identity(),
                 h.peers.values().any(|p| p.claimed_key == claimed_key))?
         };
+        let console_admin = is_admin(&admins, &key, account.as_ref());
         drop(admins);
         // The pre-proof check is only a fast rejection. Reserve under this
         // lock together with admission, after proving the player's identity.
@@ -2959,7 +3013,9 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
         let resources = h.resources.values().map(Bundle::reference).collect::<Vec<_>>();
         let has_chat = resources.iter().any(|r| r.name == "chat");
         let bits = welcome_bits(mod_v1, h.wanted, h.compact_voice);
+        let console = h.console.bits(console_admin);
         let mut welcome = ServerMsg::Welcome {
+            console: Some(console),
             id: h.ids.get(&key).copied().unwrap_or(h.next_id), players: others, world: h.world_now(),
             objects: Vec::new(), resources, street_session, things, mod_v1: bits, vehicle_looks: Some(true),
             same_build: builds.same.then_some(crate::BUILD),
@@ -3450,6 +3506,12 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                         if let Some(s) = heard { s.respawned(&me); }
                     }
                     m @ (ClientMsg::Spawn { .. } | ClientMsg::Share { .. } | ClientMsg::Take { .. } | ClientMsg::Remove { .. }) => {
+                        // The console's `share` and `drop`, where `[console]` closes them.
+                        if let Some((said, tell)) = console_refusal(&shared, &roles, id, &m) {
+                            log(said);
+                            send_to(&shared, id, ServerMsg::Notice { text: tell.into() });
+                            continue;
+                        }
                         let (said, _) = object_msg(&shared, id, m);
                         if !said.is_empty() {
                             log(said);
@@ -3837,6 +3899,7 @@ fn a_server_for_its_own_build_turns_every_other_away() {
 fn welcome_keeps_small_bytes_and_spills_a_busy_zone_once_before_changes() {
     use crate::proto::{MAX_MESSAGE, VehicleLooks, checked_body};
     let envelope = |objects| ServerMsg::Welcome {
+        console: Some(crate::proto::console::ALL),
         id: 25, players: vec![PlayerInfo { id: 1, name: "quoted \"text\"".into(), key: "a".repeat(64), fluxer: Some("1".repeat(20)) }],
         world: World::default(), objects, things: None, street_session: Some(123), mod_v1: Some(1), vehicle_looks: Some(true),
         same_build: None,
@@ -4058,7 +4121,7 @@ mod car_looks_tests {
         assert_eq!(upload.parts, full.parts[..64]);
         assert_eq!(upload.parts[0], (VEHICLE_LOOKS_SLOT_LIVERY, 500));
         assert!(!upload.parts_complete);
-        let mut hello = ServerMsg::Welcome { id: 3, players: vec![], world: World::default(),
+        let mut hello = ServerMsg::Welcome { console: None, id: 3, players: vec![], world: World::default(),
             objects: vec![object.clone()], resources: vec![], things: None, street_session: None,
             mod_v1: None, vehicle_looks: Some(true), same_build: None };
         project_looks(&mut hello, old);
