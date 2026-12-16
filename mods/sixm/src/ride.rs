@@ -1266,6 +1266,9 @@ fn guard_driver_seat(m: &Mod) {
         target_car
     };
     let driver = world::ped_in_seat(m, target_car, -1).filter(|&d| d != me);
+    // Never silently (#391): the player is told, and the log says so.
+    m.log(&format!("ride: moved off the wheel of {target_car}: another player has the controls"));
+    crate::ui::notify(m, "Another player has the controls", 3000);
     let _ = rescue_from_driver_seat(m, me, target_car, None, driver);
 }
 

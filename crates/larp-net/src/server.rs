@@ -1095,6 +1095,47 @@ fn owner_driving(h: &Hub, o: &NetObject) -> bool {
         p.driver_hold.is_some_and(|(id,at)| id == o.id && at.elapsed() < Duration::from_secs(2)))
 }
 
+/// Whether a car's owner sits at its wheel by their last state (2 s or
+/// newer), driving or not yet: seated there, engine off, or the driving flag
+/// not come yet. The near tie of #391: a pilot sat down, and a second player
+/// boarding a second later took the helicopter, as the pilot's "driving" had
+/// not reached the server. The owner keeps a car they sit at the wheel of; a
+/// friend still drives the owner's car while the owner rides as a passenger.
+fn owner_at_wheel(h: &Hub, o: &NetObject) -> bool {
+    o.kind == ObjectKind::Vehicle && h.peers.get(&o.owner).is_some_and(|p| at_wheel(
+        p.seat_parent == Some(o.id), p.seat, p.raw_pose.map(|(at, t)| (at, t.elapsed())),
+        p.car.map(|(model, _, seat, t)| (model, seat, t.elapsed())), o.model, o.pos))
+}
+
+/// [`owner_at_wheel`] from the owner's last state: in this very car (its
+/// seat link) at seat -1, or, where the link isn't settled yet, in a car of
+/// this model at seat -1 within a few metres of it.
+fn at_wheel(linked: bool, seat: i8, pose: Option<([f32; 3], Duration)>, car: Option<(u64, i8, Duration)>,
+            model: u64, at: [f32; 3]) -> bool {
+    let fresh = |t: Duration| t < Duration::from_secs(2);
+    let Some((pos, _)) = pose.filter(|(_, t)| fresh(*t)) else { return false };
+    (linked && seat == -1)
+        || car.is_some_and(|(m, s, t)| m == model && s == -1 && fresh(t) && dist(pos, at) <= 6.0)
+}
+
+#[test]
+fn a_take_is_refused_while_the_owner_sits_at_the_wheel() {
+    let s = Duration::from_secs;
+    let here = Some(([0.0; 3], s(0)));
+    // Seated as the pilot, driving or not.
+    assert!(at_wheel(true, -1, here, None, 7, [1.0, 0.0, 0.0]));
+    // Seated, the link not settled: the same model, right there.
+    assert!(at_wheel(false, 0, here, Some((7, -1, s(0))), 7, [3.0, 0.0, 0.0]));
+    // A passenger owner lets a friend drive.
+    assert!(!at_wheel(true, 0, here, Some((7, 0, s(0))), 7, [1.0, 0.0, 0.0]));
+    // Got out, or not heard from: the car may go.
+    assert!(!at_wheel(false, crate::proto::NO_SEAT, here, None, 7, [1.0, 0.0, 0.0]));
+    assert!(!at_wheel(true, -1, Some(([0.0; 3], s(2))), None, 7, [1.0, 0.0, 0.0]));
+    // Another car of the same model elsewhere.
+    assert!(!at_wheel(false, -1, here, Some((7, -1, s(0))), 7, [30.0, 0.0, 0.0]));
+    assert!(!at_wheel(false, -1, here, Some((8, -1, s(0))), 7, [1.0, 0.0, 0.0]));
+}
+
 // A parked tag describes creation, not current occupancy. A fresh exact
 // seat receipt must beat ambient retirement (including cross-channel races).
 fn occupied_parked(h: &Hub, o: &NetObject) -> bool {
@@ -2463,6 +2504,9 @@ fn object_msg(shared: &Shared, id: u32, msg: ClientMsg) -> (String, Option<Serve
             }
             if h.objects.get(&object).is_some_and(|o| owner_driving(&h, o)) {
                 return (String::new(), None);
+            }
+            if let Some(owner) = h.objects.get(&object).filter(|o| owner_at_wheel(&h, o)).map(|o| o.owner) {
+                return (format!("#{id} may not take object {object}: #{owner} sits at its wheel"), None);
             }
             let Some(claimant) = h.peers.get(&id) else { return (String::new(), None) };
             let Some((near,stamp))=claimant.raw_pose else {return (String::new(),None)};
