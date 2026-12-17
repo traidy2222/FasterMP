@@ -1,0 +1,340 @@
+#![forbid(unsafe_code)]
+use super::{fit, format::*, hook::Find};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+type R<T> = Result<T, &'static str>;
+fn word(b: &[u8], at: usize) -> R<u32> {
+    Ok(u32::from_le_bytes(
+        b.get(at..at + 4).ok_or("short block")?.try_into().unwrap(),
+    ))
+}
+pub(super) fn layout(b: &[u8]) -> R<(usize, [u8; 5])> {
+    if b.len() < 128 || word(b, 0)? != (128 << 7 | 0x42) {
+        return Err("expected packed positions");
+    }
+    let mut formats = [0; 5];
+    let mut first = b.len();
+    let mut offsets = [0; 5];
+    for i in 0..8 {
+        let w = word(b, i * 4)?;
+        if w == 0 {
+            continue;
+        }
+        if i >= 5 {
+            return Err("extra stream");
+        }
+        formats[i] = (w & 127) as u8;
+        offsets[i] = (w >> 7) as usize;
+        if i > 0 {
+            first = first.min(offsets[i]);
+        }
+    }
+    if !matches!(
+        formats,
+        [0x42, 0x26, 0x21, 0, 0] | [0x42, 0x26, 0x21, 0x28 | 0x42, 0x28 | 0x42]
+    ) || first <= 128
+        || !(first - 128).is_multiple_of(8)
+    {
+        return Err("unknown packed layout");
+    }
+    let n = (first - 128) / 8;
+    if !(3..=MAX_CORNERS).contains(&n) {
+        return Err("corner count");
+    }
+    let mut end = 128;
+    for i in [0, 2, 1, 3, 4] {
+        if formats[i] == 0 {
+            continue;
+        }
+        if offsets[i] != end {
+            return Err("unexpected stream order or padding");
+        }
+        end += n * if formats[i] == 0x42 { 8 } else { 4 };
+    }
+    if end > b.len() {
+        return Err("truncated streams");
+    }
+    Ok((n, formats))
+}
+fn pack([x, y, z]: [u64; 3]) -> u64 {
+    x << 48 | (y >> 8) << 32 | z << 8 | (y & 255)
+}
+fn oct([x, y, z]: [f32; 3]) -> u32 {
+    let len = x.abs() + y.abs() + z.abs();
+    let (x, y) = (x / len, y / len);
+    let (x, y) = if z < 0. {
+        ((1. - y.abs()).copysign(x), (1. - x.abs()).copysign(y))
+    } else {
+        (x, y)
+    };
+    let enc = |v: f32| ((1. + v) * 512.).round().clamp(0., 1023.) as u32;
+    enc(x) | (enc(y) << 10)
+}
+/// Only the identity remap profile. Keep each cluster's original count,
+/// references, bounds metadata and order. Never move a face across clusters.
+fn triangles(b: &mut [u8], n: usize, p: &Part) -> R<()> {
+    let k = (word(b, 0)? ^ 0x80000000) as usize;
+    let t = word(b, 4)? as usize;
+    if !(1..=2048).contains(&k) || t > MAX_TRIANGLES || word(b, 8)? as usize != n {
+        return Err("unknown triangle header or pair mismatch");
+    }
+    fit::budget(
+        p,
+        fit::Slots {
+            target: p.target,
+            corners: n,
+            triangles: t,
+        },
+    )?;
+    let start = 12 + 16 * k;
+    let map = start + 4 * t;
+    if map + 2 * n > b.len() {
+        return Err("short remap");
+    }
+    for i in 0..n {
+        if b[map + 2 * i..map + 2 * i + 2] != (i as u16).to_le_bytes() {
+            return Err("expected identity remap");
+        }
+    }
+    let (mut vi, mut ti) = (0usize, 0usize);
+    for j in 0..k {
+        let at = 12 + j * 16;
+        let a = word(b, at)? as usize;
+        let (nv, nt) = ((a & 127) + 1, ((a >> 7) & 127) + 1);
+        if a & 0xc000 != 0
+            || !(3..=126).contains(&nv)
+            || nt > 76
+            || vi + nv > n
+            || ti + nt > t
+            || ti > 65535
+            || word(b, at + 4)? as usize != (vi | ti << 16)
+        {
+            return Err("unsupported cluster counts");
+        }
+        for row in ti..ti + nt {
+            let index = start + 4 * row;
+            let prev = word(b, index)?;
+            if prev >> 21 != j as u32
+                || [0, 7, 14]
+                    .iter()
+                    .any(|&s| ((prev >> s) & 127u32) as usize >= nv)
+            {
+                return Err("bad stock face");
+            }
+            let mut out = (j as u32) << 21;
+            if let Some(face) = p.triangles.get(row) {
+                for (&v, shift) in face.iter().zip([0, 7, 14]) {
+                    let v = v as usize;
+                    if !(vi..vi + nv).contains(&v) {
+                        return Err("face crosses stock cluster");
+                    }
+                    out |= ((v - vi) as u32) << shift;
+                }
+            }
+            b[index..index + 4].copy_from_slice(&out.to_le_bytes());
+        }
+        vi += nv;
+        ti += nt;
+    }
+    if (vi, ti) != (n, t) {
+        return Err("incomplete cluster coverage");
+    }
+    Ok(())
+}
+fn points(b: &mut [u8], p: &Part, s: Stock, n: usize) -> R<()> {
+    let normal = (word(b, 8)? >> 7) as usize;
+    for i in 0..n {
+        let c = p.corners.get(i).unwrap_or(&p.corners[0]);
+        let mut code = [0; 3];
+        for a in 0..3 {
+            let f = |j: usize| word(b, 96 + 4 * j).map(|x| f32::from_bits(x) as f64);
+            let (lo, step) = (f(2 - a)?, f(6 - a)?);
+            if !lo.is_finite() || !step.is_finite() || step < 0. {
+                return Err("bad transform");
+            }
+            let v = c.position[a] as f64;
+            let q = if step == 0. {
+                if v != lo {
+                    return Err("flat axis");
+                }
+                0.
+            } else {
+                ((v - lo) / step).round()
+            };
+            let max = if a == 0 { 65535. } else { 16777215. };
+            let back = lo + step * q;
+            if !(0.0..=max).contains(&q) || back < s.low[a] as f64 || back > s.high[a] as f64 {
+                return Err("outside encoded box");
+            }
+            code[a] = q as u64;
+        }
+        let pos = 128 + i * 8;
+        b[pos..pos + 8].copy_from_slice(&pack(code).to_le_bytes());
+        let at = normal + 4 * i;
+        let v = word(b, at)? & !0xfffff | oct(c.normal);
+        b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    Ok(())
+}
+struct Entry {
+    before: Vec<u8>,
+    after: Vec<u8>,
+    offered: AtomicUsize,
+}
+#[derive(Default)]
+pub(super) struct Swaps(Vec<Entry>, std::sync::atomic::AtomicBool);
+impl Swaps {
+    pub(super) fn disable(&self) {
+        self.1.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(super) fn add(&mut self, p: &Part, s: Stock, v: Vec<u8>, t: Vec<u8>) -> R<()> {
+        if p.target != s.target {
+            return Err("target changed");
+        }
+        let (n, _) = layout(&v)?;
+        let mut new_v = v.clone();
+        let mut new_t = t.clone();
+        triangles(&mut new_t, n, p)?;
+        points(&mut new_v, p, s, n)?;
+        for (before, after) in [(v, new_v), (t, new_t)] {
+            self.0.push(Entry {
+                before,
+                after,
+                offered: AtomicUsize::new(0),
+            });
+        }
+        Ok(())
+    }
+    pub(super) fn status(&self) -> String {
+        self.0
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                format!(
+                    "pair {i} offered points={} triangles={}",
+                    p[0].offered.load(Relaxed),
+                    p[1].offered.load(Relaxed)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+}
+impl Find for Swaps {
+    fn wants(&self, len: usize) -> bool {
+        self.0.iter().any(|x| x.before.len() == len)
+    }
+    fn find(&self, b: &[u8]) -> Option<&[u8]> {
+        // Capture already verified SHA-256. Compare every byte on each reload.
+        if self.1.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        let e = self.0.iter().find(|e| e.before.as_slice() == b)?;
+        e.offered.fetch_add(1, Relaxed);
+        Some(&e.after)
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn vector() {
+        assert_eq!(
+            pack([0x1234, 0x56789a, 0xabcdef]).to_le_bytes(),
+            [0x9a, 0xef, 0xcd, 0xab, 0x78, 0x56, 0x34, 0x12]
+        );
+        assert_eq!(oct([0., 0., 1.]), 0x80200);
+        assert_eq!(oct([1., 0., 0.]), 0x803ff);
+    }
+    #[test]
+    fn reload() {
+        let s = Swaps(
+            vec![Entry {
+                before: vec![1],
+                after: vec![3],
+                offered: AtomicUsize::new(0),
+            }],
+            false.into(),
+        );
+        assert!(s.find(&[2]).is_none());
+        for _ in 0..2 {
+            assert_eq!(s.find(&[1]), Some(&[3u8][..]))
+        }
+    }
+
+    #[test]
+    fn complete_pair() {
+        let mut v = vec![0u8; 128 + 24 * 4];
+        let put =
+            |b: &mut [u8], at: usize, val: u32| b[at..at + 4].copy_from_slice(&val.to_le_bytes());
+        for (i, (off, f)) in [
+            (128, 0x42),
+            (176, 0x26),
+            (160, 0x21),
+            (192, 0x28),
+            (208, 0x28),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            put(&mut v, 4 * i, off << 7 | f)
+        }
+        for i in 4..7 {
+            put(&mut v, 96 + i * 4, 1f32.to_bits())
+        }
+        v[192..].fill(77);
+        let mut t = vec![0; 44];
+        for (at, x) in [(0, 0x80000001), (4, 2), (8, 4), (12, 3 | 128)] {
+            put(&mut t, at, x)
+        }
+        for i in 0..4 {
+            t[36 + i * 2] = i as u8
+        }
+        let target = Target {
+            lod: 0,
+            part: 0,
+            vertices: Fingerprint {
+                sha256: [1; 32],
+                len: 224,
+            },
+            indices: Fingerprint {
+                sha256: [2; 32],
+                len: 44,
+            },
+        };
+        let stock = Stock {
+            target,
+            low: [0.; 3],
+            high: [1.; 3],
+        };
+        let p = Part {
+            target,
+            corners: [[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]]
+                .map(|position| Corner {
+                    position,
+                    normal: [0., 0., 1.],
+                    rgba: [0; 4],
+                })
+                .to_vec(),
+            triangles: vec![[0, 1, 2]],
+        };
+        let mut s = Swaps::default();
+        assert!(s.add(&p, stock, v.clone(), t[..38].to_vec()).is_err());
+        assert!(!s.wants(v.len()));
+        s.add(&p, stock, v.clone(), t.clone()).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| assert_eq!(&s.find(&v).unwrap()[192..], &v[192..]));
+            scope.spawn(|| {
+                let b = s.find(&t).unwrap();
+                assert_eq!(word(b, 28), Ok(128 | 2 << 14));
+                assert_eq!(word(b, 32), Ok(0))
+            });
+        });
+        assert_eq!(word(s.find(&v).unwrap(), 160).unwrap() & 0xfffff, 0x80200);
+        s.disable();
+        assert!(s.find(&t).is_none());
+    }
+}
