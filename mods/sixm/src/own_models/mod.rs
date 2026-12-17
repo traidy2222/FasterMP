@@ -296,6 +296,14 @@ pub(super) fn command(m: &larp_mod_api::Mod, line: &str) -> Result<String, Strin
     BUSY.store(true, Release);
     Ok(msg.into())
 }
+/// The game was found off the game's threads ([`hook`]): try again on the next tick.
+pub(super) fn wake() {
+    if let Ok(mut s) = STATE.lock() {
+        s.stuck = false;
+    }
+    DIRTY.store(true, Release);
+    BUSY.store(true, Release);
+}
 pub(super) fn tick(m: &larp_mod_api::Mod) {
     if !BUSY.load(Acquire) {
         return;

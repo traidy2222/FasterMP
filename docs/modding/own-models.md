@@ -15,8 +15,12 @@ Tested in the game: six kiosks along the shore showed a diamond instead, from th
   stays, so your shape can't be walked through differently.
 - **Can't yet:** larger shapes, new models (a new name), and pictures.
 - **Runners:** works on any runner that runs this build of the game, not only larp. FasterMP finds
-  the game by its own code, whatever the runner calls it. If it can't find this build, `models`
-  says "another build of the game" and nothing is changed.
+  the game by its own code, whatever the runner calls it. Nothing is changed if:
+  - `models` says "the game isn't found": the runner loads it where FasterMP can't see it. If it
+    says "not found yet", FasterMP is still looking: the server's models go on by themselves once
+    it's found, and for your own run `models on` again.
+  - `models` says "the game is found, but its code here is not the build own models are for": it's
+    another version of the game.
 
 ## Steps
 

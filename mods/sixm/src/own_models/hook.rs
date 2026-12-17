@@ -13,7 +13,7 @@
 //! passes on. Unloading clears that and waits until nobody is in it, and a new
 //! copy of sixm finds the hook again.
 
-use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -279,6 +279,36 @@ fn drained(page: usize, within: Duration) -> bool {
     true
 }
 
+/// A search of memory for the game is running (off the game's threads).
+static LOOKING: AtomicBool = AtomicBool::new(false);
+/// A search ran and didn't find it.
+static NOT_THERE: AtomicBool = AtomicBool::new(false);
+
+/// The game, as found already: under larp's name for it, or by `pool`'s search at load (matched
+/// by the game's own code, under any runner's name or none). Never searches memory here: this runs
+/// on the game's threads, and a search of every region once stood the game still until its
+/// watchdog ended it. If it isn't known yet, one search starts on a thread of its own, and the
+/// server's models are tried again once it finds the game.
+fn base() -> Result<usize, String> {
+    if let Some(base) = crate::pool::title_at_hand() {
+        return Ok(base);
+    }
+    if NOT_THERE.load(Ordering::Acquire) {
+        return Err("the game isn't found: this runner loads it where FasterMP can't see it, or it's another build".into());
+    }
+    if !LOOKING.swap(true, Ordering::AcqRel) {
+        std::thread::spawn(|| {
+            let found = crate::pool::title_if_there().is_some();
+            NOT_THERE.store(!found, Ordering::Release);
+            LOOKING.store(false, Ordering::Release);
+            if found {
+                super::wake();
+            }
+        });
+    }
+    Err("the game isn't found yet; looking for it (the server's models go on by themselves once it is; for yours, `models on` again)".into())
+}
+
 /// Changes what [`look`] works with: it is taken out, everybody in it comes
 /// out, and it goes back in. Buffers in between pass as they are.
 fn change(how: impl FnOnce(&mut Work)) -> Result<(), String> {
@@ -297,12 +327,9 @@ fn change(how: impl FnOnce(&mut Work)) -> Result<(), String> {
     how(&mut work);
     let any = work.find.is_some() || work.see.is_some();
     if any && page == 0 {
-        // Under larp's name for it, or under any other runner's (another name, or mapped by hand):
-        // `pool` checks the game's own code, and `hook` checks the site's bytes before writing.
-        let Some(base) = crate::pool::title_if_there() else {
-            return Err("another build of the game".into());
-        };
-        page = hook(base + SITE_AT, base + MAKE_AT)?;
+        let base = base()?;
+        page = hook(base + SITE_AT, base + MAKE_AT)
+            .map_err(|e| format!("the game is found, but its code here is not the build own models are for ({e})"))?;
         // A copy before this one cleared its own on unload.
         give(page, false);
         PAGE.store(page, Ordering::Release);
