@@ -405,7 +405,7 @@ mod ps5 {
     const FRAME: usize = 320;
     struct Mic { send: SyncSender<Capture>, gate: Arc<AtomicBool>, resample: Resampler }
     static MIC: Mutex<Option<Mic>> = Mutex::new(None);
-    static OUT: Mutex<VecDeque<Vec<u8>>> = Mutex::new(VecDeque::new());
+    pub(super) static OUT: Mutex<VecDeque<Vec<u8>>> = Mutex::new(VecDeque::new());
 
     pub enum Stream {
         Mic,
@@ -483,10 +483,13 @@ mod ps5 {
     }
 
     /// Frames for the PS5: what the mixer made since the last call, the push-to-talk flag set on each, and the flag
-    /// alone when it changes or every half second, so the game knows to send its mic and that voice is on.
+    /// alone when it changes or every half second, so the game knows whether to send its mic. With voice off (not
+    /// joined, no voice resource, failed) nothing is played and the flag is 0, still sent on a change and every half
+    /// second: the console never keeps its mic open on a flag the bridge stopped meaning.
     pub fn to_ps5(on: bool, talk: bool, last: &mut (bool, Instant)) -> Vec<Vec<u8>> {
         let mut out: Vec<Vec<u8>> = OUT.lock().map(|mut q| q.drain(..).collect()).unwrap_or_default();
-        if !on { return Vec::new(); }
+        if !on { out.clear(); }
+        let talk = on && talk;
         let flag = u8::from(talk);
         for b in &mut out { b[5] = flag; }
         if out.is_empty() && (last.0 != talk || last.1.elapsed() >= Duration::from_millis(500)) {
@@ -497,6 +500,16 @@ mod ps5 {
         if !out.is_empty() { *last = (talk, Instant::now()); }
         out
     }
+}
+
+/// The PS5 is gone (no packet for 5 s) or replaced: one SPEAK with flag 0 to where it was, so a console that comes
+/// back, or a payload still running there, doesn't go on sending its mic on the last flag it heard.
+#[cfg(feature = "voice-link")]
+pub fn release_ps5() -> Vec<u8> {
+    if let Ok(mut q) = ps5::OUT.lock() { q.clear(); }
+    let mut b = b"SXB1".to_vec();
+    b.extend_from_slice(&[crate::wire::T_SPEAK, 0, 0, 0]);
+    b
 }
 
 impl Audio {
@@ -621,5 +634,30 @@ impl Voice {
     /// The mic and speakers: 0 not opened yet, 1 working, 2 failed.
     pub fn devices(&self) -> (u8, u8) {
         self.audio.as_ref().map_or((0, 0), |a| (a.input.load(Ordering::Acquire), a.output.load(Ordering::Acquire)))
+    }
+}
+
+#[cfg(all(test, feature = "voice-link"))]
+mod ps5_mic_tests {
+    use super::*;
+
+    fn flags(frames: &[Vec<u8>]) -> Vec<u8> { frames.iter().map(|b| b[5]).collect() }
+
+    #[test]
+    fn voice_off_tells_the_console_to_stop_its_mic() {
+        let mut last = (true, Instant::now());
+        // talk still held, but voice went off (resource stopped, disconnected): flag 0 at once, on the change
+        assert_eq!(flags(&to_ps5(false, true, &mut last)), vec![0]);
+        assert!(!last.0);
+        // and again every half second while it stays off, so a lost packet doesn't leave the mic open
+        last.1 = Instant::now() - Duration::from_millis(600);
+        assert_eq!(flags(&to_ps5(false, true, &mut last)), vec![0]);
+        // voice back on with talk held: flag 1
+        assert_eq!(flags(&to_ps5(true, true, &mut last)), vec![1]);
+    }
+
+    #[test]
+    fn a_release_is_a_flag_only_speak_of_0() {
+        assert_eq!(release_ps5(), b"SXB1\x0e\x00\x00\x00".to_vec());
     }
 }

@@ -321,6 +321,7 @@ fn main() {
     let mut panels: [Option<host::Panel>; 2] = [None, None];
     let mut notices: std::collections::VecDeque<String> = Default::default();
     let mut pad_held = 0u32;      // buttons held, newest PAD
+    let mut pad_seen = Instant::now() - Duration::from_secs(60); // when the newest PAD came
     let mut pad_edges = 0u32;     // pressed since the last script tick
     let mut last_host_tick = Instant::now();
     let mut capture_sent = (false, false);
@@ -350,6 +351,8 @@ fn main() {
 
     let mut ps5: Option<SocketAddr> = None;
     let mut ps5_seen = Instant::now() - Duration::from_secs(60);
+    #[cfg(feature = "voice-link")]
+    let mut ps5_was_live = false;
     let mut sent_to_ps5: HashMap<u32, u32> = HashMap::new(); // id -> last seq relayed
     let mut known: HashSet<u32> = HashSet::new();
     let mut from_ps5 = 0u64;
@@ -429,7 +432,17 @@ fn main() {
                 dropped += 1;
                 continue;
             }
-            if ps5 != Some(from) { log!("PS5 at {from}"); }
+            if ps5 != Some(from) {
+                log!("PS5 at {from}");
+                // a new session of the game side: nothing held or switched on carries over to it
+                #[cfg(feature = "voice-link")]
+                if let Some(old) = ps5 { let _ = sock.send_to(&voice::release_ps5(), old); }
+                if hot_mic { log!("hot mic off (a new PS5 session)"); }
+                hot_mic = false;
+                pad_held = 0;
+                #[cfg(feature = "voice-link")]
+                { speak_flag = (false, Instant::now() - Duration::from_secs(1)); }
+            }
             ps5 = Some(from);
             ps5_seen = Instant::now();
             match b[4] {
@@ -458,6 +471,7 @@ fn main() {
                     if let Some(p) = wire::get_pad(&b[5..]) {
                         pad_edges |= p & !pad_held;
                         pad_held = p;
+                        pad_seen = Instant::now();
                     }
                 }
                 wire::T_TEXT => {
@@ -563,6 +577,16 @@ fn main() {
             for id in view.players.keys() { client.ping(*id); }
         }
         let ps5_live = ps5.is_some() && ps5_seen.elapsed() < Duration::from_secs(5);
+        #[cfg(feature = "voice-link")]
+        if let (false, true, Some(to)) = (ps5_live, ps5_was_live, ps5) {
+            log!("PS5 silent for 5 s: mic released");
+            let _ = sock.send_to(&voice::release_ps5(), to);
+            speak_flag = (false, Instant::now());
+        }
+        #[cfg(feature = "voice-link")]
+        { ps5_was_live = ps5_live; }
+        // PAD comes on every change and about 5 times a second: a held button with no PAD for 1 s is not held any more
+        if pad_seen.elapsed() > Duration::from_secs(1) { pad_held = 0; }
         stage(6);
         if let (true, Some(to)) = (ps5_live, ps5) {
             // remote players' newest states
