@@ -1344,9 +1344,10 @@ fn serve(
             println!("{} games in your home won't see it by themselves (too many servers on this PC)", stamp());
         }
         let mut near_beat = tokio::time::interval(Duration::from_secs(3));
-        // On the list: a heartbeat now and every 90 s (a request of its own,
-        // off the server's threads).
-        let mut beats = tokio::time::interval(larp_net::list::HEARTBEAT_EVERY);
+        // On the list: a heartbeat now, then as often as the list's answer
+        // asks (`beat_every`: every 90 s on today's list, 30 s on one that
+        // doesn't say); a request of its own, off the server's threads.
+        let mut beats = tokio::time::interval(larp_net::list::HEARTBEAT_OLD);
         let mut last_beat: Option<tokio::time::Instant> = None;
         // The last thing said about the icon.
         let mut icon_said: Option<String> = None;
@@ -1436,6 +1437,8 @@ fn serve(
                 }
                 _ = beats.tick(), if reach.on_list() && !reach.waiting() => {
                     last_beat = Some(tokio::time::Instant::now());
+                    // The slowest rate every list that answered allows.
+                    let mut every: Option<Duration> = None;
                     for (to, last, mode) in &mut entries {
                         let mut listing = entry(to, *mode);
                         // Seen on the list before it goes.
@@ -1476,6 +1479,8 @@ fn serve(
                         // Said when it changes: listed, or why not.
                         let now = match said {
                             Ok(body) => {
+                                let e = larp_net::list::beat_every(&body);
+                                every = Some(every.map_or(e, |x| x.min(e)));
                                 // Where it is listed is kept, not shown.
                                 if let Some(at) = serde_json::from_str::<serde_json::Value>(&body).ok().and_then(|v| v["join"].as_str().map(str::to_owned)) {
                                     reach.listed(&at);
@@ -1488,6 +1493,12 @@ fn serve(
                             println!("{} {now}", stamp());
                             *last = Some(now);
                         }
+                    }
+                    // Failed beats keep the rate; a list that answers sets it.
+                    if let Some(every) = every
+                        && every != beats.period()
+                    {
+                        beats = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
                     }
                 }
                 line = lines.recv(), if console => match line {
