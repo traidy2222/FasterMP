@@ -186,6 +186,7 @@ commands you don't understand.
 | `npctasks` | `[on/off]` | Switch NPC copy walking tasks; no argument enables. |
 | `npcbare` | `[on/off]` | Switch NPC creation-only mode; no argument enables. |
 | `maps` | none | The objects of the servers' map files: entries, how many are in the game, how many the game has no model for, by resource. |
+| `parts` | `[radius]` / `hide <key> [radius]` / `show` | The game's own parts within `radius` m of you (default 5, at most 50): model key, kind, how many, the nearest one's place, and a ready `hide` entry for the nearest map part. `parts hide` takes one model out near you to see which part it is; `parts show` brings it back. |
 | `clearing` | `[on/off]` | Switch clearing of local people and cars; no argument enables. |
 | `directcars` | `[on/off/test]` | Inspect or switch queued vehicle creation; test requests a car. |
 | `loopback` | `off` or `on [rtt-ms [offset-m [auto]]]` | Simulate a local copy as player 99. Bare command enables (300 ms, 25 m). |

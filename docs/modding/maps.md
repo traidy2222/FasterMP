@@ -52,7 +52,14 @@ the sphere goes, so keep `radius` small where the same model stands nearby.
 - Stopping the resource or leaving the server brings the parts back.
 - At most 1024 hides in a game at once.
 
-The model of a stock part is its 16-hex key, as in `objects`.
+### Finding a part's model key
+
+Stand next to the part and type `mod sixm parts` in the game's console
+(`parts 2` for a 2 m sphere, up to 50). It lists the game's own parts there
+by model key, nearest first, with how many and where the nearest one stands.
+It ends with a `hide` entry for the nearest map part, ready to paste. To check
+which part a key is, `mod sixm parts hide 0x<key>` takes that model out near
+you, and `mod sixm parts show` brings it back.
 
 Only the game's own models can be placed. A model that is not in the game
 (new shapes, buildings of your own) is the next step.

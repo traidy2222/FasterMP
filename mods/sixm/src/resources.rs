@@ -1921,6 +1921,7 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<View>, local_server: 
             rt.wanted.clear();
             // The map tick runs only while connected: the map's objects and hides go now.
             crate::map_objects::clear(m);
+        crate::map_parts::clear(m);
         }
         if let Some((id,stamp,anchors,slot)) = rt.visit.take() && let Some(c) = client {
             let v = c.view();
@@ -2208,6 +2209,7 @@ pub fn stop_all(m: &Mod) {
         rt.god.clear_all(m);
         crate::car_tune::clear(m);
         crate::map_objects::clear(m);
+        crate::map_parts::clear(m);
         crate::list_menu::close(m);
         if let Some((h, _)) = rt.race_prompt.take() {
             crate::game_prompt::delete(m, h);
@@ -2470,6 +2472,7 @@ impl Runtime {
                 }
                 self.wanted.clear();
                 crate::map_objects::clear(m);
+        crate::map_parts::clear(m);
             }
             // A welcome names every resource that runs; it comes before the
             // client's Connected, so that one changes nothing here.
