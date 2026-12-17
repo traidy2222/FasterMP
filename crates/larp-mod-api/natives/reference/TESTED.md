@@ -70,12 +70,16 @@ work too, but nobody has written down that it does: try it with `mod call` first
 |---|---|
 | `bool _CAN_PED_USE_MOBILE_PHONE(Ped ped)` | Name from NotHGM/gta6-hash-database (MIT; sources onlymoisties, openrage). Live 194: true throughout on foot (in a car not tried). |
 | `bool _CAN_PED_USE_PHONE_CAMERA(Ped ped)` | Name from NotHGM/gta6-hash-database (MIT; sources onlymoisties, openrage). Live 194: true throughout on foot. |
+| `void _CREATE_MOBILE_PHONE_FOR_PED(Ped ped, Any unused, int state, float p3, bool p4, uint64_t model, bool p6)` | Static only, title+0x4C12940 -> 0x4C22140, which packs the arguments into the struct _CREATE_MOBILE_PHONE_FOR_PED_WITH_PARAMS takes. The handler never reads slot 2. `model` goes through the model store (title+0xBF810). |
+| `void _DESTROY_MOBILE_PHONE_FOR_PED(Ped ped, bool p1, bool p2)` | Static only, title+0x4C12E30 -> 0x4C1A2F0. Name from NotHGM/gta6-hash-database (MIT; sources onlymoisties, openrage). Live 194 (2026-12-17): (ped, false, false) puts the phone away on a clone or a player copy. |
 | `int _GET_CELL_CAM_FILTER_INDEX(Ped ped)` | Name from NotHGM/gta6-hash-database (MIT; sources onlymoisties, openrage). Live 194: 0 throughout, also with the camera open (whether the filter was changed is not known). |
 | `int _GET_CELL_CAM_LENS_INDEX(Ped ped)` | Name from NotHGM/gta6-hash-database (MIT; sources onlymoisties, openrage). Live 194: 0 throughout, also with the camera open (whether the lens was changed is not known). |
 | `Any _GET_MOBILE_PHONE_MODEL_FOR_PED(Ped ped)` | A 64-bit model hash, 0 for no ped. Name from NotHGM/gta6-hash-database (MIT; sources onlymoisties, openrage). Live 194: 27ff07a669b198f4 for the player throughout, the phone away or out. |
 | `int _GET_MOBILE_PHONE_STATE_FOR_PED(Ped ped)` | The state of the ped's phone: its phone component's +0x70, else a phone task's +0x290; -1 when it has none. What each value means is not known yet. Name from NotHGM/gta6-hash-database (MIT; sources onlymoisties, openrage). |
 | `int _GET_PLAYER_MOBILE_PHONE_MODE(Ped ped)` | The phone component's +0x90; 0 for a ped without one or not of kind 2. Name from NotHGM/gta6-hash-database (MIT; sources onlymoisties, openrage). Live 194: 0 until the camera was first opened, 1 from then on (also after the phone was put away). |
 | `bool _IS_PED_MOBILE_PHONE_ACTIVE(Ped ped)` | Name from NotHGM/gta6-hash-database (MIT; sources onlymoisties, openrage). Live 194: true for 20 ms to 1 s at each change of state (a move between states under way), false while the phone sits in one state or is away. Not 'the phone is out'. |
+| `void _SET_MOBILE_PHONE_STATE_FOR_PED(Ped ped, int state)` | Static only, title+0x4C16E80 -> 0x4C1A250. -1 takes the phone away (calls the destroy path with false, false). |
+| `void _SET_MOBILE_PHONE_TASK_STATE_FOR_PED(Ped ped, int state, bool p2, float p3)` | Static only, title+0x4C18380 -> 0x4C18420. Name from NotHGM/gta6-hash-database (MIT; sources onlymoisties, openrage). Live 194 (2026-12-17): (ped, 9, false, 0.0) on a clone with a phone out showed no difference. |
 
 ## NETWORK
 

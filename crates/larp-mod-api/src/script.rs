@@ -7847,8 +7847,6 @@ pub mod mobile {
         m.call(crate::natives::mobile::_GET_MOBILE_PHONE_STATE_FOR_PED, &Args::new().guid(ped)).map(|r| r.int())
     }
     /// `void _SET_MOBILE_PHONE_STATE_FOR_PED(Ped ped, int state)`
-    ///
-    /// **Not live-tested**: named and laid out from IDA only; see `natives::` for what is known.
     pub fn set_mobile_phone_state_for_ped(m: &Mod, ped: Guid, state: i32) -> Option<()> {
         m.call(crate::natives::mobile::_SET_MOBILE_PHONE_STATE_FOR_PED, &Args::new().guid(ped).int(state)).map(|_| ())
     }
@@ -7857,8 +7855,6 @@ pub mod mobile {
         m.call(crate::natives::mobile::_IS_PED_MOBILE_PHONE_ACTIVE, &Args::new().guid(ped)).map(|r| r.bool())
     }
     /// `void _CREATE_MOBILE_PHONE_FOR_PED(Ped ped, Any unused, int state, float p3, bool p4, uint64_t model, bool p6)`
-    ///
-    /// **Not live-tested**: named and laid out from IDA only; see `natives::` for what is known.
     pub fn create_mobile_phone_for_ped(m: &Mod, ped: Guid, unused: u64, state: i32, p3: f32, p4: bool, model: u64, p6: bool) -> Option<()> {
         m.call(crate::natives::mobile::_CREATE_MOBILE_PHONE_FOR_PED, &Args::new().guid(ped).u64(unused).int(state).float(p3).bool(p4).u64(model).bool(p6)).map(|_| ())
     }
@@ -7869,14 +7865,10 @@ pub mod mobile {
         m.call(crate::natives::mobile::_CREATE_MOBILE_PHONE_FOR_PED_WITH_PARAMS, &Args::new().guid(ped).u64(params)).map(|_| ())
     }
     /// `void _DESTROY_MOBILE_PHONE_FOR_PED(Ped ped, bool p1, bool p2)`
-    ///
-    /// **Not live-tested**: named and laid out from IDA only; see `natives::` for what is known.
     pub fn destroy_mobile_phone_for_ped(m: &Mod, ped: Guid, p1: bool, p2: bool) -> Option<()> {
         m.call(crate::natives::mobile::_DESTROY_MOBILE_PHONE_FOR_PED, &Args::new().guid(ped).bool(p1).bool(p2)).map(|_| ())
     }
     /// `void _SET_MOBILE_PHONE_TASK_STATE_FOR_PED(Ped ped, int state, bool p2, float p3)`
-    ///
-    /// **Not live-tested**: named and laid out from IDA only; see `natives::` for what is known.
     pub fn set_mobile_phone_task_state_for_ped(m: &Mod, ped: Guid, state: i32, p2: bool, p3: f32) -> Option<()> {
         m.call(crate::natives::mobile::_SET_MOBILE_PHONE_TASK_STATE_FOR_PED, &Args::new().guid(ped).int(state).bool(p2).float(p3)).map(|_| ())
     }

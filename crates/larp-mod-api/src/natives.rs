@@ -4570,8 +4570,9 @@ pub mod mobile {
     /// false, false). A ped whose entity entry (title+0x4DA28F0) marks it kind 2 gets the state on its
     /// phone component; any other ped is given a phone task with that state (title+0xD92EB0). Which values
     /// are safe is not known. Name from NotHGM/gta6-hash-database (MIT; sources onlymoisties, openrage).
-    ///
-    /// **Not live-tested**: named and laid out from IDA only.
+    /// Live 194 (2026-12-17, on a clone and players' copies): does nothing on a ped with no phone; once
+    /// _CREATE_MOBILE_PHONE_FOR_PED made one, 9, 13, 14, 0, 4 and 5 each show (home, camera, call poses).
+    /// -1 does not put the phone away on a copy: use _DESTROY_MOBILE_PHONE_FOR_PED.
     pub const _SET_MOBILE_PHONE_STATE_FOR_PED: u64 = 0xc0e4642e65478112;
     /// `bool _IS_PED_MOBILE_PHONE_ACTIVE(Ped ped)`
     ///
@@ -4584,9 +4585,10 @@ pub mod mobile {
     /// Static only, title+0x4C12940 -> 0x4C22140, which packs the arguments into the struct
     /// _CREATE_MOBILE_PHONE_FOR_PED_WITH_PARAMS takes. The handler never reads slot 2. `model` goes through
     /// the model store (title+0xBF810). Name from NotHGM/gta6-hash-database (MIT; sources onlymoisties,
-    /// openrage).
-    ///
-    /// **Not live-tested**: named and laid out from IDA only.
+    /// openrage). Live 194 (2026-12-17): (ped, 0, state, 0.0, false, the player's phone model
+    /// 27ff07a669b198f4, false) puts a phone in a clone's or a player copy's hand in that state.
+    /// _GET_MOBILE_PHONE_STATE_FOR_PED reads -1 on it for a frame or more after; a copy far off can read -1
+    /// for seconds.
     pub const _CREATE_MOBILE_PHONE_FOR_PED: u64 = 0x2efdebb5cedc5aa1;
     /// `void _CREATE_MOBILE_PHONE_FOR_PED_WITH_PARAMS(Ped ped, Any params)`
     ///
@@ -4599,16 +4601,14 @@ pub mod mobile {
     /// `void _DESTROY_MOBILE_PHONE_FOR_PED(Ped ped, bool p1, bool p2)`
     ///
     /// Static only, title+0x4C12E30 -> 0x4C1A2F0. Name from NotHGM/gta6-hash-database (MIT; sources
-    /// onlymoisties, openrage).
-    ///
-    /// **Not live-tested**: named and laid out from IDA only.
+    /// onlymoisties, openrage). Live 194 (2026-12-17): (ped, false, false) puts the phone away on a clone
+    /// or a player copy.
     pub const _DESTROY_MOBILE_PHONE_FOR_PED: u64 = 0x90bbf18029130f9d;
     /// `void _SET_MOBILE_PHONE_TASK_STATE_FOR_PED(Ped ped, int state, bool p2, float p3)`
     ///
     /// Static only, title+0x4C18380 -> 0x4C18420. Name from NotHGM/gta6-hash-database (MIT; sources
-    /// onlymoisties, openrage).
-    ///
-    /// **Not live-tested**: named and laid out from IDA only.
+    /// onlymoisties, openrage). Live 194 (2026-12-17): (ped, 9, false, 0.0) on a clone with a phone out
+    /// showed no difference.
     pub const _SET_MOBILE_PHONE_TASK_STATE_FOR_PED: u64 = 0x5014cbd0304182e2;
     /// `int _GET_PLAYER_MOBILE_PHONE_MODE(Ped ped)`
     ///
