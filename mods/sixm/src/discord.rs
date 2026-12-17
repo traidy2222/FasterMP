@@ -33,6 +33,9 @@ struct State {
     app: u64,
     /// What that server's scripts show (`discord.presence`), in place of our words.
     custom: Option<Value>,
+    /// The resource that set `custom`: when it stops, its words go
+    /// ([`forget`]), so they never outlive it or carry over to another server.
+    owner: Option<String>,
     /// The player let servers show their own application and words.
     servers: bool,
 }
@@ -64,21 +67,42 @@ fn serve(s: &mut State, app: u64) {
     if s.app != app {
         s.app = app;
         s.custom = None;
+        s.owner = None;
         s.clear = true;
     }
 }
 /// A server script's words (`discord.presence`), for the server whose
 /// application is `app`; None: ours again. False, and nothing kept, for a
 /// server without one. Says nothing of whether the player shows them.
-pub fn presence(app: Option<u64>, words: Option<Value>) -> bool {
+pub fn presence(app: Option<u64>, owner: &str, words: Option<Value>) -> bool {
     let Some(app) = app.filter(|_| available()) else {
         return false;
     };
     let mut s = state();
     serve(&mut s, app);
+    // nil from a resource that didn't set the words leaves another's alone.
+    if words.is_none() && s.owner.as_deref().is_some_and(|o| o != owner) {
+        return true;
+    }
+    s.owner = words.is_some().then(|| owner.to_owned());
     s.custom = words;
     true
 }
+
+/// A resource stopped (or every one, leaving a server): the words it set go,
+/// and ours come back.
+pub fn forget(owner: &str) {
+    let mut s = state();
+    if s.owner.as_deref() == Some(owner) {
+        s.custom = None;
+        s.owner = None;
+    }
+}
+
+/// The most fields a script may set ([`words`]).
+pub const FIELDS: usize = 6;
+/// The most bytes a field's text may have before it is counted in characters.
+pub const FIELD_BYTES: usize = 256 * 4;
 /// What a script may set, within Discord's limits: `details`, `state`,
 /// `large_text` and `small_text` of 2 to 128 characters, `large_image` and
 /// `small_image` (an art asset's key, or a URL) of 1 to 256.
@@ -406,6 +430,24 @@ fn run<P: Read + Write>(state: &Mutex<State>, open: impl Fn(u8) -> Option<P>) {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_resources_words_go_when_it_stops_and_another_cant_clear_them() {
+        {
+            let mut s = super::state();
+            s.custom = Some(serde_json::json!({"details": "mine"}));
+            s.owner = Some("racing".into());
+        }
+        super::forget("other");
+        assert!(super::state().custom.is_some(), "another resource stopping leaves them");
+        if super::available() {
+            super::presence(Some(super::state().app), "other", None);
+            assert!(super::state().custom.is_some(), "nil from another leaves them");
+        }
+        super::forget("racing");
+        let s = super::state();
+        assert!(s.custom.is_none() && s.owner.is_none(), "gone with the resource that set them");
+    }
+
     use {
         super::*,
         std::io::{self, Cursor},
