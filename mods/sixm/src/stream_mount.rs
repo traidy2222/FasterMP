@@ -209,8 +209,8 @@ pub(crate) fn place(dir: &Path, staged: &Staged) -> std::io::Result<File> {
         .next()
         .unwrap_or(&staged.path)
         .to_owned();
-    // Only a texture dictionary goes to the game. FasterMP's own models and sounds are read by
-    // FasterMP, never by the game's parsers.
+    // Only a texture dictionary goes to the game. FasterMP's own sounds are read by FasterMP,
+    // never by the game's parsers.
     if larp_net::streams::kind(&staged.path) != Some(larp_net::streams::Kind::Ztd) {
         return Err(std::io::Error::other("only a texture dictionary is given to the game"));
     }
@@ -953,7 +953,7 @@ mod tests {
         let wrong = Staged { hash: bad.clone(), file: cache.join(&bad), ..staged.clone() };
         assert!(place(&dir.join("mount"), &wrong).is_err());
         assert!(!dir.join("mount").join(&bad).exists());
-        // FasterMP's own models and sounds never reach the game's parsers.
+        // Nothing but a texture dictionary reaches the game's parsers: not a sound, nor a model file.
         for path in ["kiosk.s6mo", "music/intro.opus"] {
             let ours = Staged { path: path.into(), ..staged.clone() };
             assert!(place(&dir.join("mount"), &ours).is_err(), "{path}");

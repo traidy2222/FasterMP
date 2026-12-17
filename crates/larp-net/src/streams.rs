@@ -3,14 +3,15 @@
 //! What a server may send, in a resource's `stream/` folder:
 //! - a texture dictionary (`.ztd`). The game reads it with its own code, so only its header can be
 //!   checked here, and a file that passes every check can still crash the game;
-//! - a model (`.s6mo`, [`model`]) and a sound (`.opus`, [`sound`]): FasterMP's own plain formats.
-//!   The game never reads them. FasterMP reads them with the checks in this crate, all of each file,
-//!   on the server before it is offered and in the player's game before it is used.
+//! - a sound (`.opus`, [`sound`]): FasterMP's own plain format. The game never reads it. FasterMP
+//!   reads it with the checks in this crate, all of each file, on the server before it is offered
+//!   and in the player's game before it is used.
 //!
 //! Game files of any other kind (models, cars, clothes, archives, sounds) are never sent: the
-//! game's own parsers are not built for files from strangers. Models go only to a game that said it
-//! takes them ([`crate::world::STREAM_MODELS`]), and sounds likewise
-//! ([`crate::world::STREAM_SOUNDS`]): any other game gets the kinds it takes, at least the textures.
+//! game's own parsers are not built for files from strangers. Any other file in `stream/` stays on
+//! the server, a model file too: a server's models go through the resource's `models` list.
+//! Sounds go only to a game that said it takes them ([`crate::world::STREAM_SOUNDS`]): any other
+//! game gets the textures.
 //!
 //! The download is the owner's own (hash-pinned, resumable, one cache, per-server consent).
 use std::{collections::{BTreeMap, BTreeSet}, fs, io::{self, Read}, path::{Path, PathBuf},
@@ -19,12 +20,11 @@ use ring::digest::{Context, SHA256};
 use tokio::time::timeout;
 use crate::{Error, tls};
 mod cache;
-pub mod model;
 pub mod sound;
 pub use cache::Downloads;
 
 /// A file that came whole, matched its hash and passed its check: ready for the game (a texture)
-/// or for FasterMP (a model or a sound).
+/// or for FasterMP (a sound).
 #[derive(Clone, Debug)]
 pub struct Staged {
     pub resource: String,
@@ -64,8 +64,6 @@ fn component(s: &str) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Ztd,
-    /// FasterMP's own model file, [`model`].
-    Model,
     /// An Ogg Opus sound, [`sound`].
     Sound,
 }
@@ -75,7 +73,6 @@ impl Kind {
     pub fn max(self) -> u64 {
         match self {
             Kind::Ztd => ZTD_MAX,
-            Kind::Model => model::MAX_BYTES as u64,
             Kind::Sound => sound::MAX_BYTES as u64,
         }
     }
@@ -84,22 +81,21 @@ impl Kind {
 /// Which of FasterMP's own kinds a game takes, besides textures: from the bits it agreed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Takes {
-    pub models: bool,
     pub sounds: bool,
 }
 
 impl Takes {
-    pub const ALL: Takes = Takes { models: true, sounds: true };
-    pub const TEXTURES: Takes = Takes { models: false, sounds: false };
+    pub const ALL: Takes = Takes { sounds: true };
+    pub const TEXTURES: Takes = Takes { sounds: false };
     /// From the bits agreed with a game.
     pub fn of(bits: u32) -> Takes {
-        Takes { models: bits & crate::world::STREAM_MODELS != 0, sounds: bits & crate::world::STREAM_SOUNDS != 0 }
+        Takes { sounds: bits & crate::world::STREAM_SOUNDS != 0 }
     }
     pub fn takes(self, kind: Kind) -> bool {
-        match kind { Kind::Ztd => true, Kind::Model => self.models, Kind::Sound => self.sounds }
+        match kind { Kind::Ztd => true, Kind::Sound => self.sounds }
     }
     fn index(self) -> usize {
-        usize::from(self.models) | usize::from(self.sounds) << 1
+        usize::from(self.sounds)
     }
 }
 
@@ -107,7 +103,6 @@ impl Takes {
 pub fn kind(p: &str) -> Option<Kind> {
     match p.to_ascii_lowercase().rsplit('.').next() {
         Some("ztd") => Some(Kind::Ztd),
-        Some("s6mo") => Some(Kind::Model),
         Some("opus") => Some(Kind::Sound),
         _ => None,
     }
@@ -140,7 +135,7 @@ pub fn check_header(kind: Kind, head: &[u8], len: u64) -> Result<(), &'static st
             if !ZTD_VERSIONS.contains(&version) { return Err("a header version that is not allowed"); }
             if len > ZTD_MAX { return Err("larger than a texture dictionary may be"); }
         }
-        Kind::Model | Kind::Sound => return Err("not a resource file kind"),
+        Kind::Sound => return Err("not a resource file kind"),
     }
     let (system, graphics) = ((system & 0x7FFF_FFF0) as u64, (graphics & 0xFFFF_FFF0) as u64);
     if 16 + system + graphics != len { return Err("section sizes that do not add up to the file"); }
@@ -150,7 +145,7 @@ pub fn check_header(kind: Kind, head: &[u8], len: u64) -> Result<(), &'static st
     Ok(())
 }
 
-/// Checks a file on disk: a texture dictionary by its header, a model or a sound whole. The server
+/// Checks a file on disk: a texture dictionary by its header, a sound whole. The server
 /// checks what it sends, and the player's game checks again what it receives before it is used: a
 /// server can be modified.
 pub fn check_file(path: &str, file: &Path) -> io::Result<()> {
@@ -165,7 +160,6 @@ pub fn check_file(path: &str, file: &Path) -> io::Result<()> {
     if len > kind.max() { return Err(io::Error::other("larger than a file of its kind may be")); }
     let bytes = read_all(f, len)?;
     match kind {
-        Kind::Model => model::read(&bytes).map(drop),
         Kind::Sound => sound::check(&bytes).map(drop),
         Kind::Ztd => unreachable!(),
     }.map_err(io::Error::other)
@@ -269,7 +263,7 @@ pub(crate) struct Offer {
     files: Vec<Source>,
     required: bool,
     /// What a game that takes fewer kinds is offered, by [`Takes::index`] (all kinds: this one).
-    narrower: [Narrower; 3],
+    narrower: [Narrower; 1],
 }
 
 enum Narrower {
@@ -291,11 +285,7 @@ impl Offer {
             if files.iter().all(|f| taken(&f)) { return Ok(Narrower::Same); }
             Ok(Narrower::Other(Offer::narrow(files.iter().filter(taken).cloned().collect())?))
         };
-        let narrower = [
-            narrow(Takes::TEXTURES)?,
-            narrow(Takes { models: true, sounds: false })?,
-            narrow(Takes { models: false, sounds: true })?,
-        ];
+        let narrower = [narrow(Takes::TEXTURES)?];
         Ok(Some(Arc::new(Offer { json, files, required, narrower })))
     }
     /// An offer of part of another's files, for a game that takes fewer kinds.
@@ -304,7 +294,7 @@ impl Offer {
         let rows: Vec<_> = files.iter().map(|f| f.row.clone()).collect();
         let json = serde_json::to_string(&rows).map_err(|e| e.to_string())?;
         let required = rows.iter().any(|r| r.required);
-        Ok(Some(Arc::new(Offer { json, files, required, narrower: [Narrower::Same, Narrower::Same, Narrower::Same] })))
+        Ok(Some(Arc::new(Offer { json, files, required, narrower: [Narrower::Same] })))
     }
     /// The offer a game gets: the files of the kinds it takes.
     fn view(self: &Arc<Self>, takes: Takes) -> Option<Arc<Offer>> {
@@ -533,7 +523,7 @@ mod checks {
         for bad in ["../a.ztd","/a.ztd","x\\a.ztd","con.ztd","a.exe","a.lua.ztd","x:y.ztd","a//b.ztd","a/b/c/d/e/f/g/h/i.ztd","a.ztd.zdr","a.ztd."] {
             assert!(!allowed(bad), "{bad}");
         }
-        for ok in ["a.ztd","A.ZTD","liveries/one.ztd","a/b/c/d/e/f/g/h.ztd","kiosk.s6mo","music/intro.opus"] {
+        for ok in ["a.ztd","A.ZTD","liveries/one.ztd","a/b/c/d/e/f/g/h.ztd","music/intro.opus"] {
             assert!(allowed(ok), "{ok}");
         }
         let mut r=Row { resource:"map".into(),path:"data/one.ztd".into(),size:ZTD_MAX,
@@ -547,28 +537,29 @@ mod checks {
         assert!(validate(&[r.clone()]).is_ok());
         r.size=Kind::Sound.max()+1;
         assert!(validate(&[r.clone()]).is_err(), "over what a sound may be");
+        // A model file goes through the resource's `models` list, never `stream/`.
         r.path="a.s6mo".into();
-        assert!(validate(&[r]).is_err(), "over what a model may be");
+        r.size=10;
+        assert!(validate(&[r]).is_err(), "a model file");
     }
     #[test]
     fn no_game_file_but_a_texture_dictionary_may_be_sent() {
         // The game's models, fragments, clothes, sounds, archives, data files and scripts are not
         // sent by this: the game's own code would read them.
-        for other in ["a.ydr","a.yft","a.ytd","a.zft","a.zdr","a.zdd","a.ztyp","a.rpf","a.meta","a.xml","a.lua","a.luau","a.dll","a.asi","a.exe","a.ztd.exe","a.ztd.zdr","a.awc","a.zawc","a.ogg","a.wav","a.mp3","a.opus.zdr","a.s6mo.exe","a"] {
+        for other in ["a.ydr","a.yft","a.ytd","a.zft","a.zdr","a.zdd","a.ztyp","a.rpf","a.meta","a.xml","a.lua","a.luau","a.dll","a.asi","a.exe","a.ztd.exe","a.ztd.zdr","a.awc","a.zawc","a.ogg","a.wav","a.mp3","a.opus.zdr","a.s6mo","a.s6mo.exe","a"] {
             assert!(!allowed(other), "{other}");
         }
         assert_eq!(kind("x/y.ZTD"), Some(Kind::Ztd));
         assert_eq!(kind("x/y.zdr"), None);
-        assert_eq!(kind("x/y.S6MO"), Some(Kind::Model));
+        assert_eq!(kind("x/y.S6MO"), None);
         assert_eq!(kind("x/y.opus"), Some(Kind::Sound));
     }
     #[test]
-    fn a_model_or_sound_is_checked_whole_on_disk() {
+    fn a_sound_is_checked_whole_on_disk() {
         let dir = std::env::temp_dir().join(format!("sixm-stream-whole-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
-        let model = model::encode(&[model::tests::diamond(0, 0)]).unwrap();
         let sound = sound::tests::tone(1, 0.2);
-        for (name, bytes) in [("a.s6mo", &model), ("a.opus", &sound)] {
+        for (name, bytes) in [("a.opus", &sound)] {
             let at = dir.join(name);
             fs::write(&at, bytes).unwrap();
             assert!(check_file(name, &at).is_ok(), "{name}");
@@ -576,13 +567,12 @@ mod checks {
             let mut bad = bytes.clone();
             let last = bad.len() - 2;
             bad[last] ^= 0xFF;
-            if name == "a.s6mo" { bad[last - 2] = 0xFF; }
             fs::write(&at, &bad).unwrap();
             assert!(check_file(name, &at).is_err(), "{name} changed");
         }
         // The name decides what the bytes must be.
         let at = dir.join("swap");
-        fs::write(&at, &model).unwrap();
+        fs::write(&at, b"not a sound").unwrap();
         assert!(check_file("a.opus", &at).is_err());
         fs::write(&at, &sound).unwrap();
         assert!(check_file("a.s6mo", &at).is_err());
@@ -599,27 +589,20 @@ mod checks {
             let p = store.preflight("res", Files(files)).unwrap();
             store.publish(p).unwrap();
         };
-        publish(vec![src("a.ztd"), src("b.s6mo"), src("c.opus")]);
+        publish(vec![src("a.ztd"), src("c.opus")]);
         let (new, old) = (store.offer(true, Takes::ALL), store.offer(true, Takes::TEXTURES));
-        assert_eq!(rows(&new).unwrap(), ["a.ztd", "b.s6mo", "c.opus"]);
+        assert_eq!(rows(&new).unwrap(), ["a.ztd", "c.opus"]);
         assert_eq!(rows(&old).unwrap(), ["a.ztd"]);
-        assert!(old.as_ref().unwrap().json.contains("a.ztd") && !old.as_ref().unwrap().json.contains("s6mo"));
+        assert!(old.as_ref().unwrap().json.contains("a.ztd") && !old.as_ref().unwrap().json.contains("opus"));
         // Each is admitted against what it was offered, and both are live.
         assert!(store.admission(&new, Takes::ALL).is_ok() && store.admission(&old, Takes::TEXTURES).is_ok());
         assert!(store.admission(&new, Takes::TEXTURES).is_err() && store.admission(&old, Takes::ALL).is_err());
         assert!(store.live(new.as_ref().unwrap()) && store.live(old.as_ref().unwrap()));
-        // Models and sounds alone: an older game gets no offer and joins as before.
-        publish(vec![src("b.s6mo")]);
+        // Sounds alone: an older game gets no offer and joins as before.
+        publish(vec![src("c.opus")]);
         assert!(store.offer(true, Takes::TEXTURES).is_none());
         assert!(store.admission(&None, Takes::TEXTURES).is_ok());
         assert!(!store.live(old.as_ref().unwrap()), "an earlier catalogue is over");
-        // A game that takes models but not sounds gets the models and textures, and its own offer.
-        publish(vec![src("a.ztd"), src("b.s6mo"), src("c.opus")]);
-        let models = store.offer(true, Takes { models: true, sounds: false });
-        assert_eq!(rows(&models).unwrap(), ["a.ztd", "b.s6mo"]);
-        assert!(store.admission(&models, Takes { models: true, sounds: false }).is_ok());
-        assert!(store.live(models.as_ref().unwrap()));
-        assert_eq!(rows(&store.offer(true, Takes { models: false, sounds: true })).unwrap(), ["a.ztd", "c.opus"]);
         // Textures alone: both get the same offer.
         publish(vec![src("a.ztd")]);
         assert!(Arc::ptr_eq(&store.offer(true, Takes::TEXTURES).unwrap(), &store.offer(true, Takes::ALL).unwrap()));
@@ -706,7 +689,7 @@ mod checks {
     #[test]
     fn old_peers_get_nothing_even_if_required() {
         let store=Store::default();
-        *store.current.lock().unwrap()=Some(Arc::new(Offer {json:"[]".into(),files:vec![],required:true,narrower:[Narrower::Same,Narrower::Same,Narrower::Same]}));
+        *store.current.lock().unwrap()=Some(Arc::new(Offer {json:"[]".into(),files:vec![],required:true,narrower:[Narrower::Same]}));
         assert!(store.offer(false, Takes::ALL).is_none());
         assert!(store.offer(true, Takes::TEXTURES).is_some());
         assert!(store.admission(&None, Takes::TEXTURES).is_err());

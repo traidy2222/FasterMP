@@ -32,15 +32,20 @@ sounds, archives, data files and scripts are not sent: any other file in
 `stream/` stays on the server, so a resource made for another server still
 starts.
 
-Two kinds of FasterMP's own may go in `stream/` as well: models (`.s6mo`) and
-sounds (`.opus`). The game never reads them. FasterMP reads them with its own
-checks, all of each file, on the server when the resource starts and in each
-player's game before it is used (see
-[Stream data for script authors](../modding/stream-files.md)). A resource with
-one that fails a check does not start, and the console says why. They go only to
-a game that says it uses them; an older game gets the textures alone and joins
-as before. Games play sounds when the resource's client scripts ask
-(`sound.play`), unless the player turned servers' sounds off. A `.ztd` only
+One kind of FasterMP's own may go in `stream/` as well: sounds (`.opus`). The
+game never reads them. FasterMP reads them with its own checks, all of each
+file, on the server when the resource starts and in each player's game before
+it is used (see [Stream data for script authors](../modding/stream-files.md)).
+A resource with one that fails a check does not start, and the console says why.
+They go only to a game that says it uses them; an older game gets the textures
+alone and joins as before. Games play sounds when the resource's client scripts
+ask (`sound.play`), unless the player turned servers' sounds off.
+
+A model file (`.s6mo`) in `stream/` stays on the server like any other file. A
+server's models go in the resource's `models` list instead
+([own models from a server](../modding/own-models.md#from-a-server)).
+
+A `.ztd` only
 replaces a texture the game already has, it does not add a new name. The file
 names are
 [limited](../modding/stream-files.md), and the server checks each file's
@@ -82,8 +87,8 @@ sees the first until a restart. The game says so in the console.
 - Only `.ztd` reaches the game, checked by its header: the `RSC8` magic, a header
   version that has loaded in the game, section sizes that add up to the file's
   size, every section above 64 KB a whole number of 64 KB blocks, at most 128 MB.
-- `.s6mo` (at most 16 MB) and `.opus` (at most 32 MB, ten minutes) are read
-  whole by FasterMP's own code, never by the game's.
+- `.opus` (at most 32 MB, ten minutes) is read whole by FasterMP's own code,
+  never by the game's.
 - Every file is pinned by SHA-256 in the catalogue the server sends over its TLS
   session and checked whole before it is used.
 - The cache is in FasterMP's own data folder, apart from the game's install folder
