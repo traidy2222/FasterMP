@@ -64,7 +64,7 @@ pub struct General<'a> {
     pub nameplates: bool,
     /// How far away, in metres.
     pub nameplate_range: u32,
-    /// Nude characters show clothed, or not at all.
+    /// Nude characters are dressed on this screen.
     pub hide_nudity: bool,
     /// The game is in story mode; a switch is under way.
     pub story: bool,
@@ -187,7 +187,7 @@ pub enum Action {
     NameplateRange(u32),
     /// Players' IDs shown by their names in text chat, or not.
     ChatIds(bool),
-    /// Nude characters shown clothed (or not at all), or as they are.
+    /// Nude characters dressed on this screen, or shown as they are.
     HideNudity(bool),
     /// Swearing starred out of text chat, or not.
     ChatFilter(bool),
@@ -432,7 +432,7 @@ impl State {
         }
         hint(
             ui,
-            "Players and characters on a nude model show on a clothed one, and nudists in the street are hidden. Only on your screen.",
+            "Nude players and characters wear a t-shirt and shorts or pants, and keep their own skin, face and hair. Only on your screen.",
         );
 
         group(ui, "Online", false);

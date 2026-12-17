@@ -18,6 +18,9 @@ mod hat;
 mod barber;
 #[path = "outfit_strip.rs"]
 mod strip;
+#[path = "outfit_cover.rs"]
+mod cover;
+pub(crate) use cover::{report as cover_report, tick as cover_tick, undo as cover_undo};
 #[allow(unused_imports)]
 pub use variants::{active_variants, variant_context};
 pub(crate) use own::{Look, MOST_ITEMS};
