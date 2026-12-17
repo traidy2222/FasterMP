@@ -49,7 +49,6 @@ pub(super) struct Counts {
     pub absent: u64,
 }
 
-const IMAGE: &[u8] = b"larp-image-b99f876b74d4a77f.dll\0";
 const SITE_AT: usize = 0x4EC_54F0;
 const MAKE_AT: usize = 0x6_DC20;
 /// No stock buffer comes near this; a larger one is not read.
@@ -82,7 +81,6 @@ struct Work {
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
-    fn GetModuleHandleA(name: *const u8) -> usize;
     fn VirtualAlloc(at: *const core::ffi::c_void, len: usize, kind: u32, protect: u32) -> *mut u8;
     fn RtlAddFunctionTable(table: usize, count: u32, base: usize) -> u8;
     fn RtlDeleteFunctionTable(table: usize) -> u8;
@@ -299,11 +297,11 @@ fn change(how: impl FnOnce(&mut Work)) -> Result<(), String> {
     how(&mut work);
     let any = work.find.is_some() || work.see.is_some();
     if any && page == 0 {
-        // SAFETY: a lookup of a loaded module by a NUL-terminated name.
-        let base = unsafe { GetModuleHandleA(IMAGE.as_ptr()) };
-        if base == 0 {
+        // Under larp's name for it, or under any other runner's (another name, or mapped by hand):
+        // `pool` checks the game's own code, and `hook` checks the site's bytes before writing.
+        let Some(base) = crate::pool::title_if_there() else {
             return Err("another build of the game".into());
-        }
+        };
         page = hook(base + SITE_AT, base + MAKE_AT)?;
         // A copy before this one cleared its own on unload.
         give(page, false);
