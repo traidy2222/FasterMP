@@ -271,6 +271,12 @@ fn both_ways_restart_and_reload_where_only_sixm_is_loaded() {
     assert!(script(shops), "the game's own shop event was refused");
     assert!(!script(MISSION), "shop activity must not admit a mission");
 
+    suppress_shops(&m, true);
+    assert!(!script(shops), "empty worlds refuse a new stock shop");
+    run(&m, "the running stock shop exited", || hashes() == [STORY000]);
+    suppress_shops(&m, false);
+    assert!(script(shops), "regular Free Roam still allows stock shops");
+
     // An update of sixm in that world: still free roam, and what slipped in is ended.
     loaded_again(&m);
     TITLE.with_borrow_mut(|t| t.threads.push((900, MISSION)));

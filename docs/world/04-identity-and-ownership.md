@@ -1,6 +1,6 @@
 # Shared entity identity, authority and delivery
 
-**Recommendation.** A world instance has one server registry, not one registry per player's GTA process. A single approved simulator may run a given mobile entity at a time. Every interested client receives the same identity, lifecycle and authoritative decisions; clients need not load the whole map or draw the same LOD. The criterion is agreement at the same simulation tick in overlapping interest and after streaming settles, not pixel equality between displays. The rules below are design, not assertions about retail engine internals.
+**Recommendation.** A world instance has one server registry, not one registry per player's game process. A single approved simulator may run a given mobile entity at a time. Every interested client receives the same identity, lifecycle and authoritative decisions; clients need not load the whole map or draw the same LOD. The criterion is agreement at the same simulation tick in overlapping interest and after streaming settles, not pixel equality between displays. The rules below are design, not assertions about retail engine internals.
 
 ## What this checkout proves
 

@@ -8,7 +8,7 @@ Type `restart` in the server window (`restart now` skips the 30-second
 countdown, `restart cancel` calls it off: [the command](admin.md#restart-and-update)).
 The server tells its players, stops as Ctrl+C stops it, and starts again
 with the same settings, key, certificate, port and data. If the
-[latest release](https://github.com/traidy2222/sixm/releases/latest) is a
+[latest release](https://github.com/traidy2222/FasterMP/releases/latest) is a
 newer build, it starts on that.
 
 An update is taken only if all of these hold, and otherwise the server
@@ -144,7 +144,7 @@ runs init on startup, which updates the default resources the same way.
 
 ## Which clients can join?
 
-**Protocol must match.** This source uses protocol 11 and build 193.
+**Protocol must match.** This source uses protocol 11 and build 194.
 If the client's protocol is lower, update the client. If higher, update
 the server. Neither setting below fixes a protocol mismatch.
 

@@ -21,8 +21,8 @@
 //! `--minute-ms` real ms a game minute; 0 stops it), `--weather <name|hex>`
 //! (a weather type, hashed as the game hashes names) and `--no-ambient` (no
 //! game people or traffic). Lines typed into a running server change it:
-//! `time HH:MM`, `weather [cycle|<name|hex>|none]`, `ambient on|off`, `players`,
-//! `objects`, `remove <object id>`, `world`.
+//! `time HH:MM`, `weather [cycle|<name|hex>|none]`, `ambient on|off`,
+//! `nameplates on|off`, `players`, `objects`, `remove <object id>`, `world`.
 //!
 //! Resources make the server's game (chat and the rest): folders in
 //! `--resources` (default `resources/`), started with the server; their
@@ -71,6 +71,7 @@ mod resources;
 mod scaffold;
 mod restart;
 mod store;
+mod station;
 mod database;
 mod weather;
 
@@ -126,6 +127,18 @@ struct Args {
     /// No game people or traffic.
     #[arg(long)]
     no_ambient: bool,
+    /// Server-side god mode anticheat: `--anticheat` alone (or `kick`/`on`) kicks, `log` records without kicking, `off` disables it.
+    #[arg(long, value_enum, num_args = 0..=1, default_missing_value = "kick")]
+    anticheat: Option<config::Anticheat>,
+    /// Start a Free Roam world for custom resources.
+    #[arg(long, global = true)]
+    empty_world: bool,
+    /// Hide other players' names, health and armour over their heads, in every game that can (older games still show them).
+    #[arg(long)]
+    no_nameplates: bool,
+    /// `[empty_world_parts]` in server.toml: the parts of an empty world kept on.
+    #[arg(skip = larp_net::proto::EmptyParts::ALL)]
+    empty_world_parts: larp_net::proto::EmptyParts,
     /// No wanted levels in free roam: the police never come (as on servers before wanted levels).
     #[arg(long)]
     no_wanted: bool,
@@ -170,6 +183,9 @@ struct Args {
     /// Tags, comma-separated (e.g. `fight,eu`).
     #[arg(long, default_value = "")]
     tags: String,
+    /// A PNG the list shows for it: square, 128×128 recommended, at most 256×256 and 16 KiB.
+    #[arg(long)]
+    icon: Option<String>,
     /// Where players reach it, `host[:port]`, when not where its heartbeats come from (a tunnel).
     #[arg(long)]
     public: Option<String>,
@@ -182,6 +198,10 @@ struct Args {
     /// Don't let a newer build update the default resources it ships (only missing files are written).
     #[arg(long)]
     no_update_resources: bool,
+    #[arg(long, default_value_t = 512)]
+    stream_player_kib: u32,
+    #[arg(long, default_value_t = 4096)]
+    stream_server_kib: u32,
     /// Config-only: reserved optional resource, never started implicitly.
     #[arg(skip)]
     online: bool,
@@ -193,6 +213,15 @@ struct Args {
 }
 
 impl Args {
+    fn settle_empty_world(&mut self, given: &clap::ArgMatches, env: Option<bool>) {
+        if !matches!(given.value_source("empty_world"), Some(clap::parser::ValueSource::CommandLine)) {
+            self.empty_world = env.unwrap_or(self.empty_world);
+        }
+        if self.empty_world {
+            self.list_story = false;
+        }
+    }
+
     /// `who` and `list` say the same thing: each follows from the other.
     fn settle(&mut self) {
         use reach::Who;
@@ -286,6 +315,10 @@ enum Command {
         /// A path's driver opens two doors for S of every 2S seconds.
         #[arg(long, default_value_t = 0.0)]
         doors_every: f32,
+        /// On foot, the phone in hand: out on its home screen, then the
+        /// camera, then a call, then away, this many seconds each (0: never).
+        #[arg(long, default_value_t = 0.0)]
+        phone_every: f32,
         /// The weapon the bot carries (a hash in hex).
         #[arg(long, default_value = "0", value_parser = |s: &str| u64::from_str_radix(s.trim_start_matches("0x"), 16))]
         weapon: u64,
@@ -346,17 +379,19 @@ fn stamp() -> String {
     format!("{:02}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60)
 }
 
-fn check_config(args: &mut Args, given: &clap::ArgMatches, file: &std::path::Path) -> Vec<String> {
+fn check_config(args: &mut Args, given: &clap::ArgMatches, file: &std::path::Path, empty_override: Option<bool>) -> Vec<String> {
     let mut problems = Vec::new();
     match config::read(file, true) {
         Ok(Some(c)) => {
             if let Err(e) = c.rules(file) { problems.push(e); }
             if let Err(e) = c.admin_tag() { problems.push(e); }
+            if let Err(e) = c.convars() { problems.push(e); }
             config::apply(args, given, c);
         }
         Ok(None) => problems.push("missing server settings".into()),
         Err(e) => problems.push(e),
     }
+    args.settle_empty_world(given, empty_override);
     args.settle();
     if let Err(e) = set_time(&mut World::default(), &args.time) {
         problems.push(format!("--time: {e}"));
@@ -371,8 +406,33 @@ fn check_config(args: &mut Args, given: &clap::ArgMatches, file: &std::path::Pat
     }
     if let Err(e) = public_address(args) { problems.push(e); }
     if let Err(e) = fluxer_options(args) { problems.push(e); }
+    // At start a refused icon is only said, and the server is listed without
+    // one; the check says it as a problem, so it is caught before then.
+    if let Some(file) = args.icon.as_deref()
+        && let Err(e) = read_icon(std::path::Path::new(file))
+    {
+        problems.push(format!("icon {file}: {e}"));
+    }
     problems.extend(resources::check_declarations(std::path::Path::new(&args.resources), args.online));
     problems
+}
+
+#[test]
+fn empty_world_setting_respects_flag_env_and_toml() {
+    for (tail, config, env, expected) in [
+        (&[][..], true, None, true),
+        (&[][..], true, Some(false), false),
+        (&[][..], false, Some(true), true),
+        (&["--empty-world"][..], false, Some(false), true),
+        (&["init", "--empty-world"][..], false, Some(false), true),
+    ] {
+        let given = Args::command().try_get_matches_from(["sixm-server"].into_iter().chain(tail.iter().copied())).unwrap();
+        let mut args = Args::from_arg_matches(&given).unwrap();
+        let settings = toml::from_str(&format!("empty_world = {config}\n[list]\nstory = true")).unwrap();
+        config::apply(&mut args, &given, settings);
+        args.settle_empty_world(&given, env);
+        assert_eq!((args.empty_world, args.list_story, args.no_ambient), (expected, !expected, false));
+    }
 }
 
 #[test]
@@ -385,7 +445,7 @@ fn preflight_reports_multiple_problems_without_creating_files() {
         "sixm-server", "--check-config", "--time", "26:61", "--resources", resources.to_str().unwrap()
     ]).unwrap();
     let mut args = Args::from_arg_matches(&matches).unwrap();
-    let problems = check_config(&mut args, &matches, &config);
+    let problems = check_config(&mut args, &matches, &config, None);
     assert!(problems.len() >= 3, "{problems:?}");
     assert!(!root.exists());
 }
@@ -402,8 +462,17 @@ fn main() {
             larp_net::BUILD, larp_net::proto::VERSION, env!("SIXM_SERVER_COMMIT"));
         return;
     }
+    let empty_override = match std::env::var("SIXM_EMPTY_WORLD") {
+        Ok(value) => match value.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" => Some(true),
+            "0" | "false" => Some(false),
+            _ => return stop("SIXM_EMPTY_WORLD must be 1, 0, true, or false".into()),
+        },
+        Err(std::env::VarError::NotPresent) => None,
+        Err(e) => return stop(format!("SIXM_EMPTY_WORLD: {e}")),
+    };
     if args.check_config {
-        let problems = check_config(&mut args, &given, &config_path);
+        let problems = check_config(&mut args, &given, &config_path, empty_override);
         for problem in &problems {
             eprintln!("{problem}");
         }
@@ -417,13 +486,14 @@ fn main() {
     restart::remember();
     let mut rules = HostRules::default();
     let mut admin_tag = config::AdminTag::default();
+    let mut convars = config::Convars::default();
     let mut console = larp_net::proto::ConsoleAccess::default();
     if args.command.is_none() {
         // The first start, opened by hand: ask, and write the settings.
         if std::env::args_os().len() == 1 && !config_path.exists() && std::io::IsTerminal::is_terminal(&std::io::stdin()) {
             println!("Welcome: this sets up your sixm server.");
             let Some((who, name)) = reach::ask(&mut std::io::stdin().lock(), &mut std::io::stdout(), "my sixm server") else { return };
-            if let Err(e) = config::init(std::path::Path::new("."), true).and_then(|_| config::save(&config_path, who, Some(&name))) {
+            if let Err(e) = config::init(std::path::Path::new("."), true, empty_override == Some(true)).and_then(|_| config::save(&config_path, who, Some(&name))) {
                 return stop(e);
             }
         }
@@ -438,13 +508,26 @@ fn main() {
                     Ok(t) => t,
                     Err(e) => return stop(e),
                 };
+                convars = match c.convars() {
+                    Ok(v) => v,
+                    Err(e) => return stop(e),
+                };
                 console = c.console();
                 config::apply(&mut args, &given, c);
             }
             Ok(None) => println!("{} no {} here: the defaults and flags (`sixm-server init` writes one)", stamp(), config_path.display()),
             Err(e) => return stop(e),
         }
+        args.settle_empty_world(&given, empty_override);
         args.settle();
+    } else if matches!(&args.command, Some(Command::Init)) {
+        let asked = given.value_source("config") == Some(clap::parser::ValueSource::CommandLine);
+        match config::read(&config_path, asked && config_path.exists()) {
+            Ok(Some(c)) => config::apply(&mut args, &given, c),
+            Ok(None) => {}
+            Err(e) => return stop(e),
+        }
+        args.settle_empty_world(&given, empty_override);
     }
     match args.command {
         Some(Command::New { name }) => {
@@ -461,7 +544,8 @@ fn main() {
         Some(Command::Init) => match config::init(
             std::path::Path::new("."),
             // `update_resources = false` holds for init too (the Docker entrypoint runs it).
-            !args.no_update_resources && config::read(&config_path, false).ok().flatten().is_none_or(|c| c.updates_resources()),
+            !args.no_update_resources,
+            args.empty_world,
         ) {
             Ok(did) => {
                 for d in did {
@@ -482,8 +566,10 @@ fn main() {
             }
         },
         None => {
-            let mut world = World { ms_per_minute: args.minute_ms, ambient: !args.no_ambient,
-                traffic: Some(args.traffic), people: Some(args.people), ..World::default() };
+            let mut world = World { ms_per_minute: args.minute_ms, ambient: !args.no_ambient, empty_world: args.empty_world,
+                empty_parts: Some(args.empty_world_parts), traffic: Some(args.traffic), people: Some(args.people),
+                // Unset sends nothing: only a server that hides names says so.
+                nameplates: args.no_nameplates.then_some(false), ..World::default() };
             if let Err(e) = set_time(&mut world, &args.time) {
                 return stop(format!("--time: {e}"));
             }
@@ -516,17 +602,19 @@ fn main() {
             }
             if !dir.is_dir() {
                 println!("{} no resources folder `{}`: no chat or anything else (`sixm-server init` writes the default ones)", stamp(), dir.display());
-            } else {
+            } else if !args.empty_world || args.online {
                 // A newer build brings its default resources up to date
                 // before they start (the Docker entrypoint's init did already).
-                restart::resources_at(&dir, args.online);
-                match bundled::update(&dir, larp_net::BUILD, config::bundled_files(), bundled::HISTORY, !args.no_update_resources, bundled::When::Start) {
-                    Ok(r) => {
-                        if let Some(said) = r.summary(&dir, larp_net::BUILD) {
-                            println!("{} {said}", stamp());
+                restart::resources_at(&dir, !args.empty_world, args.online);
+                if !args.empty_world {
+                    match bundled::update(&dir, larp_net::BUILD, config::bundled_files(), bundled::HISTORY, !args.no_update_resources, bundled::When::Start) {
+                        Ok(r) => {
+                            if let Some(said) = r.summary(&dir, larp_net::BUILD) {
+                                println!("{} {said}", stamp());
+                            }
                         }
+                        Err(e) => println!("{} resources: the default resources were not all updated: {e}", stamp()),
                     }
-                    Err(e) => println!("{} resources: the default resources were not all updated: {e}", stamp()),
                 }
                 if args.online {
                     match bundled::update(&dir, larp_net::BUILD, config::ONLINE, bundled::OPTIONAL_HISTORY, !args.no_update_resources, bundled::When::Optional) {
@@ -550,7 +638,7 @@ fn main() {
                 Ok(f) => f,
                 Err(e) => return stop(e),
             };
-            if let Some(next) = serve(args.bind, args.max_players, builds, world, (site, to), who, cert, (dir, admins, admin_tag, args.online), args.own_peds, args.held, (!args.no_wanted, !args.no_compact_voice, !args.no_idle_heartbeat), character_names, rules, fluxer, console) {
+            if let Some(next) = serve(args.bind, args.max_players, builds, world, (site, to), who, cert, (dir, admins, admin_tag, convars, args.online), (args.stream_player_kib, args.stream_server_kib), args.own_peds, args.held, (!args.no_wanted, !args.no_compact_voice, !args.no_idle_heartbeat, args.anticheat.unwrap_or_default().into()), character_names, rules, fluxer, console) {
                 restart::relaunch(next, |line| println!("{} {line}", stamp()));
             }
         }
@@ -562,7 +650,7 @@ fn main() {
         Some(Command::Check) => host_check::before(args, &given),
         Some(Command::Open { link }) => links::open(&link),
         Some(Command::Bot {
-            rig, server, name, key, ping, walk, stand, path, model, hat, hold, at, seconds, seat, wait_rider, jump_every, crouch_every, shoot_every, aim_every, doors_every, weapon, hit, hit_every, shoot_npcs, damage, die_every, own_car, chat, chat_every, event, event_args, event_every, people, people_churn, cars,
+            rig, server, name, key, ping, walk, stand, path, model, hat, hold, at, seconds, seat, wait_rider, jump_every, crouch_every, shoot_every, aim_every, doors_every, phone_every, weapon, hit, hit_every, shoot_npcs, damage, die_every, own_car, chat, chat_every, event, event_args, event_every, people, people_churn, cars,
         }) => {
             if rig.requested() { return rig.run(&server); }
             let model = model.and_then(|m| u64::from_str_radix(m.trim_start_matches("0x"), 16).ok()).unwrap_or(0);
@@ -573,7 +661,7 @@ fn main() {
                 },
                 None => None,
             };
-            let moves = Moves { seat, jump_every, crouch_every, shoot_every, aim_every, doors_every, weapon, wait_rider };
+            let moves = Moves { seat, jump_every, crouch_every, shoot_every, aim_every, doors_every, phone_every, weapon, wait_rider };
             let fight = Fight { hit, hit_every, shoot_npcs, damage, die_every, own_car };
             let event = match event_plan(event, event_args, event_every) {
                 Ok(e) => e,
@@ -696,12 +784,32 @@ fn set_time(world: &mut World, t: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The parts of an empty world a host turned off, by their server.toml names.
+fn empty_parts_off(p: larp_net::proto::EmptyParts) -> String {
+    use larp_net::proto::EmptyParts as P;
+    let names = [
+        (P::HIDE_CASH, "hide_cash"), (P::HIDE_MAP_ICONS, "hide_map_icons"), (P::HIDE_MAP_TABS, "hide_map_tabs"),
+        (P::HIDE_STORY_FEEDS, "hide_story_feeds"), (P::BLOCK_WEAPON_WHEEL, "block_weapon_wheel"),
+        (P::BLOCK_PHONE, "block_phone"), (P::BLOCK_SHOPS, "block_shops"),
+        (P::UNLIMITED_STAMINA, "unlimited_stamina"), (P::DISABLE_FOCUS, "disable_focus"),
+        (P::UNLOCK_DOORS, "unlock_doors"),
+    ];
+    let off: Vec<&str> = names.iter().filter(|(bit, _)| !p.has(*bit)).map(|(_, name)| *name).collect();
+    format!("off: {}", off.join(", "))
+}
+
 fn show(w: &World) -> String {
     let weather = if w.weather == 0 { "each game's own".to_owned() } else { format!("{:08x}", w.weather) };
     let clock = if w.ms_per_minute == 0 { "stopped".to_owned() } else { format!("{} ms a minute", w.ms_per_minute) };
-    format!("{:02}:{:02} ({clock}), weather {weather}, ambient {}, traffic {}, people {}",
+    let mode = match (w.empty_world, w.empty_parts) {
+        (false, _) => String::new(),
+        (true, Some(p)) if p != larp_net::proto::EmptyParts::ALL => format!(", empty world (parts {})", empty_parts_off(p)),
+        (true, _) => ", empty world".to_owned(),
+    };
+    format!("{:02}:{:02} ({clock}), weather {weather}, ambient {}, traffic {}, people {}, nameplates {}{mode}",
         w.hour, w.minute, if w.ambient { "on" } else { "off" },
-        w.traffic.map_or(1.0, |v| v.value()), w.people.map_or(1.0, |v| v.value()))
+        w.traffic.map_or(1.0, |v| v.value()), w.people.map_or(1.0, |v| v.value()),
+        if w.nameplates == Some(false) { "off" } else { "on" })
 }
 
 /// The admins, and the file they are kept in.
@@ -838,6 +946,23 @@ fn admin(server: &larp_net::server::Server, admins: &Admins, line: &str) -> Opti
             "on" | "off" => show(&server.set_world(|w| w.ambient = rest == "on")),
             _ => "ambient on|off".into(),
         },
+        "nameplates" => match rest {
+            "on" | "off" => show(&server.set_world(|w| w.nameplates = Some(rest == "on"))),
+            _ => "nameplates on|off".into(),
+        },
+        "anticheat" => match rest {
+            "" => format!("anticheat: {}", server.anticheat().as_str()),
+            "off" | "log" | "on" | "kick" => {
+                let mode = match rest {
+                    "log" => larp_net::server::AnticheatMode::Log,
+                    "on" | "kick" => larp_net::server::AnticheatMode::Kick,
+                    _ => larp_net::server::AnticheatMode::Off,
+                };
+                server.set_anticheat(mode);
+                format!("anticheat: {}", mode.as_str())
+            }
+            _ => "anticheat [off|log|kick]".into(),
+        },
         "players" if rest == "--json" => {
             let players: Vec<_> = server.players().iter().map(|p| {
                 serde_json::json!({"id": p.id, "name": p.name, "key": p.short_key()})
@@ -862,7 +987,7 @@ fn admin(server: &larp_net::server::Server, admins: &Admins, line: &str) -> Opti
             Ok(id) if server.remove_object(id) => format!("object {id} removed"),
             _ => format!("no object `{rest}`"),
         },
-        "help" => "check | rules [reload] | who [home|private|everyone] | invite | world | time HH:MM | weather [instant] <name|hex|none> | weather cycle | ambient on|off | traffic <0..1> | people <0..1> | players | objects | remove <id> | \
+        "help" => "check | rules [reload] | anticheat [off|log|kick] | who [home|private|everyone] | invite | world | time HH:MM | weather [instant] <name|hex|none> | weather cycle | ambient on|off | nameplates on|off | traffic <0..1> | people <0..1> | players | objects | remove <id> | \
 admin [add|remove <player>] | resources | start <name> | stop <name> | restart <name> | refresh | <a resource's command>"
             .into(),
         _ => return None,
@@ -876,6 +1001,8 @@ struct ToList {
     listing: larp_net::list::Listing,
     /// The story mode entry's key, when the server is listed twice.
     story: Option<Identity>,
+    /// The icon's PNG, for when the list asks for it (`listing.icon` names it).
+    icon: Option<Vec<u8>>,
 }
 
 /// The chat resource's zone for story players.
@@ -883,14 +1010,14 @@ const STORY_ZONE: u32 = 1;
 
 /// One server as two entries: free roam, and the story players' zone.
 fn split(to: ToList) -> Vec<(ToList, Option<bool>)> {
-    let ToList { identity, listing, story } = to;
-    let Some(key) = story else { return vec![(ToList { identity, listing, story: None }, None)] };
+    let ToList { identity, listing, story, icon } = to;
+    let Some(key) = story else { return vec![(ToList { identity, listing, story: None, icon }, None)] };
     let entry = |identity, suffix: &str, tag: &str| {
         let mut l = listing.clone();
         // The list keeps 48 characters of a name, and 8 tags.
         l.name = format!("{} ({suffix})", l.name.chars().take(48 - suffix.len() - 3).collect::<String>());
         l.tags.insert(0, tag.to_owned());
-        ToList { identity, listing: l, story: None }
+        ToList { identity, listing: l, story: None, icon: icon.clone() }
     };
     vec![(entry(identity, "free roam", "freeroam"), Some(false)), (entry(key, "story mode", "story"), Some(true))]
 }
@@ -934,6 +1061,98 @@ fn required_tag_survives_the_list_limit() {
     assert!(!tags.iter().any(|t| t == "fluxer-required"));
 }
 
+#[test]
+fn an_icon_is_read_only_when_the_list_would_take_it() {
+    // A 1×1 grey PNG.
+    const DOT: &[u8] = &[
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 0,
+        0, 0, 0, 58, 126, 155, 85, 0, 0, 0, 10, 73, 68, 65, 84, 120, 156, 99, 104, 0, 0, 0, 130, 0,
+        129, 119, 205, 114, 182, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ];
+    let dir = std::env::temp_dir().join(format!("sixm-icon-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let at = |name: &str, bytes: &[u8]| {
+        let f = dir.join(name);
+        std::fs::write(&f, bytes).unwrap();
+        f
+    };
+    assert_eq!(read_icon(&at("dot.png", DOT)).unwrap(), DOT);
+    assert_eq!(read_icon(&at("a.gif", b"GIF89a")).unwrap_err(), "not a PNG");
+    let mut wide = DOT.to_vec();
+    wide[16..20].copy_from_slice(&2u32.to_be_bytes());
+    assert!(
+        read_icon(&at("wide.png", &wide))
+            .unwrap_err()
+            .contains("square")
+    );
+    let mut big = DOT.to_vec();
+    big.resize(64 * 1024, 0);
+    assert!(
+        read_icon(&at("big.png", &big))
+            .unwrap_err()
+            .contains("at most 16384")
+    );
+    assert!(read_icon(&dir.join("missing.png")).is_err());
+
+    // --check-config says a refused icon; a good one is no problem.
+    let check = |icon: &std::path::Path| {
+        let m = Args::command()
+            .try_get_matches_from([
+                "sixm-server",
+                "--check-config",
+                "--icon",
+                icon.to_str().unwrap(),
+            ])
+            .unwrap();
+        let mut args = Args::from_arg_matches(&m).unwrap();
+        check_config(&mut args, &m, &dir.join("missing.toml"), None)
+            .into_iter()
+            .filter(|p| p.starts_with("icon "))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(check(&dir.join("dot.png")), Vec::<String>::new());
+    let refused = check(&dir.join("wide.png"));
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert!(refused[0].contains("square"), "{refused:?}");
+
+    // Read at start: named in the listing by its hash, kept for the list;
+    // a refused one is left out and the server is listed all the same.
+    let key = dir.join("sixm-server.key").display().to_string();
+    let dot = dir.join("dot.png").display().to_string();
+    let to = listing_of(&Args::parse_from([
+        "sixm-server",
+        "--key",
+        &key,
+        "--icon",
+        &dot,
+    ]))
+    .unwrap();
+    assert_eq!(
+        to.listing.icon.as_deref(),
+        Some(larp_net::list::icon::hash(DOT).as_str())
+    );
+    assert_eq!(to.icon.as_deref(), Some(DOT));
+    let both = split(ToList {
+        story: Some(Identity::generate().unwrap()),
+        ..to
+    });
+    assert!(
+        both.iter()
+            .all(|(t, _)| t.icon.as_deref() == Some(DOT) && t.listing.icon.is_some())
+    );
+    let gif = dir.join("a.gif").display().to_string();
+    let to = listing_of(&Args::parse_from([
+        "sixm-server",
+        "--key",
+        &key,
+        "--icon",
+        &gif,
+    ]))
+    .unwrap();
+    assert!(to.listing.icon.is_none() && to.icon.is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn public_address(args: &Args) -> Result<(Option<String>, u16), String> {
     Ok(match &args.public {
         None => (None, 0),
@@ -958,6 +1177,18 @@ fn listing_of(args: &Args) -> Result<ToList, String> {
     } else {
         None
     };
+    let icon = args
+        .icon
+        .as_deref()
+        .filter(|f| !f.trim().is_empty())
+        .and_then(|file| match read_icon(std::path::Path::new(file)) {
+            Ok(png) => Some(png),
+            Err(why) => {
+                // Listed all the same, with the initials.
+                println!("{} icon {file}: {why}; listed without an icon", stamp());
+                None
+            }
+        });
     Ok(ToList {
         story,
         identity,
@@ -969,9 +1200,33 @@ fn listing_of(args: &Args) -> Result<ToList, String> {
             port,
             max_players: args.max_players as u32,
             version: larp_net::proto::VERSION,
+            icon: icon.as_deref().map(larp_net::list::icon::hash),
             ..Default::default()
         },
+        icon,
     })
+}
+
+/// The icon at `file`, if the list would take it ([`larp_net::list::icon::check`]).
+fn read_icon(file: &std::path::Path) -> Result<Vec<u8>, String> {
+    // Read no more than an icon can be, plus one byte to tell it is more.
+    use std::io::Read;
+    let mut png = Vec::new();
+    std::fs::File::open(file)
+        .and_then(|f| {
+            f.take(larp_net::list::icon::MOST as u64 + 1)
+                .read_to_end(&mut png)
+        })
+        .map_err(|e| e.to_string())?;
+    if png.len() > larp_net::list::icon::MOST {
+        return Err(format!(
+            "over {} bytes, and an icon is at most {} (16 KiB)",
+            larp_net::list::icon::MOST,
+            larp_net::list::icon::MOST
+        ));
+    }
+    larp_net::list::icon::check(&png)?;
+    Ok(png)
 }
 
 fn serve(
@@ -982,10 +1237,11 @@ fn serve(
     (site, mut to): (String, ToList),
     (who, public, open_port, introduce, config_path, config_explicit): (Option<reach::Who>, Option<String>, bool, bool, std::path::PathBuf, bool),
     cert: std::path::PathBuf,
-    (resource_dir, admins, admin_tag, online): (std::path::PathBuf, Admins, config::AdminTag, bool),
+    (resource_dir, admins, admin_tag, convars, online): (std::path::PathBuf, Admins, config::AdminTag, config::Convars, bool),
+    rates: (u32, u32),
     own_peds: bool,
     held: bool,
-    (wanted, compact_voice, idle): (bool, bool, bool),
+    (wanted, compact_voice, idle, anticheat): (bool, bool, bool, larp_net::server::AnticheatMode),
     character_names: Option<std::path::PathBuf>,
     rules: HostRules,
     fluxer: larp_net::server::FluxerOptions,
@@ -1010,7 +1266,7 @@ fn serve(
         // behind a router, unless we are the one everybody can reach.
         let test = !introduce && std::env::var_os("SIXM_INTRODUCER").is_some();
         let mut server = loop {
-            let options = ServerOptions { bind: at, max_players, builds, world, cert: Some(cert.clone()), character_names: character_names.clone(), introduce: introducer.clone(), behind_router: test, held, wanted, compact_voice, idle, console, fluxer: Some(fluxer.clone()), ..ServerOptions::default() };
+            let options = ServerOptions { bind: at, max_players, builds, world, cert: Some(cert.clone()), character_names: character_names.clone(), introduce: introducer.clone(), behind_router: test, held, wanted, compact_voice, idle, console, fluxer: Some(fluxer.clone()), anticheat, ..ServerOptions::default() };
             match start_with_rules(options, Some(admins.file.with_file_name("bans.json")), admins.keys.clone(), rules.clone(), |line| println!("{} {line}", stamp())).await {
                 Ok(s) => break s,
                 Err(_) if public.is_none() && at.port() != 0 && at.port() < bind.port().saturating_add(9) && std::net::UdpSocket::bind(at).is_err() => at.set_port(at.port() + 1),
@@ -1023,6 +1279,7 @@ fn serve(
         if server.addr.port() != bind.port() && bind.port() != 0 {
             println!("{} UDP port {} is in use on this PC: using {} instead", stamp(), bind.port(), server.addr.port());
         }
+        server.handle().streams().rates(rates);
         server.set_own_peds(own_peds);
         restart::started();
         println!("{} sixm-server on {} (UDP/QUIC); certificate sha256 {}", stamp(), server.addr, server.fingerprint);
@@ -1032,6 +1289,7 @@ fn serve(
             println!("{} builds: same_build=false min_build={} old_builds={}", stamp(), builds.minimum(), if builds.refuse { "refuse" } else { "warn" });
         }
         println!("{} world: {}", stamp(), show(&server.world()));
+        println!("{} anticheat: {}", stamp(), server.anticheat().as_str());
         let check_dir = resource_dir.clone();
         let mut checking: Option<tokio::task::JoinHandle<()>> = None;
         let settings = config::read(&config_path, config_explicit)
@@ -1050,7 +1308,7 @@ fn serve(
             &server,
             resource_dir.clone(),
             admins.keys.clone(),
-            admin_tag.clone(),
+            (admin_tag.clone(), convars),
             online,
             |line| println!("{} {line}", stamp()),
         );
@@ -1089,6 +1347,9 @@ fn serve(
         // On the list: a heartbeat now and every 30 s (a request of its own,
         // off the server's threads).
         let mut beats = tokio::time::interval(larp_net::list::HEARTBEAT_EVERY);
+        let mut last_beat: Option<tokio::time::Instant> = None;
+        // The last thing said about the icon.
+        let mut icon_said: Option<String> = None;
         let mut weather_beat = tokio::time::interval(Duration::from_secs(15));
         let mut console = true;
         // Typed lines, read on a thread of their own (stdin blocks).
@@ -1156,11 +1417,17 @@ fn serve(
                     }
                 }
                 Some(r) = openings.recv() => {
+                    // What is listed changes with the first answer, or another
+                    // port; a router that keeps refusing (a server with none,
+                    // asked every minute) changes nothing.
+                    let (first, port) = (reach.waiting(), reach.outside_port());
                     if let Some(said) = reach.answered(r) {
                         println!("{} {said}", stamp());
                     }
                     near_beat.reset_immediately();
-                    beats.reset_immediately();
+                    if first || reach.outside_port() != port {
+                        beats.reset_at(beat_at(last_beat, tokio::time::Instant::now()));
+                    }
                 }
                 _ = weather_beat.tick() => {
                     if let Some((name, w)) = weather::beat(&server.handle()) {
@@ -1168,6 +1435,7 @@ fn serve(
                     }
                 }
                 _ = beats.tick(), if reach.on_list() && !reach.waiting() => {
+                    last_beat = Some(tokio::time::Instant::now());
                     for (to, last, mode) in &mut entries {
                         let mut listing = entry(to, *mode);
                         // Seen on the list before it goes.
@@ -1178,10 +1446,33 @@ fn serve(
                             listing.port = port;
                         }
                         let (s, t) = (site.clone(), to.clone());
-                        let said = tokio::task::spawn_blocking(move || larp_net::list::heartbeat(&s, &t.identity, &listing))
-                            .await
-                            .map_err(|e| e.to_string())
-                            .and_then(|r| r.map_err(|e| e.to_string()));
+                        let said = tokio::task::spawn_blocking(move || {
+                            let body = larp_net::list::heartbeat(&s, &t.identity, &listing)?;
+                            // The list hasn't the icon's bytes yet: they go now.
+                            // Refused, it asks again on the next heartbeat.
+                            let icon = match &t.icon {
+                                Some(png) if larp_net::list::icon::asked(&body) => Some(larp_net::list::icon::send(&s, png).map_err(|e| e.to_string())),
+                                _ => None,
+                            };
+                            Ok::<_, larp_net::Error>((body, icon))
+                        })
+                        .await
+                        .map_err(|e| e.to_string())
+                        .and_then(|r| r.map_err(|e| e.to_string()));
+                        let said = said.map(|(body, icon)| {
+                            // Said when it changes, as the listing is.
+                            let now = icon.map(|r| match r {
+                                Ok(()) => "icon: sent to the list".to_owned(),
+                                Err(e) => format!("icon: not taken yet ({e}); tried again on the next heartbeat"),
+                            });
+                            if let Some(now) = now
+                                && icon_said.as_deref() != Some(now.as_str())
+                            {
+                                println!("{} {now}", stamp());
+                                icon_said = Some(now);
+                            }
+                            body
+                        });
                         // Said when it changes: listed, or why not.
                         let now = match said {
                             Ok(body) => {
@@ -1227,7 +1518,7 @@ fn serve(
                                     entries.iter_mut().for_each(|(_, last, _)| *last = None);
                                     let said = reach.set(w);
                                     near_beat.reset_immediately();
-                                    beats.reset_immediately();
+                                    beats.reset_at(beat_at(last_beat, tokio::time::Instant::now()));
                                     match config::save(&config_path, w, None) {
                                         Ok(()) => said,
                                         Err(e) => format!("{said}\n(until it stops; not saved: {e})"),
@@ -1248,7 +1539,7 @@ fn serve(
                                             }
                                         });
                                     }
-                                    beats.reset_immediately();
+                                    beats.reset_at(beat_at(last_beat, tokio::time::Instant::now()));
                                     tell_everyone("The restart is called off.");
                                     String::new()
                                 }
@@ -1265,7 +1556,7 @@ fn serve(
                                     let update = tokio::task::spawn_blocking(|| restart::prepare(larp_net::BUILD));
                                     restarting = Some(restart::Pending { at: Instant::now() + wait, told: None, update: Some(update), waiting_said: false });
                                     restart_beat.reset_immediately();
-                                    beats.reset_immediately();
+                                    beats.reset_at(beat_at(last_beat, tokio::time::Instant::now()));
                                     format!("restarting {}, on the latest release if it is newer than build {} (restart cancel: not at all)", restart::wait_words(wait.as_secs()), larp_net::BUILD)
                                 }
                             },
@@ -1349,6 +1640,13 @@ fn restart_words(line: &str, resources: &std::path::Path) -> Option<restart::Ask
 /// Each entry, what the list last said of it, and whose players it counts.
 type Entry = (std::sync::Arc<ToList>, Option<String>, Option<bool>);
 
+/// When a heartbeat wanted now may go: at once, or as soon as the list takes
+/// one after the `last` ([`larp_net::list::HEARTBEAT_GAP`]); sooner, it is
+/// refused and the server shows as not listed until the next.
+fn beat_at(last: Option<tokio::time::Instant>, now: tokio::time::Instant) -> tokio::time::Instant {
+    last.map_or(now, |t| (t + larp_net::list::HEARTBEAT_GAP).max(now))
+}
+
 async fn leave_list(site: &str, entries: &[Entry]) {
     for (to, ..) in entries {
         let (site, to) = (site.to_owned(), to.clone());
@@ -1404,6 +1702,7 @@ struct Moves {
     aim_every: f32,
     weapon: u64,
     doors_every: f32,
+    phone_every: f32,
     wait_rider: bool,
 }
 
@@ -1427,6 +1726,10 @@ impl Moves {
             }
         }
         if s.flags & f::IN_VEHICLE == 0 {
+            if self.phone_every > 0.0 {
+                // Home screen, camera, a call, away.
+                s.phone = [Some(9), Some(13), Some(4), None][(t / self.phone_every) as usize % 4];
+            }
             // A jump lasts about 0.8 s.
             if self.jump_every > 0.0 && t % self.jump_every < 0.8 {
                 s.flags |= f::JUMPING;
@@ -2102,6 +2405,22 @@ fn bot(
             return;
         }
         std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(test)]
+mod beat_tests {
+    use super::*;
+
+    #[test]
+    fn a_heartbeat_wanted_now_waits_out_the_lists_gap() {
+        let now = tokio::time::Instant::now();
+        let gap = larp_net::list::HEARTBEAT_GAP;
+        assert_eq!(beat_at(None, now), now, "none sent yet: at once");
+        assert_eq!(beat_at(Some(now - gap * 2), now), now, "long ago: at once");
+        // Three seconds after the last: when the list takes one again.
+        assert_eq!(beat_at(Some(now - Duration::from_secs(3)), now), now - Duration::from_secs(3) + gap);
+        assert!(gap >= Duration::from_secs(10), "the list refuses one sooner than 10 s");
     }
 }
 

@@ -16,6 +16,7 @@ Pick what you want to do. SixM is independent and is not affiliated with Rocksta
 - [Settings reference](hosting/server-toml.md): Each supported server setting.
 - [Administration](hosting/admin.md): Server commands and administrator permissions.
 - [Updating a server](hosting/updates.md): Files to replace, build warnings and compatibility.
+- [Resource downloads](hosting/stream-files.md): Texture files a server sends, used in place of the game's own while a player is on it.
 
 ## Make mods
 
@@ -25,6 +26,7 @@ Pick what you want to do. SixM is independent and is not affiliated with Rocksta
 - [Porting a resource](modding/fivem.md): What the compatibility layer supports.
 - [Native mods](modding/native-mods.md): Work with the native mod API rather than Luau.
 - [Browser UI](../NUI.md): Build a browser page for a resource.
+- [Stream files](modding/stream-files.md): Names, limits and the header a texture file in a resource must have.
 - [UI composition](../NUI-COMPOSITION.md): Rendering and composition design notes.
 - [Native mod API](../crates/larp-mod-api/README.md): Rust, C and C++ API entry points.
 - [Native reference](../crates/larp-mod-api/natives/reference/README.md): Generated title-native catalogue.

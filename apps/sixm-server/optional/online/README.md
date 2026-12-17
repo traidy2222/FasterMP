@@ -62,6 +62,8 @@ No host files are removed. Do not commit or publish server data.
   Heights are display placeholders only.
 - /level, /daily (UTC), /top, /rank (shows the rank bar). Rank uses the existing progress curve so old
   levels survive. RP and XP are the same total. Tune PROGRESS in config.luau.
+- The player list (backtick) shows each player's level next to their name. The roster
+  resource asks `level` every 5 s and sends what changed to everyone, one message per check.
 
 ## Server API and events
 

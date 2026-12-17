@@ -28,7 +28,7 @@ const MANY: usize = 4096;
 /// to twice this, each pair its own, so they are not all asked in one frame.
 const SIGHT: u64 = 350;
 /// How far from the player a script sees entities, as on a FiveM server. The
-/// game keeps far more cars than GTA V, most of them parked out of sight.
+/// game keeps far more cars than FiveM's game, most of them parked out of sight.
 const REACH: f32 = 424.0;
 /// The farthest a script's search looks.
 const FAR: f32 = 1000.0;
@@ -168,7 +168,12 @@ impl Game {
     /// Pitch, roll and yaw in degrees.
     fn rotation(&self, g: Guid) -> Option<Vector3> {
         let r = self.ask(n::GET_ENTITY_ROTATION, &Args::new().guid(g).int(2))?.vector();
-        Some(Vector3::new(r.x.to_degrees(), r.y.to_degrees(), r.z.to_degrees()))
+        Some(degrees(r))
+    }
+
+    /// A camera's rotation (pitch, roll, yaw) in degrees, by the native `rot`.
+    fn camera_rotation(&self, rot: u64) -> Option<Vector3> {
+        Some(degrees(self.ask(rot, &Args::new().int(2))?.vector()))
     }
 
     fn rides(&self, ped: Guid) -> bool {
@@ -318,6 +323,11 @@ fn number(v: &Value) -> Option<f64> {
         Value::Number(x) if x.is_finite() => Some(*x),
         _ => None,
     }
+}
+
+/// A rotation the game gives in radians, in degrees.
+fn degrees(r: Vector3) -> Vector3 {
+    Vector3::new(r.x.to_degrees(), r.y.to_degrees(), r.z.to_degrees())
 }
 
 type Three = (f32, f32, f32);
@@ -478,6 +488,13 @@ fn add(g: &Rc<Game>, vm: &Vm, t: &Table, me: Rc<dyn Fn() -> Option<u32>>) -> mlu
     give!("GetEntityCoords", |g, (e, _): (Value, Value)| three(g.entity(&e).and_then(|e| g.coords(e))));
     give!("GetEntityHeading", |g, e: Value| g.entity(&e).and_then(|e| g.of(n::GET_ENTITY_HEADING, e)).map_or(0.0, |r| r.float().to_degrees().rem_euclid(360.0)));
     give!("GetEntityRotation", |g, (e, _): (Value, Value)| three(g.entity(&e).and_then(|e| g.rotation(e))));
+    // The camera: where it is and which way it looks, `(0, 0, 0)` and 0 before the game answers.
+    give!("GetGameplayCamCoord", |g, _: Value| three(g.ask(n::GET_GAMEPLAY_CAM_COORD, &Args::new()).map(|r| r.vector())));
+    give!("GetGameplayCamRot", |g, _: Value| three(g.camera_rotation(n::GET_GAMEPLAY_CAM_ROT)));
+    give!("GetGameplayCamFov", |g, _: Value| g.ask(n::GET_GAMEPLAY_CAM_FOV, &Args::new()).map_or(0.0, |r| r.float()));
+    give!("GetFinalRenderedCamCoord", |g, _: Value| three(g.ask(n::GET_FINAL_RENDERED_CAM_COORD, &Args::new()).map(|r| r.vector())));
+    give!("GetFinalRenderedCamRot", |g, _: Value| three(g.camera_rotation(n::GET_FINAL_RENDERED_CAM_ROT)));
+    give!("GetFinalRenderedCamFov", |g, _: Value| g.ask(n::GET_FINAL_RENDERED_CAM_FOV, &Args::new()).map_or(0.0, |r| r.float()));
     give!("GetEntityPitch", |g, e: Value| g.entity(&e).and_then(|e| g.rotation(e)).map_or(0.0, |r| r.x));
     give!("GetEntityRoll", |g, e: Value| g.entity(&e).and_then(|e| g.rotation(e)).map_or(0.0, |r| r.y));
     give!("GetEntitySpeed", |g, e: Value| {
@@ -490,6 +507,10 @@ fn add(g: &Rc<Game>, vm: &Vm, t: &Table, me: Rc<dyn Fn() -> Option<u32>>) -> mlu
         three(g.entity(&e).and_then(|e| g.ask(n::GET_ENTITY_FORWARD_VECTOR, &Args::new().guid(e))).map(|r| r.vector()))
     });
     give!("GetEntityHealth", |g, e: Value| g.entity(&e).and_then(|e| g.of(n::GET_ENTITY_HEALTH, e)).map_or(0, |r| r.int()));
+    give!("GetEntityMaxHealth", |g, e: Value| {
+        g.entity(&e).and_then(|e| g.ask(n::GET_ENTITY_MAX_HEALTH, &Args::new().guid(e).int(0))).map_or(0, |r| r.int())
+    });
+    give!("GetPedMaxHealth", |g, e: Value| g.ped(&e).and_then(|e| g.of(n::GET_PED_MAX_HEALTH, e)).map_or(0, |r| r.int()));
     give!("IsEntityDead", |g, (e, _): (Value, Value)| g.entity(&e).is_some_and(|e| g.is(n::IS_ENTITY_DEAD, e)));
     give!("GetEntityModel", |g, e: Value| g.entity(&e).map_or(0.0, |e| g.model_of(e)));
     give!("GetOffsetFromEntityInWorldCoords", |g, (e, x, y, z): (Value, f32, f32, f32)| {
@@ -578,7 +599,7 @@ fn add(g: &Rc<Game>, vm: &Vm, t: &Table, me: Rc<dyn Fn() -> Option<u32>>) -> mlu
     });
     give!("GetVehicleMaxNumberOfPassengers", |g, e: Value| g.vehicle(&e).map_or(0, |v| g.passenger_seats(v)));
     give!("GetVehicleClass", |g, e: Value| {
-        // GTA V's answer for what is no vehicle is its first class, too.
+        // FiveM's answer for what is no vehicle is its first class, too.
         let model = g.vehicle(&e).and_then(|v| g.ask(n::GET_ENTITY_MODEL, &Args::new().guid(v))).map(|r| r.0[0]);
         model.map_or(0, |m| classes().get(&m).copied().unwrap_or(1))
     });
@@ -603,7 +624,7 @@ fn add(g: &Rc<Game>, vm: &Vm, t: &Table, me: Rc<dyn Fn() -> Option<u32>>) -> mlu
     });
     give!("SetBlipSprite", |g, (id, sprite): (u32, u32)| {
         // Only the title's observed chequered race sprite is known; the
-        // GTA V numeric sprite table is not the title's hash table.
+        // FiveM's numeric sprite table is not the title's hash table.
         if let Some(h) = g.raw_blip(id).filter(|_| sprite == 0x7fec_961b) {
             let _ = g.m.call(n::SET_BLIP_SPRITE, &Args::new().int(h).int(sprite as i32).bool(true));
         }
@@ -762,6 +783,12 @@ mod tests {
             crate::objects::unbind_for_test(id);
         }
         assert_eq!(net_id(Some(a)), 0);
+    }
+
+    #[test]
+    fn a_rotation_in_radians_comes_out_in_degrees() {
+        let r = degrees(Vector3::new(std::f32::consts::FRAC_PI_2, -std::f32::consts::FRAC_PI_4, std::f32::consts::PI));
+        assert_eq!((r.x.round(), r.y.round(), r.z.round()), (90.0, -45.0, 180.0));
     }
 
     #[test]

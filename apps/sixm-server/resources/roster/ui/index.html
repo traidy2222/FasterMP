@@ -6,15 +6,18 @@
 </head>
 <body>
 <main id="roster" aria-labelledby="title" hidden>
-<header class="postcard">
-  <div class="mast"><span>SixM <i>Online</i></span><button id="close" type="button" aria-label="Close roster">&#215;</button></div>
-  <div class="headline"><div><p id="mode">This session</p><h1 id="title">Players</h1></div><div class="counter"><strong id="total">0</strong><span>in session</span></div></div>
+<header>
+  <div class="heading"><p class="eyebrow"><span id="server">FasterMP</span> · <span id="mode">This session</span></p><h1 id="title">Players</h1></div>
+  <span class="count"><strong id="total">0</strong> in session</span>
 </header>
 <p id="story-hint" role="status" hidden>Story Mode: to meet Free Roam players, join a Free Roam server and confirm the switch.</p>
-<div class="tools"><label for="search" class="sr">Find a player</label><input id="search" type="search" autocomplete="off" placeholder="Find a name or ID" maxlength="40"><span id="matches" role="status"></span></div>
+<div class="tools"><label for="search" class="sr">Find a player</label><div class="field"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><input id="search" type="search" autocomplete="off" placeholder="Find a name or ID" maxlength="40"></div><span id="matches" role="status"></span></div>
 <div class="columns" aria-hidden="true"><span>Player</span><span>Session ID</span></div>
 <ul id="members" tabindex="0" aria-label="Players in this session" data-pad-focus></ul>
 <p id="empty" hidden>No players match that search.</p>
-<footer><span id="latency">Live session</span><span class="keys"><kbd>`</kbd> Close <kbd>B</kbd> Back</span></footer>
+<!-- No close button. 1.1's script wires #close as it loads, and a host's
+edited roster.js stays when the rest updates: this keeps it working. -->
+<span id="close" hidden></span>
+<footer><span id="latency">Live session</span><span class="keys"><kbd id="close-key" class="grave">`</kbd><kbd class="pad">B</kbd> Close</span></footer>
 </main>
 </body></html>

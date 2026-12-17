@@ -2,8 +2,8 @@
 
 | hash | name | signature | status | notes |
 |---|---|---|---|---|
-| F8D9720AB9633C40 | _ADD_MOD_ITEM_TO_VEHICLE | void _ADD_MOD_ITEM_TO_VEHICLE(Vehicle vehicle, uint32_t item) | ours | title+0x4A7E390 -> worker +0x4ABE000. Reads a vehicle guid and a fitted item key and queues the item on the vehicle's mod component, in place of the item in its slot. Returns nothing: only a read of the fitted items shows whether it took. Live 1.0.2.1 (docs/vehicle-paint-sync.md): one paint item on a stopped, empty car with a matching kit read back changed. sixm checks each item's slot in the local catalog first and writes only to stopped, empty cars. |
-| 6641A3E95C5A9BCF | _APPLY_VEHICLE_PRESET_BY_HASH | void _APPLY_VEHICLE_PRESET_BY_HASH(Vehicle vehicle, uint32_t preset) | untested | title+0x4A7E950 -> worker +0x4ABD8E0 (IDA on 1.0.2.1). Reads a vehicle guid and a 32-bit preset hash, then sets the mod component's kit (+0x2E0) and preset (+0x2E4), removes the items the preset lacks and fits its items. sixm does not call it: no catalog check for a preset hash is known yet, so remote looks never drive it. |
+| F8D9720AB9633C40 | _ADD_MOD_ITEM_TO_VEHICLE | void _ADD_MOD_ITEM_TO_VEHICLE(Vehicle vehicle, uint32_t item) | ours | title+0x4A7E390 -> worker +0x4ABE000. Reads a vehicle guid and a fitted item key and queues the item on the vehicle's mod component, in place of the item in its slot. Returns nothing: only a read of the fitted items shows whether it took. Live 1.0.2.1 (docs/vehicle-paint-sync.md): one paint item on a stopped, empty car with a matching kit read back changed. sixm checks each item's slot in the local catalog first and writes only to stopped, empty cars. Live build 192: car.fit fitted a 156-item police '19 Buffalo build on the driver's own stopped car with the driver in it, and the look changed at once. |
+| 6641A3E95C5A9BCF | _APPLY_VEHICLE_PRESET_BY_HASH | void _APPLY_VEHICLE_PRESET_BY_HASH(Vehicle vehicle, uint32_t preset) | ours | Live 192, driver in own stopped car: with a preset of the model it changes the kit and the preset reads back, and the number of fitted items stays the same. Bison 1800 0x2f56bea2: kit b15d46ff -> 70612be3 (sheriff truck, no rear bumper). coquette4 0xa5088879: kit c5d61e8b -> 40aaa8f5 (Capri police car, black). Tempesta 0x1f500350: kit c26db349 -> badbdc96 (body not drawn). A spec hash is not a preset: 0x70612be3 (joaat bison1800_police_spec) read back preset 0x7e01062a and gave another stock look. title+0x4A7E950 -> worker +0x4ABD8E0 (IDA on 1.0.2.1). Reads a vehicle guid and a 32-bit preset hash, then sets the mod component's kit (+0x2E0) and preset (+0x2E4), removes the items the preset lacks and fits its items. sixm does not call it: no catalog check for a preset hash is known yet, so remote looks never drive it. |
 | A5E49BD65F5BDBAF | ARE_ANY_VEHICLE_SEATS_FREE | bool ARE_ANY_VEHICLE_SEATS_FREE(Vehicle p0, bool p1) | db | title+0x4a7ebf0 |
 | 5D6E3ED8190FB1A0 |  | slots `v` -> `q` |  | title+0x4a7ec60 |
 | 4563A26F481C4259 |  | slots `v` -> `q` |  | title+0x4a7ecc0 |
@@ -300,7 +300,7 @@
 | A6F550B006AEC831 |  | slots `v` -> `q` |  | title+0x4a8a660 |
 | 75184D8663916D1F |  | slots `v` -> `q` |  | title+0x4a8a6c0 |
 | 355B131B1FAD3E4E | IS_VEHICLE_SEAT_FREE | bool IS_VEHICLE_SEAT_FREE(Vehicle p0, int p1) | db | title+0x4a8a720 |
-| C32047AEEAF9E21B |  | slots `v` -> `q` |  | title+0x4a8a780 |
+| C32047AEEAF9E21B | IS_VEHICLE_SIREN_AUDIO_ON | bool IS_VEHICLE_SIREN_AUDIO_ON(Vehicle vehicle) | untested | Inferred by the Kerosene team (https://kerosene.gg/research/vehicles/sirens/). The VEHICLE catalog matches the slots. Whether this reports sound independently of the lights needs an in-game check. |
 | 2BD8340A7E0612F6 | IS_VEHICLE_SIREN_ON | bool IS_VEHICLE_SIREN_ON(Vehicle vehicle) | ours | title+0x4A8A7E0 -> worker +0x4AA6E70 (IDA on 1.0.2.1). True while the vehicle's emergency lights are on. Tested in the game: it follows the lights, not the sound (it read 0 while only the sound ran). |
 | 72A056E47F0055EC |  | slots `v` -> `q` |  | title+0x4a8a840 |
 | 14E9193CDDCCA2CF |  | slots `v` -> `q` |  | title+0x4a8a8a0 |
@@ -312,9 +312,9 @@
 | 0522993D57192214 |  | slots `v i i` -> `q` |  | title+0x4a8aaf0 |
 | D1B461FC37233075 |  | slots `v q` -> `q` |  | title+0x4a8ab60 |
 | C1FA4ED3F186EF59 | IS_VEHICLE_WINDOW_INTACT | bool IS_VEHICLE_WINDOW_INTACT(Vehicle p0, int p1) | db | title+0x4a8abd0 |
-| 8B353295CA526C73 | MODIFY_VEHICLE_TOP_SPEED | void MODIFY_VEHICLE_TOP_SPEED(Vehicle p0, float p1) | db | title+0x4a8be20 |
+| 8B353295CA526C73 | MODIFY_VEHICLE_TOP_SPEED | void MODIFY_VEHICLE_TOP_SPEED(Vehicle vehicle, float percent) | ours | title+0x4A8BE20. Top speed of that one car as a relative percent, the game using 1 + 0.01 * percent: -50 took one car from 140 to 89 km/h, and 0 put it back. It holds after one call (a whole 25 s run), and it is a set, not an add: the same number again changes nothing. |
 | B6BD7F776A5B4AEC |  | slots `v i` -> `-` |  | title+0x4a8be80 |
-| BAF45734DD937C4E | _REMOVE_MOD_ITEM_FROM_VEHICLE | void _REMOVE_MOD_ITEM_FROM_VEHICLE(Vehicle vehicle, uint32_t item) | untested | title+0x4A8CF40 -> worker +0x4AA5360 (IDA on 1.0.2.1). Reads a vehicle guid and a fitted item key and takes the item off the mod component. Returns nothing. sixm does not call it yet. |
+| BAF45734DD937C4E | _REMOVE_MOD_ITEM_FROM_VEHICLE | void _REMOVE_MOD_ITEM_FROM_VEHICLE(Vehicle vehicle, uint32_t item) | untested | title+0x4A8CF40 -> worker +0x4AA5360 (IDA on 1.0.2.1). Reads a vehicle guid and a fitted item key and takes the item off the mod component. Returns nothing. car.fit calls it for its remove list, before adding; not yet checked in the game on its own. |
 | A4C70A527775B198 | REMOVE_VEHICLE_ASSET | void REMOVE_VEHICLE_ASSET(Any p0) | db | title+0x4a8d110 |
 | BCFFB9AACDAD9EAE |  | slots `i` -> `-` |  | title+0x4a8d160 |
 | 4AF6ED37F0E84EF1 |  | slots `i` -> `q` |  | title+0x4a8d1b0 |
@@ -482,7 +482,7 @@
 | 644FAD83099BCA80 |  | slots `v i` -> `-` |  | title+0x4a92510 |
 | 04EAE2A0D72C38BF |  | slots `v i` -> `-` |  | title+0x4a92570 |
 | 50A8695BA4DD157D |  | slots `v i` -> `-` |  | title+0x4a925d0 |
-| AD41E5E73182066B |  | slots `v f` -> `-` |  | title+0x4a92630 |
+| AD41E5E73182066B | SET_VEHICLE_CHEAT_POWER_INCREASE | void SET_VEHICLE_CHEAT_POWER_INCREASE(Vehicle vehicle, float value) | ours | title+0x4A92630. Stores value on the car's control part; the game drives with 1 + value, so 0.0 is normal (a fresh car stores 0), 1.0 is double, 2.0 is triple and -0.5 is half. Tested in the game on one car, 0 to 100 km/h: no call 5.04 s, 0.0 5.03 s, 1.0 2.97 s. Called every frame, 2.0 pulled harder with the top speed unchanged. |
 | 7B82813A5F4CB43F |  | slots `v i` -> `-` |  | title+0x4a92690 |
 | 09BC1070B32D8BD9 |  | slots `v i` -> `-` |  | title+0x4a926f0 |
 | F1A556FF345A1F7A |  | slots `v i` -> `-` |  | title+0x4a92750 |
@@ -524,7 +524,7 @@
 | 588ADBCC60B33179 |  | slots `v i` -> `-` |  | title+0x4a934e0 |
 | 3B1668EF6E41AE51 | SET_VEHICLE_HANDBRAKE | void SET_VEHICLE_HANDBRAKE(Vehicle p0, bool p1) | db | title+0x4a93540 |
 | 12C6863A44A5C057 | SET_VEHICLE_HAS_BEEN_OWNED_BY_PLAYER | void SET_VEHICLE_HAS_BEEN_OWNED_BY_PLAYER(Vehicle p0, bool p1) | db | title+0x4a935a0 |
-| A8F21F3C1960BF50 |  | slots `v i` -> `-` |  | title+0x4a93600 |
+| A8F21F3C1960BF50 | SET_VEHICLE_HAS_MUTED_SIRENS | void SET_VEHICLE_HAS_MUTED_SIRENS(Vehicle vehicle, bool muted) | untested | Inferred by the Kerosene team (https://kerosene.gg/research/vehicles/sirens/). The VEHICLE catalog matches the slots. The effect of unmuting a vehicle with its lights on needs an in-game check. |
 | F407B85AD006F6F0 |  | slots `v` -> `-` |  | title+0x4a93660 |
 | 5BA55E03DADDAC37 | SET_VEHICLE_HAS_STRONG_AXLES | void SET_VEHICLE_HAS_STRONG_AXLES(Vehicle p0, bool p1) | db | title+0x4a936c0 |
 | FD75FA0D36FC7AA1 | SET_VEHICLE_HAS_UNBREAKABLE_LIGHTS | void SET_VEHICLE_HAS_UNBREAKABLE_LIGHTS(Vehicle p0, bool p1) | db | title+0x4a93720 |
@@ -547,8 +547,8 @@
 | AD1695F626AD9EE8 |  | slots `v i i` -> `-` |  | title+0x4a93d90 |
 | 3A33F4F946FA55EE |  | slots `v i` -> `-` |  | title+0x4a93df0 |
 | 7991D342A806DA20 |  | slots `q i` -> `-` |  | title+0x4a93e50 |
-| E0EF4FFB6A7C23C7 |  | slots `v i` -> `-` |  | title+0x4a93ea0 |
-| EF7185CF3B34C7C6 |  | slots `v i` -> `-` |  | title+0x4a93f00 |
+| E0EF4FFB6A7C23C7 | _SET_VEHICLE_NEEDS_KEYS | void _SET_VEHICLE_NEEDS_KEYS(Vehicle vehicle, bool toggle) | untested | title+0x4a93ea0. Sets bit 13 of the car's key lock flag word. A modern car with it set shows the game's key offer and will not start; the game clears it on a car that has run. The name is a community guess for this hash. Not yet called through SixM's car.unlock_keys and car.lock_keys in the game. |
+| EF7185CF3B34C7C6 | _SET_VEHICLE_NEVER_UNLOCKS | void _SET_VEHICLE_NEVER_UNLOCKS(Vehicle vehicle, bool toggle) | untested | title+0x4a93f00. Sets bit 12 of the car's key lock flag word. With it set the lock holds on a car that has run. The name is a community guess for this hash. Not yet called through SixM's car.unlock_keys and car.lock_keys in the game. |
 | B7820AED37E20D40 |  | slots `v i` -> `-` |  | title+0x4a93f60 |
 | A654094DF6368F51 | SET_VEHICLE_NOT_STEALABLE_AMBIENTLY | void SET_VEHICLE_NOT_STEALABLE_AMBIENTLY(Vehicle p0, bool p1) | db | title+0x4a93fc0 |
 | FE1F80AD8D9CCCDA | SET_VEHICLE_ON_GROUND_PROPERLY | bool SET_VEHICLE_ON_GROUND_PROPERLY(Vehicle p0, bool p1, int p2, bool p3) | db | title+0x4a94020 |
@@ -624,3 +624,4 @@
 | 13271B19192BEE83 |  | slots `v f` -> `-` |  | title+0x4a96ba0 |
 | 2D38D84FA78DE555 |  | slots `v i i` -> `q` |  | title+0x4a96c00 |
 | 2018D503E01EC7B9 |  | slots `v v` -> `-` |  | title+0x4a96c70 |
+| 4ED3FB8C7EAA94AF | _VEHICLE_IS_KEY_LOCKED | bool _VEHICLE_IS_KEY_LOCKED(Vehicle vehicle) | untested | title+0x4a96d60. Whether the car's key lock is on: bit 12 or bit 13 of one flag word (see _SET_VEHICLE_NEEDS_KEYS and _SET_VEHICLE_NEVER_UNLOCKS). The name is a community guess for this hash. Not yet called through SixM's car.key_locked in the game. |

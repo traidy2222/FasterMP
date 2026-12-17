@@ -33,7 +33,7 @@ failure paths; no trace yet attributes this particular drive to one of them.
   refer to vehicle identity. This does not establish the closed SA:MP
   client's smoothing implementation.
 - GTA Connected (`GTA Connected wiki: Element.setSyncer`):
-  this GTA IV-capable project documents why the driver should sync a driven
+  this project documents why the driver should sync a driven
   car, not a second client adding a relay. This does not establish every IV
   multiplayer project's internals.
 - FiveM network IDs (`FiveM docs: scripting-manual/networking/ids/`)

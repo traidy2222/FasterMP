@@ -519,7 +519,6 @@
 | 24E30812CEDC0559 |  | slots `v v i i i i i f i f i i f i v q i f i f f` -> `-` |  | title+0x4a95de0 |
 | 1F53806E0A62C08E |  | slots `v i` -> `-` |  | title+0x4a95f60 |
 | 94EF6A4AA5CAC471 | USE_WAYPOINT_RECORDING_AS_ASSISTED_MOVEMENT_ROUTE | void USE_WAYPOINT_RECORDING_AS_ASSISTED_MOVEMENT_ROUTE(int p0, bool p1, float p2, float p3, int p4, int p5, bool p6) | db | title+0x4a96ce0 |
-| 4ED3FB8C7EAA94AF |  | slots `v` -> `q` |  | title+0x4a96d60 |
 | D972C27B2C02FCC7 |  | slots `v` -> `q` |  | title+0x4a96dc0 |
 | 34EC359184E16AE4 |  | slots `q` -> `q` |  | title+0x4a96e20 |
 | E74F4F76B292CF54 | VEHICLE_WAYPOINT_PLAYBACK_GET_IS_PAUSED | bool VEHICLE_WAYPOINT_PLAYBACK_GET_IS_PAUSED(Entity p0) | db | title+0x4a96e80 |

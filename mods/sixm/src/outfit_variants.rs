@@ -210,6 +210,33 @@ pub(super) fn ordinary_records(ped:Guid,filter:Option<&[u32]>)->Option<Vec<(u32,
         Some(result)
     })
 }
+/// Every piece `ped` is drawn with, as (item, category) (a piece's definition
+/// keeps its category next to its item, at +54), and `f` run on them under
+/// the same lock, with the title's base and the ped's object: what is read
+/// can't change before `f` acts on it. Unlike [`ordinary_records`] no piece
+/// is left out, so a category can be seen to hold one that wasn't read.
+pub(super) fn with_drawn_categories<R>(ped: Guid, f: impl FnOnce(usize, usize, &[(u32, u32)]) -> Option<R>) -> Option<R> {
+    with_ped(ped, |b, obj, _| {
+        let handle = read::<u32>(obj.checked_add(0x9c)?)?;
+        let appearance = unsafe {
+            let get: extern "system" fn(u32) -> usize = std::mem::transmute(b+APPEARANCE);
+            get(handle)
+        };
+        if appearance == 0 { return None; }
+        let n=read::<u32>(appearance.checked_add(0x160)?)? as usize;
+        if n > DRAWN { return None; }
+        let mut categories = Vec::with_capacity(n);
+        for i in 0..n {
+            let block=read::<usize>(appearance.checked_add(0x168+8*(i/3))?)?;
+            if block==0 { return None; }
+            let record=read::<usize>(block.checked_add(40*(i%3))?)?;
+            if record==0 { continue; }
+            let item=read::<u32>(record.checked_add(0x50)?)?;
+            categories.push((item, read::<u32>(record.checked_add(0x54)?)?));
+        }
+        f(b, obj, &categories)
+    })
+}
 /// Positive = locally rebuilt the actual clone-selected named preset; known
 /// None = selector was not a portable named preset. Outer None = unreadable.
 pub(super) fn active_preset(ped: Guid) -> Option<Option<u32>> {

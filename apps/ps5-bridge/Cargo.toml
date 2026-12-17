@@ -1,0 +1,29 @@
+[package]
+name = "sixm-ps5-bridge"
+description = "Joins a FasterMP server for a PS5 player and relays player states to and from the PS5 (SXB1, the console's own address)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+larp-net = { path = "../../crates/larp-net" }
+sixm-script = { path = "../../crates/sixm-script" }
+libc = "0.2"
+mlua = { version = "0.12.3", features = ["luau", "serialize"] }
+serde_json = "1.0.145"
+cpal = { version = "=0.17.3", optional = true }
+opus-pure = { version = "=0.2.4", optional = true }
+nnnoiseless = { version = "=0.5.2", default-features = false, optional = true }
+# PS5 payload build only: FreeBSD 11 glue for Rust's std and tokio (neokuze/ps5-rust, GPL-3.0-or-later)
+ps5-std-rt = { path = "ps5/vendor/ps5-std-rt", optional = true }
+
+[features]
+# No voice by default: the PS5 build has none, and on Linux it needs ALSA's headers.
+default = []
+# A laptop running the bridge: its microphone and speakers (cpal).
+voice = ["dep:cpal", "dep:opus-pure", "dep:nnnoiseless"]
+# Runs on the PS5 itself as a payload: settings from /data/sixm-bridge/args.txt,
+# log to a file, game link over the console's own address.
+ps5 = ["dep:ps5-std-rt"]

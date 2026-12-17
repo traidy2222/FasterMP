@@ -1065,6 +1065,7 @@ mod platform {
                 }
             }
             let taps = if owner.is_some() { crate::pad_source::taps(m) } else { 0 };
+            s.controller.wheel = (owner.is_some() && crate::keys::wheel_bound(m)).then(|| crate::keys::wheel_nav(m));
             if let Some(action) = s.controller.tick_sample(owner, crate::pad_source::sample(m), Instant::now(), mapping, pressed, taps)
                 && let Some((resource, _, _)) = s.focus.as_ref()
                 && let Some(engine) = s.engine.as_mut()

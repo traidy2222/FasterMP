@@ -16,7 +16,7 @@ const OPENING_MISSION: u32 = 0x72E7_3A29;
 const STORY: u32 = 0x5B5E_EFFE;
 /// joaat("worldshops"). The game supplies the shop and event arguments.
 /// Never launch it ourselves or extend this exception to missions it starts.
-const WORLD_SHOPS: u32 = 0x9866_AF61;
+pub(super) const WORLD_SHOPS: u32 = 0x9866_AF61;
 
 const SCRIPT_THREAD_ITERATOR_RESET: u64 = 0x2327_97B2_C6C7_D147;
 const SCRIPT_THREAD_ITERATOR_GET_NEXT_THREAD_ID: u64 = 0x817C_8283_C31C_04E9;
@@ -229,6 +229,12 @@ pub fn said() -> String {
         };
         format!("{now}; {} starts refused; {markers}; bare content on", s.refused)
     })
+}
+
+/// Ask active stock shop controllers to exit when an empty-world session starts.
+#[allow(dead_code)] // SixM uses this alongside the shared Free Roam sweep.
+pub(super) fn end_world_shops(m: &Mod) -> Vec<u32> {
+    end_scripts(m, Some(&[WORLD_SHOPS]))
 }
 
 /// Asks every running script whose name hash is in `names` to exit (without

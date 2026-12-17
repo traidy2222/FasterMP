@@ -20,7 +20,7 @@
 //! trigger around the position. `_REMOVE_MARKER` takes the handle.
 //!
 //! Found by reading the title's handlers (`docs/dev/races.md`); the names
-//! of the three natives are from the public GTA VI hash database.
+//! of the three natives are from the public community hash database.
 
 use larp_mod_api::{Args, Mod, Vector3, game};
 

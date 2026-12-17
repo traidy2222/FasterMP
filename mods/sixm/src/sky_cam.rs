@@ -88,9 +88,10 @@ pub(crate) const SHORT: Hop = Hop {
     still: false,
 };
 
-/// The sky camera turned off: the trip still goes through the sky, but the
-/// view holds still where the player was, then cuts to them standing at the
-/// other end, so the move looks instant.
+/// The sky camera turned off, or a move asked for without it (`teleport.to`
+/// with `direct`): the trip still goes through the sky, but the view holds
+/// still where the player was, then cuts to them standing at the other end,
+/// so the move looks instant.
 pub(crate) const STILL: Hop = Hop {
     steps: &[0.0],
     travel: Duration::ZERO,

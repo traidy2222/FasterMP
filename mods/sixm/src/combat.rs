@@ -116,6 +116,8 @@ struct Combat {
     applied: Option<World>,
     weather: LocalWeather,
     clock_checked: Option<Instant>,
+    empty_icons_checked: Option<Instant>,
+    empty_icons: crate::markers::HiddenIcons,
     clock_logged: Option<Instant>,
     /// Counts since the connection, for `mod sixm fights`.
     hits_given: u32,
@@ -141,6 +143,9 @@ struct Combat {
     health_trace: HealthTrace,
     /// The resources that asked to keep us down (`health.hold`).
     holds: Holds,
+    /// The death (by [`Combat::deaths`]) a script's `health.revive` brought
+    /// us back from and set the health for; only that death's respawn keeps it.
+    revived: Option<u32>,
 }
 
 static COMBAT: Mutex<Combat> = Mutex::new(Combat {
@@ -151,6 +156,8 @@ static COMBAT: Mutex<Combat> = Mutex::new(Combat {
     applied: None,
     weather: LocalWeather::EMPTY,
     clock_checked: None,
+    empty_icons_checked: None,
+    empty_icons: crate::markers::HiddenIcons::new(),
     clock_logged: None,
     hits_given: 0,
     damage_given: 0,
@@ -168,6 +175,7 @@ static COMBAT: Mutex<Combat> = Mutex::new(Combat {
     wanted_before: None,
     health_trace: HealthTrace { previous: None, last_logged: None },
     holds: Holds(Vec::new()),
+    revived: None,
 });
 
 fn combat() -> std::sync::MutexGuard<'static, Combat> {
@@ -205,6 +213,14 @@ pub fn reset() {
 /// On disconnect, restore the title's AI melee damage, and the police
 /// come as before.
 pub fn disconnected(m: &Mod) {
+    crate::money_hud::clear();
+    crate::player_limits::clear(m);
+    crate::door_probe::disconnected(m);
+    {
+        let mut c = combat();
+        c.empty_icons.restore();
+        c.empty_icons_checked = None;
+    }
     combat().swing_edge = SwingEdge::default();
     combat().holds = Holds::default();
     if combat().weather.release() { world::set_weather(m, 0); }
@@ -312,6 +328,30 @@ fn capped_health(health: i32, max: Option<i32>) -> Option<i32> {
     max.filter(|m| *m > 0).map(|m| health.min(m))
 }
 
+/// The health to give when the game brought us back itself: its maximum, as
+/// our own respawn and `health.revive` give, where a script may set health.
+/// Not after a script's revive from this `death`: that script may have set
+/// less (a medic's half). A marker from an earlier death does not count.
+fn back_health(
+    revived: Option<u32>,
+    death: u32,
+    free_roam: bool,
+    racing: bool,
+    max: Option<i32>,
+) -> Option<i32> {
+    max.filter(|h| *h > 0 && revived != Some(death) && set_allowed(*h, false, free_roam, racing))
+}
+
+/// The log line for the health set after the game's own respawn: what the
+/// setter did and what reads back.
+fn back_line(max: i32, set: Option<()>, got: Option<i32>) -> String {
+    match (set, got) {
+        (None, _) => format!("combat: back, setting health {max} failed"),
+        (Some(()), Some(h)) => format!("combat: back with health {h}/{max}"),
+        (Some(()), None) => format!("combat: back, set health {max} but could not read it back"),
+    }
+}
+
 /// `health.hold(on)` for `owner`: keep us down after a death, or let go.
 /// False when there is no player ped to hold it for.
 pub fn hold(m: &Mod, owner: &str, on: bool) -> bool {
@@ -381,6 +421,10 @@ pub fn revive(m: &Mod, at: Option<Vector3>) -> bool {
         world::set_health(m, ped, max);
     }
     let back = life_sample(m, ped, game::health(m, ped)) == Some(false);
+    let mut c = combat();
+    // Tied to the death the tick knows; one it has not seen yet gets no respawn edge.
+    c.revived = (back && c.dead.is_some()).then_some(c.deaths);
+    drop(c);
     m.log(&format!(
         "combat: script revive at {at}: called {called}, alive {back}"
     ));
@@ -439,7 +483,8 @@ pub fn event(m: &Mod, client: &Client, view: &View, e: &Event) {
             if combat().dead.is_some() {
                 return;
             }
-            // God mode (an admin's, see `crate::god`): other players can't hurt us.
+            // Hurt-proof (an admin's /god, or any resource's `ped.set`, see
+            // `crate::god`): other players can't hurt us.
             if crate::god::on() {
                 return;
             }
@@ -642,6 +687,62 @@ fn revive_and_set_refuse_where_they_would_fight_the_game() {
 }
 
 #[test]
+fn the_games_own_respawn_comes_back_full_but_a_scripts_revive_keeps_its_health() {
+    assert_eq!(back_health(None, 2, true, false, Some(170)), Some(170));
+    assert_eq!(
+        back_health(Some(2), 2, true, false, Some(170)),
+        None,
+        "the script set it"
+    );
+    assert_eq!(
+        back_health(None, 2, false, false, Some(170)),
+        None,
+        "story: the game's"
+    );
+    assert_eq!(
+        back_health(None, 2, true, true, Some(170)),
+        None,
+        "a race puts racers back"
+    );
+    assert_eq!(back_health(None, 2, true, false, None), None);
+    assert_eq!(back_health(None, 2, true, false, Some(0)), None);
+}
+
+#[test]
+fn a_revive_marker_from_an_earlier_death_does_not_skip_the_heal() {
+    assert_eq!(
+        back_health(Some(1), 2, true, false, Some(170)),
+        Some(170),
+        "stale: death 1"
+    );
+    assert_eq!(
+        back_health(Some(2), 2, true, false, Some(170)),
+        None,
+        "this death's revive"
+    );
+}
+
+#[test]
+fn the_respawn_heal_logs_what_reads_back() {
+    assert_eq!(
+        back_line(200, Some(()), Some(200)),
+        "combat: back with health 200/200"
+    );
+    assert_eq!(
+        back_line(200, Some(()), Some(150)),
+        "combat: back with health 150/200"
+    );
+    assert_eq!(
+        back_line(200, Some(()), None),
+        "combat: back, set health 200 but could not read it back"
+    );
+    assert_eq!(
+        back_line(200, None, Some(150)),
+        "combat: back, setting health 200 failed"
+    );
+}
+
+#[test]
 fn set_health_keeps_the_cap_or_sets_nothing() {
     assert_eq!(capped_health(50, Some(200)), Some(50));
     assert_eq!(capped_health(100_000, Some(200)), Some(200), "capped");
@@ -654,7 +755,35 @@ fn set_health_keeps_the_cap_or_sets_nothing() {
 
 /// Every tick while connected: deaths, respawns, the world.
 pub fn tick(m: &Mod, client: &Client, view: &View, wanted: &mut crate::wanted::Sharing) -> Option<Guid> {
+    use larp_net::proto::EmptyParts as P;
+    let empty = crate::net::empty_world(view) && crate::story::free(m);
+    let part = |bit| empty && crate::net::empty_part(view, bit);
+    crate::door_probe::tick(m, empty, part(P::UNLOCK_DOORS));
+    let stamina = part(P::UNLIMITED_STAMINA);
+    let no_focus = part(P::DISABLE_FOCUS);
+    let drain = stamina.then(crate::resources::stamina_drain);
+    crate::money_hud::update(m, crate::money_hud::Parts {
+        cash: part(P::HIDE_CASH),
+        tabs: part(P::HIDE_MAP_TABS),
+        feeds: part(P::HIDE_STORY_FEEDS),
+        focus: no_focus,
+        unlimited: drain == Some(0.0),
+    });
+    // The title uses the same mapped controls for keyboard and gamepad.
+    const OPEN_WHEEL: u32 = 0xAC4B_D4F1;
+    const PHONE: u32 = 0x4CF8_71D0;
+    for (action, blocked) in [(OPEN_WHEEL, part(P::BLOCK_WEAPON_WHEEL)), (PHONE, part(P::BLOCK_PHONE))] {
+        if blocked {
+            m.call(n::DISABLE_CONTROL_ACTION, &Args::new().int(0).hash(action).bool(false));
+        }
+    }
+    if !(stamina || no_focus) {
+        crate::player_limits::clear(m);
+    }
     let player = game::player_ped(m)?;
+    if stamina || no_focus {
+        crate::player_limits::apply(m, player, drain, no_focus);
+    }
     let hp = game::health(m, player);
     let life = life_sample(m, player, hp);
     let death_location = (life == Some(true) && !dead()).then(|| {
@@ -669,6 +798,8 @@ pub fn tick(m: &Mod, client: &Client, view: &View, wanted: &mut crate::wanted::S
     let respawn = c.dead.is_some_and(|since| respawn_due(since.elapsed(), c.holds.any()));
     let dead_now = life.unwrap_or(was_dead);
     let mut notify = false;
+    // Back by the game's own respawn; whether a script's revive did it.
+    let mut game_back = None;
     // We died just now, killed by this player or by nobody.
     let mut killed = None;
     match (c.dead, dead_now) {
@@ -677,14 +808,16 @@ pub fn tick(m: &Mod, client: &Client, view: &View, wanted: &mut crate::wanted::S
             killed = Some(killer.map(|(k, _)| k));
             client.died(killer.map(|(k, _)| k), killer.map_or(0, |(_, w)| w));
             c.dead = Some(Instant::now());
+            c.revived = None;
             c.deaths += 1;
             c.died_at = death_location;
             c.last_hit = None;
             m.log(&format!("combat: we died (killer {:?})", killer.map(|(k, _)| k)));
         }
         (Some(_), false) => {
-            // The game brought us back itself.
+            // The game brought us back itself (or a script's revive did).
             c.dead = None;
+            game_back = Some((c.revived.take(), c.deaths));
             client.respawned();
             m.log("combat: back (the game's own respawn)");
         }
@@ -714,6 +847,14 @@ pub fn tick(m: &Mod, client: &Client, view: &View, wanted: &mut crate::wanted::S
     if changed { c.swing_edge = SwingEdge::default(); }
     let back = was_dead && c.dead.is_none();
     drop(c);
+    // The game's own respawn left the player hurt: full, as after ours.
+    if let Some((revived, death)) = game_back {
+        let (free, racing) = (crate::story::free(m), crate::race::current_lock().is_some());
+        if let Some(max) = back_health(revived, death, free, racing, world::max_health(m, player)) {
+            let set = world::set_health(m, player, max);
+            m.log(&back_line(max, set, game::health(m, player)));
+        }
+    }
     if let Some(killer) = killed {
         // Named only when they are still here and not us, as the server does.
         let killer = killer.filter(|k| Some(*k) != view.id && view.players.contains_key(k));
@@ -1132,7 +1273,22 @@ pub(crate) fn apply_world(m: &Mod, view: &View) {
     if !w.ambient {
         world::no_ambient_this_frame(m);
     }
-    let c = combat();
+    let mut c = combat();
+    if crate::net::empty_part(view, larp_net::proto::EmptyParts::HIDE_MAP_ICONS) && crate::story::free(m) {
+        let first = c.empty_icons_checked.is_none();
+        if c.empty_icons_checked.is_none_or(|at| at.elapsed() >= CLOCK_SET_EVERY) {
+            c.empty_icons_checked = Some(Instant::now());
+            match c.empty_icons.hide() {
+                Some((records, blips)) if first => {
+                    m.log(&format!("empty world: hid {records} map icon records and {blips} blips"));
+                }
+                None if first => m.log("empty world: map icon filtering unavailable on this title build"),
+                _ => {}
+            }
+        }
+    } else if c.empty_icons_checked.take().is_some() {
+        c.empty_icons.restore();
+    }
     let changed = c.applied.is_none_or(|a| a.weather != w.weather || a.ms_per_minute != w.ms_per_minute);
     let mut weather = c.weather;
     drop(c);

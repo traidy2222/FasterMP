@@ -85,6 +85,9 @@ mic -> WASAPI capture (48 kHz mono, 20 ms frames)
   talking puppet's head once 3D text over peds is in.
 - Client scripts get `voice.talking(id)` and `voice_start` / `voice_stop`, so a
   resource can draw its own.
+- Built: every client script gets `voice.radio_held()`: true while this player's
+  frames go out as radio (the Radio key held, armed by the server, voice on, no
+  menu over it). A read only; it cannot open the microphone.
 
 ## Privacy
 - Off until the player turns it on; the mic opens only then.

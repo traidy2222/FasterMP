@@ -517,15 +517,67 @@ end
 function FindKvp(h) return if finds[h] then table.remove(finds[h], 1) else nil end
 function EndFindKvp(h) if finds[h] then finds[h] = nil end end
 
-function GetConvar(_, default) return default end
-function GetConvarInt(_, default) return default end
-function GetConvarFloat(_, default) return default end
-function GetConvarBool(_, default) return default end
+-- The server's [convars] (the game's copy leaves out the server-only ones).
+function GetConvar(name, default)
+    local v = host.convars[name]
+    return if v == nil then default else v
+end
+-- A value that is no finite number (`inf`, `nan`) is no number here.
+local function convar_number(name)
+    local n = tonumber(host.convars[name])
+    return if n and n - n == 0 then n else nil
+end
+function GetConvarFloat(name, default)
+    return convar_number(name) or default
+end
+function GetConvarInt(name, default)
+    local n = convar_number(name)
+    return if n then math.floor(n) else default
+end
+function GetConvarBool(name, default)
+    local v = host.convars[name]
+    v = if v then v:lower() else v
+    if v == "true" or v == "1" then return true end
+    if v == "false" or v == "0" then return false end
+    return default
+end
 function SetConvar() end
 function SetConvarReplicated() end
 function GetGameTimer() return math.floor(sixm_now() * 1000) end
 function IsDuplicityVersion() return SIDE_SERVER end
 function GetGameName() return "sixm" end
+
+-- Distances and random numbers: plain maths, nothing kept between calls.
+local function numbers(name, ...)
+    for i = 1, select("#", ...) do
+        if raw_type((select(i, ...))) ~= "number" then error(`{name}: argument {i} must be a number`, 3) end
+    end
+end
+function GetDistanceBetweenCoords(x1, y1, z1, x2, y2, z2, use_z)
+    numbers("GetDistanceBetweenCoords", x1, y1, z1, x2, y2, z2)
+    local dz = if use_z then z2 - z1 else 0
+    return math.sqrt((x2 - x1) ^ 2 + (y2 - y1) ^ 2 + dz ^ 2)
+end
+function Vdist(x1, y1, z1, x2, y2, z2)
+    numbers("Vdist", x1, y1, z1, x2, y2, z2)
+    return math.sqrt((x2 - x1) ^ 2 + (y2 - y1) ^ 2 + (z2 - z1) ^ 2)
+end
+function Vdist2(x1, y1, z1, x2, y2, z2)
+    numbers("Vdist2", x1, y1, z1, x2, y2, z2)
+    return (x2 - x1) ^ 2 + (y2 - y1) ^ 2 + (z2 - z1) ^ 2
+end
+-- An empty range (`b <= a`) gives `a`, not an error.
+function GetRandomIntInRange(a, b)
+    numbers("GetRandomIntInRange", a, b)
+    a, b = math.floor(a), math.floor(b)
+    return if b > a then a + math.floor(math.random() * (b - a)) else a
+end
+function GetRandomFloatInRange(a, b)
+    numbers("GetRandomFloatInRange", a, b)
+    if not (b > a) then return a end
+    local v = a + math.random() * (b - a)
+    return if v < b then v else a
+end
 
 function joaat(text)
     local h = 0
@@ -615,13 +667,24 @@ if SIDE_SERVER then
     end
     function GetPlayerIdentifiers(id)
         local p = who(id)
-        return if p then { "license:" .. p.key } else {}
+        if not p then return {} end
+        local out = { "license:" .. p.key }
+        -- A player signed in with Fluxer also has their account id, as `player(id).fluxer.id`
+        -- gives it: the form `ban` takes. Only digits, as there.
+        local account = p.fluxer
+        if account and raw_type(account.id) == "string" and account.id:match("^%d+$") then
+            table.insert(out, "fluxer:" .. account.id)
+        end
+        return out
     end
     function GetNumPlayerIdentifiers(id) return #GetPlayerIdentifiers(id) end
     function GetPlayerIdentifier(id, i) return GetPlayerIdentifiers(id)[(i or 0) + 1] end
     function GetPlayerIdentifierByType(id, kind)
-        local one = GetPlayerIdentifiers(id)[1]
-        return if one and one:sub(1, #kind + 1) == kind .. ":" then one else nil
+        local prefix = kind .. ":"
+        for _, one in GetPlayerIdentifiers(id) do
+            if one:sub(1, #prefix) == prefix then return one end
+        end
+        return nil
     end
     function GetPlayerEndpoint() return "" end
     function GetPlayerPing(id)
@@ -715,7 +778,7 @@ else
     function IsNuiFocused() return false end
 end
 
--- Notices: GTA V builds them from parts; sixm shows the text.
+-- Notices: FiveM builds them from parts; sixm shows the text.
 local note, last_note, last_at = "", "", -10
 local function plain(text) return (text:gsub("~[%w_]-~", "")) end
 local function show_note(ms)
@@ -804,7 +867,8 @@ if not game then return end
 for name, f in game do
     if name:sub(1, 1) ~= "_" then host.env[name] = f end
 end
-for _, name in { "GetEntityCoords", "GetEntityVelocity", "GetEntityRotation", "GetOffsetFromEntityInWorldCoords", "GetEntityForwardVector" } do
+for _, name in { "GetEntityCoords", "GetEntityVelocity", "GetEntityRotation", "GetOffsetFromEntityInWorldCoords", "GetEntityForwardVector",
+        "GetGameplayCamCoord", "GetGameplayCamRot", "GetFinalRenderedCamCoord", "GetFinalRenderedCamRot" } do
     local f = game[name]
     if f then
         host.env[name] = function(...)

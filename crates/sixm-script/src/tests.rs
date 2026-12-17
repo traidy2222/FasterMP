@@ -885,3 +885,19 @@ fn too_many_timers_at_once_are_refused_until_some_are_gone() {
         json!(1027)
     );
 }
+
+/// So a resource may give a newer function's extra argument to an older game.
+#[test]
+fn a_function_ignores_arguments_it_does_not_know() {
+    let (vm, _) = vm();
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let s = seen.clone();
+    vm.function("teleport", "to", move |_, (x, ground): (f32, Option<bool>)| {
+        s.borrow_mut().push((x, ground));
+        Ok(())
+    })
+    .unwrap();
+    vm.load("t", "teleport.to(1, true, {direct = true}) teleport.to(2)")
+        .unwrap();
+    assert_eq!(*seen.borrow(), vec![(1.0, Some(true)), (2.0, None)]);
+}

@@ -136,6 +136,16 @@ fn local_queue_warnings_follow_the_grant_not_the_command() {
     assert!(queue_notice(7, refused, true, &mut a).is_none());
 }
 
+fn slot_name(slot: puppets::Slot) -> &'static str {
+    match slot {
+        puppets::Slot::None => "none",
+        puppets::Slot::Failed { .. } => "failed",
+        puppets::Slot::NotQueued { .. } => "not_queued",
+        puppets::Slot::HeldVehicle { .. } => "held",
+        _ => "asked",
+    }
+}
+
 fn spawn_event(m: &Mod, id: u32, mine: bool, phase: u8, model: u64) {
     let event = match phase { 0 => "received", 1 => "ready", 2 => "waiting", 4 => "blocked", _ => "unconfirmed" };
     let data = format!("ev=carspawn_{event} id={id} own={} model={model:016x}", u8::from(mine));
@@ -1175,6 +1185,9 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
             if manual(net) && !l.bound && ((held && !l.unconfirmed)
                 || (!held && !l.queue_notice && !l.waited && l.received.elapsed() >= SPAWN_NOTICE)) {
                 spawn_event(m, *id, net.owner == me, if held { 3 } else { 2 }, net.model);
+                // Why it waits, to tell the budget from the game (counts only).
+                crate::stats::event(format!("ev=carspawn_why id={id} own={} slot={} turn={}", u8::from(net.owner == me),
+                    slot_name(l.slot), puppets::vehicle_turn_why(key, background)));
                 if net.owner == me {
                     crate::ui::notify(m, &if held { format!("SixM: local creation of car #{id} could not be confirmed.") }
                         else { format!("SixM: waiting for car #{id} to appear locally.") }, 5400);

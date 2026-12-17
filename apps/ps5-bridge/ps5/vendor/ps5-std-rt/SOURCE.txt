@@ -1,0 +1,2 @@
+ps5-std-rt, copied unchanged from https://github.com/neokuze/ps5-rust (crates/ps5-std-rt), commit 19a6ac08d22ca997f8938ab592dbe74751aa7e45.
+Author: neokuze. Licence: GPL-3.0-or-later (LICENSE here).

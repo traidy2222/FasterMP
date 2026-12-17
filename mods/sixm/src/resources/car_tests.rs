@@ -1,4 +1,4 @@
-//! `car.repair`, `car.flip` and `car.health` for any resource, on a host that
+//! `car.repair`, `car.flip`, `car.health` and `car.handling` for any resource, on a host that
 //! answers only the natives a car's health and its driver's rules are read with.
 
 use std::cell::RefCell;
@@ -214,6 +214,51 @@ fn health_reads_nothing_on_foot_or_in_a_wreck() {
     GAME.with_borrow_mut(|g| (g.dead, g.body) = (false, f32::NAN));
     vm.load("unreadable", "assert(car.health() == nil)")
         .unwrap();
+}
+
+#[test]
+fn handling_answers_false_and_why_on_foot_and_on_an_unchecked_build() {
+    let (vm, _shared, _m) = script("garage");
+    vm.load(
+        "on foot",
+        "local r, why = car.handling(); assert(r == false and why == 'You are not in a car.')",
+    )
+    .unwrap();
+    // In a car, but this is not the one game build whose code was read (a test
+    // never looks into its own process): nothing is read, and it says why.
+    GAME.with_borrow_mut(|g| g.in_car = true);
+    vm.load(
+        "unchecked",
+        "local r, why = car.handling(); assert(r == false and why == 'Handling is not read on this game build.')",
+    )
+    .unwrap();
+}
+
+#[test]
+fn handling_gives_plain_numbers_by_section_and_names_what_is_missing() {
+    use crate::car_handling_read::{Reading, Val};
+    let lua = mlua::Lua::new();
+    // Made-up numbers, not a car's.
+    let reading = Reading {
+        sections: vec![
+            ("chassis", vec![("mass", Val::Num(0.25)), ("inertia", Val::Vec3([1.0, 2.0, 3.0]))]),
+            ("drivetrain", vec![("gear_count", Val::Whole(7))]),
+        ],
+        missing: vec!["wheels", "engine"],
+        ..Reading::default()
+    };
+    let t = handling_table(&lua, &reading, Some(0x1234)).unwrap();
+    lua.globals().set("h", t).unwrap();
+    lua.load(
+        "assert(h.chassis.mass == 0.25 and h.chassis.inertia.y == 2.0 and h.drivetrain.gear_count == 7)
+         assert(h.missing[1] == 'wheels' and h.missing[2] == 'engine' and #h.missing == 2)
+         assert(h.wheels == nil and h.probe == nil)",
+    )
+    .exec()
+    .unwrap();
+    // A read with every section leaves no `missing`.
+    let t = handling_table(&lua, &Reading::default(), None).unwrap();
+    assert!(!t.contains_key("missing").unwrap());
 }
 
 /// Free roam as the free-roam mod notes it (`<process> free` in `active.txt`,

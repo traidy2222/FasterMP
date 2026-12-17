@@ -456,7 +456,7 @@ pub mod decorator {
     pub const DECOR_SET_INT: u64 = 0xad59f6f01770b280;
     /// `bool DECOR_SET_STRING(Entity entity, uint32_t name, uint32_t value_hash)`
     ///
-    /// title+0x3CDA300. Takes a 32-bit value (a string's hash, as GTA V stores string decorators), not a
+    /// title+0x3CDA300. Takes a 32-bit value (a string's hash, as FiveM stores string decorators), not a
     /// string. Returned true on a type-2 name but _DECOR_GET_STRING read 0: the right type number is not
     /// known yet.
     ///
@@ -1696,7 +1696,7 @@ pub mod misc {
     /// title+0x3E920D0. joaat('rain') = 0x54A69840 (with true,true,true,0.0,false,false and
     /// _SET_WEATHER_TYPE_FROZEN(true)) gave rain at once; the game then reports 0x2F55E2BE from
     /// _GET_NEXT/_PREV_WEATHER_TYPE_HASH_NAME. Free roam started on 0x93874CE2 -> 0x2ADBAD80 (names
-    /// unknown; not GTA V's).
+    /// unknown; not FiveM's).
     pub const SET_WEATHER_TYPE: u64 = 0x01f6a4a5a6e8b0e5;
     /// `void SET_WIND_SPEED(float p0)`
     pub const SET_WIND_SPEED: u64 = 0x23fb56602ff3d27d;
@@ -2198,7 +2198,7 @@ pub mod ped {
     /// `Vector3 GET_PED_BONE_COORDS(Ped ped, int boneTag, Vector3 offset)`
     ///
     /// title+0x4BCBF70. A bone TAG, looked up safely: an unknown tag gives the entity's own position (no
-    /// fault). GTA V's head tag 31086 is unknown here; 21030 (RDR2's head) resolves to a bone but moved
+    /// fault). FiveM's head tag 31086 is unknown here; 21030 (RDR2's head) resolves to a bone but moved
     /// under 2 cm between crouched and standing, so it is not a crouch signal.
     pub const GET_PED_BONE_COORDS: u64 = 0xbf1794b1e83f8039;
     /// `int GET_PED_BONE_INDEX(Ped ped, int boneTag)`
@@ -3929,7 +3929,11 @@ pub mod vehicle {
     pub const IS_VEHICLE_STUCK_TIMER_UP: u64 = 0x6c6afc3ae54568ac;
     /// `bool IS_VEHICLE_WINDOW_INTACT(Vehicle p0, int p1)`
     pub const IS_VEHICLE_WINDOW_INTACT: u64 = 0xc1fa4ed3f186ef59;
-    /// `void MODIFY_VEHICLE_TOP_SPEED(Vehicle p0, float p1)`
+    /// `void MODIFY_VEHICLE_TOP_SPEED(Vehicle vehicle, float percent)`
+    ///
+    /// title+0x4A8BE20. Top speed of that one car as a relative percent, the game using 1 + 0.01 * percent:
+    /// -50 took one car from 140 to 89 km/h, and 0 put it back. It holds after one call (a whole 25 s run),
+    /// and it is a set, not an add: the same number again changes nothing.
     pub const MODIFY_VEHICLE_TOP_SPEED: u64 = 0x8b353295ca526c73;
     /// `void REMOVE_VEHICLE_ASSET(Any p0)`
     pub const REMOVE_VEHICLE_ASSET: u64 = 0xa4c70a527775b198;
@@ -4203,12 +4207,15 @@ pub mod vehicle {
     pub const CLEAR_VEHICLE_EXCLUSIVE_DRIVERS: u64 = 0xd7d7c7a6864e6652;
     /// `void _APPLY_VEHICLE_PRESET_BY_HASH(Vehicle vehicle, uint32_t preset)`
     ///
-    /// title+0x4A7E950 -> worker +0x4ABD8E0 (IDA on 1.0.2.1). Reads a vehicle guid and a 32-bit preset
-    /// hash, then sets the mod component's kit (+0x2E0) and preset (+0x2E4), removes the items the preset
-    /// lacks and fits its items. sixm does not call it: no catalog check for a preset hash is known yet, so
-    /// remote looks never drive it.
-    ///
-    /// **Not live-tested**: named and laid out from IDA only.
+    /// Live 192, driver in own stopped car: with a preset of the model it changes the kit and the preset
+    /// reads back, and the number of fitted items stays the same. Bison 1800 0x2f56bea2: kit b15d46ff ->
+    /// 70612be3 (sheriff truck, no rear bumper). coquette4 0xa5088879: kit c5d61e8b -> 40aaa8f5 (Capri
+    /// police car, black). Tempesta 0x1f500350: kit c26db349 -> badbdc96 (body not drawn). A spec hash is
+    /// not a preset: 0x70612be3 (joaat bison1800_police_spec) read back preset 0x7e01062a and gave another
+    /// stock look. title+0x4A7E950 -> worker +0x4ABD8E0 (IDA on 1.0.2.1). Reads a vehicle guid and a 32-bit
+    /// preset hash, then sets the mod component's kit (+0x2E0) and preset (+0x2E4), removes the items the
+    /// preset lacks and fits its items. sixm does not call it: no catalog check for a preset hash is known
+    /// yet, so remote looks never drive it.
     pub const _APPLY_VEHICLE_PRESET_BY_HASH: u64 = 0x6641a3e95c5a9bcf;
     /// `void _ADD_MOD_ITEM_TO_VEHICLE(Vehicle vehicle, uint32_t item)`
     ///
@@ -4216,12 +4223,15 @@ pub mod vehicle {
     /// on the vehicle's mod component, in place of the item in its slot. Returns nothing: only a read of
     /// the fitted items shows whether it took. Live 1.0.2.1 (docs/vehicle-paint-sync.md): one paint item on
     /// a stopped, empty car with a matching kit read back changed. sixm checks each item's slot in the
-    /// local catalog first and writes only to stopped, empty cars.
+    /// local catalog first and writes only to stopped, empty cars. Live build 192: car.fit fitted a
+    /// 156-item police '19 Buffalo build on the driver's own stopped car with the driver in it, and the
+    /// look changed at once.
     pub const _ADD_MOD_ITEM_TO_VEHICLE: u64 = 0xf8d9720ab9633c40;
     /// `void _REMOVE_MOD_ITEM_FROM_VEHICLE(Vehicle vehicle, uint32_t item)`
     ///
     /// title+0x4A8CF40 -> worker +0x4AA5360 (IDA on 1.0.2.1). Reads a vehicle guid and a fitted item key
-    /// and takes the item off the mod component. Returns nothing. sixm does not call it yet.
+    /// and takes the item off the mod component. Returns nothing. car.fit calls it for its remove list,
+    /// before adding; not yet checked in the game on its own.
     ///
     /// **Not live-tested**: named and laid out from IDA only.
     pub const _REMOVE_MOD_ITEM_FROM_VEHICLE: u64 = 0xbaf45734dd937c4e;
@@ -4230,6 +4240,20 @@ pub mod vehicle {
     /// title+0x4A8A7E0 -> worker +0x4AA6E70 (IDA on 1.0.2.1). True while the vehicle's emergency lights are
     /// on. Tested in the game: it follows the lights, not the sound (it read 0 while only the sound ran).
     pub const IS_VEHICLE_SIREN_ON: u64 = 0x2bd8340a7e0612f6;
+    /// `bool IS_VEHICLE_SIREN_AUDIO_ON(Vehicle vehicle)`
+    ///
+    /// Inferred by the Kerosene team (https://kerosene.gg/research/vehicles/sirens/). The VEHICLE catalog
+    /// matches the slots. Whether this reports sound independently of the lights needs an in-game check.
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
+    pub const IS_VEHICLE_SIREN_AUDIO_ON: u64 = 0xc32047aeeaf9e21b;
+    /// `void SET_VEHICLE_HAS_MUTED_SIRENS(Vehicle vehicle, bool muted)`
+    ///
+    /// Inferred by the Kerosene team (https://kerosene.gg/research/vehicles/sirens/). The VEHICLE catalog
+    /// matches the slots. The effect of unmuting a vehicle with its lights on needs an in-game check.
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
+    pub const SET_VEHICLE_HAS_MUTED_SIRENS: u64 = 0xa8f21f3c1960bf50;
     /// `void SET_VEHICLE_SIREN(Vehicle vehicle, bool toggle)`
     ///
     /// title+0x4A94660 -> worker +0x4A9C510 (IDA on 1.0.2.1). Turns the vehicle's siren on or off. Tested
@@ -4244,6 +4268,38 @@ pub mod vehicle {
     /// nobody in the car, and make no sound; the siren sound comes only from the game's own siren button.
     /// State 0 turns the lights off and leaves a sound the button started.
     pub const _SET_EMERGENCY_VEHICLE_SIREN_STATE: u64 = 0x23e82748bcee97b8;
+    /// `void SET_VEHICLE_CHEAT_POWER_INCREASE(Vehicle vehicle, float value)`
+    ///
+    /// title+0x4A92630. Stores value on the car's control part; the game drives with 1 + value, so 0.0 is
+    /// normal (a fresh car stores 0), 1.0 is double, 2.0 is triple and -0.5 is half. Tested in the game on
+    /// one car, 0 to 100 km/h: no call 5.04 s, 0.0 5.03 s, 1.0 2.97 s. Called every frame, 2.0 pulled
+    /// harder with the top speed unchanged.
+    pub const SET_VEHICLE_CHEAT_POWER_INCREASE: u64 = 0xad41e5e73182066b;
+    /// `bool _VEHICLE_IS_KEY_LOCKED(Vehicle vehicle)`
+    ///
+    /// title+0x4a96d60. Whether the car's key lock is on: bit 12 or bit 13 of one flag word (see
+    /// _SET_VEHICLE_NEEDS_KEYS and _SET_VEHICLE_NEVER_UNLOCKS). The name is a community guess for this
+    /// hash. Not yet called through SixM's car.key_locked in the game.
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
+    pub const _VEHICLE_IS_KEY_LOCKED: u64 = 0x4ed3fb8c7eaa94af;
+    /// `void _SET_VEHICLE_NEEDS_KEYS(Vehicle vehicle, bool toggle)`
+    ///
+    /// title+0x4a93ea0. Sets bit 13 of the car's key lock flag word. A modern car with it set shows the
+    /// game's key offer and will not start; the game clears it on a car that has run. The name is a
+    /// community guess for this hash. Not yet called through SixM's car.unlock_keys and car.lock_keys in
+    /// the game.
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
+    pub const _SET_VEHICLE_NEEDS_KEYS: u64 = 0xe0ef4ffb6a7c23c7;
+    /// `void _SET_VEHICLE_NEVER_UNLOCKS(Vehicle vehicle, bool toggle)`
+    ///
+    /// title+0x4a93f00. Sets bit 12 of the car's key lock flag word. With it set the lock holds on a car
+    /// that has run. The name is a community guess for this hash. Not yet called through SixM's
+    /// car.unlock_keys and car.lock_keys in the game.
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
+    pub const _SET_VEHICLE_NEVER_UNLOCKS: u64 = 0xef7185cf3b34c7c6;
 }
 
 /// The `VOLUME` namespace.
@@ -4445,7 +4501,7 @@ pub mod weapon {
     /// Not live-tested: IDA only (argument slots from tools/natives/sigs.py). title+0x4A87E00. Unnamed in
     /// the database. Reaches the same core as the weapon-collection native and returns the weapon. Slots:
     /// ped guid (q q), weapon hash (i, 32-bit, see _GET_DEFAULT_UNARMED_WEAPON_HASH), ammo (i), u64, int.
-    /// Live 2026-12-08: with GTA V's pistol hash (0x1B06D571) it returned 0x2837B0008 but
+    /// Live 2026-12-08: with FiveM's pistol hash (0x1B06D571) it returned 0x2837B0008 but
     /// HAS_PED_GOT_WEAPON stayed false (that hash may not be a weapon here; HAS_PED_GOT_WEAPON is true for
     /// the unarmed hash 0x5595784F). Later the same night: also fails with real weapon hashes from the
     /// weapon table, on an NPC and on the player. Use _GIVE_WEAPON_TO_PED_BY_DESCRIPTOR instead.
@@ -4508,6 +4564,149 @@ pub mod draw {
     pub const IS_CONTROL_JUST_PRESSED: u64 = 0xe224b6d0a7fbe8ef;
     /// `bool IS_CONTROL_PRESSED(int control, int action)`
     pub const IS_CONTROL_PRESSED: u64 = 0x6a8da5b50c5de432;
+}
+
+/// The `MOBILE` namespace.
+pub mod mobile {
+    /// `int _GET_MOBILE_PHONE_STATE_FOR_PED(Ped ped)`
+    ///
+    /// title+0x4C135F0 -> 0x4C1FCD0. The state of the ped's phone: its phone component's +0x70, else a
+    /// phone task's +0x290; -1 when it has none. What each value means is not known yet. Name from
+    /// NotHGM/gta6-hash-database (MIT; sources onlymoisties, openrage). Live 194 (player, offline,
+    /// 2026-12-16): -1 no phone in hand; 9 out on the home screen or an app's screen; 13 the camera (Camera
+    /// launched); 5 putting it away after back; 14 between the camera and -1 (second run, 2026-12-17); 0
+    /// right after picking a contact to call, then 4 about 2 s later until the call ended (-1). Other
+    /// values not seen.
+    pub const _GET_MOBILE_PHONE_STATE_FOR_PED: u64 = 0xa0567ffc02a30d36;
+    /// `void _SET_MOBILE_PHONE_STATE_FOR_PED(Ped ped, int state)`
+    ///
+    /// Static only, title+0x4C16E80 -> 0x4C1A250. -1 takes the phone away (calls the destroy path with
+    /// false, false). A ped whose entity entry (title+0x4DA28F0) marks it kind 2 gets the state on its
+    /// phone component; any other ped is given a phone task with that state (title+0xD92EB0). Which values
+    /// are safe is not known. Name from NotHGM/gta6-hash-database (MIT; sources onlymoisties, openrage).
+    /// Live 194 (2026-12-17, on a clone and players' copies): does nothing on a ped with no phone; once
+    /// _CREATE_MOBILE_PHONE_FOR_PED made one, 9, 13, 14, 0, 4 and 5 each show (home, camera, call poses).
+    /// -1 does not put the phone away on a copy: use _DESTROY_MOBILE_PHONE_FOR_PED.
+    pub const _SET_MOBILE_PHONE_STATE_FOR_PED: u64 = 0xc0e4642e65478112;
+    /// `bool _IS_PED_MOBILE_PHONE_ACTIVE(Ped ped)`
+    ///
+    /// title+0x4C18200 -> 0x5E90680. Name from NotHGM/gta6-hash-database (MIT; sources onlymoisties,
+    /// openrage). Live 194: true for 20 ms to 1 s at each change of state (a move between states under
+    /// way), false while the phone sits in one state or is away. Not 'the phone is out'.
+    pub const _IS_PED_MOBILE_PHONE_ACTIVE: u64 = 0x7030af245d52aa90;
+    /// `void _CREATE_MOBILE_PHONE_FOR_PED(Ped ped, Any unused, int state, float p3, bool p4, uint64_t model, bool p6)`
+    ///
+    /// Static only, title+0x4C12940 -> 0x4C22140, which packs the arguments into the struct
+    /// _CREATE_MOBILE_PHONE_FOR_PED_WITH_PARAMS takes. The handler never reads slot 2. `model` goes through
+    /// the model store (title+0xBF810). Name from NotHGM/gta6-hash-database (MIT; sources onlymoisties,
+    /// openrage). Live 194 (2026-12-17): (ped, 0, state, 0.0, false, the player's phone model
+    /// 27ff07a669b198f4, false) puts a phone in a clone's or a player copy's hand in that state.
+    /// _GET_MOBILE_PHONE_STATE_FOR_PED reads -1 on it for a frame or more after; a copy far off can read -1
+    /// for seconds.
+    pub const _CREATE_MOBILE_PHONE_FOR_PED: u64 = 0x2efdebb5cedc5aa1;
+    /// `void _CREATE_MOBILE_PHONE_FOR_PED_WITH_PARAMS(Ped ped, Any params)`
+    ///
+    /// Static only, title+0x4C128E0 -> 0x4C221A0. `params` points at a struct: +0 state (int), +4 float, +8
+    /// bool, +10h phone model (u64), +18h bool; 0 does nothing. Name from NotHGM/gta6-hash-database (MIT;
+    /// sources onlymoisties, openrage).
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
+    pub const _CREATE_MOBILE_PHONE_FOR_PED_WITH_PARAMS: u64 = 0x540105f37d54fe21;
+    /// `void _DESTROY_MOBILE_PHONE_FOR_PED(Ped ped, bool p1, bool p2)`
+    ///
+    /// Static only, title+0x4C12E30 -> 0x4C1A2F0. Name from NotHGM/gta6-hash-database (MIT; sources
+    /// onlymoisties, openrage). Live 194 (2026-12-17): (ped, false, false) puts the phone away on a clone
+    /// or a player copy.
+    pub const _DESTROY_MOBILE_PHONE_FOR_PED: u64 = 0x90bbf18029130f9d;
+    /// `void _SET_MOBILE_PHONE_TASK_STATE_FOR_PED(Ped ped, int state, bool p2, float p3)`
+    ///
+    /// Static only, title+0x4C18380 -> 0x4C18420. Name from NotHGM/gta6-hash-database (MIT; sources
+    /// onlymoisties, openrage). Live 194 (2026-12-17): (ped, 9, false, 0.0) on a clone with a phone out
+    /// showed no difference.
+    pub const _SET_MOBILE_PHONE_TASK_STATE_FOR_PED: u64 = 0x5014cbd0304182e2;
+    /// `int _GET_PLAYER_MOBILE_PHONE_MODE(Ped ped)`
+    ///
+    /// title+0x4C13B90 -> 0x4C1F0F0. The phone component's +0x90; 0 for a ped without one or not of kind 2.
+    /// Name from NotHGM/gta6-hash-database (MIT; sources onlymoisties, openrage). Live 194: 0 until the
+    /// camera was first opened, 1 from then on (also after the phone was put away). Meaning not known.
+    pub const _GET_PLAYER_MOBILE_PHONE_MODE: u64 = 0xee08aeb317290c94;
+    /// `void _SET_PLAYER_MOBILE_PHONE_MODE(Ped ped, int mode)`
+    ///
+    /// Static only, title+0x4C17990 -> 0x4C190C0. Writes the phone component's +0x90, clamped to 0..2. Name
+    /// from NotHGM/gta6-hash-database (MIT; sources onlymoisties, openrage).
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
+    pub const _SET_PLAYER_MOBILE_PHONE_MODE: u64 = 0xfb2f78a04fc0c8ee;
+    /// `Any _GET_MOBILE_PHONE_MODEL_FOR_PED(Ped ped)`
+    ///
+    /// title+0x4C18300 -> 0x4C18550. A 64-bit model hash, 0 for no ped. Name from NotHGM/gta6-hash-database
+    /// (MIT; sources onlymoisties, openrage). Live 194: 27ff07a669b198f4 for the player throughout, the
+    /// phone away or out.
+    pub const _GET_MOBILE_PHONE_MODEL_FOR_PED: u64 = 0xc9c4698b309482ae;
+    /// `Any _GET_MOBILE_PHONE_ITEM_INTERACTION_FOR_STATE(Ped ped, int state)`
+    ///
+    /// Static only, title+0x4C18280 -> 0x4C18580. A 32-bit value (zero-extended), 0 for no ped. Name from
+    /// NotHGM/gta6-hash-database (MIT; sources onlymoisties, openrage).
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
+    pub const _GET_MOBILE_PHONE_ITEM_INTERACTION_FOR_STATE: u64 = 0x1dc671ca5dd91a31;
+    /// `bool _CAN_PED_USE_MOBILE_PHONE(Ped ped)`
+    ///
+    /// title+0x4C12660 -> 0x4C22CC0. Name from NotHGM/gta6-hash-database (MIT; sources onlymoisties,
+    /// openrage). Live 194: true throughout on foot (in a car not tried).
+    pub const _CAN_PED_USE_MOBILE_PHONE: u64 = 0xc8fca87acd4a3fa2;
+    /// `bool _CAN_PED_USE_PHONE_CAMERA(Ped ped)`
+    ///
+    /// title+0x4C126C0 -> 0x4C22C80. Name from NotHGM/gta6-hash-database (MIT; sources onlymoisties,
+    /// openrage). Live 194: true throughout on foot.
+    pub const _CAN_PED_USE_PHONE_CAMERA: u64 = 0xca39fc3f1ee623a8;
+    /// `bool _CAN_PED_ENTER_MOBILE_PHONE_STATE(Ped ped, int state, bool p2)`
+    ///
+    /// Static only, title+0x4C12590 -> 0x18D5A00. Name from NotHGM/gta6-hash-database (MIT; sources
+    /// onlymoisties, openrage).
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
+    pub const _CAN_PED_ENTER_MOBILE_PHONE_STATE: u64 = 0x6f1311684178a291;
+    /// `void _EXIT_CELL_CAM_FOR_PED(Ped ped)`
+    ///
+    /// Static only, title+0x4C13070 -> 0x4C202B0. Name from NotHGM/gta6-hash-database (MIT; sources
+    /// onlymoisties, openrage).
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
+    pub const _EXIT_CELL_CAM_FOR_PED: u64 = 0x63f2cfdeda1dc8d3;
+    /// `int _GET_CELL_CAM_FILTER_INDEX(Ped ped)`
+    ///
+    /// title+0x4C13170 -> 0x4C20210. Name from NotHGM/gta6-hash-database (MIT; sources onlymoisties,
+    /// openrage). Live 194: 0 throughout, also with the camera open (whether the filter was changed is not
+    /// known).
+    pub const _GET_CELL_CAM_FILTER_INDEX: u64 = 0x19a0c5033bdc7ebe;
+    /// `int _GET_CELL_CAM_LENS_INDEX(Ped ped)`
+    ///
+    /// title+0x4C131D0 -> 0x4C201C0. Name from NotHGM/gta6-hash-database (MIT; sources onlymoisties,
+    /// openrage). Live 194: 0 throughout, also with the camera open (whether the lens was changed is not
+    /// known).
+    pub const _GET_CELL_CAM_LENS_INDEX: u64 = 0x94dee5e8b9daf941;
+    /// `int _GET_CELL_CAM_NUM_FILTERS(Ped ped)`
+    ///
+    /// Static only, title+0x4C13230 -> 0x4C20170. Name from NotHGM/gta6-hash-database (MIT; sources
+    /// onlymoisties, openrage).
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
+    pub const _GET_CELL_CAM_NUM_FILTERS: u64 = 0x82ed7fbc8826b3c3;
+    /// `int _GET_CELL_CAM_NUM_LENSES(Ped ped)`
+    ///
+    /// Static only, title+0x4C13290 -> 0x4C20110. Name from NotHGM/gta6-hash-database (MIT; sources
+    /// onlymoisties, openrage).
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
+    pub const _GET_CELL_CAM_NUM_LENSES: u64 = 0xed5232186b69fb6c;
+    /// `int _GET_MOBILE_PHONE_FILTER_COUNT()`
+    ///
+    /// Static only, title+0x4C135A0, a jump to title+0x24BC760. Takes nothing. Name from
+    /// NotHGM/gta6-hash-database (MIT; sources onlymoisties, openrage).
+    ///
+    /// **Not live-tested**: named and laid out from IDA only.
+    pub const _GET_MOBILE_PHONE_FILTER_COUNT: u64 = 0x7adc4412c0653115;
 }
 
 pub use audio::ACTIVATE_AUDIO_SLOWMO_MODE;
@@ -5128,6 +5327,7 @@ pub use vehicle::IS_VEHICLE_MODEL;
 pub use path::IS_VEHICLE_NODE_ID_VALID;
 pub use vehicle::IS_VEHICLE_ON_ALL_WHEELS;
 pub use vehicle::IS_VEHICLE_SEAT_FREE;
+pub use vehicle::IS_VEHICLE_SIREN_AUDIO_ON;
 pub use vehicle::IS_VEHICLE_SIREN_ON;
 pub use vehicle::IS_VEHICLE_STOPPED;
 pub use vehicle::IS_VEHICLE_STUCK_TIMER_UP;
@@ -5516,6 +5716,7 @@ pub use vehicle::SET_VEHICLE_BODY_HEALTH;
 pub use vehicle::SET_VEHICLE_CAN_BE_TARGETTED;
 pub use vehicle::SET_VEHICLE_CAN_BE_VISIBLY_DAMAGED;
 pub use vehicle::SET_VEHICLE_CAN_BREAK;
+pub use vehicle::SET_VEHICLE_CHEAT_POWER_INCREASE;
 pub use audio::SET_VEHICLE_CONVERSATIONS_PERSIST;
 pub use vehicle::SET_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME;
 pub use vehicle::SET_VEHICLE_DIRT_LEVEL;
@@ -5537,6 +5738,7 @@ pub use vehicle::SET_VEHICLE_FIXED;
 pub use vehicle::SET_VEHICLE_FORWARD_SPEED;
 pub use vehicle::SET_VEHICLE_HANDBRAKE;
 pub use vehicle::SET_VEHICLE_HAS_BEEN_OWNED_BY_PLAYER;
+pub use vehicle::SET_VEHICLE_HAS_MUTED_SIRENS;
 pub use vehicle::SET_VEHICLE_HAS_STRONG_AXLES;
 pub use vehicle::SET_VEHICLE_HAS_UNBREAKABLE_LIGHTS;
 pub use vehicle::SET_VEHICLE_INDIVIDUAL_DOORS_LOCKED;
@@ -5809,7 +6011,10 @@ pub use map::_BLIP_ADD_STYLE;
 pub use map::_BLIP_SET_STYLE;
 pub use graphics::_BLOCK_PICKUP_OBJECT_LIGHT;
 pub use hud::_BUSYSPINNER_SET_TEXT;
+pub use mobile::_CAN_PED_ENTER_MOBILE_PHONE_STATE;
 pub use ped::_CAN_PED_HEAR_TARGET_PED;
+pub use mobile::_CAN_PED_USE_MOBILE_PHONE;
+pub use mobile::_CAN_PED_USE_PHONE_CAMERA;
 pub use ped::_CHANGE_PED_STAMINA;
 pub use aitransport::_CLEAR_ALL_SEAT_PREFERENCE_SLOTS;
 pub use map::_CLEAR_BLIP;
@@ -5837,6 +6042,8 @@ pub use volume::_CREATE_ANTI_GRIEF_VOLUME;
 pub use entity::_CREATE_FOOTPATH_TRAIL;
 pub use law::_CREATE_GUARD_ZONE_FOR_ENTITY;
 pub use law::_CREATE_LAW_DISPATCH_RESPONSE_FOR_COORDS;
+pub use mobile::_CREATE_MOBILE_PHONE_FOR_PED;
+pub use mobile::_CREATE_MOBILE_PHONE_FOR_PED_WITH_PARAMS;
 pub use audio::_CREATE_NEW_SCRIPTED_PED_AMBIENT_SPEECH;
 pub use ped::_CREATE_PED_2;
 pub use perschar::_CREATE_PERSISTENT_CHARACTER;
@@ -5865,6 +6072,7 @@ pub use entity::_DELETE_CARRIABLE;
 pub use perschar::_DELETE_PERSCHAR;
 pub use propset::_DELETE_PROP_SET;
 pub use task::_DELETE_SCENARIO_POINT;
+pub use mobile::_DESTROY_MOBILE_PHONE_FOR_PED;
 pub use ped::_DETACH_VOLUME_FROM_ENTITY;
 pub use graphics::_DISABLE_FAR_ARTIFICIAL_LIGHTS;
 pub use player::_DISABLE_PLAYER_INTERACTIVE_FOCUS_PRESET;
@@ -5877,6 +6085,7 @@ pub use law::_ENABLE_DISPATCH_LAW_2;
 pub use event::_EVENT_FLUSH_ALL_EVENT_TRACKERS;
 pub use event::_EVENT_GET_SOURCE_ENTITY_FROM_EVENT;
 pub use event::_EVENT_GET_TIME_SINCE_EVENT;
+pub use mobile::_EXIT_CELL_CAM_FOR_PED;
 pub use ped::_FAKE_SET_PED_LOCO_INJURED;
 pub use entity::_FIND_ENTITY_LOOTING_PED;
 pub use perschar::_FORCE_DESPAWN_PERSCHAR;
@@ -5893,6 +6102,10 @@ pub use weapon::_GET_BEST_PED_WEAPON_IN_INVENTORY;
 pub use ped::_GET_BLOCKING_OF_NON_TEMPORARY_EVENTS;
 pub use ped::_GET_CARRIER_AS_HUMAN;
 pub use ped::_GET_CARRIER_AS_PED;
+pub use mobile::_GET_CELL_CAM_FILTER_INDEX;
+pub use mobile::_GET_CELL_CAM_LENS_INDEX;
+pub use mobile::_GET_CELL_CAM_NUM_FILTERS;
+pub use mobile::_GET_CELL_CAM_NUM_LENSES;
 pub use entity::_GET_COLLISION_INTENSITY;
 pub use hud::_GET_COLOR_FROM_NAME;
 pub use player::_GET_CONSTRUCTED_DISCOVERED_CHARACTER_NAME;
@@ -5930,6 +6143,10 @@ pub use inventory::_GET_ITEM_ROLE_MAX_LEVEL_COUNT;
 pub use inventory::_GET_ITEM_SLOT_MAX_COUNT;
 pub use misc::_GET_ITEM_TYPE;
 pub use audio::_GET_LAST_PLAYED_SPEECH_FOR_PED;
+pub use mobile::_GET_MOBILE_PHONE_FILTER_COUNT;
+pub use mobile::_GET_MOBILE_PHONE_ITEM_INTERACTION_FOR_STATE;
+pub use mobile::_GET_MOBILE_PHONE_MODEL_FOR_PED;
+pub use mobile::_GET_MOBILE_PHONE_STATE_FOR_PED;
 pub use misc::_GET_NEXT_WEATHER_TYPE_HASH_NAME;
 pub use misc::_GET_NUMBER_OF_BULLETS_IMPACTED_ENTITY;
 pub use vehicle::_GET_NUM_CARS_FROM_TRAIN_CONFIG;
@@ -5967,6 +6184,7 @@ pub use perschar::_GET_PERSCHAR_OUTFIT;
 pub use perschar::_GET_PERSCHAR_PED_INDEX;
 pub use entity::_GET_PINNED_MAP_ENTITY;
 pub use player::_GET_PLAYER_FREE_AIM_CLOSEST_ENTITY;
+pub use mobile::_GET_PLAYER_MOBILE_PHONE_MODE;
 pub use misc::_GET_PREV_WEATHER_TYPE_HASH_NAME;
 pub use task::_GET_SCENARIO_POINT_COORDS;
 pub use task::_GET_SCENARIO_POINT_ENTITY;
@@ -6049,6 +6267,7 @@ pub use ped::_IS_PED_IN_NAVIGABLE_WATER;
 pub use ped::_IS_PED_IN_POINT;
 pub use ped::_IS_PED_LEADING_ANY_GROUP;
 pub use task::_IS_PED_LOOKING_AT_COORD;
+pub use mobile::_IS_PED_MOBILE_PHONE_ACTIVE;
 pub use aitransport::_IS_PED_ON_TRANSPORT_ENTITY;
 pub use ped::_IS_PED_USING_ACTION_MODE_2;
 pub use ped::_IS_PED_VISIBILITY_TRACKED;
@@ -6224,6 +6443,8 @@ pub use player::_SET_MAX_WANTED_LEVEL_2;
 pub use clock::_SET_MILLISECONDS_PER_GAME_MINUTE;
 pub use map::_SET_MINIMAP_FOW_SHOULD_UPDATE;
 pub use map::_SET_MINIMAP_ZONE;
+pub use mobile::_SET_MOBILE_PHONE_STATE_FOR_PED;
+pub use mobile::_SET_MOBILE_PHONE_TASK_STATE_FOR_PED;
 pub use object::_SET_OBJECT_BREAK_SCALE;
 pub use object::_SET_OBJECT_BURN_LEVEL;
 pub use object::_SET_OBJECT_INTERACTION_PRESET;
@@ -6270,6 +6491,7 @@ pub use player::_SET_PLAYER_DEFENSE_TYPE_MODIFIER;
 pub use ped::_SET_PLAYER_GREET_DISABLED_FOR_PED;
 pub use player::_SET_PLAYER_HAS_DISCOVERED_CHARACTER_NAME_SP;
 pub use player::_SET_PLAYER_LOCAL_ACCURACY_FLOOR_MODIFIER;
+pub use mobile::_SET_PLAYER_MOBILE_PHONE_MODE;
 pub use ped::_SET_REMOVE_PED_NETWORKED;
 pub use task::_SET_SCENARIO_GROUP_ENABLED_HASH;
 pub use task::_SET_SCENARIO_POINT_ACTIVE;
@@ -6285,6 +6507,8 @@ pub use vehicle::_SET_TRAIN_LEAVE_STATION;
 pub use vehicle::_SET_TRAIN_STOPS_FOR_STATIONS;
 pub use vehicle::_SET_VEHICLE_DENSITY_MULTIPLIER_CAP;
 pub use vehicle::_SET_VEHICLE_MUD_LEVEL;
+pub use vehicle::_SET_VEHICLE_NEEDS_KEYS;
+pub use vehicle::_SET_VEHICLE_NEVER_UNLOCKS;
 pub use vehicle::_SET_VEHICLE_ROAD_LINK_FORCED;
 pub use vehicle::_SET_VEHICLE_WET_LEVEL;
 pub use misc::_SET_WEATHER_TYPE_FROZEN;
@@ -6371,6 +6595,7 @@ pub use unlock::_UNLOCK_IS_NEW;
 pub use entity::_UNPIN_MAP_ENTITY;
 pub use ped::_UNRESERVE_AMBIENT_PEDS;
 pub use ped::_UPDATE_PED_WOUND_EFFECT;
+pub use vehicle::_VEHICLE_IS_KEY_LOCKED;
 pub use ped::_WARP_PED_OUT_OF_VEHICLE;
 
 /// Every native, as `(namespace, name, hash)`.
@@ -8142,8 +8367,14 @@ pub const ALL: &[(&str, &str, u64)] = &[
     ("VEHICLE", "_ADD_MOD_ITEM_TO_VEHICLE", 0xf8d9720ab9633c40),
     ("VEHICLE", "_REMOVE_MOD_ITEM_FROM_VEHICLE", 0xbaf45734dd937c4e),
     ("VEHICLE", "IS_VEHICLE_SIREN_ON", 0x2bd8340a7e0612f6),
+    ("VEHICLE", "IS_VEHICLE_SIREN_AUDIO_ON", 0xc32047aeeaf9e21b),
+    ("VEHICLE", "SET_VEHICLE_HAS_MUTED_SIRENS", 0xa8f21f3c1960bf50),
     ("VEHICLE", "SET_VEHICLE_SIREN", 0xbf8db1700ae93dc1),
     ("VEHICLE", "_SET_EMERGENCY_VEHICLE_SIREN_STATE", 0x23e82748bcee97b8),
+    ("VEHICLE", "SET_VEHICLE_CHEAT_POWER_INCREASE", 0xad41e5e73182066b),
+    ("VEHICLE", "_VEHICLE_IS_KEY_LOCKED", 0x4ed3fb8c7eaa94af),
+    ("VEHICLE", "_SET_VEHICLE_NEEDS_KEYS", 0xe0ef4ffb6a7c23c7),
+    ("VEHICLE", "_SET_VEHICLE_NEVER_UNLOCKS", 0xef7185cf3b34c7c6),
     ("VOLUME", "CREATE_VOLUME_AGGREGATE", 0x2ed60ef9a6090a3e),
     ("VOLUME", "DELETE_VOLUME", 0xa3b9c5acbc079810),
     ("VOLUME", "DOES_VOLUME_EXIST", 0x124ccd5c6d5872f4),
@@ -8249,6 +8480,26 @@ pub const ALL: &[(&str, &str, u64)] = &[
     ("DRAW", "DISABLE_CONTROL_ACTION", 0xf863094301664992),
     ("DRAW", "IS_CONTROL_JUST_PRESSED", 0xe224b6d0a7fbe8ef),
     ("DRAW", "IS_CONTROL_PRESSED", 0x6a8da5b50c5de432),
+    ("MOBILE", "_GET_MOBILE_PHONE_STATE_FOR_PED", 0xa0567ffc02a30d36),
+    ("MOBILE", "_SET_MOBILE_PHONE_STATE_FOR_PED", 0xc0e4642e65478112),
+    ("MOBILE", "_IS_PED_MOBILE_PHONE_ACTIVE", 0x7030af245d52aa90),
+    ("MOBILE", "_CREATE_MOBILE_PHONE_FOR_PED", 0x2efdebb5cedc5aa1),
+    ("MOBILE", "_CREATE_MOBILE_PHONE_FOR_PED_WITH_PARAMS", 0x540105f37d54fe21),
+    ("MOBILE", "_DESTROY_MOBILE_PHONE_FOR_PED", 0x90bbf18029130f9d),
+    ("MOBILE", "_SET_MOBILE_PHONE_TASK_STATE_FOR_PED", 0x5014cbd0304182e2),
+    ("MOBILE", "_GET_PLAYER_MOBILE_PHONE_MODE", 0xee08aeb317290c94),
+    ("MOBILE", "_SET_PLAYER_MOBILE_PHONE_MODE", 0xfb2f78a04fc0c8ee),
+    ("MOBILE", "_GET_MOBILE_PHONE_MODEL_FOR_PED", 0xc9c4698b309482ae),
+    ("MOBILE", "_GET_MOBILE_PHONE_ITEM_INTERACTION_FOR_STATE", 0x1dc671ca5dd91a31),
+    ("MOBILE", "_CAN_PED_USE_MOBILE_PHONE", 0xc8fca87acd4a3fa2),
+    ("MOBILE", "_CAN_PED_USE_PHONE_CAMERA", 0xca39fc3f1ee623a8),
+    ("MOBILE", "_CAN_PED_ENTER_MOBILE_PHONE_STATE", 0x6f1311684178a291),
+    ("MOBILE", "_EXIT_CELL_CAM_FOR_PED", 0x63f2cfdeda1dc8d3),
+    ("MOBILE", "_GET_CELL_CAM_FILTER_INDEX", 0x19a0c5033bdc7ebe),
+    ("MOBILE", "_GET_CELL_CAM_LENS_INDEX", 0x94dee5e8b9daf941),
+    ("MOBILE", "_GET_CELL_CAM_NUM_FILTERS", 0x82ed7fbc8826b3c3),
+    ("MOBILE", "_GET_CELL_CAM_NUM_LENSES", 0xed5232186b69fb6c),
+    ("MOBILE", "_GET_MOBILE_PHONE_FILTER_COUNT", 0x7adc4412c0653115),
 ];
 
 /// A native's hash by its name (any case; `NAMESPACE::NAME` works too).

@@ -2229,6 +2229,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "nanomp3-core"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "63fa2238e662d3d3c1a71168b3278f23422cf9bf76f6943ee6b1c2581d74eb5c"
+
+[[package]]
 name = "ndk"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3126,6 +3132,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3d595e54a326bc53c1c197b32d295e14b169e3cfeaa8dc82b529f947fba6bcf5"
 
 [[package]]
+name = "ps5-std-rt"
+version = "0.1.0"
+
+[[package]]
 name = "pxfm"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3817,6 +3827,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "sixm-ps5-bridge"
+version = "0.1.0"
+dependencies = [
+ "cpal",
+ "larp-net",
+ "libc",
+ "mlua",
+ "nnnoiseless",
+ "opus-pure",
+ "ps5-std-rt",
+ "serde_json",
+ "sixm-script",
+]
+
+[[package]]
 name = "sixm-script"
 version = "0.1.0"
 dependencies = [
@@ -3836,6 +3861,8 @@ dependencies = [
  "getrandom 0.4.3",
  "larp-net",
  "mlua",
+ "nanomp3-core",
+ "opus-pure",
  "postgres-protocol",
  "rusqlite",
  "rustls",

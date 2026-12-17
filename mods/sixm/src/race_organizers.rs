@@ -34,6 +34,9 @@ pub(crate) const PER_RESOURCE: usize = 16;
 /// removed with each change, so this bounds native creation and retirement
 /// work instead of letting a script move its set every frame.
 pub(crate) const CHANGE_EVERY: Duration = Duration::from_secs(1);
+/// How often one resource may change only what its people wear: they are
+/// dressed again, not made again.
+pub(crate) const DRESS_EVERY: Duration = Duration::from_millis(250);
 /// Made within this many metres of the player, taken away past `FAR`.
 const NEAR: f32 = 120.0;
 const FAR: f32 = 160.0;
@@ -58,6 +61,10 @@ pub(crate) struct Want {
     /// The key of its look (`skin.preset`): the same clothes and face. None:
     /// the game picks a look.
     pub preset: Option<u32>,
+    /// Dressed in clothes of the script's (`items`): its own come off. What
+    /// it is dressed in can change without it being made again; being
+    /// dressed or not can't, as its own clothes don't come back.
+    pub dressed: bool,
 }
 
 /// `race.organizers({{x=, y=, z=, heading=, model="hex"}, ...})`.
@@ -119,7 +126,8 @@ fn parse_within(
             _ => return Err(mlua::Error::runtime("a preset is 8 hex digits, as skin.preset gives it")),
         };
         if out.len() < most {
-            out.push(Want { at, heading: heading.rem_euclid(360.0), model, preset });
+            let dressed = !matches!(t.get::<Value>("items")?, Value::Nil);
+            out.push(Want { at, heading: heading.rem_euclid(360.0), model, preset, dressed });
         }
     }
     Ok(out)
@@ -613,6 +621,216 @@ pub(crate) struct Placed {
     /// The look read of each person here, once it could be read: a person
     /// just made may not have one yet, so a failed read is tried again.
     looks: HashMap<Guid, u32>,
+    /// What each person here who has clothes of the script's was dressed in.
+    dressing: HashMap<Guid, Dressing>,
+    /// Each resource's people whose clothes couldn't be put on, by place in
+    /// its list: the clothes, and the key of the person's own look.
+    fallen: BTreeMap<String, HashMap<usize, Fallen>>,
+}
+
+/// How long a placed person's clothes may take to go on before it is made
+/// again in its own look: as long as `skin.outfit` gives a look.
+const DRESS_FOR: Duration = Duration::from_secs(30);
+/// How long the key of a placed person's look is waited for before its
+/// clothes come off without it (a fallback is then a look the game picks).
+const KEY_FOR: Duration = Duration::from_secs(5);
+
+/// Where a placed person's clothes are.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Stage {
+    /// The look asked for is to be checked, since then.
+    #[default]
+    Check,
+    /// The look is going on, since then.
+    Dressing(Instant),
+    /// The look doesn't fit and nothing came off for it: the person stays as
+    /// it is until another look is asked for.
+    Refused,
+}
+
+/// What a turn of dressing a placed person came to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Turn {
+    Fine,
+    /// Its clothes came off and the look can't be put on: make the person
+    /// again, undressed, with this look key (`None`: the game picks one).
+    MakeAgain(Option<u32>),
+}
+
+/// One placed person's clothes. Nothing comes off before every item asked
+/// for is known to fit its model, and the key of its own look is read first:
+/// a look that can't be put on after that makes the person again in its own
+/// look, which SixM can always do for a person it made. Nothing about the
+/// person's own pieces is asked of the game.
+#[derive(Default)]
+struct Dressing {
+    stage: Stage,
+    /// The look this stage is for, and when it was first asked.
+    asked: Option<(crate::outfit::Look, Option<Instant>)>,
+    /// The key of its own look, once read (`Some(None)`: it has no named
+    /// one, or it couldn't be read in [`KEY_FOR`]).
+    key: Option<Option<u32>>,
+    /// Whether its own clothes came off.
+    stripped: bool,
+    dressed: crate::outfit::Dressed,
+}
+
+/// What dressing a placed person asks of the game: implemented by it, and by
+/// the tests' stand-in.
+trait Wardrobe {
+    fn now(&mut self) -> Instant;
+    /// Whether every item and colour of `look` fits `model` on `ped`: `None`
+    /// while that can't be told yet.
+    fn fits(&mut self, ped: Guid, model: u64, look: &crate::outfit::Look) -> Option<Result<(), String>>;
+    /// The key of `ped`'s look, as `peds.presets` reads it: `None` while it
+    /// can't be read, `Some(None)` for a look with no named key.
+    fn look_key(&mut self, ped: Guid) -> Option<Option<u32>>;
+    /// Takes the clothing and accessories off `ped`.
+    fn strip(&mut self, ped: Guid) -> Result<crate::outfit::Stripped, String>;
+    /// One turn of putting `look` on: how many of its items are on.
+    fn dress(&mut self, dressed: &mut crate::outfit::Dressed, ped: Guid, model: u64, look: &crate::outfit::Look) -> usize;
+    fn log(&mut self, line: String);
+}
+
+struct GameWardrobe<'a>(&'a Mod);
+
+impl Wardrobe for GameWardrobe<'_> {
+    fn now(&mut self) -> Instant {
+        Instant::now()
+    }
+    fn fits(&mut self, ped: Guid, model: u64, look: &crate::outfit::Look) -> Option<Result<(), String>> {
+        crate::outfit::fits(ped, model, look)
+    }
+    fn look_key(&mut self, ped: Guid) -> Option<Option<u32>> {
+        crate::outfit::preset_of(ped)
+    }
+    fn strip(&mut self, ped: Guid) -> Result<crate::outfit::Stripped, String> {
+        crate::outfit::strip_ped(ped)
+    }
+    fn dress(&mut self, dressed: &mut crate::outfit::Dressed, ped: Guid, model: u64, look: &crate::outfit::Look) -> usize {
+        crate::outfit::dress_placed(self.0, dressed, ped, model, &look.items, &look.variants);
+        dressed.count()
+    }
+    fn log(&mut self, line: String) {
+        self.0.log(&line);
+    }
+}
+
+impl Dressing {
+    /// One turn for a person asked to wear `look`.
+    fn step(&mut self, w: &mut impl Wardrobe, ped: Guid, model: u64, look: &crate::outfit::Look) -> Turn {
+        if self.asked.as_ref().map(|a| &a.0) != Some(look) {
+            // Another look: checked again, whatever became of the last one.
+            self.asked = Some((look.clone(), None));
+            self.stage = Stage::Check;
+        }
+        let now = w.now();
+        match self.stage {
+            Stage::Refused => Turn::Fine,
+            Stage::Check => self.check(w, now, ped, model, look),
+            Stage::Dressing(since) => {
+                let on = w.dress(&mut self.dressed, ped, model, look);
+                if on < look.items.len() && now.saturating_duration_since(since) >= DRESS_FOR {
+                    w.log(format!(
+                        "people: a placed person's clothes didn't go on ({on} of {}); it is made again in its own",
+                        look.items.len()
+                    ));
+                    crate::stats::event(format!("ev=placed_outfit_back want={} on={on}", look.items.len()));
+                    return Turn::MakeAgain(self.key.flatten());
+                }
+                Turn::Fine
+            }
+        }
+    }
+
+    fn check(&mut self, w: &mut impl Wardrobe, now: Instant, ped: Guid, model: u64, look: &crate::outfit::Look) -> Turn {
+        let first = match &mut self.asked {
+            Some((_, at)) => *at.get_or_insert(now),
+            None => now,
+        };
+        match w.fits(ped, model, look) {
+            // Not known yet (a person just made): tried again next turn.
+            None => return Turn::Fine,
+            Some(Err(why)) => {
+                w.log(format!("people: a placed person's clothes not taken: {why}"));
+                crate::stats::event("ev=placed_outfit_refused".to_owned());
+                if self.stripped {
+                    // A dressed person asked for clothes that don't fit: its
+                    // own come back the one sure way.
+                    return Turn::MakeAgain(self.key.flatten());
+                }
+                self.stage = Stage::Refused;
+                return Turn::Fine;
+            }
+            Some(Ok(())) => {}
+        }
+        if !self.stripped {
+            // The key of its own look, before anything comes off: what it is
+            // made again in if the look can't be put on.
+            if self.key.is_none() {
+                match w.look_key(ped) {
+                    Some(key) => self.key = Some(key),
+                    None if now.saturating_duration_since(first) < KEY_FOR => return Turn::Fine,
+                    None => {
+                        w.log("people: a placed person's look can't be read; a fallback would be a look the game picks".into());
+                        self.key = Some(None);
+                    }
+                }
+            }
+            match w.strip(ped) {
+                // Read again next turn: a person just made may not be drawn yet.
+                Err(why) if why.contains("cannot be read now") => return Turn::Fine,
+                // Nothing came off (a model whose clothes are its skin): the
+                // look goes on over them, as before.
+                Err(why) => w.log(format!("people: clothes of a placed person not taken off: {why}")),
+                Ok(_) => {}
+            }
+            self.stripped = true;
+        }
+        self.stage = Stage::Dressing(now);
+        w.dress(&mut self.dressed, ped, model, look);
+        Turn::Fine
+    }
+}
+
+/// A placed person whose clothes couldn't be put on: the person and the
+/// clothes asked for it then, and the key of its own look.
+#[derive(Clone, Debug, PartialEq)]
+struct Fallen {
+    asked: Want,
+    look: crate::outfit::Look,
+    key: Option<u32>,
+}
+
+/// `want` as it is to be made: a person whose clothes couldn't be put on
+/// (`fallen`, by its place in the list) is made undressed in its own look for
+/// as long as the same person is asked for in the same clothes. Another
+/// person in that place, other clothes, or none, and it's forgotten there.
+fn as_made(want: &[Want], looks: &[Option<crate::outfit::Look>], fallen: &mut HashMap<usize, Fallen>) -> Vec<Want> {
+    fallen.retain(|&i, f| want.get(i) == Some(&f.asked) && looks.get(i).and_then(Option::as_ref) == Some(&f.look));
+    want.iter()
+        .enumerate()
+        .map(|(i, w)| match fallen.get(&i) {
+            Some(f) => Want { dressed: false, preset: w.preset.or(f.key), ..*w },
+            None => *w,
+        })
+        .collect()
+}
+
+/// Each person here, of those asked for, to dress: its place in the list,
+/// its ped, its model and the clothes asked for it (`clothes`, in the order
+/// of `want`).
+pub(crate) fn to_dress<'a>(
+    peds: &[Option<Guid>],
+    want: &[Want],
+    clothes: &'a [Option<crate::outfit::Look>],
+) -> Vec<(usize, Guid, u64, &'a crate::outfit::Look)> {
+    peds.iter()
+        .zip(want)
+        .zip(clothes)
+        .enumerate()
+        .filter_map(|(i, ((ped, w), look))| Some((i, (*ped)?, w.model, look.as_ref().filter(|_| w.dressed)?)))
+        .collect()
 }
 
 impl Placed {
@@ -641,6 +859,7 @@ impl Placed {
         m: &Mod,
         race: &Organizers,
         wants: &BTreeMap<String, Vec<Want>>,
+        clothes: &BTreeMap<String, Vec<Option<crate::outfit::Look>>>,
         running: impl Fn(&str) -> bool,
     ) {
         for owner in wants.keys() {
@@ -649,18 +868,55 @@ impl Placed {
             }
         }
         let owners: Vec<String> = self.by_owner.keys().cloned().collect();
+        let mut made = BTreeMap::new();
         for owner in owners {
             let mut others = self.others_of(Some(&owner));
             others.held.extend(race.held());
             others.asking |= race.asking();
-            let want = wants.get(&owner).map(Vec::as_slice).unwrap_or(&[]);
+            let asked = wants.get(&owner).map(Vec::as_slice).unwrap_or(&[]);
+            let looks = clothes.get(&owner).map(Vec::as_slice).unwrap_or(&[]);
+            let want = as_made(asked, looks, self.fallen.entry(owner.clone()).or_default());
             let enabled = running(&owner) && !want.is_empty();
             if let Some(set) = self.by_owner.get_mut(&owner) {
                 set.see(others);
-                set.tick(m, enabled, want, None);
+                set.tick(m, enabled, &want, None);
             }
+            made.insert(owner, want);
         }
         self.by_owner.retain(|_, set| !set.idle());
+        self.fallen.retain(|owner, f| self.by_owner.contains_key(owner) && !f.is_empty());
+        self.dress(m, &made, clothes);
+    }
+
+    /// Dresses each person here that has clothes of its script's, and
+    /// forgets those gone.
+    fn dress(
+        &mut self,
+        m: &Mod,
+        wants: &BTreeMap<String, Vec<Want>>,
+        clothes: &BTreeMap<String, Vec<Option<crate::outfit::Look>>>,
+    ) {
+        let mut here = HashSet::new();
+        for (owner, set) in &self.by_owner {
+            let (Some(want), Some(looks)) = (wants.get(owner), clothes.get(owner)) else { continue };
+            for (i, ped, model, look) in to_dress(&set.peds(), want, looks) {
+                here.insert(ped);
+                let d = self.dressing.entry(ped).or_default();
+                if let Turn::MakeAgain(key) = d.step(&mut GameWardrobe(m), ped, model, look) {
+                    // A person being dressed is made as asked: `want[i]` is the script's.
+                    let f = Fallen { asked: want[i], look: look.clone(), key };
+                    self.fallen.entry(owner.clone()).or_default().insert(i, f);
+                }
+            }
+        }
+        self.dressing.retain(|ped, _| {
+            let keep = here.contains(ped);
+            if !keep {
+                crate::outfit::cancel_ped(*ped);
+            }
+            keep
+        });
+        crate::outfit::set_placed(here);
     }
 
     /// The look of each person every resource placed, in the order it asked
@@ -707,6 +963,15 @@ impl Placed {
         for set in self.by_owner.values_mut() {
             set.clear(m);
         }
+        self.undress();
+    }
+
+    /// Nothing more goes on the people that are going.
+    fn undress(&mut self) {
+        for ped in std::mem::take(&mut self.dressing).into_keys() {
+            crate::outfit::cancel_ped(ped);
+        }
+        crate::outfit::set_placed(HashSet::new());
     }
 
     /// Sixm unloading: no turn comes after this.
@@ -715,6 +980,7 @@ impl Placed {
             set.unload(m);
         }
         self.by_owner.clear();
+        self.undress();
     }
 
     pub(crate) fn report(&self) -> String {
@@ -907,6 +1173,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_people_here_and_asked_to_be_dressed_are_dressed() {
+        let look = crate::outfit::Look::asked(vec![0x1a], vec![]).unwrap();
+        let (a, b, c) = (Guid { low: 1, high: 1 }, Guid { low: 2, high: 2 }, Guid { low: 3, high: 3 });
+        let dressed = |x| Want { dressed: true, model: 7, ..spot(x) };
+        let want = [dressed(0.0), spot(1.0), dressed(2.0), dressed(3.0)];
+        let clothes = [Some(look.clone()), None, Some(look.clone()), Some(look.clone())];
+        // The second has no clothes, the third isn't here yet.
+        let got = to_dress(&[Some(a), Some(b), None, Some(c)], &want, &clothes);
+        assert_eq!(got.iter().map(|(i, ped, model, _)| (*i, *ped, *model)).collect::<Vec<_>>(), vec![(0, a, 7), (3, c, 7)]);
+        // Clothes for a person not asked to be dressed are never put on it.
+        assert!(to_dress(&[Some(b)], &[spot(1.0)], &[Some(look)]).is_empty());
+    }
+
+    #[test]
+    fn a_person_with_items_is_asked_to_be_dressed() {
+        let w = lua_list("return {{x=1, y=2, z=3, model='0c5b4035', items={'0000001a'}}, {x=4, y=5, z=6, model='0c5b4035'}}").unwrap();
+        assert!(w[0].dressed && !w[1].dressed);
+    }
+
+    #[test]
     fn the_look_of_each_placed_person_is_read_until_it_can_be_and_then_kept() {
         let ped = |low| Guid { low, high: 1 };
         let mut placed = Placed::default();
@@ -931,7 +1217,7 @@ mod tests {
     }
 
     fn spot(x: f32) -> Want {
-        Want { at: [x, 0.0, 0.0], heading: 0.0, model: DEFAULT_MODEL, preset: None }
+        Want { at: [x, 0.0, 0.0], heading: 0.0, model: DEFAULT_MODEL, preset: None, dressed: false }
     }
 
     fn lua_list(code: &str) -> mlua::Result<Vec<Want>> {
@@ -943,7 +1229,7 @@ mod tests {
     #[test]
     fn a_placed_person_needs_a_model_and_a_list_has_at_most_sixteen() {
         let w = lua_list("return {{x=1, y=2, z=3, heading=-90, model='0c5b4035'}}").unwrap();
-        assert_eq!(w, [Want { at: [1.0, 2.0, 3.0], heading: 270.0, model: 0x0c5b_4035, preset: None }]);
+        assert_eq!(w, [Want { at: [1.0, 2.0, 3.0], heading: 270.0, model: 0x0c5b_4035, preset: None, dressed: false }]);
         assert!(lua_list("return {{x=1, y=2, z=3}}").is_err(), "no model is refused, not made a visitor");
         assert!(lua_list("return {{x=1, y=2, z=3, model='zz'}}").is_err());
         assert!(lua_list("return {{x=1, y=2, z=3, model=5}}").is_err());
@@ -1173,11 +1459,216 @@ mod tests {
             .eval()
             .unwrap();
         let w = parse(&list, MOST).unwrap();
-        assert_eq!(w[0], Want { at: [1.0, 2.0, 3.0], heading: 0.0, model: DEFAULT_MODEL, preset: None });
-        assert_eq!(w[1], Want { at: [4.0, 5.0, 6.0], heading: 270.0, model: 0x0c5b_4035, preset: None });
+        assert_eq!(w[0], Want { at: [1.0, 2.0, 3.0], heading: 0.0, model: DEFAULT_MODEL, preset: None, dressed: false });
+        assert_eq!(w[1], Want { at: [4.0, 5.0, 6.0], heading: 270.0, model: 0x0c5b_4035, preset: None, dressed: false });
         let bad: Table = lua.load("return {{x=1, y=2}}").eval().unwrap();
         assert!(parse(&bad, MOST).is_err());
         let bad: Table = lua.load("return {{x=1, y=2, z=3, model='zz'}}").eval().unwrap();
         assert!(parse(&bad, MOST).is_err());
+    }
+
+    // --- a placed person's clothes: never left bare -------------------------
+
+    struct FakeWardrobe {
+        t: Instant,
+        fits: Option<Result<(), String>>,
+        key: Option<Option<u32>>,
+        worn: HashSet<u32>,
+        /// Items that never show as on.
+        stuck: HashSet<u32>,
+        strips: usize,
+        said: Vec<String>,
+    }
+
+    const OWN: [u32; 3] = [0x11, 0x12, 0x13];
+    const SHIRT: u32 = 0x21;
+    const HAT: u32 = 0x22;
+    const PED: Guid = Guid { low: 5, high: 5 };
+    const KEY: u32 = 0xc3cf_4581;
+
+    impl FakeWardrobe {
+        fn new() -> FakeWardrobe {
+            FakeWardrobe {
+                t: Instant::now(),
+                fits: Some(Ok(())),
+                key: Some(Some(KEY)),
+                worn: HashSet::from(OWN),
+                stuck: HashSet::new(),
+                strips: 0,
+                said: Vec::new(),
+            }
+        }
+    }
+
+    impl Wardrobe for FakeWardrobe {
+        fn now(&mut self) -> Instant {
+            self.t
+        }
+        fn fits(&mut self, _: Guid, _: u64, _: &crate::outfit::Look) -> Option<Result<(), String>> {
+            self.fits.clone()
+        }
+        fn look_key(&mut self, _: Guid) -> Option<Option<u32>> {
+            self.key
+        }
+        fn strip(&mut self, _: Guid) -> Result<crate::outfit::Stripped, String> {
+            self.strips += 1;
+            let off = self.worn.len();
+            self.worn.clear();
+            Ok(crate::outfit::Stripped { off, kept: 0 })
+        }
+        fn dress(&mut self, _: &mut crate::outfit::Dressed, _: Guid, _: u64, look: &crate::outfit::Look) -> usize {
+            self.worn.retain(|i| look.items.contains(i));
+            self.worn.extend(look.items.iter().filter(|i| !self.stuck.contains(i)));
+            look.items.iter().filter(|i| self.worn.contains(i)).count()
+        }
+        fn log(&mut self, line: String) {
+            self.said.push(line);
+        }
+    }
+
+    fn clothes(items: &[u32]) -> crate::outfit::Look {
+        crate::outfit::Look::asked(items.to_vec(), vec![]).unwrap()
+    }
+
+    /// Turns a quarter of a second apart, for `secs` seconds: the first that
+    /// asks for the person to be made again, if one does.
+    fn turns(d: &mut Dressing, w: &mut FakeWardrobe, look: &crate::outfit::Look, secs: u64) -> Option<Option<u32>> {
+        for _ in 0..secs * 4 {
+            let turn = d.step(w, PED, 7, look);
+            w.t += DRESS_EVERY;
+            if let Turn::MakeAgain(key) = turn {
+                return Some(key);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn a_placed_person_is_dressed_once_its_look_key_is_read_and_its_clothes_are_off() {
+        let (mut d, mut w) = (Dressing::default(), FakeWardrobe::new());
+        assert_eq!(turns(&mut d, &mut w, &clothes(&[SHIRT, HAT]), 3), None);
+        assert_eq!(w.strips, 1, "its own came off once");
+        assert_eq!(w.worn, HashSet::from([SHIRT, HAT]));
+        assert_eq!(d.key, Some(Some(KEY)));
+    }
+
+    #[test]
+    fn clothes_that_dont_fit_its_model_take_nothing_off_and_stay_refused() {
+        let (mut d, mut w) = (Dressing::default(), FakeWardrobe::new());
+        w.fits = Some(Err("00000021 is not clothing for this model".into()));
+        let look = clothes(&[SHIRT]);
+        assert_eq!(turns(&mut d, &mut w, &look, 3), None, "nothing came off: nothing to make again");
+        // The same clothes every turn for a minute, even once they'd fit: refused.
+        w.fits = Some(Ok(()));
+        assert_eq!(turns(&mut d, &mut w, &look, 60), None);
+        assert_eq!(w.strips, 0);
+        assert_eq!(w.worn, HashSet::from(OWN));
+        assert_eq!(w.said.iter().filter(|l| l.contains("not taken")).count(), 1, "{:?}", w.said);
+        // Other clothes are a new ask.
+        turns(&mut d, &mut w, &clothes(&[HAT]), 2);
+        assert_eq!(w.worn, HashSet::from([HAT]));
+    }
+
+    #[test]
+    fn nothing_comes_off_while_the_fit_or_its_look_key_cant_be_read() {
+        let (mut d, mut w) = (Dressing::default(), FakeWardrobe::new());
+        let look = clothes(&[SHIRT]);
+        w.fits = None;
+        turns(&mut d, &mut w, &look, 2);
+        w.fits = Some(Ok(()));
+        w.key = None;
+        turns(&mut d, &mut w, &look, 2);
+        assert_eq!(w.strips, 0);
+        assert_eq!(w.worn, HashSet::from(OWN));
+        // Once the key is read, it goes ahead.
+        w.key = Some(Some(KEY));
+        turns(&mut d, &mut w, &look, 2);
+        assert_eq!(w.worn, HashSet::from([SHIRT]));
+    }
+
+    #[test]
+    fn a_look_key_that_never_comes_is_waited_for_a_while_only() {
+        let (mut d, mut w) = (Dressing::default(), FakeWardrobe::new());
+        w.key = None;
+        let look = clothes(&[SHIRT]);
+        turns(&mut d, &mut w, &look, KEY_FOR.as_secs() - 1);
+        assert_eq!(w.strips, 0);
+        turns(&mut d, &mut w, &look, 2);
+        assert_eq!(w.worn, HashSet::from([SHIRT]));
+        assert_eq!(d.key, Some(None));
+        assert!(w.said.iter().any(|l| l.contains("can't be read")), "{:?}", w.said);
+    }
+
+    #[test]
+    fn clothes_that_dont_go_on_in_time_make_it_again_in_its_own_look() {
+        let (mut d, mut w) = (Dressing::default(), FakeWardrobe::new());
+        w.stuck.insert(HAT);
+        let look = clothes(&[SHIRT, HAT]);
+        assert_eq!(turns(&mut d, &mut w, &look, DRESS_FOR.as_secs() - 1), None, "still trying");
+        assert_eq!(turns(&mut d, &mut w, &look, 3), Some(Some(KEY)));
+        assert!(w.said.iter().any(|l| l.contains("made again")), "{:?}", w.said);
+    }
+
+    #[test]
+    fn a_new_look_on_a_dressed_person_takes_nothing_more_off() {
+        let (mut d, mut w) = (Dressing::default(), FakeWardrobe::new());
+        turns(&mut d, &mut w, &clothes(&[SHIRT]), 2);
+        assert_eq!(turns(&mut d, &mut w, &clothes(&[HAT]), 2), None);
+        assert_eq!(w.strips, 1);
+        assert_eq!(w.worn, HashSet::from([HAT]));
+    }
+
+    #[test]
+    fn a_new_look_that_doesnt_fit_a_dressed_person_makes_it_again() {
+        let (mut d, mut w) = (Dressing::default(), FakeWardrobe::new());
+        turns(&mut d, &mut w, &clothes(&[SHIRT]), 2);
+        w.fits = Some(Err("00000022 has no colour 00000009 on this model".into()));
+        assert_eq!(turns(&mut d, &mut w, &clothes(&[HAT]), 2), Some(Some(KEY)));
+        assert_eq!(w.strips, 1);
+    }
+
+    #[test]
+    fn a_person_whose_clothes_failed_is_made_undressed_until_they_change() {
+        let dressed = |x| Want { dressed: true, model: 7, ..spot(x) };
+        let want = [dressed(0.0), dressed(1.0)];
+        let (shirt, hat) = (clothes(&[SHIRT]), clothes(&[HAT]));
+        let fell = |asked: Want, look: &crate::outfit::Look| Fallen { asked, look: look.clone(), key: Some(KEY) };
+        let mut fallen = HashMap::from([(1, fell(want[1], &shirt))]);
+        // The second's shirt failed: made undressed, in its own look.
+        let made = as_made(&want, &[Some(hat.clone()), Some(shirt.clone())], &mut fallen);
+        assert_eq!(made[0], want[0]);
+        assert_eq!(made[1], Want { dressed: false, preset: Some(KEY), ..want[1] });
+        // The same again: the same person, not made again.
+        assert_eq!(as_made(&want, &[Some(hat.clone()), Some(shirt.clone())], &mut fallen), made);
+        // A look of the script's own wins over the read key.
+        let keyed = [dressed(0.0), Want { preset: Some(7), ..dressed(1.0) }];
+        let mut once = HashMap::from([(1, fell(keyed[1], &shirt))]);
+        assert_eq!(as_made(&keyed, &[None, Some(shirt.clone())], &mut once)[1].preset, Some(7));
+        // Other clothes: dressed again, and forgotten.
+        let made = as_made(&want, &[Some(hat.clone()), Some(hat)], &mut fallen);
+        assert_eq!(made[1], want[1]);
+        assert!(fallen.is_empty());
+    }
+
+    #[test]
+    fn a_failure_stays_with_the_person_it_was_for() {
+        let dressed = |x| Want { dressed: true, model: 7, ..spot(x) };
+        let shirt = clothes(&[SHIRT]);
+        let looks = [Some(shirt.clone())];
+        let fell = Fallen { asked: dressed(0.0), look: shirt.clone(), key: Some(KEY) };
+        // Another model in that place, in the same clothes: dressed, not undressed.
+        let mut fallen = HashMap::from([(0, fell.clone())]);
+        let other = [Want { model: 8, ..dressed(0.0) }];
+        assert_eq!(as_made(&other, &looks, &mut fallen), other);
+        assert!(fallen.is_empty());
+        // Somewhere else, or with another look of its own: the same.
+        for moved in [dressed(5.0), Want { preset: Some(9), ..dressed(0.0) }] {
+            let mut fallen = HashMap::from([(0, fell.clone())]);
+            assert_eq!(as_made(&[moved], &looks, &mut fallen), [moved]);
+            assert!(fallen.is_empty());
+        }
+        // The same person as before: still made undressed.
+        let mut fallen = HashMap::from([(0, fell)]);
+        assert!(!as_made(&[dressed(0.0)], &looks, &mut fallen)[0].dressed);
     }
 }

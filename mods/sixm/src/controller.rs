@@ -93,6 +93,9 @@ pub struct Navigation {
     blocked: u32,
     /// LB and RB down when this focus began: their taps are not this page's.
     stale: u32,
+    /// The menu controls held and just pressed on a wheel or joystick
+    /// (`keys::wheel_nav`), for the next tick; set when some are bound.
+    pub wheel: Option<(u32, u32)>,
 }
 
 const SHOULDERS: u32 = pad::LEFT_SHOULDER | pad::RIGHT_SHOULDER;
@@ -128,7 +131,12 @@ impl Navigation {
         pressed: u32,
         taps: u32,
     ) -> Option<&'static str> {
-        let Some(raw) = raw.filter(|p| p.connected != 0).filter(|_| owner.is_some()) else {
+        let wheel = self.wheel.take();
+        // A wheel without a pad still moves through the menus.
+        let raw = raw
+            .filter(|p| p.connected != 0)
+            .or_else(|| wheel.map(|_| RawPad { connected: 1, ..RawPad::default() }));
+        let Some(raw) = raw.filter(|_| owner.is_some()) else {
             *self = Self::default();
             return None;
         };
@@ -151,7 +159,14 @@ impl Navigation {
         self.raw_previous = physical;
         let mut held = 0u32;
         let mut new = 0u32;
+        let (wheel_held, wheel_new) = wheel.unwrap_or_default();
         for (i, b) in mapping.into_iter().enumerate() {
+            if wheel_new & (1 << i) != 0 {
+                new |= 1 << i;
+            }
+            if wheel_held & (1 << i) != 0 {
+                held |= 1 << i;
+            }
             // LB or RB alone (pages), which are also the shortcuts'
             // modifiers: on a tap (`taps`, as `pad_source` tells them), as in
             // `keys::pad_pressed`, so holding one or starting a shortcut does

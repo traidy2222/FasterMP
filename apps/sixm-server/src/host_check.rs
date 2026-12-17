@@ -90,7 +90,7 @@ const FILES: &[(&str, &str)] = bundled![
     "peds/resource.toml", "peds/server.luau", "peds/menu.luau", "peds/client.luau", "peds/peds.txt", "peds/vehicles.txt", "peds/ui/index.html", "peds/ui/menu.css", "peds/ui/menu.js",
     "playerblips/resource.toml", "playerblips/client.luau",
     "README.md",
-    "roster/resource.toml", "roster/client.luau", "roster/ui/index.html", "roster/ui/roster.css", "roster/ui/roster.js", "roster/ui/coast.svg",
+    "roster/resource.toml", "roster/client.luau", "roster/server.luau", "roster/ui/index.html", "roster/ui/roster.css", "roster/ui/roster.js",
     "save/resource.toml", "save/server.luau", "save/client.luau",
     "stats/resource.toml", "stats/server.luau",
     "traffic/resource.toml", "traffic/server.luau",

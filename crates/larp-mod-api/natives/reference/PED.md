@@ -315,7 +315,7 @@
 | 6816C417B7191100 |  | slots `v i` -> `q` |  | title+0x4bcbe30 |
 | 67070F9848E46E4C | GET_PED_BLACKBOARD_SCRIPT_INT | int GET_PED_BLACKBOARD_SCRIPT_INT(Ped p0, int p1) | db | title+0x4bcbeb0 |
 | 4DDFB6DC7BD01457 |  | slots `v i` -> `q` |  | title+0x4bcbf10 |
-| BF1794B1E83F8039 | GET_PED_BONE_COORDS | Vector3 GET_PED_BONE_COORDS(Ped ped, int boneTag, Vector3 offset) | ours | title+0x4BCBF70. A bone TAG, looked up safely: an unknown tag gives the entity's own position (no fault). GTA V's head tag 31086 is unknown here; 21030 (RDR2's head) resolves to a bone but moved under 2 cm between crouched and standing, so it is not a crouch signal. |
+| BF1794B1E83F8039 | GET_PED_BONE_COORDS | Vector3 GET_PED_BONE_COORDS(Ped ped, int boneTag, Vector3 offset) | ours | title+0x4BCBF70. A bone TAG, looked up safely: an unknown tag gives the entity's own position (no fault). FiveM's head tag 31086 is unknown here; 21030 (RDR2's head) resolves to a bone but moved under 2 cm between crouched and standing, so it is not a crouch signal. |
 | 41A551CEC0BD72F7 | GET_PED_BONE_INDEX | int GET_PED_BONE_INDEX(Ped ped, int boneTag) | ours | title+0x4BCBFF0. -1 for an unknown tag (31086 is unknown). |
 | BBA013AE1394A641 | _GET_PED_BRAWLING_STYLE | int _GET_PED_BRAWLING_STYLE(Ped ped) | ours | Live 189: own character 0x1f1bec15; created humans differed by model. |
 | 4D2D23A6E9001BD5 | GET_PED_CAUSE_OF_DEATH | Any GET_PED_CAUSE_OF_DEATH(Ped p0) | db | title+0x4bcc0f0 |
@@ -867,15 +867,10 @@
 | 2A165B97AEDD7CE4 |  | slots `v` -> `-` |  | title+0x4c12450 |
 | 6A3EE91456A88ADE |  | slots `v x32 ? ? ? x32 ? ? ? x32 ? x32` -> `-` |  | title+0x4c124b0 |
 | 6DB0EED6AECC307E |  | slots `-` -> `q` | stub | title+0x4c12540 |
-| 6F1311684178A291 |  | slots `v i i` -> `q` |  | title+0x4c12590 |
 | 954E99E9B5AD21EC |  | slots `v` -> `q` |  | title+0x4c12600 |
-| C8FCA87ACD4A3FA2 |  | slots `v` -> `q` |  | title+0x4c12660 |
-| CA39FC3F1EE623A8 |  | slots `v` -> `q` |  | title+0x4c126c0 |
 | 6B3565F08B6C6D72 |  | slots `v` -> `q` |  | title+0x4c12720 |
 | 9969DAA0EF7B46F3 |  | slots `q q` -> `-` |  | title+0x4c12780 |
 | 765B9BD2CFF1E0E3 |  | slots `v` -> `-` |  | title+0x4c127f0 |
 | FCE6DF4CC56FA9C8 |  | slots `v f` -> `-` |  | title+0x4c12850 |
-| 540105F37D54FE21 |  | slots `v q` -> `-` |  | title+0x4c128e0 |
-| 2EFDEBB5CEDC5AA1 |  | slots `v ? i f i q i` -> `-` |  | title+0x4c12940 |
 | 5E25DF8A99A4AFA9 |  | slots `x32 ? ? ? x32 ? ? ? x32 ? x32 ? ? ? q i` -> `q` |  | title+0x4c12b10 |
 | 81F5674876E7FB8D |  | slots `i v v i i i i q i f v i` -> `v` |  | title+0x4c12ba0 |

@@ -8,7 +8,7 @@ outfits.
 
 On the local Xbox 1.0.2.1 binary, the candidate labelled GET_VEHICLE_COLOURS
 (0x9CD285459F2C40F9) writes two aligned 16-byte records, not two scalar integers.
-Do not call it with the GTA V signature. The mod-slot reader (0x5F92584040AFFA8B)
+Do not call it with the FiveM signature. The mod-slot reader (0x5F92584040AFFA8B)
 takes a full vehicle GUID and a 32-bit slot hash, and returns one 32-bit item key.
 The apparent respray writer (0xA94B764BC661FD57) expects a game-owned container,
 not an RGB array. Do not allocate or pass a guessed buffer.

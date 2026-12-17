@@ -75,19 +75,19 @@ pub fn remember() {
 
 /// The resources folder, once the settings name it: going back to the
 /// previous program puts its default resources back too.
-static RESOURCES: std::sync::OnceLock<(PathBuf, bool)> = std::sync::OnceLock::new();
+static RESOURCES: std::sync::OnceLock<(PathBuf, bool, bool)> = std::sync::OnceLock::new();
 
-pub fn resources_at(dir: &Path, online: bool) {
-    let _ = RESOURCES.set((dir.to_owned(), online));
+pub fn resources_at(dir: &Path, defaults: bool, online: bool) {
+    let _ = RESOURCES.set((dir.to_owned(), defaults, online));
 }
 
 /// Undoes this build's update of the default resources, going back.
 fn restore_resources() {
-    let Some((dir, online)) = RESOURCES.get() else { return };
+    let Some((dir, defaults, online)) = RESOURCES.get() else { return };
     if *online && let Some(said) = crate::bundled::restore_optional(dir, larp_net::BUILD) {
         eprintln!("optional: {said}");
     }
-    if let Some(said) = crate::bundled::restore(dir, larp_net::BUILD) {
+    if *defaults && let Some(said) = crate::bundled::restore(dir, larp_net::BUILD) {
         eprintln!("{said}");
     }
 }

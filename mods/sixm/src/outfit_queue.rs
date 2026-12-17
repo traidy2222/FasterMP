@@ -9,10 +9,13 @@
 //! recycled GUIDs are never dressed with stale items.
 //!
 //! An entry has a [`Source`]. Looks from the network are `Network` entries and
-//! never dress the local player. The one other kind, `Script`, is made only by
+//! never dress the local player. `Script` entries are made only by
 //! [`MetaPedItemQueue::enqueue_own`], for a script on this game dressing its
-//! own player; it shares the pacing and the caps, and has its own commit-time
-//! check (the player's ped, same model, alive, no model change under way).
+//! own player, with their own commit-time check (the player's ped, same model,
+//! alive, no model change under way). `Placed` entries are made only by
+//! [`MetaPedItemQueue::enqueue_placed`], for a person a script placed
+//! (`peds.place`), checked at commit time to still be one. All share the
+//! pacing and the caps.
 
 use std::collections::{HashMap, VecDeque};
 
@@ -41,6 +44,8 @@ pub(crate) enum Source {
     Network,
     /// A script on this game, dressing its own player.
     Script,
+    /// A script on this game, dressing a person it placed (`peds.place`).
+    Placed,
 }
 
 /// Result of calling [`MetaPedItemQueue::enqueue`].
@@ -83,6 +88,8 @@ pub(crate) trait MetaPedOps {
     fn is_local_player(&mut self, ped: Guid) -> bool;
     /// Returns `true` if `ped` is still an active (non-retired) puppet bound to `expected_model`.
     fn is_active_puppet(&mut self, ped: Guid, expected_model: u64) -> bool;
+    /// Whether `ped` is one of the people scripts on this game placed.
+    fn is_placed(&mut self, ped: Guid) -> bool;
     /// Returns `true` if `ped` still exists in the world.
     fn is_ped_live(&mut self, ped: Guid) -> bool;
     /// Returns `true` if `ped` is dead or dying.
@@ -212,6 +219,18 @@ impl MetaPedItemQueue {
         self.enqueue_from(Source::Script, ped, model, item, keyed)
     }
 
+    /// Queues `item` for a person a script placed: never the local player,
+    /// and only while it is still one of the placed people.
+    pub(crate) fn enqueue_placed(
+        &mut self,
+        ped: Guid,
+        model: u64,
+        item: u32,
+        keyed: Option<(u32, u32)>,
+    ) -> EnqueueResult {
+        self.enqueue_from(Source::Placed, ped, model, item, keyed)
+    }
+
     fn enqueue_from(
         &mut self,
         source: Source,
@@ -331,6 +350,12 @@ impl MetaPedItemQueue {
                 return step(ApplyOutcome::LocalPlayerBlocked);
             }
             Source::Network => {}
+            Source::Placed => {
+                if local || !ops.is_placed(item.ped) {
+                    self.cancel_ped(item.ped);
+                    return step(ApplyOutcome::IdentityMismatch);
+                }
+            }
             Source::Script => {
                 // Still the player's ped, the same model, alive, and no model
                 // change under way: otherwise what is left is dropped.
@@ -416,6 +441,7 @@ mod tests {
         applied: Vec<(Guid, u32, Option<(u32, u32)>)>,
         dead: Vec<Guid>,
         changing: bool,
+        placed: Vec<Guid>,
     }
 
     impl FakeOps {
@@ -434,6 +460,7 @@ mod tests {
                 applied: Vec::new(),
                 dead: Vec::new(),
                 changing: false,
+                placed: Vec::new(),
             }
         }
     }
@@ -444,6 +471,9 @@ mod tests {
         }
         fn is_active_puppet(&mut self, ped: Guid, expected_model: u64) -> bool {
             self.puppets.get(&ped) == Some(&expected_model)
+        }
+        fn is_placed(&mut self, ped: Guid) -> bool {
+            self.placed.contains(&ped)
         }
         fn is_ped_live(&mut self, ped: Guid) -> bool {
             self.live_models.contains_key(&ped)
@@ -709,6 +739,40 @@ mod tests {
                 outcome: ApplyOutcome::Applied
             })
         );
+    }
+
+    #[test]
+    fn a_placed_person_is_dressed_while_it_is_one_and_never_the_player() {
+        let person = guid(60);
+        let mut ops = FakeOps::new(&[(person, MODEL_A)]);
+        // A placed person is no other player's copy.
+        ops.puppets.clear();
+        ops.placed.push(person);
+        let mut q = MetaPedItemQueue::default();
+        assert_eq!(q.enqueue_placed(person, MODEL_A, 0x100, None), EnqueueResult::Queued);
+        assert_eq!(
+            q.step(1, &mut ops),
+            Some(ApplyStep { ped: person, item: 0x100, outcome: ApplyOutcome::Applied })
+        );
+        assert_eq!(ops.applied, vec![(person, 0x100, None)]);
+        // Taken away, or its id given to another ped: what is left is dropped.
+        assert_eq!(q.enqueue_placed(person, MODEL_A, 0x101, None), EnqueueResult::Queued);
+        ops.placed.clear();
+        assert_eq!(
+            q.step(10, &mut ops),
+            Some(ApplyStep { ped: person, item: 0x101, outcome: ApplyOutcome::IdentityMismatch })
+        );
+        assert!(!q.has_pending_for(person));
+        // Never the local player, even if it were listed.
+        let me = ops.local;
+        ops.live_models.insert(me, Some(MODEL_A));
+        ops.placed.push(me);
+        assert_eq!(q.enqueue_placed(me, MODEL_A, 0x102, None), EnqueueResult::Queued);
+        assert_eq!(
+            q.step(20, &mut ops),
+            Some(ApplyStep { ped: me, item: 0x102, outcome: ApplyOutcome::IdentityMismatch })
+        );
+        assert_eq!(ops.applied.len(), 1);
     }
 
     #[test]

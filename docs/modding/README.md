@@ -59,10 +59,11 @@ The [script reference](../../apps/sixm-server/resources/README.md) has every fun
 | Players | `players`, `player`, `kick`, `notice`, `is_admin` | `me`, `players`, `player` |
 | Commands | `register_command`, admins only with `restricted = true` | `register_command` |
 | Cars | `spawn_car`, `remove_object` | |
-| Places | `set_zone` (a separate copy of the world) | `teleport.to`, `ped.face` |
+| Places | `set_zone` (a separate copy of the world) | `teleport.to`, `ped.face`, `ped.set` (hold still, hurt-proof, walking pace) |
 | Looks | | `skin.set`, `skin.reset`, `skin.preset` |
 | Ammo | | `ammo.count`, `ammo.fill`: weapons arrive as the game gives them; the server decides when ammo comes |
-| Screen and keys | | `ui.show`, `ui.notify`, `input`, `screen.fade` |
+| Map parts | | `map.load`, `map.unload`, `map.loaded` |
+| Screen and keys | | `ui.show`, `ui.notify`, `input`, `screen.fade`, `screen.effect`, `screen.filter` |
 | Camera | | `camera.set` (a still camera), `camera.clear` |
 | Web pages | | an HTML page over the game: [NUI](../../NUI.md) |
 | The game's phone | | apps of your own in it: [phone](game-phone.md) |

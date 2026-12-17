@@ -241,7 +241,7 @@
 | 247EEB5028B53208 | _SET_WEATHER_TYPE_FROZEN | void _SET_WEATHER_TYPE_FROZEN(bool p0) | db | title+0x3e91fc0 |
 | 5E2192A205C1C357 | SET_CURR_WEATHER_STATE | void SET_CURR_WEATHER_STATE(int p0, int p1, float p2, bool p3) | db | title+0x3e92010 |
 | B271E5BC174BBA1F |  | slots `i f f` -> `-` |  | title+0x3e92070 |
-| 01F6A4A5A6E8B0E5 | SET_WEATHER_TYPE | void SET_WEATHER_TYPE(uint32_t weather, bool p1, bool p2, bool p3, float transition, bool p5, bool p6) | ours | title+0x3E920D0. joaat('rain') = 0x54A69840 (with true,true,true,0.0,false,false and _SET_WEATHER_TYPE_FROZEN(true)) gave rain at once; the game then reports 0x2F55E2BE from _GET_NEXT/_PREV_WEATHER_TYPE_HASH_NAME. Free roam started on 0x93874CE2 -> 0x2ADBAD80 (names unknown; not GTA V's). |
+| 01F6A4A5A6E8B0E5 | SET_WEATHER_TYPE | void SET_WEATHER_TYPE(uint32_t weather, bool p1, bool p2, bool p3, float transition, bool p5, bool p6) | ours | title+0x3E920D0. joaat('rain') = 0x54A69840 (with true,true,true,0.0,false,false and _SET_WEATHER_TYPE_FROZEN(true)) gave rain at once; the game then reports 0x2F55E2BE from _GET_NEXT/_PREV_WEATHER_TYPE_HASH_NAME. Free roam started on 0x93874CE2 -> 0x2ADBAD80 (names unknown; not FiveM's). |
 | A0A82DD5D52BBF6E |  | slots `f` -> `-` |  | title+0x3e92150 |
 | 23FB56602FF3D27D | SET_WIND_SPEED | void SET_WIND_SPEED(float p0) | db | title+0x3e921a0 |
 | 16D61BD21189FA24 |  | slots `i i` -> `-` |  | title+0x3e921f0 |

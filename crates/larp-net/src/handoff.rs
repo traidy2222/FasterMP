@@ -136,13 +136,16 @@ impl Handle {
     /// Opt-in only. Keep the same lock through pose lookup, allocation,
     /// registration and publication. Never clear old cars on a failed spawn.
     pub fn spawn_held_car(&self, instance: &Arc<()>, id: u32, model: u64) -> Option<u32> {
-        self.spawn_held_car_at(instance, id, model, None)
+        self.spawn_held_car_at(instance, id, model, None, 0)
     }
 
     /// As [`Self::spawn_held_car`], at `place` (a position and heading in
     /// degrees) instead of 5 m ahead: within [`PLACE_REACH`] of the holder,
-    /// whose game makes the car.
-    pub fn spawn_held_car_at(&self, instance: &Arc<()>, id: u32, model: u64, place: Option<([f32; 3], f32)>) -> Option<u32> {
+    /// whose game makes the car. `version` is one of the model's presets (a
+    /// police or taxi version), 0 for the plain car: it is stored as the car's
+    /// first looks, which every game gets with the car and the holder's game
+    /// replaces with the full ones.
+    pub fn spawn_held_car_at(&self, instance: &Arc<()>, id: u32, model: u64, place: Option<([f32; 3], f32)>, version: u32) -> Option<u32> {
         let mut h = hub(&self.hub);
         let p = h.peers.get(&id)?;
         if model == 0 || !p.announced || p.conn.close_reason().is_some() { return None; }
@@ -151,8 +154,10 @@ impl Handle {
         let (pos, heading, auto_place) = spawn_origin(at, heading, place)?;
         let old = h.held(instance, holder);
         let (said, msg) = h.spawn_object(id, ObjectKind::Vehicle, model, pos, heading, auto_place);
-        let Some(ServerMsg::Object { object }) = msg else { return None };
+        let Some(ServerMsg::Object { mut object }) = msg else { return None };
         let oid = object.id;
+        object.looks = crate::VehicleLooks { version: 1, model, preset: version, spawn_preset: (version != 0).then_some(version), ..Default::default() }.checked();
+        if let Some(stored) = h.objects.get_mut(&oid) { stored.looks = object.looks.clone(); }
         h.grants.insert(oid, Grant { instance: instance.clone(), holder });
         h.tell_zone(zone, 0, &ServerMsg::Object { object });
         for car in old {
@@ -183,6 +188,41 @@ impl Handle {
             .map(|(&id, _)| (id, h.zone_of(h.objects[&id].owner))).collect();
         for (car, zone) in cars { h.erase_car(car, zone, 0); }
     }
+}
+
+#[test]
+fn a_chosen_version_is_the_cars_first_looks_for_everyone() {
+    use crate::{client::Client, identity::Identity, proto::PlayerState};
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let options = ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), max_players: 8, ..Default::default() };
+    let server = rt.block_on(start(options, |_| {})).unwrap();
+    let join = |name| Client::connect(&server.addr.to_string(), name, Identity::generate().unwrap()).unwrap();
+    let wait = |what: &dyn Fn() -> bool| {
+        let until = Instant::now() + Duration::from_secs(10);
+        while !what() && Instant::now() < until { std::thread::sleep(Duration::from_millis(10)); }
+        assert!(what());
+    };
+    let (holder, near) = (join("Holder"), join("Near"));
+    wait(&|| holder.view().id.is_some() && near.view().players.len() == 1);
+    let id = holder.view().id.unwrap();
+    holder.send_state(PlayerState { seq: 1, pos: [1., 2., 3.], ..PlayerState::default() });
+    let fleet = Arc::new(());
+    let mut car = None;
+    let until = Instant::now() + Duration::from_secs(10);
+    while car.is_none() && Instant::now() < until {
+        car = server.handle().spawn_held_car_at(&fleet, id, 0x3d45, None, 0xaa5c_6802);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let car = car.unwrap();
+    let late = join("Late");
+    for game in [&holder, &near, &late] {
+        wait(&|| game.view().objects.get(&car).and_then(|o| o.looks.as_ref())
+            .is_some_and(|l| (l.model, l.preset, l.parts.len()) == (0x3d45, 0xaa5c_6802, 0)));
+    }
+    // The plain car carries no looks, as before versions existed.
+    let plain = server.handle().spawn_held_car(&fleet, id, 0x3d45).unwrap();
+    wait(&|| near.view().objects.contains_key(&plain));
+    assert!(near.view().objects[&plain].looks.is_none());
 }
 
 #[cfg(test)]

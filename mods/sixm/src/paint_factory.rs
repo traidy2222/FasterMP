@@ -235,6 +235,16 @@ pub(super) fn looks_supported() -> bool {
             == Some([0x49, 0x8b, 0x45, 0x10, 0x8b, 0x48, 0x0c, 0xe8])
 }
 
+/// Whether the preset worker (title+0x3815BE0) is the one that was read: it
+/// checks the hash and the car's model against the preset catalog itself.
+pub(super) fn preset_supported() -> bool {
+    let Some(base) = crate::pool::title() else { return false };
+    base.checked_add(0x0381_5be0).and_then(bytes::<16>)
+        == Some([0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x78])
+        && base.checked_add(0x04ab_d8e0).and_then(bytes::<8>)
+            == Some([0x56, 0x48, 0x83, 0xec, 0x30, 0x48, 0x8b, 0x01])
+}
+
 struct RawModRead {
     road_or_bike: bool,
     has_draw_handler: bool,

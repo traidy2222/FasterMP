@@ -118,6 +118,13 @@ pub fn is_own(g: Guid) -> bool {
     state().active.is_some_and(|s| s.own == g)
 }
 
+/// Whether `g` is our own character, hidden here (unseen, no collision,
+/// held still) while we play another. Not once we are in it again, even
+/// before the skin is tidied up: then it is shown and moves as ever.
+pub fn hides(m: &Mod, g: Guid) -> bool {
+    is_own(g) && game::player_ped(m) != Some(g)
+}
+
 fn living(m: &Mod, g: Guid) -> bool {
     world::exists(m, g) && entity::is_entity_a_ped(m, g) == Some(true)
         && ped::is_ped_dead_or_dying(m, g, 1) == Some(false)
@@ -147,8 +154,24 @@ fn retire(previous: Option<Skin>, player: Guid, hide: impl FnOnce(Guid), delete:
     }
 }
 
+/// `health` out of `was` as the same share of `most`, at least 1 (the
+/// player is alive); `health` as it is when `was` is unknown.
+fn carried(health: i32, was: Option<i32>, most: i32) -> i32 {
+    let share = was.filter(|&w| w > 0).map_or(i64::from(health), |w| {
+        i64::from(health) * i64::from(most) / i64::from(w)
+    });
+    share.clamp(1, i64::from(most)) as i32
+}
+
 fn own_style(m: &Mod, g: Guid) -> Option<i32> {
     if living(m, g) && ped::is_ped_human(m, g) == Some(true) { style(m, g) } else { None }
+}
+
+// The story character's style for this model's sex (`moves`), the one the
+// copy in other games gets too; our own character's when that's unknown (sex
+// unread, or not human).
+fn style_for(human: Option<bool>, model: Option<i32>, own: Option<i32>) -> Option<i32> {
+    if human == Some(true) { model.or(own) } else { own }
 }
 
 // None: no event (animal, or ordinary successful maintenance).
@@ -164,6 +187,12 @@ fn verify(human: Option<bool>, wanted: Option<i32>, initial: bool,
 
 fn apply_style(m: &Mod, g: Guid, wanted: Option<i32>, initial: bool) {
     let human = if game::player_ped(m) == Some(g) && living(m, g) { ped::is_ped_human(m, g) } else { None };
+    // Aiming and the first move need the personalities too: once a second,
+    // as a respawn can put the model's back. The writers skip a value already set.
+    if human == Some(true) && !crate::moves::apply_player(m, g) && initial {
+        crate::stats::event("ev=skin_moves failed".into());
+    }
+    let wanted = style_for(human, crate::moves::brawl(m, g), wanted);
     if let Some(ok) = verify(human, wanted, initial, || style(m, g), |v| ped::set_ped_brawling_style(m, g, v).is_some()) {
         crate::stats::event(if ok { "ev=skin_style ok" } else { "ev=skin_style failed" }.into());
     }
@@ -354,19 +383,22 @@ pub fn tick(m: &Mod) {
                 let (own, wanted) = source(previous, player, |g| own_style(m, g));
                 m.call(n::SET_ENTITY_AS_MISSION_ENTITY, &Args::new().guid(ped).bool(true).bool(true));
                 let health = world::health(m, player);
-                let most = m.call(n::GET_PED_MAX_HEALTH, &Args::new().guid(player)).map(|r| r.int()).filter(|&h| h > 0);
+                let was = world::max_health(m, player);
+                // Our own character's: a borrowed ped made before may hold less.
+                let most = world::max_health(m, own).filter(|&h| h > 0);
                 if !move_into(m, player, ped) {
                     if game::player_ped(m) == Some(player) { world::delete(m, ped, false); }
                     crate::ui::notify(&m, "the game did not switch", 4000);
                     return;
                 }
                 // A made ped holds very little (10): ours first, or the health
-                // is capped at its own.
+                // is capped at its own. The same natives as health.set's cap
+                // (with GET/SET_PED_MAX_HEALTH it stayed at about 10 in the game).
                 if let Some(most) = most {
-                    m.call(n::SET_PED_MAX_HEALTH, &Args::new().guid(ped).int(most));
+                    world::set_max_health(m, ped, most);
                 }
                 if let Some(h) = health {
-                    world::set_health(m, ped, h);
+                    world::set_health(m, ped, most.map_or(h, |most| carried(h, was, most)));
                 }
                 {
                     let mut s = state();
@@ -382,7 +414,12 @@ pub fn tick(m: &Mod) {
                 // Finish the swap even on native failure. A second rapid
                 // CHANGE_PLAYER_PED is unsafe; maintain retries in place.
                 apply_style(m, ped, wanted, true);
-                m.log(&format!("skin: now {:x} ({ped})", p.model));
+                m.log(&format!(
+                    "skin: now {:x} ({ped}), health {:?} of {:?}",
+                    p.model,
+                    world::health(m, ped),
+                    world::max_health(m, ped)
+                ));
                 return;
             }
         }
@@ -393,6 +430,16 @@ pub fn tick(m: &Mod) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn carried_health_keeps_its_share_of_the_new_maximum() {
+        assert_eq!(carried(170, Some(170), 170), 170);
+        assert_eq!(carried(7, Some(10), 170), 119);
+        assert_eq!(carried(85, None, 170), 85);
+        assert_eq!(carried(500, None, 170), 170);
+        assert_eq!(carried(1, Some(1000), 170), 1);
+        assert_eq!(carried(50, Some(0), 170), 50);
+    }
 
     #[test]
     fn same_model_respawn_can_receive_style_but_is_not_our_borrowed_ped() {
@@ -452,6 +499,18 @@ mod tests {
             assert_eq!(hidden, [own, borrowed]);
             assert_eq!(deleted, [borrowed]);
         }
+    }
+
+    #[test]
+    fn an_unread_sex_keeps_our_own_style() {
+        use crate::moves::{JASON, LUCIA, pick};
+        let own = Some(0x1234);
+        let model = |male| pick(Some(true), male).map(|m| m.brawl as i32);
+        assert_eq!(style_for(Some(true), model(Some(true)), own), Some(JASON.brawl as i32));
+        assert_eq!(style_for(Some(true), model(Some(false)), own), Some(LUCIA.brawl as i32));
+        // Sex unread: no story style, so our own, never a guess.
+        assert_eq!(style_for(Some(true), model(None), own), own);
+        assert_eq!(style_for(None, Some(JASON.brawl as i32), own), own);
     }
 
     #[test]

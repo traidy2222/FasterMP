@@ -6,6 +6,21 @@ use larp_net::{ObjectKind, View};
 struct Driver(Guid, Guid, u64, Option<(u32, u32)>);
 
 fn driver(m: &Mod, v: &View) -> Option<Driver> {
+    let who = own_seat(m, v)?;
+    if with(|c| c.get(&who.1).is_some_and(|c| c.broken & EXPLODED != 0)) { return None; }
+    Some(who)
+}
+
+/// The car we drive, when it is ours to change: `driver` without its damage
+/// rule. `car.unlock_keys` and `car.lock_keys` ask this too.
+pub(crate) fn own_car(m: &Mod, v: &View) -> Option<Guid> {
+    own_seat(m, v).map(|who| who.1)
+}
+
+/// Free roam, our player alive at the wheel, nobody else driving, not a
+/// mission's car, and ours: a shared car the server says is ours, or a car
+/// that is not a copy, a shared NPC's or a street car still to be granted.
+fn own_seat(m: &Mod, v: &View) -> Option<Driver> {
     let id = v.id?;
     if crate::story::must_switch(m, false) || crate::tp::pending() || crate::combat::dead() { return None; }
     let me = game::player_ped(m)?;
@@ -13,8 +28,7 @@ fn driver(m: &Mod, v: &View) -> Option<Driver> {
     let model = world::model_of(m, car).filter(|n| *n != 0)?;
     let bound = objects::object_id_for_vehicle(car);
     if !alive(m, me) || !alive(m, car) || world::seat_occupant(m, car, -1) != Some(Some(me))
-        || crate::ride::is_remotely_driven(m, v, car, bound)
-        || with(|c| c.get(&car).is_some_and(|c| c.broken & EXPLODED != 0)) { return None; }
+        || crate::ride::is_remotely_driven(m, v, car, bound) { return None; }
     if m.call(n::IS_ENTITY_A_MISSION_ENTITY, &Args::new().guid(car))?.bool()
         && !m.call(n::DOES_ENTITY_BELONG_TO_THIS_SCRIPT, &Args::new().guid(car).bool(false))?.bool() { return None; }
     let grant = if let Some(key) = bound {
@@ -106,6 +120,152 @@ pub(crate) fn act(m: &Mod, v: Option<&View>, action: &str) -> Result<(), &'stati
     // A repair is not confirmed after a moment as it is for car-tools: the
     // script is told the game took the call, and reads `car.health()`.
     run(m, v, action).map(|_| ())
+}
+
+/// Most mod items one `car.fit` call takes, to add and to remove each. A
+/// stock car has about 60 fitted items and a police build up to about 180;
+/// the game's own list holds 256 (`paint_factory::MAX_RAW_MOD_ITEMS`).
+pub(crate) const MAX_FIT_ITEMS: usize = 256;
+
+/// A hash as scripts write it, the way `set_car_looks` and `car_looks` do:
+/// 1 to 8 hex digits, `0x` allowed.
+pub(crate) fn hex_hash(text: &str) -> Option<u32> {
+    let digits = text.strip_prefix("0x").unwrap_or(text);
+    if digits.is_empty() || digits.len() > 8 {
+        return None;
+    }
+    u32::from_str_radix(digits, 16).ok()
+}
+
+/// The items of a `car.fit` list. Each entry is an item (`{"05945925"}`) or a
+/// `{slot, item}` pair as `car_looks` and `car.looks` give them; only the item
+/// is fitted, the game puts it in its own slot.
+pub(crate) fn fit_items(entries: &[Vec<String>]) -> Result<Vec<u32>, &'static str> {
+    if entries.len() > MAX_FIT_ITEMS {
+        return Err("Too many items.");
+    }
+    entries.iter().map(|e| match e.as_slice() {
+        [item] | [_, item] => hex_hash(item).filter(|h| *h != 0 && *h != u32::MAX).ok_or("A hash is not up to 8 hex digits."),
+        _ => Err("Each part is an item, or a {slot, item} pair."),
+    }).collect()
+}
+
+/// What `car.fit(looks [, remove])` answers a script: how many items, removals
+/// and additions together, were sent to the game (the native doesn't say
+/// whether one took), or why none were, also when every call was refused.
+/// The same rules as `car.repair()`: the
+/// driver's seat of your own car, standing still, in free roam. `remove` goes first, so
+/// a script can swap a livery or light set for another. A `kit` given with the
+/// looks must be this car's own (as `car.looks` and `car_looks` read it);
+/// otherwise nothing is fitted. The game decides what an item does on this
+/// model; an item the model has no slot for is left out by the game itself.
+/// The owner's game then reports the new looks to the server like any change
+/// (up to `MAX_VEHICLE_LOOKS_PARTS`). Nothing is held afterwards.
+pub(crate) fn fit(m: &Mod, v: Option<&View>, kit: Option<u32>, add: &[u32], remove: &[u32]) -> Result<usize, &'static str> {
+    let v = v.ok_or("Not connected to a server.")?;
+    if add.len() > MAX_FIT_ITEMS || remove.len() > MAX_FIT_ITEMS {
+        return Err("Too many items.");
+    }
+    if add.is_empty() && remove.is_empty() {
+        return Err("No items given.");
+    }
+    if !m.native_exists(n::_ADD_MOD_ITEM_TO_VEHICLE) || !m.native_exists(n::_REMOVE_MOD_ITEM_FROM_VEHICLE) {
+        return Err("This game build can't fit parts.");
+    }
+    let who = driver(m, v).ok_or("Stop in the driver's seat of your own car in free roam.")?;
+    let car = who.1;
+    if !float(m, n::GET_ENTITY_SPEED, car).is_some_and(|s| (0.0..=0.5).contains(&s)) {
+        return Err("Stop the car first.");
+    }
+    if let Some(kit) = kit {
+        let own = crate::paint_factory::inspect_mod_comp(car).and_then(readable).ok_or("Couldn't read this car's kit.")?.kit;
+        if own != kit {
+            return Err("Those looks are for another kit (another model or spec).");
+        }
+    }
+    send_items(add, remove, |native, item| m.call(native, &Args::new().guid(car).uint(item)).is_some())
+}
+
+/// Sends the removals, then the additions, and counts the calls that went out.
+/// None going out, for a list that wasn't empty, is an error, not a count of 0.
+pub(crate) fn send_items(add: &[u32], remove: &[u32], mut call: impl FnMut(u64, u32) -> bool) -> Result<usize, &'static str> {
+    let removed = remove.iter().filter(|&&item| call(n::_REMOVE_MOD_ITEM_FROM_VEHICLE, item)).count();
+    let added = add.iter().filter(|&&item| call(n::_ADD_MOD_ITEM_TO_VEHICLE, item)).count();
+    match removed + added {
+        0 if !(add.is_empty() && remove.is_empty()) => Err("Nothing could be sent."),
+        sent => Ok(sent),
+    }
+}
+
+#[test]
+fn a_fit_counts_removals_and_additions_that_were_sent() {
+    assert_eq!(send_items(&[], &[1, 2], |_, _| true), Ok(2), "remove only");
+    let mut sent = Vec::new();
+    assert_eq!(send_items(&[3], &[1, 2], |native, item| { sent.push((native, item)); true }), Ok(3), "mixed");
+    assert_eq!(sent, [(n::_REMOVE_MOD_ITEM_FROM_VEHICLE, 1), (n::_REMOVE_MOD_ITEM_FROM_VEHICLE, 2), (n::_ADD_MOD_ITEM_TO_VEHICLE, 3)], "removals go first");
+    assert_eq!(send_items(&[3], &[1], |_, item| item == 3), Ok(1), "one not sent");
+    assert_eq!(send_items(&[3], &[1], |_, _| false), Err("Nothing could be sent."), "nothing sent");
+    assert_eq!(send_items(&[], &[1], |_, _| false), Err("Nothing could be sent."), "a removal not sent");
+}
+
+/// What `car.model()` answers: the 64-bit model of the car you are in (any
+/// seat), as `spawn_car` takes it (16 hex digits), or None when not in one.
+pub(crate) fn model(m: &Mod) -> Option<String> {
+    let car = world::vehicle_of(m, game::player_ped(m)?)?;
+    world::model_of(m, car).filter(|n| *n != 0).map(|n| format!("{n:016x}"))
+}
+
+/// What `car.looks()` answers: the kit and every `(slot, item)` fitted on the
+/// car you are in (any seat), as shared looks carry them (paint and livery
+/// first, up to 256), or None when not in one, when this game build can't be
+/// read, or when the car's looks aren't readable (see `readable`). Read only.
+pub(crate) fn looks(m: &Mod) -> Option<(u32, Vec<(u32, u32)>)> {
+    let car = world::vehicle_of(m, game::player_ped(m)?)?;
+    if !alive(m, car) { return None; }
+    let snap = readable(crate::paint_factory::inspect_mod_comp(car)?)?;
+    Some((snap.kit, snap.parts))
+}
+
+/// A snapshot that is really this car's looks. `inspect_mod_comp` answers with
+/// a placeholder (kit 0, no items) for a vehicle class it doesn't read and for
+/// a car with no mod component: that is neither looks to hand to a script nor
+/// a kit to check against.
+fn readable(snap: crate::paint_factory::ModCompSnapshot) -> Option<crate::paint_factory::ModCompSnapshot> {
+    (snap.road_or_bike && snap.comp != 0).then_some(snap)
+}
+
+#[test]
+fn a_placeholder_is_not_looks_or_a_kit() {
+    let snap = |road_or_bike, comp, kit| crate::paint_factory::ModCompSnapshot {
+        road_or_bike,
+        has_draw_handler: true,
+        comp,
+        kit,
+        preset: 0,
+        parts: Vec::new(),
+        parts_complete: true,
+    };
+    assert!(readable(snap(false, 0, 0)).is_none(), "a class that isn't read");
+    assert!(readable(snap(true, 0, 0)).is_none(), "no mod component");
+    assert!(readable(snap(false, 0x20000, 0xb15d46ff)).is_none(), "unsupported, whatever else it says");
+    assert_eq!(readable(snap(true, 0x20000, 0xb15d46ff)).map(|s| s.kit), Some(0xb15d46ff));
+}
+
+#[test]
+fn fit_takes_items_and_pairs_written_as_car_looks_writes_them() {
+    let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    assert_eq!(hex_hash("c3a1"), Some(0xc3a1));
+    assert_eq!(hex_hash("0x05945925"), Some(0x05945925));
+    assert_eq!(hex_hash(""), None);
+    assert_eq!(hex_hash("123456789"), None, "more than 8 digits");
+    assert_eq!(hex_hash("xyz"), None);
+    assert_eq!(fit_items(&[v(&["5945925"]), v(&["fdb508cb", "c3a1"])]), Ok(vec![0x05945925, 0xc3a1]));
+    assert!(fit_items(&[v(&["0"])]).is_err(), "a zero hash");
+    assert!(fit_items(&[v(&["ffffffff"])]).is_err(), "an all-ones hash");
+    assert!(fit_items(&[v(&["1", "2", "3"])]).is_err(), "three hashes");
+    assert!(fit_items(&[v(&[])]).is_err(), "an empty entry");
+    assert!(fit_items(&vec![v(&["1"]); MAX_FIT_ITEMS + 1]).is_err(), "too many");
+    assert_eq!(fit_items(&vec![v(&["1"]); MAX_FIT_ITEMS]).map(|i| i.len()), Ok(MAX_FIT_ITEMS));
 }
 
 /// Full body health and no broken window or door: nothing to repair.

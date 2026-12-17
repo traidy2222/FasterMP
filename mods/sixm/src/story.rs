@@ -35,6 +35,19 @@ const STORY: u8 = 2;
 /// before 2026-12-07, which knows no modes.
 const UNKNOWN: u8 = 3;
 static ACTIVE: AtomicU8 = AtomicU8::new(UNREAD);
+static SHOPS_SUPPRESSED: AtomicBool = AtomicBool::new(false);
+
+/// Stop a shop that was already open. Future starts are refused by the same
+/// filter as missions until the connection ends. The title starts shops itself.
+pub(crate) fn suppress_shops(m: &Mod, suppress: bool) {
+    if SHOPS_SUPPRESSED.swap(suppress, Ordering::AcqRel) == suppress {
+        return;
+    }
+    if suppress {
+        let threads = roam::end_world_shops(m);
+        m.log(&format!("empty world: stock shop starts blocked, {} active threads asked to exit", threads.len()));
+    }
+}
 
 /// The mode sixm keeps itself ([`FREE`] or [`STORY`]; 0: it doesn't).
 static OWN: AtomicU8 = AtomicU8::new(0);
@@ -53,6 +66,30 @@ pub(crate) fn test_free_roam(run: impl FnOnce()) {
     let _lock = MODE_TEST.lock().unwrap_or_else(|e| e.into_inner());
     let _restore = Restore(OWN.swap(FREE, Ordering::Relaxed));
     run();
+}
+
+/// The mode held at free roam, or the story, until this is dropped: what
+/// `test_free_roam` does, for a test that asks in both.
+#[cfg(test)]
+pub(crate) struct TestMode {
+    was: u8,
+    _alone: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl TestMode {
+    pub(crate) fn new(story: bool) -> TestMode {
+        let _alone = MODE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let was = OWN.swap(if story { STORY } else { FREE }, Ordering::Relaxed);
+        TestMode { was, _alone }
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestMode {
+    fn drop(&mut self) {
+        OWN.store(self.was, Ordering::Relaxed);
+    }
 }
 
 /// Whether the free-roam mod was there when the switch under way began.
@@ -162,7 +199,12 @@ fn note_own(m: &Mod, mode: u8, up: bool) -> Result<(), String> {
 /// was chosen), or this game's own, where no free-roam mod keeps it.
 pub fn start(m: &Mod) {
     let asker = m.clone();
-    m.on_script_start(move |hash| OWN.load(Ordering::Relaxed) != FREE || roam::may_start(&asker, hash));
+    m.on_script_start(move |hash| {
+        if hash == roam::WORLD_SHOPS && SHOPS_SUPPRESSED.load(Ordering::Acquire) {
+            return false;
+        }
+        OWN.load(Ordering::Relaxed) != FREE || roam::may_start(&asker, hash)
+    });
     let legacy =
         !ALONE.load(Ordering::Relaxed) && mods().is_some_and(|f| f.join(FREEMODE_FILE).is_file());
     let own = std::fs::read_to_string(own_file(m)).ok();
@@ -263,7 +305,11 @@ fn mode(m: &Mod) -> u8 {
                 Some(false) => FREE,
                 None => UNKNOWN,
             };
-            ACTIVE.store(now, Ordering::Relaxed);
+            // Not kept by tests: each has a folder of its own, and one that
+            // reads the mode meanwhile would leave its answer to another.
+            if cfg!(not(test)) {
+                ACTIVE.store(now, Ordering::Relaxed);
+            }
             now
         }
         now => now,

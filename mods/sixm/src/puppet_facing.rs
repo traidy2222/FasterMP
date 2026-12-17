@@ -1,4 +1,4 @@
-//! Pure receiver-side orientation helpers. GTA headings and world velocity are
+//! Pure receiver-side orientation helpers. The game's headings and world velocity are
 //! different quantities: an aiming avatar can travel opposite its body yaw.
 pub(super) fn travel_lead(v: [f32; 3], lead: f32) -> [f32; 2] {
     let speed = v[0].hypot(v[1]);

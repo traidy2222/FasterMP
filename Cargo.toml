@@ -1,8 +1,9 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "apps/sixm-server", "apps/sixm-launcher", "mods/sixm", "mods/sixm-host", "mods/larp-freemode"]
-# The server list website (Node, deployed to Vercel), not a crate.
-exclude = ["apps/sixm-list"]
+members = ["crates/*", "apps/sixm-server", "apps/sixm-launcher", "apps/ps5-bridge", "mods/sixm", "mods/sixm-host", "mods/larp-freemode"]
+# The server list website (Node, deployed to Vercel), not a crate; and the PS5
+# payload glue, built only for the PS5 (apps/ps5-bridge/ps5).
+exclude = ["apps/sixm-list", "apps/ps5-bridge/ps5/vendor/ps5-std-rt"]
 
 [workspace.package]
 version = "0.1.0"

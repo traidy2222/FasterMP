@@ -1,0 +1,3 @@
+description = "Configurable IPL removal for empty worlds"
+version = "0.4.0"
+client_scripts = ["config.luau", "client.luau"]

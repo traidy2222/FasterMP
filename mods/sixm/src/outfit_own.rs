@@ -9,6 +9,19 @@
 //! never left bare, and only items this module put on are ever taken off. A
 //! before look without items (a borrowed model reads none) takes nothing off.
 //!
+//! A look asked for with `replace` takes the clothes and accessories off
+//! first (by category, the way the game's wardrobe does: see `outfit_strip.rs`),
+//! so a street character's own clothes don't stay under the new ones. Nothing
+//! comes off before every piece the player wore can be put back: a street
+//! character's own pieces are part of its model's look and read as no items,
+//! so for `replace` they are read from what is drawn (as the look others get
+//! is), and each colour is checked. A category comes off only when every piece
+//! drawn in it can be put back (or was put on by a script); one holding a piece
+//! that wasn't read stays on. A replace look that can't be finished, or that
+//! is let go before it is, puts those pieces back; the same look asked again
+//! is refused until another is asked for, and no replace starts while the
+//! clothes are going back.
+//!
 //! The work is done one pass a second, through the one paced outfit queue as
 //! `Script` entries (see `outfit_queue.rs`). The game is reached through
 //! [`Game`], so every rule below is tested without it.
@@ -19,6 +32,7 @@ use larp_mod_api::Guid;
 
 use super::BASE_VARIANT;
 use super::queue::EnqueueResult;
+use super::strip::Stripped;
 
 /// The most items (and colour keys) in a look: what a look sends today, so
 /// nobody wears something others cannot see.
@@ -53,6 +67,9 @@ pub(super) trait Game {
     fn changing(&mut self) -> bool;
     /// What `ped` wears now, if all of it can be read.
     fn read_look(&mut self, ped: Guid) -> Option<Look>;
+    /// What `ped` is drawn in now, its model's own pieces too, if all of it
+    /// can be read.
+    fn read_drawn(&mut self, ped: Guid) -> Option<Look>;
     /// Whether `item` is clothing the game knows for `ped`'s model.
     fn is_clothing(&mut self, ped: Guid, model: u64, item: u32) -> Option<bool>;
     fn wearing(&mut self, ped: Guid, item: u32) -> Option<bool>;
@@ -61,6 +78,11 @@ pub(super) trait Game {
     /// The catalogue context `variant` of `item` is valid in on `ped`.
     fn context(&mut self, ped: Guid, item: u32, variant: u32) -> Option<u32>;
     fn take_off(&mut self, ped: Guid, item: u32);
+    /// Takes clothing and accessories off `ped`, never its body, face or
+    /// hair: a category comes off only when every piece drawn in it is one of
+    /// `may_go`. What came off and what stayed, or why nothing did (a model
+    /// whose clothes are its skin has no body under them).
+    fn strip(&mut self, ped: Guid, may_go: &[u32]) -> Result<Stripped, String>;
     /// Queues `item` as a script entry (the one place that is done).
     fn enqueue(
         &mut self,
@@ -175,6 +197,8 @@ fn spend_try(tries: &mut Vec<(u32, u8)>, item: u32) {
 struct Wanted {
     owner: String,
     look: Look,
+    /// Asked with `replace`: everything else was taken off first.
+    replace: bool,
     /// Items on at the last pass.
     on: usize,
     settled: bool,
@@ -214,10 +238,20 @@ struct Session {
     restoring: Option<Restore>,
 }
 
+/// A replace look that couldn't be put on: asked again unchanged, it is
+/// refused, so a script asking every frame doesn't take the clothes off again.
+struct Failed {
+    owner: String,
+    look: Look,
+    ped: Guid,
+    model: u64,
+}
+
 #[derive(Default)]
 pub(super) struct Own {
     session: Option<Session>,
     wanted: Option<Wanted>,
+    failed: Option<Failed>,
     last_look: Option<Instant>,
     read: Option<(Instant, Guid, Option<Look>)>,
 }
@@ -262,6 +296,7 @@ impl Own {
                 items: vec![1],
                 variants: vec![],
             },
+            replace: false,
             on: 0,
             settled: false,
             checked: None,
@@ -288,18 +323,39 @@ impl Own {
         look.ok_or_else(|| "your clothes cannot be read now".into())
     }
 
-    /// `skin.outfit(look)` from `owner`. Asking for the look this resource
-    /// already wants changes nothing. A refusal leaves nothing behind.
+    /// `skin.outfit(look)` from `owner`, adding to what is worn.
+    #[cfg(test)]
     pub(super) fn ask(&mut self, g: &mut impl Game, owner: &str, look: Look) -> Result<(), String> {
+        self.ask_as(g, owner, look, false)
+    }
+
+    /// `skin.outfit(look)` from `owner`; with `replace` the clothes and
+    /// accessories come off first, so the look is all that is worn. Asking
+    /// for the look this resource already wants changes nothing. A refusal
+    /// leaves nothing behind.
+    pub(super) fn ask_as(
+        &mut self,
+        g: &mut impl Game,
+        owner: &str,
+        look: Look,
+        replace: bool,
+    ) -> Result<(), String> {
         if self
             .wanted
             .as_ref()
-            .is_some_and(|w| w.owner == owner && w.look == look)
+            .is_some_and(|w| w.owner == owner && w.look == look && w.replace == replace)
         {
             return Ok(());
         }
         let now = g.now();
         let (ped, model) = g.player().ok_or("no player yet")?;
+        if replace
+            && self.failed.as_ref().is_some_and(|f| {
+                f.owner == owner && f.look == look && (f.ped, f.model) == (ped, model)
+            })
+        {
+            return Err("this look could not be put on; ask for another".into());
+        }
         if self
             .last_look
             .is_some_and(|at| now.saturating_duration_since(at) < BETWEEN_LOOKS)
@@ -318,6 +374,17 @@ impl Own {
             self.session = None;
             self.wanted = None;
         }
+        // Once the clothes have started going back, a replace waits for them:
+        // taking them off again now would lose what is on its way back.
+        if replace
+            && self
+                .session
+                .as_ref()
+                .and_then(|s| s.restoring.as_ref())
+                .is_some_and(|r| r.passes > 0)
+        {
+            return Err("your own clothes are going back on: ask again once they are".into());
+        }
         if g.dead(ped) {
             return Err("you are dead".into());
         }
@@ -331,9 +398,18 @@ impl Own {
                 None => return Err(format!("{item:08x} cannot be checked now")),
             }
         }
+        // Every colour asked for, before anything comes off: one the game
+        // doesn't have would stop the dressing halfway.
+        if replace {
+            for &(item, v) in &look.variants {
+                if g.context(ped, item, v).is_none() {
+                    return Err(format!("{item:08x} has no colour {v:08x} on this model"));
+                }
+            }
+        }
         // The first dress keeps what the player wears; a later one never
         // replaces it with what a script put on.
-        let (before, mut touched) = match &self.session {
+        let (mut before, mut touched) = match &self.session {
             Some(s) => (s.before.clone(), s.touched.clone()),
             None => (
                 g.read_look(ped)
@@ -341,6 +417,29 @@ impl Own {
                 Vec::new(),
             ),
         };
+        if replace && before.items.is_empty() {
+            // Nothing read as items (a street character): what is drawn is
+            // what goes back, less what a script put on since.
+            let drawn = g
+                .read_drawn(ped)
+                .ok_or("your clothes cannot be read, so they could not be put back")?;
+            before = Look {
+                items: drawn.items.into_iter().filter(|i| !touched.contains(i)).collect(),
+                variants: drawn.variants.into_iter().filter(|(i, _)| !touched.contains(i)).collect(),
+            };
+            // Checked after the filter: with only a script's pieces drawn
+            // there is nothing of the player's own to put back.
+            if before.items.is_empty() {
+                return Err("your own clothes cannot be read, so they could not be put back".into());
+            }
+        }
+        if replace {
+            for &(item, v) in &before.variants {
+                if g.context(ped, item, v).is_none() {
+                    return Err(format!("your {item:08x} could not be put back in its colour"));
+                }
+            }
+        }
         for &item in &look.items {
             if !before.items.contains(&item) && !touched.contains(&item) {
                 touched.push(item);
@@ -351,6 +450,18 @@ impl Own {
                 "more than {MOST_TOUCHED} different items put on since the server dressed you"
             ));
         }
+        // The last check: once it has come off, the look is taken. Only then
+        // is what was queued (another look, the putting back) dropped.
+        if replace {
+            let may_go: Vec<u32> = before.items.iter().chain(&touched).copied().collect();
+            let Stripped { off, kept } = g.strip(ped, &may_go)?;
+            g.drop_queued(ped);
+            g.say(format!(
+                "ev=outfit_own_strip categories={off} kept={kept} want={}",
+                look.items.len()
+            ));
+        }
+        self.failed = None;
         self.session = Some(Session {
             ped,
             model,
@@ -363,6 +474,7 @@ impl Own {
         self.wanted = Some(Wanted {
             owner: owner.to_owned(),
             look,
+            replace,
             on: 0,
             settled: false,
             checked: None,
@@ -376,6 +488,9 @@ impl Own {
     /// ended: what it wanted is no longer wanted, and the clothes go back.
     /// Another resource's look stays.
     pub(super) fn release(&mut self, owner: &str, drop_queued: impl FnOnce(Guid)) {
+        if self.failed.as_ref().is_some_and(|f| f.owner == owner) {
+            self.failed = None;
+        }
         if !self.wanted.as_ref().is_some_and(|w| w.owner == owner) {
             return;
         }
@@ -491,13 +606,31 @@ impl Own {
         }
         w.on = on;
         w.settled = on == w.look.items.len() && right;
+        // A replace look that can't be finished: the player's own clothes go
+        // back rather than leave them half dressed.
+        let failed = w.replace && !w.settled && (rejected > 0 || w.passes >= PASSES);
         if w.settled || rejected > 0 || w.passes >= PASSES {
             let line = format!(
-                "ev=outfit_own want={} on={on} rejected={rejected} settled={}",
+                "ev=outfit_own want={} on={on} rejected={rejected} settled={}{}",
                 w.look.items.len(),
-                u8::from(w.settled)
+                u8::from(w.settled),
+                if failed { " putting_back=1" } else { "" }
             );
             g.say(line);
+        }
+        if failed {
+            if let Some(w) = self.wanted.take() {
+                self.failed = Some(Failed {
+                    owner: w.owner,
+                    look: w.look,
+                    ped,
+                    model,
+                });
+            }
+            g.drop_queued(ped);
+            if let Some(s) = &mut self.session {
+                s.restoring = Some(Restore::new(None));
+            }
         }
     }
 
@@ -609,6 +742,7 @@ mod tests {
         Queued(Guid, u32, Option<(u32, u32)>),
         TakeOff(Guid, u32),
         DropQueued(Guid),
+        Strip(Guid),
     }
 
     /// The game as the tests need it: what is worn, and what a queued item
@@ -632,6 +766,20 @@ mod tests {
         said: Vec<String>,
         /// Items the game never shows as worn however often asked.
         stuck: HashSet<u32>,
+        /// Whether there is a body under the clothes (a model whose clothes
+        /// are its skin has none).
+        body: bool,
+        /// A street character: it wears its model's own pieces, which read
+        /// as no items.
+        reads_none: bool,
+        /// What is drawn can't be read either.
+        drawn_unreadable: bool,
+        /// Colours the game doesn't have for an item.
+        no_colour: HashSet<(u32, u32)>,
+        /// Pieces drawn on the player that the drawn read leaves out.
+        unread: HashSet<u32>,
+        /// Each item's category; one not named is its own.
+        category: HashMap<u32, u32>,
     }
 
     impl Fake {
@@ -654,6 +802,12 @@ mod tests {
                 unreadable: false,
                 said: Vec::new(),
                 stuck: HashSet::new(),
+                body: true,
+                reads_none: false,
+                drawn_unreadable: false,
+                no_colour: HashSet::new(),
+                unread: HashSet::new(),
+                category: HashMap::new(),
             }
         }
 
@@ -698,7 +852,21 @@ mod tests {
             if self.unreadable {
                 return None;
             }
-            let mut items: Vec<u32> = self.worn.iter().copied().collect();
+            if self.reads_none {
+                return Some(Look::default());
+            }
+            self.read_drawn(ME)
+        }
+        fn read_drawn(&mut self, _: Guid) -> Option<Look> {
+            if self.unreadable || self.drawn_unreadable {
+                return None;
+            }
+            let mut items: Vec<u32> = self
+                .worn
+                .iter()
+                .copied()
+                .filter(|i| !self.unread.contains(i))
+                .collect();
             items.sort_unstable();
             let mut variants: Vec<(u32, u32)> = self
                 .colours
@@ -728,13 +896,32 @@ mod tests {
                     .collect(),
             )
         }
-        fn context(&mut self, _: Guid, _: u32, _: u32) -> Option<u32> {
-            Some(1)
+        fn context(&mut self, _: Guid, item: u32, variant: u32) -> Option<u32> {
+            (!self.no_colour.contains(&(item, variant))).then_some(1)
         }
         fn take_off(&mut self, ped: Guid, item: u32) {
             self.ops.push(Op::TakeOff(ped, item));
             self.worn.remove(&item);
             self.colours.remove(&item);
+        }
+        fn strip(&mut self, ped: Guid, may_go: &[u32]) -> Result<Stripped, String> {
+            if !self.body {
+                return Err("this model has no body under its clothes".into());
+            }
+            self.ops.push(Op::Strip(ped));
+            let cat = |i: u32| self.category.get(&i).copied().unwrap_or(i);
+            let mut cats: Vec<u32> = self.worn.iter().map(|&i| cat(i)).collect();
+            cats.sort_unstable();
+            cats.dedup();
+            let (off, kept): (Vec<u32>, Vec<u32>) = cats.into_iter().partition(|&c| {
+                self.worn.iter().filter(|&&i| cat(i) == c).all(|i| may_go.contains(i))
+            });
+            let gone: Vec<u32> = self.worn.iter().copied().filter(|&i| off.contains(&cat(i))).collect();
+            for i in gone {
+                self.worn.remove(&i);
+                self.colours.remove(&i);
+            }
+            Ok(Stripped { off: off.len(), kept: kept.len() })
         }
         fn enqueue(
             &mut self,
@@ -1312,5 +1499,256 @@ mod tests {
             !g.ops.iter().any(|op| matches!(op, Op::TakeOff(..))),
             "never bare"
         );
+    }
+
+    // --- replace: the look is all that is worn -------------------------------
+
+    #[test]
+    fn replace_takes_everything_off_first_then_puts_the_look_on() {
+        let (mut own, mut g) = (Own::default(), Fake::new());
+        own.ask_as(&mut g, "shop", look(&[UNIFORM, CAP]), true).unwrap();
+        assert_eq!(g.ops.iter().filter(|o| **o == Op::Strip(ME)).count(), 1);
+        assert!(g.worn.is_empty(), "the old clothes came off at once");
+        run(&mut own, &mut g, |o, _| o.done() == (2, 2));
+        assert_eq!(g.worn, HashSet::from([UNIFORM, CAP]));
+    }
+
+    #[test]
+    fn without_replace_nothing_comes_off() {
+        let (mut own, mut g) = (Own::default(), Fake::new());
+        dressed(&mut own, &mut g, "shop", &[UNIFORM]);
+        assert!(!g.ops.contains(&Op::Strip(ME)));
+        assert!(g.worn.contains(&HAT) && g.worn.contains(&UNIFORM));
+    }
+
+    #[test]
+    fn the_same_replace_asked_every_frame_takes_things_off_once() {
+        let (mut own, mut g) = (Own::default(), Fake::new());
+        own.ask_as(&mut g, "shop", look(&[UNIFORM]), true).unwrap();
+        run(&mut own, &mut g, |o, _| o.done() == (1, 1));
+        for _ in 0..5 {
+            g.wait(300);
+            own.ask_as(&mut g, "shop", look(&[UNIFORM]), true).unwrap();
+        }
+        assert_eq!(g.ops.iter().filter(|o| **o == Op::Strip(ME)).count(), 1);
+        // Asked again without replace it is a different ask: nothing comes off.
+        g.wait(300);
+        own.ask_as(&mut g, "shop", look(&[UNIFORM]), false).unwrap();
+        assert_eq!(g.ops.iter().filter(|o| **o == Op::Strip(ME)).count(), 1);
+    }
+
+    #[test]
+    fn a_new_replace_takes_the_last_look_off_too() {
+        let (mut own, mut g) = (Own::default(), Fake::new());
+        own.ask_as(&mut g, "shop", look(&[UNIFORM, BADGE]), true).unwrap();
+        run(&mut own, &mut g, |o, _| o.done() == (2, 2));
+        g.wait(300);
+        own.ask_as(&mut g, "shop", look(&[CAP]), true).unwrap();
+        run(&mut own, &mut g, |o, _| o.done() == (1, 1));
+        assert_eq!(g.worn, HashSet::from([CAP]));
+    }
+
+    #[test]
+    fn replace_on_a_model_with_no_body_is_refused_and_leaves_everything_on() {
+        let (mut own, mut g) = (Own::default(), Fake::new());
+        g.body = false;
+        let why = own.ask_as(&mut g, "shop", look(&[UNIFORM]), true).unwrap_err();
+        assert!(why.contains("no body"), "{why}");
+        assert_eq!(g.worn, HashSet::from([HAT, COAT, SHOES]));
+        assert!(!own.busy() && !own.wants("shop"));
+        assert!(g.queued.is_empty());
+    }
+
+    #[test]
+    fn a_refused_replace_takes_nothing_off() {
+        let (mut own, mut g) = (Own::default(), Fake::new());
+        assert!(own.ask_as(&mut g, "shop", look(&[WEAPON]), true).is_err());
+        g.dead = true;
+        assert!(own.ask_as(&mut g, "shop", look(&[UNIFORM]), true).is_err());
+        assert!(!g.ops.contains(&Op::Strip(ME)));
+        assert_eq!(g.worn, HashSet::from([HAT, COAT, SHOES]));
+    }
+
+    #[test]
+    fn a_street_character_dressed_with_replace_gets_its_own_clothes_back() {
+        // Its own pieces read as no items: what is drawn is kept instead.
+        let (mut own, mut g) = (Own::default(), Fake::new());
+        g.reads_none = true;
+        own.ask_as(&mut g, "shop", look(&[UNIFORM]), true).unwrap();
+        run(&mut own, &mut g, |o, _| o.done() == (1, 1));
+        own.release("shop", |_| {});
+        run(&mut own, &mut g, |o, _| !o.busy());
+        assert_eq!(g.worn, HashSet::from([HAT, COAT, SHOES]));
+        assert_eq!(g.colours.get(&COAT), Some(&7), "in its own colour");
+    }
+
+    #[test]
+    fn let_go_between_taking_off_and_dressing_puts_the_clothes_back() {
+        let (mut own, mut g) = (Own::default(), Fake::new());
+        g.reads_none = true;
+        own.ask_as(&mut g, "shop", look(&[UNIFORM, CAP]), true).unwrap();
+        assert!(g.worn.is_empty(), "off at once");
+        // The resource stops before a single pass.
+        own.release("shop", |_| {});
+        run(&mut own, &mut g, |o, _| !o.busy());
+        assert_eq!(g.worn, HashSet::from([HAT, COAT, SHOES]));
+    }
+
+    #[test]
+    fn replace_is_refused_when_what_is_drawn_cannot_be_read() {
+        let (mut own, mut g) = (Own::default(), Fake::new());
+        g.reads_none = true;
+        g.drawn_unreadable = true;
+        assert!(own.ask_as(&mut g, "shop", look(&[UNIFORM]), true).unwrap_err().contains("put back"));
+        assert!(!g.ops.contains(&Op::Strip(ME)));
+        assert_eq!(g.worn, HashSet::from([HAT, COAT, SHOES]));
+    }
+
+    #[test]
+    fn a_colour_the_game_lacks_is_refused_before_anything_comes_off() {
+        let (mut own, mut g) = (Own::default(), Fake::new());
+        g.no_colour.insert((UNIFORM, 9));
+        let asked = Look::asked(vec![UNIFORM], vec![(UNIFORM, 9)]).unwrap();
+        assert!(own.ask_as(&mut g, "shop", asked, true).unwrap_err().contains("no colour"));
+        // Nor if one of the player's own pieces couldn't go back in its colour.
+        g.no_colour.insert((COAT, 7));
+        assert!(own.ask_as(&mut g, "shop", look(&[UNIFORM]), true).unwrap_err().contains("its colour"));
+        assert!(!g.ops.contains(&Op::Strip(ME)));
+        assert_eq!(g.worn, HashSet::from([HAT, COAT, SHOES]));
+    }
+
+    #[test]
+    fn a_replace_look_that_cannot_be_finished_puts_the_clothes_back() {
+        let (mut own, mut g) = (Own::default(), Fake::new());
+        g.reads_none = true;
+        g.stuck.insert(UNIFORM); // never shows as worn
+        own.ask_as(&mut g, "shop", look(&[UNIFORM, CAP]), true).unwrap();
+        // The dressing's passes, then the putting back's.
+        for _ in 0..PASSES * 2 {
+            if !own.busy() {
+                break;
+            }
+            own.tick(&mut g);
+            g.commit();
+            g.wait(1_100);
+        }
+        assert!(!own.busy(), "{:?}", g.said);
+        assert_eq!(g.worn, HashSet::from([HAT, COAT, SHOES]), "{:?}", g.said);
+        assert!(g.said.iter().any(|l| l.contains("putting_back=1")));
+        assert!(!own.wants("shop"));
+    }
+
+    // --- the second review: snapshot after the filter, failed asks ---------
+
+    #[test]
+    fn an_add_only_look_then_a_replace_with_nothing_of_the_players_own_read_is_refused() {
+        // A street character whose own pieces the drawn read leaves out.
+        let (mut own, mut g) = (Own::default(), Fake::new());
+        g.reads_none = true;
+        g.unread = HashSet::from([HAT, COAT, SHOES]);
+        dressed(&mut own, &mut g, "shop", &[UNIFORM]);
+        // What is drawn and read is only the script's uniform: nothing of
+        // the player's own would go back, so nothing comes off.
+        g.wait(300);
+        let why = own.ask_as(&mut g, "shop", look(&[CAP]), true).unwrap_err();
+        assert!(why.contains("put back"), "{why}");
+        assert!(!g.ops.contains(&Op::Strip(ME)));
+        assert_eq!(g.worn, HashSet::from([HAT, COAT, SHOES, UNIFORM]));
+    }
+
+    #[test]
+    fn an_add_only_look_then_a_replace_puts_only_the_players_own_back() {
+        let (mut own, mut g) = (Own::default(), Fake::new());
+        g.reads_none = true;
+        dressed(&mut own, &mut g, "shop", &[UNIFORM]);
+        g.wait(300);
+        own.ask_as(&mut g, "shop", look(&[CAP]), true).unwrap();
+        assert!(g.worn.is_empty(), "the uniform came off with the rest");
+        run(&mut own, &mut g, |o, _| o.done() == (1, 1));
+        own.release("shop", |_| {});
+        run(&mut own, &mut g, |o, _| !o.busy());
+        assert_eq!(g.worn, HashSet::from([HAT, COAT, SHOES]), "{:?}", g.said);
+    }
+
+    #[test]
+    fn a_category_with_a_piece_that_was_not_read_stays_on() {
+        let (mut own, mut g) = (Own::default(), Fake::new());
+        g.reads_none = true;
+        // A scarf on the coat's category that the drawn read skips.
+        const SCARF: u32 = 0x14;
+        g.worn.insert(SCARF);
+        g.unread.insert(SCARF);
+        g.category.insert(SCARF, COAT);
+        own.ask_as(&mut g, "shop", look(&[UNIFORM]), true).unwrap();
+        assert_eq!(g.worn, HashSet::from([COAT, SCARF]), "the coat's category stayed");
+        assert!(g.said.iter().any(|l| l.contains("kept=1")), "{:?}", g.said);
+        run(&mut own, &mut g, |o, _| o.done() == (1, 1));
+        own.release("shop", |_| {});
+        run(&mut own, &mut g, |o, _| !o.busy());
+        assert_eq!(g.worn, HashSet::from([HAT, COAT, SHOES, SCARF]));
+    }
+
+    #[test]
+    fn the_same_failing_replace_every_frame_takes_the_clothes_off_once() {
+        let (mut own, mut g) = (Own::default(), Fake::new());
+        g.reads_none = true;
+        g.stuck.insert(UNIFORM);
+        // A script asking every frame (every 100 ms here) for a look that
+        // can't be finished.
+        let mut refused = 0;
+        for _ in 0..(PASSES as usize * 2 + 10) * 11 {
+            if own.ask_as(&mut g, "shop", look(&[UNIFORM]), true).is_err() {
+                refused += 1;
+            }
+            own.tick(&mut g);
+            g.commit();
+            g.wait(100);
+        }
+        assert_eq!(g.ops.iter().filter(|o| **o == Op::Strip(ME)).count(), 1, "{:?}", g.said);
+        assert!(!own.busy(), "the clothes went back and stayed: {:?}", g.said);
+        assert_eq!(g.worn, HashSet::from([HAT, COAT, SHOES]));
+        assert!(refused > 0);
+        assert!(
+            own.ask_as(&mut g, "shop", look(&[UNIFORM]), true)
+                .unwrap_err()
+                .contains("could not be put on")
+        );
+        // Another look is a new ask.
+        g.stuck.clear();
+        own.ask_as(&mut g, "shop", look(&[CAP]), true).unwrap();
+    }
+
+    #[test]
+    fn no_replace_starts_while_the_clothes_are_going_back() {
+        let (mut own, mut g) = (Own::default(), Fake::new());
+        g.reads_none = true;
+        g.room = 1; // the putting back takes several passes
+        own.ask_as(&mut g, "shop", look(&[UNIFORM]), true).unwrap();
+        run(&mut own, &mut g, |o, _| o.done() == (1, 1));
+        own.release("shop", |_| {});
+        own.tick(&mut g);
+        g.commit();
+        g.wait(1_100);
+        assert!(own.putting_back());
+        let why = own.ask_as(&mut g, "shop", look(&[CAP]), true).unwrap_err();
+        assert!(why.contains("going back"), "{why}");
+        assert_eq!(g.ops.iter().filter(|o| **o == Op::Strip(ME)).count(), 1);
+        run(&mut own, &mut g, |o, _| !o.busy());
+        assert_eq!(g.worn, HashSet::from([HAT, COAT, SHOES]));
+        g.wait(300);
+        own.ask_as(&mut g, "shop", look(&[CAP]), true).unwrap();
+    }
+
+    #[test]
+    fn a_replace_that_cannot_strip_keeps_what_was_queued() {
+        let (mut own, mut g) = (Own::default(), Fake::new());
+        own.ask(&mut g, "shop", look(&[UNIFORM])).unwrap();
+        own.tick(&mut g);
+        assert!(!g.queued.is_empty());
+        g.body = false;
+        g.wait(300);
+        assert!(own.ask_as(&mut g, "shop", look(&[CAP]), true).is_err());
+        assert!(!g.ops.contains(&Op::DropQueued(ME)), "{:?}", g.ops);
+        assert!(g.queued.iter().any(|q| q.1 == UNIFORM));
     }
 }

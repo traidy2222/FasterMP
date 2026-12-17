@@ -15,11 +15,12 @@ const post=data=>dispatchEvent(new MessageEvent('message',{data}));
 const pad=action=>post({type:'sixm-controller',action});
 const assert=(x,message)=>{if(!x)throw Error(message);};
 `;
-function check(entry,body,label){
-  const base=path.posix.dirname(entry);
-  const inline=read(entry)
-    .replace(/<link rel="stylesheet" href="([^"]+)">/g,(_,s)=>'<style>'+read(base+'/'+s)+'</style>')
-    .replace(/<script defer src="([^"]+)"><\/script>/g,(_,s)=>'<script>'+ 'document.addEventListener("DOMContentLoaded",()=>{'+read(base+'/'+s)+'\n});</script>')
+// `swap`: files to use instead of the repo's, by path (a host's edited ones).
+function check(entry,body,label,swap={}){
+  const base=path.posix.dirname(entry), file=p=>swap[p]??read(p);
+  const inline=file(entry)
+    .replace(/<link rel="stylesheet" href="([^"]+)">/g,(_,s)=>'<style>'+file(base+'/'+s)+'</style>')
+    .replace(/<script defer src="([^"]+)"><\/script>/g,(_,s)=>'<script>'+ 'document.addEventListener("DOMContentLoaded",()=>{'+file(base+'/'+s)+'\n});</script>')
     .replace('</body>','<script>'+bridge+'\n'+common+'\n'+
       'document.addEventListener("DOMContentLoaded",async()=>{try{'+body+
       '\n document.body.dataset.result="PASS";}catch(e){document.body.dataset.result=e.message;}});</script></body>');
@@ -43,6 +44,8 @@ assert(!by('roster').hidden,'Roster opens when a complete snapshot arrives');
 assert(by('members').children.length===500,'500 members rendered');
 assert(by('total').textContent==='500','Count reflects all members');
 assert(by('latency').textContent==='Server ping: 25 ms','Real RTT exposed');
+assert(!document.querySelector('button#close')&&by('close').hidden,'No close button: the key that opened the list, Esc or B closes it');
+assert(by('close-key').textContent===String.fromCharCode(96),'The close hint shows the backtick by default');
 assert(by('members').querySelector('[aria-current=true] .label').textContent==='Self <img src=x>','Own name displayed literally');
 assert(!by('members').querySelector('img'),'Names do not create markup');
 by('search').value='#500';by('search').dispatchEvent(new Event('input'));
@@ -89,5 +92,28 @@ pad('accept');await Promise.resolve();
 assert(sent.length===4&&sent[3][1].id===2&&sent[3][1].muted===false,'A unmutes');
 show(6,[fake[0],fake[2]],true);
 assert(by('members').children.length===2&&document.activeElement===by('members'),'The focus stays in the list when its player leaves');
+post({type:'sixm-roster-start',id:7,total:1,closeKey:'F6'});part(7,1,fake.slice(0,1));post({type:'sixm-roster-commit',id:7});
+assert(by('close-key').textContent==='F6','The close hint shows the bound key');
+assert(by('server').textContent==='FasterMP','Without a server name: FasterMP');
+post({type:'sixm-roster-start',id:8,total:1,server:"Tide's place"});part(8,1,fake.slice(0,1));post({type:'sixm-roster-commit',id:8});
+assert(by('server').textContent==="Tide's place",'The server name in the header');
+assert(!by('members').querySelector('.avatar'),'No letter avatars');
+assert(by('members').querySelector('.level').hidden,'No level badge without a level');
+post({type:'sixm-roster-start',id:9,total:2});part(9,1,[{...fake[0],level:12},{...fake[1],level:2.5}]);post({type:'sixm-roster-commit',id:9});
+const badges=[...by('members').querySelectorAll('.level')];
+assert(!badges[0].hidden&&badges[0].textContent==='Lv 12'&&badges[0].title==='Level 12','The level badge');
+assert(badges[1].hidden,'A number that is no level shows no badge');
 `,'roster');
+// A server keeps a host's edited files one by one: the new script with a
+// page from before #server and #close-key, and a script that wires #close
+// as it loads (1.1's) with the new page.
+const page='apps/sixm-server/resources/roster/ui/index.html', script='apps/sixm-server/resources/roster/ui/roster.js';
+const shown=`
+const one=[{id:1,name:'Self',self:true},{id:2,name:'Other',self:false}];
+post({type:'sixm-roster-start',id:1,total:2,mode:'free',latency:25});
+post({type:'sixm-roster-part',id:1,first:1,rows:one});post({type:'sixm-roster-commit',id:1});
+assert(!by('roster').hidden&&by('members').children.length===2,'The list shows');
+`;
+check(page,shown,'roster-old-page',{[page]:read(page).replace(/<span id="server">FasterMP<\/span>/,'SixM').replace(/<kbd id="close-key"[^>]*>.<\/kbd>/,'<kbd>`</kbd>')});
+check(page,shown,'roster-old-script',{[script]:"document.getElementById('close').addEventListener('click',()=>{});\n"+read(script)});
 }finally{fs.rmSync(tmp,{recursive:true,force:true});}

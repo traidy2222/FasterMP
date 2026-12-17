@@ -28,7 +28,7 @@ feature (fights, cars, NPCs) is built on it, not beside it.
    the nearest player when its owner leaves or goes far, or to a player who
    asks (getting into it).
 
-This is the model FiveM's OneSync uses on GTA V, minus what that game's own
+This is the model FiveM's OneSync uses, minus what that game's own
 netcode did for it: here the clones, the events and their application are
 sixm's.
 

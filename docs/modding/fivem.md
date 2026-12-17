@@ -30,7 +30,7 @@ Before you start, some scripts won't work whatever you do:
 | A database (oxmysql, mysql-async) | not possible; small data can go in `SetResourceKvp` |
 | `PerformHttpRequest`, so Discord webhooks | always fails |
 | JavaScript or C# scripts | not run, only Lua |
-| `stream/` (its own cars, clothes, maps) | not loaded |
+| `stream/` (its own cars, clothes, maps) | only texture files (`.ztd`) are sent, and replace the game's own of the same name; the rest are not loaded |
 | `@other/file.lua` in the manifest | not loaded; copy the file in |
 | A `ui_page` on the web | only pages in the resource itself |
 | More than 1,024 threads or timeouts waiting at once in one resource | refused: "too many timers at once"; the thread that hit it ends |
@@ -42,23 +42,29 @@ Before you start, some scripts won't work whatever you do:
 | Threads and time | `CreateThread`, `Wait`, `SetTimeout`, `Citizen.Await`, promises |
 | Events | `AddEventHandler`, `RegisterNetEvent`, `TriggerEvent`, `TriggerServerEvent`, `TriggerClientEvent`, `CancelEvent` |
 | Commands and keys | `RegisterCommand`, `ExecuteCommand`, `RegisterKeyMapping` (keyboard) |
-| Players | `GetPlayers`, `GetPlayerName`, `GetPlayerIdentifiers` (only `license:`), `DropPlayer`, `IsPlayerAceAllowed` (true for SixM admins) |
+| Players | `GetPlayers`, `GetPlayerName`, `GetPlayerIdentifiers` (`license:`, and `fluxer:` for a player signed in with Fluxer), `DropPlayer`, `IsPlayerAceAllowed` (true for SixM admins) |
 | Exports | `exports("name", fn)` and `exports.other:name(...)` between resources on the same side: server to server, and game to game. Never across the network. See `exports` in the [reference](reference.md) |
 | Saved data | `SetResourceKvp` and the rest of it, `LoadResourceFile`, `SaveResourceFile` on the server |
+| Settings | `GetConvar`, `GetConvarInt`, `GetConvarFloat`, `GetConvarBool`: the host's `[convars]` (server only) and `[convars_players]` (players too) tables in `server.toml` |
 | Pages | `SendNUIMessage`, `RegisterNUICallback`, `SetNuiFocus`, jQuery |
 | Text | `chat:addMessage`; `chat:addSuggestion`, `chat:removeSuggestion` and `chat:clear` for the chat box ([reference](reference.md#bundled-resource-events)); help text and notifications come as SixM notices |
-| Looking at the game | `GetEntityCoords`, `GetEntityHeading`, `GetEntitySpeed`, `GetEntityHealth`, `GetEntityModel`, `GetVehiclePedIsIn`, `GetPedInVehicleSeat`, `IsPedInAnyVehicle`, shape tests and their like |
+| Looking at the game | `GetEntityCoords`, `GetEntityHeading`, `GetEntitySpeed`, `GetEntityHealth`, `GetEntityMaxHealth`, `GetPedMaxHealth`, `GetEntityModel`, `GetVehiclePedIsIn`, `GetPedInVehicleSeat`, `IsPedInAnyVehicle`, shape tests and their like |
 | A shared car's ID | `VehToNet`, `NetworkGetNetworkIdFromEntity` and `NetToVeh`, `NetworkGetEntityFromNetworkId`: the object ID the server uses, and back. 0 for a street car or one not bound here |
 
 Some answers are fixed: `GetPlayerEndpoint` is empty, a
-car's plate is empty and `GetConvar` gives back your default. `DrawText` does
-nothing: use a page or a notice.
+car's plate is empty. `DrawText` does nothing: use a page or a notice.
+`GetConvar` and its kin read the host's `[convars]` and `[convars_players]`
+tables in `server.toml`
+([settings for scripts](../hosting/server-toml.md#settings-for-scripts-convars)),
+and give your default for a name the host did not set. A script in the game
+sees only `[convars_players]`: a name from `[convars]` gives your default there. `SetConvar` is ignored.
 
 ## 3. What to use instead
 
 | FiveM | SixM |
 |---|---|
 | `SetEntityCoords(PlayerPedId(), ...)` | `teleport.to(x, y, z)` in the game |
+| `RequestIpl`, `RemoveIpl`, `IsIplActive` | `map.load(name)`, `map.unload(name)`, `map.loaded(name)` in the game |
 | `CreateVehicle` + `TaskWarpPedIntoVehicle` | `spawn_car(player, model)` on the server: it comes in front of them, and everyone sees it |
 | `SetPedIntoVehicle(PlayerPedId(), vehicle, seat)` | `seat.put(car, seat)` in the game: seats are numbered as in FiveM (`-1` the driver), it waits for the car and tries for 20 s |
 | `TaskLeaveVehicle(PlayerPedId(), vehicle, 0)` | `seat.leave()` in the game: your own player, out of the car they sit in, the game's own way |
