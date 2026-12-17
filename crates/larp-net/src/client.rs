@@ -1009,7 +1009,9 @@ async fn run(
     // render the held player, only the protocol tests opt in here.
     #[cfg(not(test))]
     let withheld = withheld | crate::world::GRAPPLE;
-    write_msg(&mut send, &ClientMsg::Hello { name, key: identity.public_hex(), version: VERSION, build, outfits, street: street.then_some(true), things: offer_things.then_some(true), mod_v1: crate::world::offer_without(if downloads.is_some() { withheld } else { withheld | crate::world::STREAM_FILES }), fluxer: None }).await?;
+    // What we left out of the offer stays off whatever the reply says.
+    let not_offered = if downloads.is_some() { withheld } else { withheld | crate::world::STREAM_FILES };
+    write_msg(&mut send, &ClientMsg::Hello { name, key: identity.public_hex(), version: VERSION, build, outfits, street: street.then_some(true), things: offer_things.then_some(true), mod_v1: crate::world::offer_without(not_offered), fluxer: None }).await?;
     let (nonce, required, catalogue) = match read_msg::<ServerMsg>(&mut recv).await? {
         Some(ServerMsg::Challenge { nonce, fluxer_required, catalogue }) => (nonce, fluxer_required, catalogue),
         Some(ServerMsg::Refused { reason }) => {
@@ -1043,7 +1045,7 @@ async fn run(
             v.console = console;
             v.things_enabled = offer_things && things == Some(true);
             v.street_session = street_session.filter(|_| street);
-            v.mod_bits = crate::world::accepted(mod_v1).unwrap_or(0);
+            v.mod_bits = crate::world::accepted(mod_v1).unwrap_or(0) & !not_offered;
             let shove = v.mod_bits & crate::world::SHOVE != 0;
             v.vehicle_looks = vehicle_looks.unwrap_or(false);
             v.objects = objects.iter().map(|o| (o.id, o.clone())).collect();
