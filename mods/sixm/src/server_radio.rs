@@ -97,8 +97,9 @@ pub fn start(m: &Mod) {
     }
 }
 
+/// The mod unloads.
 pub fn stop() {
-    playback::stop();
+    playback::unload();
 }
 
 /// `serverradio [on|off]`.
@@ -422,12 +423,31 @@ mod playback {
     }
 
     static SPEAKER: Mutex<Option<Speaker>> = Mutex::new(None);
+    /// Speakers called off and still ending: nobody waits for them but an unload.
+    static ENDING: Mutex<Vec<JoinHandle<()>>> = Mutex::new(Vec::new());
 
+    /// Calls the speaker off. Never waits for its thread (this runs on the
+    /// game's tick): it sees the flag within 100 ms and ends by itself.
     pub fn stop() {
         let old = SPEAKER.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(s) = old {
             s.stop.store(true, Ordering::Release);
+            let mut ending = ENDING.lock().unwrap_or_else(|e| e.into_inner());
+            ending.retain(|w| !w.is_finished());
+            ending.push(s.worker);
+        }
+    }
+
+    /// The mod is unloading: its code goes away, so the thread must have
+    /// ended first (it does within 100 ms of the flag).
+    pub fn unload() {
+        let old = SPEAKER.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(s) = old {
+            s.stop.store(true, Ordering::Release);
             let _ = s.worker.join();
+        }
+        for w in std::mem::take(&mut *ENDING.lock().unwrap_or_else(|e| e.into_inner())) {
+            let _ = w.join();
         }
     }
 
@@ -560,6 +580,7 @@ mod playback {
 #[cfg(not(windows))]
 mod playback {
     pub fn stop() {}
+    pub fn unload() {}
     pub fn feed(_: Vec<(u32, std::sync::Arc<[u8]>, std::time::Instant)>, _: f32) {}
 }
 

@@ -14,11 +14,17 @@
 //! The request is HTTP/1.0 (so the reply has no chunked encoding), without the
 //! `Icy-MetaData` header (so the stream carries no song titles in between).
 //! A reply is read at most [`MAX_BYTES_PER_SECOND`] after a short burst.
+//!
+//! Setting a fetch up (finding the host, connecting, TLS, the reply's head and
+//! every redirect) has one deadline in all, [`SETUP`], and every wait on the
+//! socket is cut into [`SLICE`]s, between which a fetch called off ends. Nobody
+//! ever waits for a fetch's thread to end.
 
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Redirects followed before giving up.
@@ -35,6 +41,11 @@ const MAX_HEAD: usize = 16 * 1024;
 const CONNECT: Duration = Duration::from_secs(8);
 /// A stream silent this long is given up.
 const READ: Duration = Duration::from_secs(15);
+/// The longest one fetch's setup may take, all of it: finding the host,
+/// connecting, TLS, the reply's head and every redirect.
+pub const SETUP: Duration = Duration::from_secs(20);
+/// The longest single wait on the socket: a fetch called off ends within it.
+const SLICE: Duration = Duration::from_millis(100);
 
 /// A station address, checked for its form.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -369,28 +380,136 @@ fn tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
     ))
 }
 
-fn connect(url: &Url, at: &[SocketAddr]) -> Result<Box<dyn Conn>, String> {
+/// One fetch's setup: its deadline, and whether it was called off.
+pub struct Setup {
+    deadline: Instant,
+    stop: Arc<AtomicBool>,
+    /// Set up: from then on only `stop` and [`READ`] count.
+    done: AtomicBool,
+}
+
+impl Setup {
+    pub fn new(deadline: Instant, stop: Arc<AtomicBool>) -> Self {
+        Self { deadline, stop, done: AtomicBool::new(false) }
+    }
+
+    /// The time the next step may take, at most `step`; an error once the
+    /// setup was called off or its time is up.
+    pub fn left(&self, now: Instant, step: Duration) -> Result<Duration, String> {
+        if self.stop.load(Ordering::Acquire) {
+            return Err("stopped".into());
+        }
+        if self.done.load(Ordering::Acquire) {
+            return Ok(step);
+        }
+        let left = self.deadline.saturating_duration_since(now);
+        if left < Duration::from_millis(1) {
+            return Err(format!("the station took longer than {} s to answer", SETUP.as_secs()));
+        }
+        Ok(left.min(step))
+    }
+
+    fn finish(&self) {
+        self.done.store(true, Ordering::Release);
+    }
+}
+
+/// The socket, waited on a [`SLICE`] at a time: between slices a fetch that
+/// was called off, ran out of setup time, or heard nothing for [`READ`] ends.
+/// TLS runs on top of it, so it never sees the slices.
+struct Sliced {
+    tcp: TcpStream,
+    setup: Arc<Setup>,
+}
+
+impl Sliced {
+    fn wait<T>(&mut self, mut op: impl FnMut(&mut TcpStream) -> io::Result<T>) -> io::Result<T> {
+        let began = Instant::now();
+        loop {
+            match op(&mut self.tcp) {
+                Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => {
+                    if let Err(why) = self.setup.left(Instant::now(), READ) {
+                        let kind = if why == "stopped" { io::ErrorKind::Interrupted } else { io::ErrorKind::TimedOut };
+                        return Err(io::Error::new(kind, why));
+                    }
+                    if began.elapsed() >= READ {
+                        return Err(io::Error::new(io::ErrorKind::TimedOut, "the station went silent"));
+                    }
+                }
+                r => return r,
+            }
+        }
+    }
+}
+
+impl Read for Sliced {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.wait(|t| t.read(buf))
+    }
+}
+
+impl Write for Sliced {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.wait(|t| t.write(buf))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.tcp.flush()
+    }
+}
+
+/// [`addresses`], with the lookup on a thread of its own: it can't be called
+/// off, so it is left to end by itself when the setup is.
+fn resolve(url: &Url, setup: &Setup) -> Result<Vec<SocketAddr>, String> {
+    let Host::Name(name) = &url.host else { return addresses(url) };
+    let (tx, rx) = mpsc::channel();
+    let (n, port) = (name.clone(), url.port);
+    std::thread::Builder::new()
+        .name("sixm-station-dns".into())
+        .spawn(move || {
+            let _ = tx.send((n.as_str(), port).to_socket_addrs().map(|a| a.collect::<Vec<_>>()));
+        })
+        .map_err(|e| e.to_string())?;
+    loop {
+        match rx.recv_timeout(setup.left(Instant::now(), Duration::from_millis(100))?) {
+            Ok(Ok(found)) => return checked(found),
+            Ok(Err(_)) | Err(RecvTimeoutError::Disconnected) => return Err(format!("{name} was not found")),
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+    }
+}
+
+/// Connects to the first of `at` that answers.
+fn connect(url: &Url, at: &[SocketAddr], setup: &Arc<Setup>) -> Result<Box<dyn Conn>, String> {
     let mut last = String::from("no address");
-    let tcp = at.iter().find_map(|a| match TcpStream::connect_timeout(a, CONNECT) {
-        Ok(s) => Some(s),
-        Err(e) => { last = e.to_string(); None }
-    }).ok_or_else(|| format!("could not connect: {last}"))?;
-    tcp.set_read_timeout(Some(READ)).map_err(|e| e.to_string())?;
-    tcp.set_write_timeout(Some(READ)).map_err(|e| e.to_string())?;
+    let mut tcp = None;
+    for a in at {
+        match TcpStream::connect_timeout(a, setup.left(Instant::now(), CONNECT)?) {
+            Ok(s) => {
+                tcp = Some(s);
+                break;
+            }
+            Err(e) => last = e.to_string(),
+        }
+    }
+    let tcp = tcp.ok_or_else(|| format!("could not connect: {last}"))?;
+    tcp.set_read_timeout(Some(SLICE)).map_err(|e| e.to_string())?;
+    tcp.set_write_timeout(Some(SLICE)).map_err(|e| e.to_string())?;
     tcp.set_nodelay(true).ok();
+    let sliced = Sliced { tcp, setup: setup.clone() };
     if !url.https {
-        return Ok(Box::new(tcp));
+        return Ok(Box::new(sliced));
     }
     let name = match &url.host {
         Host::Name(n) => rustls::pki_types::ServerName::try_from(n.clone()).map_err(|_| "not a host name for TLS")?,
         Host::Ip(ip) => rustls::pki_types::ServerName::IpAddress((*ip).into()),
     };
     let tls = rustls::ClientConnection::new(tls_config()?, name).map_err(|e| format!("TLS: {e}"))?;
-    Ok(Box::new(rustls::StreamOwned::new(tls, tcp)))
+    Ok(Box::new(rustls::StreamOwned::new(tls, sliced)))
 }
 
 /// Reads up to the end of the head; the head, and what came after it.
-fn read_head(conn: &mut dyn Conn) -> Result<(Vec<u8>, Vec<u8>), String> {
+fn read_head(conn: &mut dyn Conn, setup: &Setup) -> Result<(Vec<u8>, Vec<u8>), String> {
     let mut got = Vec::with_capacity(4096);
     let mut buf = [0u8; 4096];
     loop {
@@ -402,26 +521,38 @@ fn read_head(conn: &mut dyn Conn) -> Result<(Vec<u8>, Vec<u8>), String> {
         if got.len() > MAX_HEAD {
             return Err("the reply's head is too long".into());
         }
-        let n = conn.read(&mut buf).map_err(|e| format!("no reply: {e}"))?;
+        setup.left(Instant::now(), READ)?;
+        let n = conn.read(&mut buf).map_err(|e| setup.left(Instant::now(), READ).err().unwrap_or_else(|| format!("no reply: {e}")))?;
         if n == 0 {
-            return Err("the connection closed before a reply".into());
+            // Closed by the host (or the setup ended meanwhile).
+            return Err(setup.left(Instant::now(), READ).err().unwrap_or_else(|| "the connection closed before a reply".into()));
         }
         got.extend_from_slice(&buf[..n]);
     }
 }
 
 /// Opens a station's stream at `address`, following redirects; its body.
+/// Its setup ends within [`SETUP`], and soon after `stop` is set.
 pub fn open(address: &str, stop: Arc<AtomicBool>) -> Result<Body, String> {
-    let mut url = parse(address)?;
+    let url = parse(address)?;
+    let setup = Arc::new(Setup::new(Instant::now() + SETUP, stop.clone()));
+    open_from(url, &setup, &resolve, stop)
+}
+
+/// [`open`] from `url`, finding addresses with `find`.
+fn open_from(mut url: Url, setup: &Arc<Setup>, find: &dyn Fn(&Url, &Setup) -> Result<Vec<SocketAddr>, String>, stop: Arc<AtomicBool>) -> Result<Body, String> {
     for _ in 0..=MAX_REDIRECTS {
-        let at = addresses(&url)?;
-        let mut conn = connect(&url, &at)?;
+        setup.left(Instant::now(), SETUP)?;
+        let at = find(&url, setup)?;
+        let mut conn = connect(&url, &at, setup)?;
         let request = format!(
             "GET {} HTTP/1.0\r\nHost: {}\r\nUser-Agent: FasterMP-server-radio\r\nAccept: audio/mpeg, audio/*;q=0.5\r\nConnection: close\r\n\r\n",
             url.path, url.host_header()
         );
-        conn.write_all(request.as_bytes()).and_then(|()| conn.flush()).map_err(|e| format!("could not ask: {e}"))?;
-        let (head, rest) = read_head(conn.as_mut())?;
+        conn.write_all(request.as_bytes())
+            .and_then(|()| conn.flush())
+            .map_err(|e| setup.left(Instant::now(), READ).err().unwrap_or_else(|| format!("could not ask: {e}")))?;
+        let (head, rest) = read_head(conn.as_mut(), setup)?;
         let head = parse_head(&head)?;
         match head.status {
             200 => {
@@ -429,6 +560,9 @@ pub fn open(address: &str, stop: Arc<AtomicBool>) -> Result<Body, String> {
                     return Err("the station answered in pieces (chunked), which is not supported".into());
                 }
                 let kind = kind_of(head.header("content-type"))?;
+                // Set up: from now on a stream silent for READ is given up.
+                setup.left(Instant::now(), READ)?;
+                setup.finish();
                 let reader: Box<dyn Read + Send> = Box::new(io::Cursor::new(rest).chain(conn));
                 return Ok(Body { kind, reader: Capped::new(reader, MAX_BYTES_PER_SECOND, BURST, stop) });
             }
@@ -557,5 +691,97 @@ mod tests {
         }
         stop.store(true, Ordering::Release);
         assert!(r.read(&mut buf).is_err());
+    }
+
+    #[test]
+    fn a_setup_has_one_deadline_and_stops_when_told() {
+        let t = Instant::now();
+        let stop = Arc::new(AtomicBool::new(false));
+        let setup = Setup::new(t + Duration::from_secs(10), stop.clone());
+        assert_eq!(setup.left(t, CONNECT), Ok(CONNECT), "a step gets its own limit while there is time");
+        assert_eq!(setup.left(t + Duration::from_secs(7), CONNECT), Ok(Duration::from_secs(3)), "and never past the deadline");
+        assert!(setup.left(t + Duration::from_secs(10), CONNECT).is_err());
+        assert!(setup.left(t + Duration::from_secs(60), CONNECT).is_err());
+        setup.finish();
+        assert_eq!(setup.left(t + Duration::from_secs(60), READ), Ok(READ), "set up: the deadline is behind it");
+        stop.store(true, Ordering::Release);
+        assert_eq!(setup.left(t, CONNECT), Err("stopped".into()));
+    }
+
+    /// A host that takes the connection and never answers.
+    fn silent_host() -> (std::net::TcpListener, SocketAddr) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let a = l.local_addr().unwrap();
+        (l, a)
+    }
+
+    fn try_open(at: SocketAddr, deadline: Duration, stop: Arc<AtomicBool>) -> (Result<Body, String>, Duration) {
+        let started = Instant::now();
+        let setup = Arc::new(Setup::new(started + deadline, stop.clone()));
+        let url = parse(&format!("http://radio.example.com:{}/live.mp3", at.port())).unwrap();
+        let r = open_from(url, &setup, &|_, _| Ok(vec![at]), stop);
+        (r, started.elapsed())
+    }
+
+    #[test]
+    fn a_silent_host_is_given_up_at_the_deadline_not_after_each_step() {
+        let (_l, at) = silent_host();
+        let (r, took) = try_open(at, Duration::from_millis(400), Arc::new(AtomicBool::new(false)));
+        assert!(r.err().is_some_and(|e| e.contains("took longer")), "gave up for the deadline");
+        assert!(took < Duration::from_secs(3), "not READ ({READ:?}) per step: {took:?}");
+    }
+
+    #[test]
+    fn a_setup_called_off_ends_at_once() {
+        let (_l, at) = silent_host();
+        let stop = Arc::new(AtomicBool::new(false));
+        let s = stop.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            s.store(true, Ordering::Release);
+        });
+        let (r, took) = try_open(at, SETUP, stop);
+        assert_eq!(r.err(), Some("stopped".into()));
+        assert!(took < Duration::from_secs(3), "{took:?}");
+    }
+
+    #[test]
+    fn a_host_that_answers_is_read_after_setup() {
+        let (l, at) = silent_host();
+        std::thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = c.read(&mut buf);
+            let _ = c.write_all(b"HTTP/1.0 200 OK\r\nContent-Type: audio/mpeg\r\n\r\nID3abc");
+        });
+        let (r, _) = try_open(at, Duration::from_secs(5), Arc::new(AtomicBool::new(false)));
+        let mut body = r.unwrap();
+        let mut got = Vec::new();
+        body.read_to_end(&mut got).unwrap();
+        assert_eq!(got, b"ID3abc");
+    }
+
+    #[test]
+    fn a_stream_called_off_while_silent_ends_within_a_slice() {
+        let (l, at) = silent_host();
+        let stop = Arc::new(AtomicBool::new(false));
+        std::thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = c.read(&mut buf);
+            let _ = c.write_all(b"HTTP/1.0 200 OK\r\n\r\n");
+            std::thread::sleep(Duration::from_secs(10));
+        });
+        let (r, _) = try_open(at, Duration::from_secs(5), stop.clone());
+        let mut body = r.unwrap();
+        let s = stop.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            s.store(true, Ordering::Release);
+        });
+        let started = Instant::now();
+        let mut buf = [0u8; 64];
+        assert_eq!(body.read(&mut buf).map_err(|e| e.kind()), Err(io::ErrorKind::Interrupted));
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
     }
 }

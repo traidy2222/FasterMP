@@ -1466,8 +1466,8 @@ impl Host {
                     Err(why) => (false, Some(why)),
                 })
             })?;
-            let sh = self.handle.clone();
-            vm.function("station", "clear", move |_, ()| Ok(crate::station::clear(&sh)))?;
+            let (sh, station_holder) = (self.handle.clone(), instance.clone());
+            vm.function("station", "clear", move |_, ()| Ok(crate::station::clear(&sh, &station_holder)))?;
             vm.function("station", "get", move |lua, ()| match crate::station::get() {
                 Some((c, status)) => sixm_script::to_lua(lua, &serde_json::json!({
                     "name": c.name, "url": c.url, "volume": c.volume,

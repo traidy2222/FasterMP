@@ -17,7 +17,7 @@ pub mod machine;
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, TryRecvError, sync_channel};
+use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -105,32 +105,78 @@ fn lock(s: &Mutex<Shared>) -> std::sync::MutexGuard<'_, Shared> {
     s.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Where the station's name goes: the players' games ([`Handle::set_station`]).
+/// Always told under the shared lock, so what they are told is never older
+/// than the station on the air.
+trait Air {
+    fn publish(&self, name: Option<String>);
+}
+
+impl Air for Handle {
+    fn publish(&self, name: Option<String>) {
+        self.set_station(name);
+    }
+}
+
+impl Shared {
+    /// Puts `config` on the air, held by `holder`; whether it is a change.
+    fn set(&mut self, air: &dyn Air, holder: &Arc<()>, config: Config) -> bool {
+        let same = self.on_air.as_ref().is_some_and(|(c, _)| *c == config);
+        self.on_air = Some((config, Arc::downgrade(holder)));
+        if !same {
+            self.generation += 1;
+            self.status = Status { state: "idle", ..Status::default() };
+        }
+        self.publish(air);
+        !same
+    }
+
+    /// Takes the station off the air if `holder` holds it (`None`: whoever
+    /// does); the station taken off.
+    fn clear(&mut self, air: &dyn Air, holder: Option<&Arc<()>>) -> Option<Config> {
+        let (_, owner) = self.on_air.as_ref()?;
+        if holder.is_some_and(|h| !std::ptr::eq(owner.as_ptr(), Arc::as_ptr(h))) {
+            return None;
+        }
+        let (was, _) = self.on_air.take()?;
+        self.generation += 1;
+        self.status = Status { state: "off", ..Status::default() };
+        self.publish(air);
+        Some(was)
+    }
+
+    /// Takes the station off the air if the resource holding it has stopped.
+    fn expire(&mut self, air: &dyn Air) -> Option<Config> {
+        if !self.on_air.as_ref().is_some_and(|(_, holder)| holder.strong_count() == 0) {
+            return None;
+        }
+        let (was, _) = self.on_air.take()?;
+        self.generation += 1;
+        self.status = Status { state: "off", ..Status::default() };
+        self.publish(air);
+        Some(was)
+    }
+
+    fn publish(&self, air: &dyn Air) {
+        air.publish(self.on_air.as_ref().map(|(c, _)| c.name.clone()));
+    }
+}
+
 /// Puts `config` on the air, held by `holder` (a resource's token).
 pub fn set(handle: &Handle, holder: &Arc<()>, config: Config) {
     let s = station(handle);
-    let mut g = lock(&s.shared);
-    let same = g.on_air.as_ref().is_some_and(|(c, _)| *c == config);
-    g.on_air = Some((config.clone(), Arc::downgrade(holder)));
-    if !same {
-        g.generation += 1;
-        g.status = Status { state: "idle", ..Status::default() };
-        drop(g);
-        handle.say(&format!("station: {} on the air", config.name));
+    let name = config.name.clone();
+    if lock(&s.shared).set(handle, holder, config) {
+        handle.say(&format!("station: {name} on the air"));
     }
-    handle.set_station(Some(config.name));
 }
 
-/// Takes the station off the air; whether one was on.
-pub fn clear(handle: &Handle) -> bool {
+/// Takes the station `holder` put on the air off it; whether it was on.
+/// Another resource's station stays.
+pub fn clear(handle: &Handle, holder: &Arc<()>) -> bool {
     let Some(s) = STATION.get() else { return false };
-    let was = {
-        let mut g = lock(&s.shared);
-        g.generation += 1;
-        g.status = Status { state: "off", ..Status::default() };
-        g.on_air.take()
-    };
-    handle.set_station(None);
-    if let Some((c, _)) = &was {
+    let was = lock(&s.shared).clear(handle, Some(holder));
+    if let Some(c) = &was {
         handle.say(&format!("station: {} off the air", c.name));
     }
     was.is_some()
@@ -143,18 +189,37 @@ pub fn get() -> Option<(Config, Status)> {
     g.on_air.as_ref().map(|(c, _)| (c.clone(), g.status.clone()))
 }
 
+/// What a fetch's thread sends: decoded sound, or why it ended.
+type Piece = Result<Vec<f32>, String>;
+
 /// The fetch running on its own thread: decoded sound comes in pieces.
+///
+/// Nobody waits for the thread: dropping this calls it off, and it ends by
+/// itself (its setup within [`fetch::SETUP`], at once once its socket is
+/// shut). What it still sends goes nowhere, as only this held the other end.
+/// Each thread holds a clone of the station's `alive` token while it runs, so
+/// the runner starts no new one while an old one is still ending.
 struct Fetch {
     stop: Arc<AtomicBool>,
-    sound: Receiver<Result<Vec<f32>, String>>,
+    sound: Receiver<Piece>,
 }
 
 impl Fetch {
-    fn start(url: String, volume: f32) -> Self {
+    /// Runs `work` on a thread of its own, with the stop flag and where its
+    /// sound goes.
+    fn with(alive: &Arc<()>, work: impl FnOnce(Arc<AtomicBool>, SyncSender<Piece>) + Send + 'static) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, sound) = sync_channel(PIECES);
-        let flag = stop.clone();
+        let (flag, token) = (stop.clone(), alive.clone());
         let _ = thread::Builder::new().name("sixm-station-fetch".into()).spawn(move || {
+            let _alive = token;
+            work(flag, tx);
+        });
+        Self { stop, sound }
+    }
+
+    fn start(alive: &Arc<()>, url: String, volume: f32) -> Self {
+        Self::with(alive, move |flag, tx| {
             let mut body = match fetch::open(&url, flag.clone()) {
                 Ok(b) => b,
                 Err(e) => {
@@ -190,8 +255,7 @@ impl Fetch {
                     return;
                 }
             }
-        });
-        Self { stop, sound }
+        })
     }
 }
 
@@ -199,6 +263,11 @@ impl Drop for Fetch {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
     }
+}
+
+/// Whether a fetch thread of this station is still running (ending, maybe).
+fn fetching(alive: &Arc<()>) -> bool {
+    Arc::strong_count(alive) > 1
 }
 
 /// The runner: asks who hears the station, starts and stops the fetch, and
@@ -216,6 +285,10 @@ fn run(handle: &Handle, shared: &Mutex<Shared>) {
     let mut listeners = 0;
     let mut seq: u32 = 0;
     let mut resting = false;
+    // Held by each fetch thread while it runs; and a start waiting for the
+    // last one to end.
+    let alive = Arc::new(());
+    let mut start_when_free = false;
     loop {
         // Off the air, or nobody near a tuned car: a look four times a second.
         thread::sleep(Duration::from_millis(if resting { 100 } else { 5 }));
@@ -223,12 +296,9 @@ fn run(handle: &Handle, shared: &Mutex<Shared>) {
         // What is on the air now; a resource that stopped takes its station with it.
         let (config, changed) = {
             let mut g = lock(shared);
-            if g.on_air.as_ref().is_some_and(|(_, holder)| holder.strong_count() == 0) {
-                let (c, _) = g.on_air.take().expect("checked");
-                g.generation += 1;
-                g.status = Status { state: "off", ..Status::default() };
+            // Checked and told in one go: a station set meanwhile stays on.
+            if let Some(c) = g.expire(handle) {
                 drop(g);
-                handle.set_station(None);
                 handle.say(&format!("station: {} off the air (its resource stopped)", c.name));
                 continue;
             }
@@ -238,6 +308,7 @@ fn run(handle: &Handle, shared: &Mutex<Shared>) {
         };
         if changed {
             machine.reset();
+            start_when_free = false;
             fetch = None;
             sound.clear();
             primed = false;
@@ -248,15 +319,11 @@ fn run(handle: &Handle, shared: &Mutex<Shared>) {
         }
         match machine.step(config.is_some(), heard, now) {
             Do::Start => {
-                if let Some(c) = &config {
-                    fetch = Some(Fetch::start(c.url.clone(), c.volume));
-                    encoder = audio::Encoder::new().ok();
-                    sound.clear();
-                    primed = false;
-                    report(shared, generation, "connecting", None, listeners);
-                }
+                start_when_free = true;
+                report(shared, generation, "connecting", None, listeners);
             }
             Do::Stop => {
+                start_when_free = false;
                 fetch = None;
                 sound.clear();
                 primed = false;
@@ -266,6 +333,16 @@ fn run(handle: &Handle, shared: &Mutex<Shared>) {
                 }
             }
             Do::Nothing => {}
+        }
+        // At most one fetch thread at a time: a new one once the last has ended.
+        if start_when_free && !fetching(&alive) {
+            start_when_free = false;
+            if let Some(c) = &config {
+                fetch = Some(Fetch::start(&alive, c.url.clone(), c.volume));
+                encoder = audio::Encoder::new().ok();
+                sound.clear();
+                primed = false;
+            }
         }
         // Sound in, while there is room for it.
         if let Some(f) = &fetch {
@@ -301,7 +378,7 @@ fn run(handle: &Handle, shared: &Mutex<Shared>) {
                 handle.say(&format!("station: {why}; trying again in {} s", wait.as_secs()));
             }
         }
-        resting = fetch.is_none() && !primed;
+        resting = fetch.is_none() && !primed && !start_when_free;
         // Sound out: a frame every 20 ms, once a second of it is here.
         if !primed && sound.len() >= PRIME {
             primed = true;
@@ -345,6 +422,88 @@ fn report(shared: &Mutex<Shared>, generation: u64, state: &'static str, error: O
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+
+    /// What the players' games were told, in order.
+    #[derive(Default)]
+    struct Told(RefCell<Vec<Option<String>>>);
+
+    impl Air for Told {
+        fn publish(&self, name: Option<String>) {
+            self.0.borrow_mut().push(name);
+        }
+    }
+
+    fn shared() -> Shared {
+        Shared { on_air: None, generation: 0, status: Status::default() }
+    }
+
+    fn config(name: &str) -> Config {
+        Config::new(name, "https://radio.example.com/live.mp3", None).unwrap()
+    }
+
+    #[test]
+    fn an_old_owner_stopping_right_after_a_new_station_leaves_the_new_one_on() {
+        let told = Told::default();
+        let mut s = shared();
+        let old = Arc::new(());
+        s.set(&told, &old, config("Old FM"));
+        // The old resource stops; before the runner looks, another one sets its station.
+        drop(old);
+        let new = Arc::new(());
+        assert!(s.set(&told, &new, config("New FM")));
+        assert_eq!(s.expire(&told), None, "the new owner is alive");
+        assert_eq!(s.on_air.as_ref().map(|(c, _)| c.name.as_str()), Some("New FM"));
+        assert_eq!(told.0.borrow().last(), Some(&Some("New FM".to_owned())), "the games were last told the new one");
+        // The old owner's clear, late, takes nothing off either.
+        let stale = Arc::new(());
+        assert_eq!(s.clear(&told, Some(&stale)), None);
+        assert!(s.on_air.is_some());
+        // Its own owner stops: then it goes, and the games are told.
+        drop(new);
+        assert_eq!(s.expire(&told).map(|c| c.name), Some("New FM".to_owned()));
+        assert_eq!(told.0.borrow().last(), Some(&None));
+        assert_eq!(s.expire(&told), None);
+    }
+
+    #[test]
+    fn the_owner_clears_its_own_station() {
+        let told = Told::default();
+        let mut s = shared();
+        let owner = Arc::new(());
+        assert!(s.set(&told, &owner, config("Night FM")));
+        assert!(!s.set(&told, &owner, config("Night FM")), "the same again is no change");
+        let generation = s.generation;
+        assert_eq!(s.clear(&told, Some(&owner)).map(|c| c.name), Some("Night FM".to_owned()));
+        assert!(s.generation > generation, "the runner starts over");
+        assert_eq!(*told.0.borrow(), [Some("Night FM".to_owned()), Some("Night FM".to_owned()), None]);
+        assert_eq!(s.clear(&told, Some(&owner)), None);
+    }
+
+    #[test]
+    fn a_called_off_fetch_sends_nothing_more_and_ends_by_itself() {
+        let alive = Arc::new(());
+        let old = Fetch::with(&alive, |stop, tx| {
+            while !stop.load(Ordering::Acquire) {
+                if tx.send(Ok(vec![1.0])).is_err() {
+                    return;
+                }
+            }
+        });
+        assert_eq!(old.sound.recv().unwrap(), Ok(vec![1.0]));
+        assert!(fetching(&alive));
+        drop(old);
+        let until = Instant::now() + Duration::from_secs(5);
+        while fetching(&alive) && Instant::now() < until {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!fetching(&alive), "the old thread ended without anyone waiting for it");
+        let new = Fetch::with(&alive, |_, tx| {
+            let _ = tx.send(Ok(vec![2.0]));
+        });
+        assert_eq!(new.sound.recv().unwrap(), Ok(vec![2.0]), "only the new one's sound");
+        assert!(new.sound.recv().is_err());
+    }
 
     #[test]
     fn what_a_script_gives_is_checked() {
