@@ -32,6 +32,8 @@
 //!   ones it had go back when the resource lets go); `teleport.player(who)`: go to a player, as `/tp who` does. A
 //!   resource that registers `tp` gets every `/tp`, the console's too;
 //! - `files.read(path)`: a file the resource sent;
+//! - `station.name()`, `station.tuned()`, `station.tune(on)`: the server's
+//!   own radio station in the car we drive (`server_radio`);
 //! - events `tick` (each frame), `player_joined(p)`, `player_left(p)`,
 //!   `player_died(p, death)`, `player_respawned(p)` (other players'),
 //!   `server_notice(text)`, `resource_started(name)`.
@@ -283,6 +285,8 @@ struct Shared {
     /// The running resources' own commands, with the resource each is from,
     /// for `commands()`.
     commands: Vec<(sixm_script::CommandInfo, String)>,
+    /// What the server's scripts keep on players, as far as this game may see.
+    player_data: crate::player_data::Known,
 }
 
 impl Shared {
@@ -648,7 +652,7 @@ fn ctrl_v_types_the_clipboard_and_nothing_else_reads_it() {
 /// `map.marks(list)`: this resource's marks on the map, a list of
 /// `{x, y, z, kind, label?}` as `race.marks` takes them (`next` and `finish`
 /// also stand as the game's checkpoint beam). Nil or an empty list takes them
-/// off. All resources share the 20 the game is given. True when this build
+/// off. All resources share [`crate::race::MAX_MARKS`] (100). True when this build
 /// can draw them; false: show it another way.
 fn map_marks(vm: &Vm, shared: &Rc<RefCell<Shared>>, supported: bool) -> Result<(), String> {
     let (shared, owner) = (shared.clone(), vm.name().to_owned());
@@ -1669,6 +1673,8 @@ struct Runtime {
     /// Whether the last `input.block` call to the game was taken (logged once
     /// per change, not each frame).
     block_taken: Option<bool>,
+    /// The game's own HUD as the scripts last heard of it (`hud_changed`).
+    hud_visible: Option<bool>,
 }
 
 /// The runtime, behind a lock: larp calls a mod's ticks from whichever
@@ -1886,6 +1892,14 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<View>, local_server: 
         }
         for e in std::mem::take(&mut rt.queue) {
             rt.event(m, client, e);
+        }
+        // The game's own HUD came or went: `hud_changed(visible)`. Hidden until
+        // it is first seen, and a moment it can't be read changes nothing.
+        if let Some(visible) = crate::money_hud::hud_visible() {
+            if visible != rt.hud_visible.unwrap_or(false) {
+                rt.fire_all(m, "hud_changed", &[Json::from(visible)]);
+            }
+            rt.hud_visible = Some(visible);
         }
         // No connection (disconnected, joining another): nothing of the last
         // server's runs.
@@ -2159,6 +2173,7 @@ pub fn stop_all(m: &Mod) {
         for n in names {
             rt.stop(m, &n);
         }
+        rt.shared.borrow_mut().player_data.clear();
         rt.player_blips.clear(m);
         rt.race_marks.clear(m);
         rt.map_marks.clear(m);
@@ -2415,6 +2430,10 @@ impl Runtime {
         let mut s = self.shared.borrow_mut();
         s.out.clear();
         s.typed.clear();
+        // The previous server's player data, private values included: the
+        // next server's resources must never read it. The old receiver's
+        // disconnect event is dropped on a switch, so it can't do this.
+        s.player_data.clear();
     }
 
     fn event(&mut self, m: &Mod, client: Option<&Client>, e: Event) {
@@ -2423,6 +2442,7 @@ impl Runtime {
             Event::Disconnected(_) | Event::Refused(_) => {
                 self.check_intent(None);
                 self.server = None;
+                self.shared.borrow_mut().player_data.clear();
                 // An ended connection ends its resources.
                 let names: Vec<String> = self.running.keys().cloned().collect();
                 for n in names {
@@ -2461,6 +2481,13 @@ impl Runtime {
                 self.wanted.remove(&b.name);
                 keep(m, &b);
                 self.start(m, b);
+            }
+            // The server's own: resources read it with `player_data.get`.
+            Event::Script { name, args } if name == crate::player_data::EVENT => {
+                let changes = self.shared.borrow_mut().player_data.apply(&args);
+                for (id, key, value) in changes {
+                    self.fire_all(m, "player_data", &[Json::from(id), Json::from(key), value]);
+                }
             }
             Event::Script { name, args } if name == "moderation:move" => {
                 if self.running.contains_key("moderation") { self.movement(args); }
@@ -3525,6 +3552,7 @@ impl Runtime {
         vm.function("input", "action_key", move |_, id: String| {
             Ok(crate::keys::resource_key(&names,&id))
         })?;
+        vm.function("hud", "visible", |_, ()| Ok(crate::money_hud::hud_visible()))?;
         vm.function("input", "overlay_busy", |_, ()| {
             Ok(holding_input() || console::is_open() || crate::menu::is_open()
                 || crate::nui::captures_game_input())
@@ -3555,6 +3583,13 @@ impl Runtime {
                 .map(|r| r.as_millis().min(99_999) as u32);
             let server = crate::browse::current_name();
             to_lua(lua, &serde_json::json!({ "mode": mode, "latency": latency, "server": server }))
+        })?;
+        let data = self.shared.clone();
+        vm.function("player_data", "get", move |lua, (id, key): (u32, String)| {
+            match data.borrow().player_data.get(id, &key) {
+                Some(v) => to_lua(lua, v),
+                None => Ok(Value::Nil),
+            }
         })?;
         vm.function("", "me", move |lua, ()| match &shared.borrow().me {
             Some((id, name)) => to_lua(lua, &serde_json::json!({"id": id, "name": name})),
@@ -3739,6 +3774,20 @@ impl Runtime {
             })?;
         }
         car_functions(vm, &self.shared, m)?;
+        // The server's own radio station (`server_radio`): its name (nil with
+        // none on the air, or with server radio switched off here), whether
+        // the car is tuned to it, and tuning the car we drive.
+        vm.function("station", "name", |_, ()| Ok(crate::server_radio::name()))?;
+        vm.function("station", "tuned", |_, ()| Ok(crate::server_radio::tuned()))?;
+        {
+            let m = m.clone();
+            vm.function("station", "tune", move |_, on: bool| {
+                Ok(match crate::server_radio::tune(&m, on) {
+                    Ok(()) => (true, None),
+                    Err(why) => (false, Some(why)),
+                })
+            })?;
+        }
         // Only the server's god resource, which lets admins alone ask.
         if b.name == crate::god::RESOURCE {
             let shared = self.shared.clone();
@@ -4654,6 +4703,25 @@ mod input_tests {
         rt.wanted.insert("chat".into(), "same".into());
         rt.finish_change(|_, _| unreachable!());
         assert_eq!(rt.wanted.len(), 1);
+    }
+
+    #[test]
+    fn a_server_change_forgets_the_old_servers_player_data() {
+        use super::Runtime;
+        use serde_json::json;
+        let mut rt = Runtime::default();
+        let set = [json!("set"), json!(4), json!("salary"), json!(4200)];
+        rt.shared.borrow_mut().player_data.apply(&set);
+        assert!(rt.shared.borrow().player_data.get(4, "salary").is_some());
+        // Switching servers: the old receiver's disconnect never arrives.
+        rt.change_server();
+        rt.finish_change(|_, _| {});
+        assert!(rt.shared.borrow().player_data.get(4, "salary").is_none(),
+            "the next server's resources must not read the previous server's values");
+        // What the new server sends after the switch is kept.
+        rt.shared.borrow_mut().player_data.apply(&[json!("set"), json!(4), json!("job"), json!("taxi")]);
+        rt.finish_change(|_, _| unreachable!());
+        assert!(rt.shared.borrow().player_data.get(4, "job").is_some());
     }
 
     use super::{

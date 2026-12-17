@@ -30,6 +30,7 @@ pub mod list;
 pub mod names;
 pub mod meet;
 pub mod nearby;
+pub mod ping;
 mod outbox;
 pub mod portmap;
 pub mod socket;
@@ -37,6 +38,7 @@ pub mod proto;
 pub mod same_build;
 pub mod world;
 pub mod server;
+pub mod station;
 pub mod streams;
 pub mod update;
 pub mod tls;
@@ -2081,6 +2083,7 @@ mod tests {
             parts_complete: true,
             extras_mask: None,
             dirt_level: None,
+            spawn_preset: None,
         };
         a.vehicle_looks(car.id, v1.clone());
         let seen_v1 = wait_for(&b, |v| v.objects.get(&car.id).is_some_and(|o| o.looks.is_some()));
@@ -2111,6 +2114,7 @@ mod tests {
             parts_complete: true,
             extras_mask: None,
             dirt_level: None,
+            spawn_preset: None,
         };
         a.vehicle_looks(parked_id, parked_looks.clone());
         wait_for(&b, |v| v.objects.get(&parked_id).and_then(|o| o.looks.as_ref()) == Some(&parked_looks.canonicalized()));
@@ -2127,6 +2131,7 @@ mod tests {
             parts_complete: true,
             extras_mask: None,
             dirt_level: None,
+            spawn_preset: None,
         };
         a.vehicle_looks(npc_id, traffic_looks.clone());
         wait_for(&b, |v| v.objects.get(&npc_id).and_then(|o| o.looks.as_ref()) == Some(&traffic_looks.canonicalized()));
@@ -2145,6 +2150,7 @@ mod tests {
             parts_complete: true,
             extras_mask: None,
             dirt_level: None,
+            spawn_preset: None,
         };
         a.vehicle_looks(street_id, street_looks.clone());
         wait_for(&a, |v| v.objects.get(&street_id).and_then(|o| o.looks.as_ref()) == Some(&street_looks.canonicalized()));
@@ -2289,7 +2295,7 @@ mod tests {
         let c = Client::connect(&server.addr.to_string(), "off", Identity::generate().unwrap()).unwrap();
         let v = wait_for(&c, |v| v.id.is_some());
         assert_eq!(v.mod_bits & world::SHARED_WANTED, 0, "the game keeps the police away");
-        assert_eq!(v.mod_bits, world::SHOVE | world::COMPACT_POSE | world::COMPACT_STATE | world::CAR_LOOKS | world::LARGE_LOOKS | world::COMPACT_VOICE | world::RADIO_VOICE | world::EMPTY_WORLD, "the other features stay");
+        assert_eq!(v.mod_bits, world::SHOVE | world::COMPACT_POSE | world::COMPACT_STATE | world::CAR_LOOKS | world::LARGE_LOOKS | world::COMPACT_VOICE | world::RADIO_VOICE | world::EMPTY_WORLD | world::STATION_AUDIO, "the other features stay");
         // The default server takes it up.
         let (_rt, _on, addr) = serve();
         let c = Client::connect(&addr, "on", Identity::generate().unwrap()).unwrap();
@@ -3011,6 +3017,94 @@ mod tests {
         drop((a, near, far, server));
     }
 
+    /// The server's own station: its name reaches the games that take it, and
+    /// its audio goes only to those in or near a car whose radio names it.
+    #[test]
+    fn station_audio_goes_to_those_near_a_tuned_car() {
+        use crate::proto::SERVER_STATION_HASH;
+        let (_rt, server, addr) = serve();
+        let h = server.handle();
+        let join = |n| Client::connect(&addr, n, Identity::generate().unwrap()).unwrap();
+        let (a, near, far) = (join("driver"), join("near"), join("far"));
+        // A bot takes no station; nor does a player who turned server radio off.
+        let bot = Client::connect_bot(&addr, "bot", Identity::generate().unwrap()).unwrap();
+        let ia = wait_for(&a, |v| v.players.len() == 3).id.unwrap();
+        for c in [&near, &far, &bot] {
+            wait_for(c, |v| v.players.len() == 3);
+        }
+        assert_ne!(a.view().mod_bits & world::STATION_AUDIO, 0);
+        assert_eq!(bot.view().mod_bits & world::STATION_AUDIO, 0);
+        let told = |c: &Client, want: serde_json::Value| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if c.events().iter().any(|e| matches!(e, Event::Script { name, args } if name == crate::station::STATION_EVENT && args == &vec![want.clone()])) {
+                    return true;
+                }
+                if Instant::now() > deadline { return false; }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+
+        a.send_state(PlayerState { seq: 1, pos: [0.0; 3], vehicle: 0xABC, seat: -1, flags: flags::IN_VEHICLE | flags::DRIVER, ..PlayerState::default() });
+        near.send_state(PlayerState { seq: 1, pos: [12.0, 0.0, 0.0], ..PlayerState::default() });
+        far.send_state(PlayerState { seq: 1, pos: [crate::station::STATION_RANGE + 40.0, 0.0, 0.0], ..PlayerState::default() });
+        bot.send_state(PlayerState { seq: 1, pos: [3.0, 0.0, 0.0], ..PlayerState::default() });
+        wait_for(&near, |v| v.states.contains_key(&ia));
+        wait_for(&far, |v| v.states.len() == 3);
+
+        // No station on the air: nothing is heard, whatever a car says.
+        let tuned = VehicleRadio { flags: RADIO_ENABLED, station_hash: SERVER_STATION_HASH, ..Default::default() };
+        a.send_radio(EntityRef::Player(0), 1, tuned);
+        wait_for(&near, |v| v.player_radios.contains_key(&ia));
+        assert!(!h.station_heard());
+        assert_eq!(h.send_station_audio(1, &[0x78, 1, 2]), 0);
+
+        h.set_station(Some("Test FM".into()));
+        assert!(told(&near, serde_json::json!("Test FM")));
+        assert!(told(&far, serde_json::json!("Test FM")), "everyone who takes it is told, near a car or not");
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!bot.events().iter().any(|e| matches!(e, Event::Script { name, .. } if name == crate::station::STATION_EVENT)));
+
+        // The driver and the one near hear it; the far one and the bot don't.
+        // (A player's own car plays only while their state says they drive it.)
+        a.send_state(PlayerState { seq: 2, pos: [0.0; 3], vehicle: 0xABC, seat: -1, flags: flags::IN_VEHICLE | flags::DRIVER, ..PlayerState::default() });
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(h.station_heard());
+        let mut sent = 0;
+        for seq in 0..5 {
+            sent = h.send_station_audio(seq, &[0x78, seq as u8, 9]);
+        }
+        assert_eq!(sent, 2);
+        let heard = |c: &Client| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut got = Vec::new();
+            while got.len() < 5 && Instant::now() < deadline {
+                got.extend(c.take_station_audio().into_iter().map(|(seq, opus, _)| (seq, opus.to_vec())));
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            got
+        };
+        let got = heard(&near);
+        assert_eq!(got.len(), 5, "datagrams on loopback");
+        assert!(got.contains(&(4, vec![0x78, 4, 9])));
+        assert_eq!(heard(&a).len(), 5);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(far.take_station_audio().is_empty());
+        assert!(bot.take_station_audio().is_empty());
+
+        // Another station on the car: no one hears the server's any more
+        // (once the audience is worked out again).
+        a.send_radio(EntityRef::Player(0), 2, VehicleRadio { station_hash: 0x1111_2222, ..tuned });
+        wait_for(&near, |v| v.player_radios.get(&ia).is_some_and(|r| r.0 == 2));
+        std::thread::sleep(crate::station::AUDIENCE_EVERY + Duration::from_millis(50));
+        assert!(!h.station_heard());
+
+        // Off the air: games are told so.
+        h.set_station(None);
+        assert!(told(&near, serde_json::Value::Null));
+        drop((a, near, far, bot, server));
+    }
+
     #[test]
     fn only_a_held_peer_keeps_the_zone() {
         let (_rt, server, addr) = serve();
@@ -3192,6 +3286,194 @@ mod tests {
         assert!(h.set_join_zone(&second, 0, false));
         let (zone, _c) = zone_of_next("cara");
         assert_eq!(zone, Some(0));
+    }
+
+    #[test]
+    fn anticheat_kicks_god_mode_and_can_be_disabled() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (log_tx, log_rx) = std::sync::mpsc::channel();
+        let admin_id = Identity::generate().unwrap();
+        let admins = std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashSet::from([admin_id.public_hex()])));
+        let options = server::ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), max_players: 8, anticheat: server::AnticheatMode::Kick, ..Default::default() };
+        assert_eq!(server::ServerOptions::default().anticheat, server::AnticheatMode::Off, "anticheat must be opt-in by default");
+        let server = rt.block_on(server::start_with_admins(options, None, admins, move |line| { let _ = log_tx.send(line); })).unwrap();
+        server.handle().start_resource(Bundle::new("chat", vec![], Default::default()));
+        let addr = server.addr.to_string();
+
+        // When enabled: a non-admin absorbing PvP damage without losing HP/armour is kicked;
+        // a legit player, an armoured player, a resource-exempt non-admin, and an admin all stay connected.
+        let attacker = Client::connect(&addr, "attacker", Identity::generate().unwrap()).unwrap();
+        let cheater = Client::connect(&addr, "cheater", Identity::generate().unwrap()).unwrap();
+        let legit = Client::connect(&addr, "legit", Identity::generate().unwrap()).unwrap();
+        let armoured = Client::connect(&addr, "armoured", Identity::generate().unwrap()).unwrap();
+        let protected = Client::connect(&addr, "protected", Identity::generate().unwrap()).unwrap();
+        let admin = Client::connect(&addr, "admin", admin_id).unwrap();
+        let ic = wait_for(&cheater, |v| v.players.len() == 5).id.unwrap();
+        let il = wait_for(&legit, |v| v.players.len() == 5).id.unwrap();
+        let iarm = wait_for(&armoured, |v| v.players.len() == 5).id.unwrap();
+        let iprot = wait_for(&protected, |v| v.players.len() == 5).id.unwrap();
+        let iadmin = wait_for(&admin, |v| v.players.len() == 5).id.unwrap();
+        wait_for(&attacker, |v| v.players.len() == 5);
+        let res_token = std::sync::Arc::new(());
+        assert!(server.handle().set_anticheat_exempt(&res_token, iprot, true));
+
+        // Wait past JOIN_GRACE (2s) while sending initial living states.
+        let mut seq = 1u32;
+        for _ in 0..5 {
+            attacker.send_state(PlayerState { seq, pos: [0.0, 0.0, 0.0], health: 200, ..PlayerState::default() });
+            cheater.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: 200, ..PlayerState::default() });
+            legit.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: 200, ..PlayerState::default() });
+            armoured.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: 200, armour: Some(200.0), ..PlayerState::default() });
+            protected.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: 200, ..PlayerState::default() });
+            admin.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: 5000, ..PlayerState::default() });
+            seq += 1;
+            std::thread::sleep(Duration::from_millis(500));
+        }
+
+        // Hit all five targets: cheater (stays at 200 HP), legit (loses HP),
+        // armoured (loses armour while HP stays 200), protected (resource-exempt non-admin),
+        // and admin (god mode + 5000 HP).
+        let mut legit_hp = 200i16;
+        let mut arm_val = 200.0f32;
+        for _ in 0..3 {
+            attacker.impact(Impact::hit(ic, ImpactKind::Bullet, 65, 0x1234, [2.0, 0.0, 0.0]));
+            attacker.impact(Impact::hit(il, ImpactKind::Bullet, 65, 0x1234, [2.0, 0.0, 0.0]));
+            attacker.impact(Impact::hit(iarm, ImpactKind::Bullet, 65, 0x1234, [2.0, 0.0, 0.0]));
+            attacker.impact(Impact::hit(iprot, ImpactKind::Bullet, 65, 0x1234, [2.0, 0.0, 0.0]));
+            attacker.impact(Impact::hit(iadmin, ImpactKind::Bullet, 65, 0x1234, [2.0, 0.0, 0.0]));
+            legit_hp = (legit_hp - 65).max(1);
+            arm_val = (arm_val - 65.0).max(0.0);
+            for _ in 0..9 {
+                cheater.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: 200, ..PlayerState::default() });
+                legit.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: legit_hp, ..PlayerState::default() });
+                armoured.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: 200, armour: Some(arm_val), ..PlayerState::default() });
+                protected.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: 200, ..PlayerState::default() });
+                admin.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: 5000, ..PlayerState::default() });
+                seq += 1;
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+
+        // Keep streaming states until the 3rd hit settles and triggers the kick.
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        let mut kicked_reason = None;
+        while std::time::Instant::now() < deadline {
+            cheater.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: 200, ..PlayerState::default() });
+            legit.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: legit_hp, ..PlayerState::default() });
+            armoured.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: 200, armour: Some(arm_val), ..PlayerState::default() });
+            protected.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: 200, ..PlayerState::default() });
+            admin.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: 5000, ..PlayerState::default() });
+            seq += 1;
+            if let Some(why) = cheater.events().into_iter().find_map(|e| match e {
+                Event::Disconnected(why) => Some(why),
+                _ => None,
+            }) {
+                kicked_reason = Some(why);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(
+            kicked_reason.as_deref().is_some_and(|w| w.contains("god mode detected")),
+            "expected god mode kick, got {kicked_reason:?}"
+        );
+        assert!(legit.view().status.starts_with("connected"), "legit player must stay connected: {}", legit.view().status);
+        assert!(armoured.view().status.starts_with("connected"), "armoured player must stay connected: {}", armoured.view().status);
+        assert!(protected.view().status.starts_with("connected"), "resource-exempt non-admin must stay connected: {}", protected.view().status);
+        assert!(admin.view().status.starts_with("connected"), "admin must bypass anticheat: {}", admin.view().status);
+        server.handle().stop_anticheat_exempt(&res_token);
+        let announced = event(&legit, |e| matches!(e, Event::Script { name, .. } if name == "chat:add"));
+        assert_eq!(
+            announced,
+            Some(Event::Script {
+                name: "chat:add".into(),
+                args: vec![serde_json::json!({ "kind": "server", "text": "cheater was kicked by anticheat for god mode" })],
+            }),
+            "other players must see the chat announcement"
+        );
+        let logs: Vec<String> = log_rx.try_iter().collect();
+        let kick_line = logs.iter().find(|l| l.starts_with("ev=anticheat action=kick "));
+        assert!(
+            kick_line.is_some_and(|l| l.contains(&format!("player={ic} "))
+                && l.contains("kind=invincible ")
+                && l.contains("hp_lost=0 ")
+                && l.contains("armour_lost=0 ")
+                && l.contains("ping_ms=")
+                && l.contains("state_gap_ms=")
+                && !l.contains("cheater")
+                && !l.contains("127.0.0.1")),
+            "server log must record structured ev=anticheat kick line without name or IP: {logs:?}"
+        );
+        assert!(
+            logs.iter().any(|l| l.starts_with("ev=anticheat action=near_miss ") && l.contains(&format!("player={ic} "))),
+            "server log must record near-miss telemetry before full kick: {logs:?}"
+        );
+
+        // Log-only mode: records `action=would_kick` once per trigger, never kicks, never announces.
+        server.set_anticheat(server::AnticheatMode::Log);
+        assert_eq!(server.anticheat(), server::AnticheatMode::Log);
+        let god_log = Client::connect(&addr, "godlog", Identity::generate().unwrap()).unwrap();
+        let ig_log = wait_for(&god_log, |v| v.players.len() >= 2).id.unwrap();
+        for _ in 0..5 {
+            god_log.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: 200, ..PlayerState::default() });
+            seq += 1;
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        for _ in 0..3 {
+            attacker.impact(Impact::hit(ig_log, ImpactKind::Bullet, 70, 0x1234, [2.0, 0.0, 0.0]));
+            for _ in 0..9 {
+                god_log.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: 200, ..PlayerState::default() });
+                seq += 1;
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+        for _ in 0..16 {
+            god_log.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: 200, ..PlayerState::default() });
+            seq += 1;
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(god_log.view().status.starts_with("connected"), "log-only mode must not kick: {}", god_log.view().status);
+        let log_mode_lines: Vec<String> = log_rx.try_iter().collect();
+        let would_kicks: Vec<_> = log_mode_lines
+            .iter()
+            .filter(|l| l.starts_with("ev=anticheat action=would_kick ") && l.contains(&format!("player={ig_log} ")))
+            .collect();
+        assert_eq!(would_kicks.len(), 1, "log-only mode must emit exactly one would_kick line per trigger: {log_mode_lines:?}");
+        assert!(!would_kicks[0].contains("godlog") && !would_kicks[0].contains("127.0.0.1"));
+        assert_eq!(
+            event(&legit, |e| matches!(e, Event::Script { name, .. } if name == "chat:add")),
+            None,
+            "log-only mode must not broadcast chat announcements"
+        );
+
+        // Turning anticheat off lets a player stay connected with no anticheat events logged.
+        server.set_anticheat(server::AnticheatMode::Off);
+        assert_eq!(server.anticheat(), server::AnticheatMode::Off);
+        let god2 = Client::connect(&addr, "god2", Identity::generate().unwrap()).unwrap();
+        let ig2 = wait_for(&god2, |v| v.players.len() >= 2).id.unwrap();
+        for _ in 0..5 {
+            god2.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: 200, ..PlayerState::default() });
+            seq += 1;
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        for _ in 0..3 {
+            attacker.impact(Impact::hit(ig2, ImpactKind::Bullet, 70, 0x1234, [2.0, 0.0, 0.0]));
+            for _ in 0..9 {
+                god2.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: 200, ..PlayerState::default() });
+                seq += 1;
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+        for _ in 0..16 {
+            god2.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: 200, ..PlayerState::default() });
+            seq += 1;
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(god2.view().status.starts_with("connected"), "disabled anticheat must not kick: {}", god2.view().status);
+        let off_lines: Vec<String> = log_rx.try_iter().filter(|l| l.starts_with("ev=anticheat")).collect();
+        assert!(off_lines.is_empty(), "off mode must emit no anticheat events: {off_lines:?}");
+
+        drop((attacker, cheater, legit, armoured, protected, admin, god_log, god2, server));
     }
 
 }

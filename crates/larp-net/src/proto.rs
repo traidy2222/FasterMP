@@ -461,6 +461,12 @@ pub struct VehicleLooks {
     pub extras_mask: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dirt_level: Option<u8>,
+    /// The preset a script spawned this car in (`spawn_car` with `version`).
+    /// Only the server sets it, and it stays through every later look, so a
+    /// game whose copy has another kit puts it on before the parts. Older
+    /// games ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawn_preset: Option<u32>,
 }
 
 impl Default for VehicleLooks {
@@ -474,6 +480,7 @@ impl Default for VehicleLooks {
             parts_complete: true,
             extras_mask: None,
             dirt_level: None,
+            spawn_preset: None,
         }
     }
 }
@@ -500,6 +507,7 @@ impl VehicleLooks {
             parts_complete: self.parts_complete && complete,
             extras_mask: self.extras_mask,
             dirt_level: self.dirt_level,
+            spawn_preset: self.spawn_preset,
         }
     }
 
@@ -632,9 +640,11 @@ impl NetObject {
         if self.owner != owner {
             return LooksCacheResult::Rejected;
         }
-        let Some(looks) = looks.checked() else {
+        let Some(mut looks) = looks.checked() else {
             return LooksCacheResult::Rejected;
         };
+        // The spawn's preset is the server's: what a game sends never sets it.
+        looks.spawn_preset = self.looks.as_ref().and_then(|l| l.spawn_preset);
         if self.kind == ObjectKind::Vehicle && looks.model != self.model {
             return LooksCacheResult::Rejected;
         }
@@ -709,6 +719,7 @@ impl NetObject {
             parts_complete: last.is_none_or(|l| l.parts_complete),
             extras_mask: last.and_then(|l| l.extras_mask),
             dirt_level,
+            spawn_preset: self.looks.as_ref().and_then(|l| l.spawn_preset),
         };
         let Some(canon) = looks.checked() else {
             return Err("no looks given");
@@ -1370,6 +1381,41 @@ pub fn decode_radio(b: &[u8]) -> Option<(EntityRef, u32, VehicleRadio)> {
     ))
 }
 
+/// The station a car radio datagram names for a car tuned to the server's own
+/// radio station (`joaat("fastermp_server_station")`): no station of the
+/// game's has this hash. A game that knows it turns the game's own radio off on
+/// that car and plays the server's station from the car instead; an older one
+/// finds no such station and leaves the car's radio as it is.
+pub const SERVER_STATION_HASH: u32 = 0x5A01_52B8;
+
+/// 20 ms of the server's own radio station, as a datagram of its own: tag, a
+/// count, then one Opus packet as a compact voice frame has it
+/// ([`OPUS_VOICE_MARKER`] and the packet, 48 kHz mono). Only a server sends
+/// one, and only to a game that offered [`crate::world::STATION_AUDIO`]. Peers
+/// that do not know the tag drop it.
+const STATION_AUDIO: u8 = 9;
+
+/// A frame of the server's station (see [`STATION_AUDIO`]). `opus` is one
+/// packet of 1 to [`MAX_OPUS_VOICE`] bytes.
+pub fn encode_station_audio(seq: u32, opus: &[u8]) -> Vec<u8> {
+    assert!((1..=MAX_OPUS_VOICE).contains(&opus.len()));
+    let mut b = Vec::with_capacity(6 + opus.len());
+    b.push(STATION_AUDIO);
+    b.extend_from_slice(&seq.to_le_bytes());
+    b.push(OPUS_VOICE_MARKER);
+    b.extend_from_slice(opus);
+    b
+}
+
+/// `(seq, opus packet)` of a station audio datagram.
+pub fn decode_station_audio(b: &[u8]) -> Option<(u32, &[u8])> {
+    if *b.first()? != STATION_AUDIO {
+        return None;
+    }
+    let seq = u32::from_le_bytes(b.get(1..5)?.try_into().ok()?);
+    Some((seq, compact_voice(b.get(5..)?)?))
+}
+
 /// A 20 ms frame of a player's voice, as a datagram of its own, laid out as a
 /// pose is: tag, who (0 from a client), a count, then the codec's bytes
 /// (`mods/sixm/VOICE.md`). Peers that do not know the tag drop it.
@@ -1883,6 +1929,36 @@ mod tests {
         assert!(decode_voice_marked(&encode_voice_radio(0, 1, &[0; MAX_VOICE + 1])).is_none());
         assert!(decode_voice_marked(&encode_voice_radio(0, 1, &[0; MAX_VOICE])).is_some());
         assert!(decode_voice_marked(&[]).is_none());
+    }
+
+    #[test]
+    fn station_audio_round_trips_and_no_older_decoder_reads_it() {
+        let opus = [0x78, 1, 2, 3];
+        let b = encode_station_audio(41, &opus);
+        assert_eq!(decode_station_audio(&b), Some((41, &opus[..])));
+        // Its tail is a compact voice frame, as a server sends voice.
+        assert_eq!(compact_voice(&b[5..]), Some(&opus[..]));
+        // A game from before the tag drops it: none of its decoders reads it.
+        assert!(Datagram::decode(&b).is_none());
+        assert!(decode_voice(&b).is_none());
+        assert!(decode_voice_marked(&b).is_none());
+        assert!(decode_pose(&b).is_none());
+        assert!(decode_object_pose(&b).is_none());
+        assert!(decode_radio(&b).is_none());
+        assert!(crate::compact_pose::unpack(&b).is_none());
+        assert!(crate::compact_state::unpack(&b).is_none());
+        // Nothing else is read as one.
+        assert!(decode_station_audio(&encode_voice(0, 41, &b[5..])).is_none());
+        assert!(decode_station_audio(&b[..5]).is_none(), "no packet");
+        assert!(decode_station_audio(&b[..3]).is_none());
+        let mut long = encode_station_audio(1, &[7; MAX_OPUS_VOICE]);
+        assert!(decode_station_audio(&long).is_some());
+        long.push(7);
+        assert!(decode_station_audio(&long).is_none());
+        // Not a station of the game's, nor one of the radio's own markers.
+        assert_ne!(SERVER_STATION_HASH, 0);
+        assert_ne!(SERVER_STATION_HASH, 0x077E_9145);
+        assert_ne!(SERVER_STATION_HASH, 0xEBE2_3568);
     }
 
     #[test]
@@ -2645,6 +2721,7 @@ mod vehicle_paint_tests {
             parts_complete: true,
             extras_mask: None,
             dirt_level: None,
+            spawn_preset: None,
         };
         assert_eq!(o.cache_looks(2, v1.clone()), LooksCacheResult::Updated);
         assert_eq!(
@@ -2729,6 +2806,7 @@ mod vehicle_paint_tests {
                 version: u, model: u64::MAX, kit: u, preset: u,
                 parts: (0..n).map(|i| (u - i, u - i)).collect(),
                 parts_complete: false, extras_mask: Some(u), dirt_level: Some(u8::MAX),
+                spawn_preset: None,
             };
             let msg = ClientMsg::VehicleLooks { object: u, looks };
             let size = checked_body(&msg, MAX_MESSAGE).unwrap().len();
@@ -2738,6 +2816,21 @@ mod vehicle_paint_tests {
             assert_eq!(within_looks_budget(&msg, LOOK_BODY, LARGE_LOOKS), n <= 256);
             assert!(!within_looks_budget(&msg, LOOK_BODY + 1, LARGE_LOOKS));
         }
+    }
+
+    #[test]
+    fn a_spawn_preset_stays_through_the_owners_looks_and_only_the_server_sets_it() {
+        let mut car = NetObject { auto_place: false, id: 3, owner: 2, kind: ObjectKind::Vehicle, model: 77, pos: [0.0; 3],
+            heading: 0.0, tag: 0, parked_source: None, street: None, paint_epoch: None, paint: None, owner_epoch: 0,
+            looks: VehicleLooks { version: 1, model: 77, preset: 0x99, spawn_preset: Some(0x99), ..Default::default() }.checked() };
+        let full = VehicleLooks { version: 2, model: 77, kit: 0x900, preset: 0x99, parts: vec![(VEHICLE_LOOKS_SLOT_LIVERY, 0xC1)], ..Default::default() };
+        assert_eq!(car.cache_looks(2, full), LooksCacheResult::Updated);
+        assert_eq!(car.looks.as_ref().and_then(|l| l.spawn_preset), Some(0x99));
+
+        let mut plain = NetObject { looks: None, ..car.clone() };
+        let claimed = VehicleLooks { version: 1, model: 77, kit: 0x100, preset: 0x10, spawn_preset: Some(0x10), ..Default::default() };
+        assert_eq!(plain.cache_looks(2, claimed), LooksCacheResult::Updated);
+        assert_eq!(plain.looks.and_then(|l| l.spawn_preset), None);
     }
 
     #[test]
@@ -2787,6 +2880,7 @@ mod vehicle_paint_tests {
             parts_complete: true,
             extras_mask: None,
             dirt_level: None,
+            spawn_preset: None,
         };
         assert_eq!(parked.cache_looks(1, v1.clone()), LooksCacheResult::Rejected);
         assert_eq!(parked.cache_looks(2, VehicleLooks { model: 78, ..v1.clone() }), LooksCacheResult::Rejected);
@@ -2835,6 +2929,7 @@ mod vehicle_paint_tests {
             parts_complete: true,
             extras_mask: None,
             dirt_level: None,
+            spawn_preset: None,
         };
         assert_eq!(npc.cache_looks(4, cop_car_looks.clone()), LooksCacheResult::Updated);
         assert_eq!(npc.looks, Some(cop_car_looks.canonicalized()));
