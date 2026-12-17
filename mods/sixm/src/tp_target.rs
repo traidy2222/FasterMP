@@ -85,15 +85,37 @@ fn car_position(view: &larp_net::View, car: &larp_net::NetObject, now: std::time
         s.vehicle == car.model && valid(s.pos) && now.saturating_duration_since(at) < Duration::from_secs(2)
             && view.object_handoff.get(&car.id).is_none_or(|t| at >= *t)
     };
-    if let Some((s, at)) = view.object_states.get(&car.id) && fresh(s, *at) {
-        return Some(s.pos);
-    }
-    if let Some((s, at)) = view.states.get(&car.owner) && fresh(s, *at)
-        && s.seat_parent == car.id && s.seat == -1 && s.flags & (flags::DRIVER | flags::DEAD) == flags::DRIVER
-    {
-        return Some(s.pos);
+    // Both samples can be fresh: the newer one says where the car is now.
+    let object = view.object_states.get(&car.id).filter(|(s, at)| fresh(s, *at)).map(|(s, at)| (s.pos, *at));
+    let driver = view.states.get(&car.owner).filter(|(s, at)| fresh(s, *at)
+        && s.seat_parent == car.id && s.seat == -1 && s.flags & (flags::DRIVER | flags::DEAD) == flags::DRIVER)
+        .map(|(s, at)| (s.pos, *at));
+    if let Some(pos) = newest(object, driver) {
+        return Some(pos);
     }
     (!car.auto_place && valid(car.pos)).then_some(car.pos)
+}
+
+fn newest(a: Option<([f32; 3], std::time::Instant)>, b: Option<([f32; 3], std::time::Instant)>) -> Option<[f32; 3]> {
+    match (a, b) {
+        (Some((p, t)), Some((q, u))) => Some(if u > t { q } else { p }),
+        (x, y) => x.or(y).map(|(p, _)| p),
+    }
+}
+
+#[cfg(test)]
+mod newest_tests {
+    #[test]
+    fn the_newer_car_sample_wins_in_either_order() {
+        let t = std::time::Instant::now();
+        let later = t + std::time::Duration::from_millis(500);
+        let (old, new) = ([0.; 3], [5., 0., 0.]);
+        assert_eq!(super::newest(Some((old, t)), Some((new, later))), Some(new));
+        assert_eq!(super::newest(Some((new, later)), Some((old, t))), Some(new));
+        assert_eq!(super::newest(None, Some((new, later))), Some(new));
+        assert_eq!(super::newest(Some((old, t)), None), Some(old));
+        assert_eq!(super::newest(None, None), None);
+    }
 }
 
 /// Landing inside a shared car's spawn radius keeps it from appearing until
