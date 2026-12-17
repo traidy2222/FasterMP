@@ -141,6 +141,15 @@ These are from two runs on foot on build 194. The game has other states:
 their numbers come with a nil name. A call someone answers, the phone in a
 car and other apps have not been tried yet.
 
+Other players see it too. While the phone is out, each state the table
+names goes in the player's states (the `PHONE_HELD` capability, the `PH01`
+extension: one byte, nothing while the phone is away), and the copies of
+that player in the others' games take a phone out in the same state, change
+it with theirs and put it away. Only on foot: a copy in a vehicle has no
+phone. Games and servers from before it send and show nothing, and still
+play with those that do. Scripts cannot set it: it is the game's own
+phone, as the player uses it.
+
 ## Labels of the screens
 
 Find a screen's labels with the F9 console: `mod sixm gametext asked on`,

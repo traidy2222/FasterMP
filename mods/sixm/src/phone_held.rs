@@ -155,6 +155,57 @@ pub fn tick(m: &Mod) {
     }
 }
 
+/// The state sent to others: the phone while it is out, in a state the
+/// network carries (larp-net reads no other).
+pub fn wire(state: i32) -> Option<i8> {
+    i8::try_from(state).ok().filter(|s| larp_net::proto::phone_state_known(*s))
+}
+
+/// What brings another player's copy to their phone state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyAct {
+    /// Make a phone in their hand in this state (a ped's state is only
+    /// taken once it has a phone: 2026-12-17, on a clone).
+    Create(i8),
+    /// Their phone, already out, to another state.
+    Put(i8),
+    /// Put it away (state -1 does not, on a clone).
+    Destroy,
+}
+
+/// From the state put on the copy to the one its player is in.
+pub fn copy_act(put: Option<i8>, want: Option<i8>) -> Option<CopyAct> {
+    match (put, want) {
+        (None, Some(s)) => Some(CopyAct::Create(s)),
+        (Some(p), Some(s)) if p != s => Some(CopyAct::Put(s)),
+        (Some(_), None) => Some(CopyAct::Destroy),
+        _ => None,
+    }
+}
+
+/// The model of the player's own phone (each the same in free roam).
+fn phone_model(m: &Mod) -> u64 {
+    game::player_ped(m)
+        .and_then(|p| mobile::get_mobile_phone_model_for_ped(m, p))
+        .filter(|&v| v != 0)
+        .unwrap_or(PHONE_MODEL)
+}
+
+/// The phone model read in the game on build 194.
+const PHONE_MODEL: u64 = 0x27FF_07A6_69B1_98F4;
+
+/// Does `act` on `ped`: whether the native was called.
+pub fn act_on(m: &Mod, ped: Guid, act: CopyAct) -> bool {
+    match act {
+        CopyAct::Create(s) => {
+            mobile::create_mobile_phone_for_ped(m, ped, 0, i32::from(s), 0.0, false, phone_model(m), false)
+        }
+        CopyAct::Put(s) => mobile::set_mobile_phone_state_for_ped(m, ped, i32::from(s)),
+        CopyAct::Destroy => mobile::destroy_mobile_phone_for_ped(m, ped, false, false),
+    }
+    .is_some()
+}
+
 /// Research on another ped: `put <state>`, `task <state>`, `create <state>`,
 /// `destroy`, or nothing to read its phone.
 pub fn on_ped(m: &Mod, ped: Guid, args: &[&str]) -> Result<String, String> {
@@ -166,11 +217,7 @@ pub fn on_ped(m: &Mod, ped: Guid, args: &[&str]) -> Result<String, String> {
         ["put", s] => Some(mobile::set_mobile_phone_state_for_ped(m, ped, state(Some(s))?)),
         ["task", s] => Some(mobile::set_mobile_phone_task_state_for_ped(m, ped, state(Some(s))?, false, 0.0)),
         ["create", s] => {
-            // The phone model the player's own phone has.
-            let model = game::player_ped(m)
-                .and_then(|p| mobile::get_mobile_phone_model_for_ped(m, p))
-                .unwrap_or(0x27FF_07A6_69B1_98F4);
-            Some(mobile::create_mobile_phone_for_ped(m, ped, 0, state(Some(s))?, 0.0, false, model, false))
+            Some(mobile::create_mobile_phone_for_ped(m, ped, 0, state(Some(s))?, 0.0, false, phone_model(m), false))
         }
         ["destroy"] => Some(mobile::destroy_mobile_phone_for_ped(m, ped, false, false)),
         _ => return Err("gamephone held <#id> [put <state>|task <state>|create <state>|destroy]".into()),
@@ -208,6 +255,21 @@ mod tests {
         assert_eq!(change(9, 9), (9, None));
         assert_eq!(change(9, UNKNOWN), (9, None));
         assert_eq!(change(9, 13), (13, Some(13)));
+    }
+
+    #[test]
+    fn a_copy_is_made_a_phone_then_put_then_has_it_destroyed() {
+        assert_eq!(copy_act(None, None), None);
+        assert_eq!(copy_act(None, Some(9)), Some(CopyAct::Create(9)));
+        assert_eq!(copy_act(Some(9), Some(9)), None);
+        assert_eq!(copy_act(Some(9), Some(13)), Some(CopyAct::Put(13)));
+        assert_eq!(copy_act(Some(13), None), Some(CopyAct::Destroy));
+        // Sent: the states the network carries, never away.
+        assert_eq!(wire(-1), None);
+        assert_eq!(wire(9), Some(9));
+        assert_eq!(wire(14), Some(14));
+        assert_eq!(wire(7), None);
+        assert_eq!(wire(300), None);
     }
 
     #[test]
