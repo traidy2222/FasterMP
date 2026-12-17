@@ -173,13 +173,23 @@ pub enum CopyAct {
     Destroy,
 }
 
-/// From the state put on the copy to the one its player is in.
+/// From the state put on the copy to the one its player is in. A copy
+/// without a phone is not made one only to put it away (5, 14).
 pub fn copy_act(put: Option<i8>, want: Option<i8>) -> Option<CopyAct> {
     match (put, want) {
+        (None, Some(5 | 14)) => None,
         (None, Some(s)) => Some(CopyAct::Create(s)),
         (Some(p), Some(s)) if p != s => Some(CopyAct::Put(s)),
         (Some(_), None) => Some(CopyAct::Destroy),
         _ => None,
+    }
+}
+
+/// While `gamephone held log on`: what was done to a copy's phone, and the
+/// state the game reads on it after.
+pub fn copy_log(m: &Mod, ped: Guid, what: &str, read: Option<i32>) {
+    if LOGGING.load(Ordering::Acquire) {
+        m.log(&format!("phone copy {ped}: {what}; reads {}", show(read)));
     }
 }
 
@@ -264,6 +274,10 @@ mod tests {
         assert_eq!(copy_act(Some(9), Some(9)), None);
         assert_eq!(copy_act(Some(9), Some(13)), Some(CopyAct::Put(13)));
         assert_eq!(copy_act(Some(13), None), Some(CopyAct::Destroy));
+        // Closing: put on a phone that is out, never made for it.
+        assert_eq!(copy_act(None, Some(5)), None);
+        assert_eq!(copy_act(None, Some(14)), None);
+        assert_eq!(copy_act(Some(9), Some(5)), Some(CopyAct::Put(5)));
         // Sent: the states the network carries, never away.
         assert_eq!(wire(-1), None);
         assert_eq!(wire(9), Some(9));
