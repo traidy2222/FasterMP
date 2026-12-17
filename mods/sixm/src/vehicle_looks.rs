@@ -311,12 +311,19 @@ fn base_preset(want: &VehicleLooks, have: &VehicleLooks) -> Option<u32> {
         return None;
     }
     // A live patrol can be reported without a spawn preset. Only a
-    // recognised police model and kit can supply its missing base.
+    // recognised police model and kit can supply its missing base, and only
+    // that base: a named or script-set preset that `wants_preset` turned down
+    // keeps its provenance and never reaches the setter this way.
+    if names_version(want) || want.spawn_preset.is_some() {
+        return None;
+    }
     let &(_, _, base) = POLICE_BASES.iter().find(|&&(model, kit, _)| {
         want.model == model && want.kit == kit
     })?;
-    let preset = if want.preset == 0 { base } else { want.preset };
-    (preset != u32::MAX && preset != have.preset).then_some(preset)
+    if want.preset != 0 && want.preset != base {
+        return None;
+    }
+    (base != have.preset).then_some(base)
 }
 
 /// Items are only fitted on a copy whose kit is the sender's.
@@ -2926,7 +2933,13 @@ mod tests {
             other.model = model;
             other.kit = kit;
             other.preset = 17;
-            assert_eq!(base_preset(&other, &have), Some(17));
+            assert_eq!(base_preset(&other, &have), None, "only the listed base, never another preset");
+            other.preset = preset;
+            assert_eq!(base_preset(&other, &have), Some(preset));
+            let mut named = other.clone();
+            named.preset = 17;
+            named.spawn_preset = Some(17);
+            assert_eq!(base_preset(&named, &have), None, "a turned-down script preset keeps its provenance");
             let mut copy = FakeCopy {
                 looks: have,
                 presets: vec![(preset, 99)],
