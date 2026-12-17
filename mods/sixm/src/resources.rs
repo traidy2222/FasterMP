@@ -285,6 +285,8 @@ struct Shared {
     /// The running resources' own commands, with the resource each is from,
     /// for `commands()`.
     commands: Vec<(sixm_script::CommandInfo, String)>,
+    /// What the server's scripts keep on players, as far as this game may see.
+    player_data: crate::player_data::Known,
 }
 
 impl Shared {
@@ -2435,6 +2437,7 @@ impl Runtime {
             Event::Disconnected(_) | Event::Refused(_) => {
                 self.check_intent(None);
                 self.server = None;
+                self.shared.borrow_mut().player_data.clear();
                 // An ended connection ends its resources.
                 let names: Vec<String> = self.running.keys().cloned().collect();
                 for n in names {
@@ -2473,6 +2476,13 @@ impl Runtime {
                 self.wanted.remove(&b.name);
                 keep(m, &b);
                 self.start(m, b);
+            }
+            // The server's own: resources read it with `player_data.get`.
+            Event::Script { name, args } if name == crate::player_data::EVENT => {
+                let changes = self.shared.borrow_mut().player_data.apply(&args);
+                for (id, key, value) in changes {
+                    self.fire_all(m, "player_data", &[Json::from(id), Json::from(key), value]);
+                }
             }
             Event::Script { name, args } if name == "moderation:move" => {
                 if self.running.contains_key("moderation") { self.movement(args); }
@@ -3568,6 +3578,13 @@ impl Runtime {
                 .map(|r| r.as_millis().min(99_999) as u32);
             let server = crate::browse::current_name();
             to_lua(lua, &serde_json::json!({ "mode": mode, "latency": latency, "server": server }))
+        })?;
+        let data = self.shared.clone();
+        vm.function("player_data", "get", move |lua, (id, key): (u32, String)| {
+            match data.borrow().player_data.get(id, &key) {
+                Some(v) => to_lua(lua, v),
+                None => Ok(Value::Nil),
+            }
         })?;
         vm.function("", "me", move |lua, ()| match &shared.borrow().me {
             Some((id, name)) => to_lua(lua, &serde_json::json!({"id": id, "name": name})),
