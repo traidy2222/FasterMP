@@ -10,20 +10,22 @@ Tested in the game: six kiosks along the shore showed a diamond instead, from th
 
 - **Can:** change the position and the normal of every corner, and which corners make each
   triangle. A shape can have **any number of corners and triangles**, more or fewer than the
-  stock part (up to about 65,000 each per part, and the 2 MiB file limit), inside the stock
-  part's box.
+  stock part (up to about 65,000 each per part, and the 2 MiB file limit), and **as large as you
+  like** (within 1000 m of the part's origin).
   - When the game's table for the part can be found, the shape goes in **grown**. FasterMP
     makes whole blocks of its own, with clusters of its own, and the game copies them into memory
     it allocates and frees itself. `models` then shows `grown <n> corners <n> triangles` for the
     part.
+    A grown part that leaves the stock part's box gets a box of its own.
   - Otherwise it is fitted into the stock part in place, as before: at most as many corners and
-    triangles as the stock part, and each triangle inside one stock cluster.
+    triangles as the stock part, inside its box, and each triangle inside one stock cluster.
   - `models grow off` turns growing off for later loads (`models grow on` brings it back).
 - **Keeps:** the stock colours and materials, and its collision. A grown corner takes the
   surface (colour and material) of the stock corner nearest to it. The stock shape's collision
   stays, so your shape can't be walked through differently.
-- **Can't yet:** shapes outside the stock box, new models (a new name), and pictures. Parts
-  with more than three corner planes are only fitted in place.
+- **Can't yet:** new models (a new name) and pictures. Parts with more than three corner planes
+  are only fitted in place. Collision stays the stock part's, so a much larger shape can be walked
+  through where the stock one wasn't.
 - **Runners:** works on any runner that runs this build of the game, not only larp. FasterMP finds
   the game by its own code, whatever the runner calls it. Nothing is changed if:
   - `models` says "the game isn't found": the runner loads it where FasterMP can't see it.
@@ -79,7 +81,7 @@ A model file is the list entry from step 2 plus your shape, as JSON:
   "faces": [[0, 1, 2], ...]}]}
 ```
 
-- `corners` holds each corner's position and unit normal, inside `low`/`high`. `faces` lists
+- `corners` holds each corner's position and unit normal. `low`/`high` is the stock part's box (from `models watch`); corners may go outside it (the part then goes in grown). `faces` lists
   three corner numbers per triangle.
 - Limits: up to 8 files and 2 MiB per resource, and 64 parts per file. A part can have more
   corners and triangles than the stock part when it goes in grown (see above).

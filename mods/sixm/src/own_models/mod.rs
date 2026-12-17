@@ -610,7 +610,7 @@ mod sent_tests {
         let parts = super::sent(&data()).unwrap();
         assert_eq!(parts.len(), 1);
         assert_eq!(parts[0].0.corners[2].position, [0., 1., 2.]);
-        for (from, to) in [("[0,1,2,0,0,1]", "[0,1,3,0,0,1]"), ("[[0,1,2]]", "[[0,1,5]]"), ("\"version\":1", "\"version\":2"), (SHA, "x")] {
+        for (from, to) in [("[0,1,2,0,0,1]", "[0,1,3000,0,0,1]"), ("[[0,1,2]]", "[[0,1,5]]"), ("\"version\":1", "\"version\":2"), (SHA, "x")] {
             assert!(super::sent(&data().replacen(from, to, 1)).is_err(), "{to}");
         }
     }

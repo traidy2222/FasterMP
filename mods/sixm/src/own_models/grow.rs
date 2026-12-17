@@ -138,18 +138,44 @@ pub(super) fn corners(plan: &Plan, p: &Part, stock: &[u8], s: super::format::Sto
     }
     let (stock_normals, stock_surface) = ((word(stock, 8)? >> 7) as usize, (word(stock, 4)? >> 7) as usize);
     let stock_word = |plane: usize, i: usize| word(stock, plane + 4 * i);
-    let stock_codes: Vec<[i64; 3]> = (0..n0)
-        .map(|i| {
-            let u = u64::from_le_bytes(stock[128 + 8 * i..136 + 8 * i].try_into().unwrap_or_default());
-            [(u >> 48) as i64, (((u >> 32) & 0xffff) << 8 | (u & 255)) as i64, ((u >> 8) & 0xff_ffff) as i64]
-        })
-        .collect();
-    let unpack = |u: u64| [(u >> 48) as i64, (((u >> 32) & 0xffff) << 8 | (u & 255)) as i64, ((u >> 8) & 0xff_ffff) as i64];
     let mut out = stock[..128].to_vec();
     let d = |at: usize, format: u32| ((at as u32) << 7) | format;
     for (k, w) in [d(128, 0x42), d(128 + 12 * n, 0x26), d(128 + 8 * n, 0x21), 0, 0, 0, 0, 0].into_iter().enumerate() {
         out[4 * k..4 * k + 4].copy_from_slice(&w.to_le_bytes());
     }
+    // The stock box and transform when every corner fits them, else a transform of our own over
+    // the part's own box: then the shape may be larger than the stock one.
+    let used = || plan.slots.iter().map(|&i| p.corners[i as usize].position);
+    let own = if used().all(|v| code(stock, v, s).is_ok()) {
+        s
+    } else {
+        let (mut low, mut high) = ([f32::MAX; 3], [f32::MIN; 3]);
+        for v in used() {
+            for a in 0..3 {
+                low[a] = low[a].min(v[a]);
+                high[a] = high[a].max(v[a]);
+            }
+        }
+        for a in 0..3 {
+            let most = if a == 0 { 65535. } else { 16_777_215. };
+            let step = ((high[a] - low[a]) / most).max(1e-7) * 1.0001;
+            out[96 + 4 * (2 - a)..100 + 4 * (2 - a)].copy_from_slice(&low[a].to_bits().to_le_bytes());
+            out[96 + 4 * (6 - a)..100 + 4 * (6 - a)].copy_from_slice(&step.to_bits().to_le_bytes());
+            high[a] = low[a] + step * most;
+        }
+        super::format::Stock { low, high, ..s }
+    };
+    // Where the stock corners are, for the surface each of ours takes.
+    let stock_at: Vec<[f32; 3]> = {
+        let f = |j: usize| word(stock, 96 + 4 * j).map(f32::from_bits).unwrap_or(0.);
+        (0..n0)
+            .map(|i| {
+                let u = u64::from_le_bytes(stock[128 + 8 * i..136 + 8 * i].try_into().unwrap_or_default());
+                let q = [(u >> 48) as f32, (((u >> 32) & 0xffff) << 8 | (u & 255)) as f32, ((u >> 8) & 0xff_ffff) as f32];
+                [0, 1, 2].map(|a| f(2 - a) + f(6 - a) * q[a])
+            })
+            .collect()
+    };
     out.resize(128 + 16 * n, 0);
     // Each part corner once: its code, normal word and surface word.
     let mut done: HashMap<u32, (u64, u32, u32)> = HashMap::new();
@@ -158,17 +184,16 @@ pub(super) fn corners(plan: &Plan, p: &Part, stock: &[u8], s: super::format::Sto
             Some(&v) => v,
             None => {
                 let c = &p.corners[i as usize];
-                let packed = code(stock, c.position, s)?;
+                let packed = code(&out, c.position, own)?;
                 let o = oct(c.normal);
-                let near = |f: &dyn Fn(usize) -> i64| (0..n0).min_by_key(|&j| f(j)).unwrap_or(0);
+                let near = |f: &dyn Fn(usize) -> f32| (0..n0).min_by(|&x, &y| f(x).total_cmp(&f(y))).unwrap_or(0);
                 // The top bits of a normal word go with the normal: those of the stock corner
                 // facing most nearly the same way.
                 let facing = near(&|j| {
                     let w = stock_word(stock_normals, j).unwrap_or(0);
-                    ((w & 1023) as i64 - (o & 1023) as i64).abs() + ((w >> 10 & 1023) as i64 - (o >> 10 & 1023) as i64).abs()
+                    ((w & 1023) as f32 - (o & 1023) as f32).abs() + ((w >> 10 & 1023) as f32 - (o >> 10 & 1023) as f32).abs()
                 });
-                let here = unpack(packed);
-                let closest = near(&|j| (0..3).map(|a| (stock_codes[j][a] - here[a]).abs()).sum());
+                let closest = near(&|j| (0..3).map(|a| (stock_at[j][a] - c.position[a]).powi(2)).sum());
                 let v = (packed, stock_word(stock_normals, facing)? & !0xfffff | o, stock_word(stock_surface, closest)?);
                 done.insert(i, v);
                 v
@@ -397,9 +422,13 @@ mod tests {
         let mut five = stock_corners(8);
         five[12..16].copy_from_slice(&(((128 + 16 * 8) << 7 | 0x28) as u32).to_le_bytes());
         assert!(corners(&plan(&p).unwrap().padded(8).unwrap(), &p, &five, box_stock()).is_err());
+        // Outside the stock box: a transform of its own, and every corner reads back.
         let mut outside = p.clone();
-        outside.corners[0].position = [2., 0., 0.];
-        assert!(corners(&plan(&outside).unwrap(), &outside, &stock_corners(8), box_stock()).is_err());
+        outside.corners[0].position = [3., -2., 7.5];
+        let c = corners(&plan(&outside).unwrap().padded(8).unwrap(), &outside, &stock_corners(8), box_stock()).unwrap();
+        let (n, _) = layout(&c).unwrap();
+        let (low, high) = bounds(&c, n).unwrap();
+        assert!((low[1] + 2.).abs() < 1e-3 && (high[0] - 3.).abs() < 1e-3 && (high[2] - 7.5).abs() < 1e-3, "{low:?} {high:?}");
         assert!(plan(&grid(250)).is_err(), "more than 65,535 corners after clustering");
     }
 }
