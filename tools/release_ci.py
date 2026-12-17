@@ -148,6 +148,10 @@ def check(tag, build):
     want = {f: sha(b) for f, b in data.items()}
     if os.path.exists(elf):
         want['sixm-bridge-ps5.elf'] = sha(open(elf, 'rb').read())
+    # And the Linux server, when it was built.
+    linux = os.path.join(OUT, 'sixm-server-linux-x64.tar.gz')
+    if os.path.exists(linux):
+        want['sixm-server-linux-x64.tar.gz'] = sha(open(linux, 'rb').read())
     ok('the checksum list is right', sums == want, ', '.join(sorted(set(sums) ^ set(want))) or 'a hash differs')
     if bad:
         fail(f'NOT READY: {len(bad)} wrong')
