@@ -95,6 +95,11 @@ pub(crate) fn size_text(bytes: u64) -> String {
 fn answer_files(m: &Mod, choice: &str, code: &str) -> Result<(), String> {
     match choice {
         "leave" => {
+            // Only for the question still asked: a Leave from an old page (a question
+            // from an earlier connection) never drops the one the player is in now.
+            if net::download_prompt().is_none_or(|p| p.code != code) {
+                return Err("That question has ended.".into());
+            }
             leave(m);
             Ok(())
         }

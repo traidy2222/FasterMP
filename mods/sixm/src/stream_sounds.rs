@@ -323,12 +323,14 @@ pub(crate) fn play(m: &Mod, owner: &str, path: &str, o: Options) -> Result<u32, 
     }
     let mut g = library();
     let lib = g.as_mut().expect("library");
-    let clip = lib.clip(owner, path)?;
+    // The rate check comes before any file is read, so a script can't make the
+    // game's tick read and check files faster than it may start sounds.
     if !allow(lib.starts.entry(owner.to_owned()).or_default(), clock()) {
         return Err(format!(
             "a resource starts at most {RATE_MOST} sounds in {RATE_SECONDS} seconds"
         ));
     }
+    let clip = lib.clip(owner, path)?;
     lib.next = lib.next.wrapping_add(1).max(1);
     let id = lib.next;
     drop(g);
