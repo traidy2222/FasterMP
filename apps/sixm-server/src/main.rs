@@ -148,6 +148,13 @@ struct Args {
     /// Free roam pedestrian cap, from 0 to 1.
     #[arg(long, default_value = "1")]
     people: larp_net::proto::Density,
+    /// Highest wanted level allowed when wanted is enabled, from 0 to 6.
+    #[arg(
+        long,
+        default_value_t = larp_net::MAX_WANTED_LEVEL,
+        value_parser = clap::value_parser!(u8).range(0..=6),
+    )]
+    max_wanted: u8,
     /// Players near each other each keep their own people instead of sharing one set.
     #[arg(long)]
     own_peds: bool,
@@ -544,8 +551,16 @@ fn main() {
             }
         },
         None => {
-            let mut world = World { ms_per_minute: args.minute_ms, ambient: !args.no_ambient, empty_world: args.empty_world,
-                traffic: Some(args.traffic), people: Some(args.people), ..World::default() };
+            let mut world = World {
+                ms_per_minute: args.minute_ms,
+                ambient: !args.no_ambient,
+                empty_world: args.empty_world,
+                traffic: Some(args.traffic),
+                people: Some(args.people),
+                wanted: Some(!args.no_wanted),
+                max_wanted: Some(args.max_wanted),
+                ..World::default()
+            };
             if let Err(e) = set_time(&mut world, &args.time) {
                 return stop(format!("--time: {e}"));
             }
@@ -760,13 +775,33 @@ fn set_time(world: &mut World, t: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn wanted_status(w: &World) -> String {
+    format!(
+        "wanted: {} (max {})",
+        if w.effective_wanted() { "on" } else { "off" },
+        w.max_wanted
+            .unwrap_or(larp_net::MAX_WANTED_LEVEL)
+            .min(larp_net::MAX_WANTED_LEVEL),
+    )
+}
+
 fn show(w: &World) -> String {
     let weather = if w.weather == 0 { "each game's own".to_owned() } else { format!("{:08x}", w.weather) };
     let clock = if w.ms_per_minute == 0 { "stopped".to_owned() } else { format!("{} ms a minute", w.ms_per_minute) };
     let mode = if w.empty_world { ", empty world" } else { "" };
-    format!("{:02}:{:02} ({clock}), weather {weather}, ambient {}, traffic {}, people {}{mode}",
-        w.hour, w.minute, if w.ambient { "on" } else { "off" },
-        w.traffic.map_or(1.0, |v| v.value()), w.people.map_or(1.0, |v| v.value()))
+    let wanted = if w.effective_wanted() {
+        format!("wanted on (max {})", w.effective_max_wanted())
+    } else {
+        "wanted off".to_owned()
+    };
+    format!(
+        "{:02}:{:02} ({clock}), weather {weather}, ambient {}, traffic {}, people {}, {wanted}{mode}",
+        w.hour,
+        w.minute,
+        if w.ambient { "on" } else { "off" },
+        w.traffic.map_or(1.0, |v| v.value()),
+        w.people.map_or(1.0, |v| v.value()),
+    )
 }
 
 /// The admins, and the file they are kept in.
@@ -903,6 +938,24 @@ fn admin(server: &larp_net::server::Server, admins: &Admins, line: &str) -> Opti
             "on" | "off" => show(&server.set_world(|w| w.ambient = rest == "on")),
             _ => "ambient on|off".into(),
         },
+        "wanted" => match rest {
+            "" => wanted_status(&server.world()),
+            "on" => wanted_status(&server.set_world(|w| {
+                w.wanted = Some(true);
+                if w.max_wanted.is_none() {
+                    w.max_wanted = Some(larp_net::MAX_WANTED_LEVEL);
+                }
+            })),
+            "off" => wanted_status(&server.set_world(|w| {
+                w.wanted = Some(false);
+            })),
+            _ => match rest.strip_prefix("max ").and_then(|s| s.trim().parse::<u8>().ok()) {
+                Some(n) if n <= larp_net::MAX_WANTED_LEVEL => {
+                    wanted_status(&server.set_world(|w| w.max_wanted = Some(n)))
+                }
+                _ => "use: wanted [on|off|max 0..6]".into(),
+            },
+        },
         "anticheat" => match rest {
             "" => format!("anticheat: {}", server.anticheat().as_str()),
             "off" | "log" | "on" | "kick" => {
@@ -940,7 +993,7 @@ fn admin(server: &larp_net::server::Server, admins: &Admins, line: &str) -> Opti
             Ok(id) if server.remove_object(id) => format!("object {id} removed"),
             _ => format!("no object `{rest}`"),
         },
-        "help" => "check | rules [reload] | anticheat [off|log|kick] | who [home|private|everyone] | invite | world | time HH:MM | weather [instant] <name|hex|none> | weather cycle | ambient on|off | traffic <0..1> | people <0..1> | players | objects | remove <id> | \
+        "help" => "check | rules [reload] | anticheat [off|log|kick] | who [home|private|everyone] | invite | world | time HH:MM | weather [instant] <name|hex|none> | weather cycle | ambient on|off | traffic <0..1> | people <0..1> | wanted [on|off|max 0..6] | players | objects | remove <id> | \
 admin [add|remove <player>] | resources | start <name> | stop <name> | restart <name> | refresh | <a resource's command>"
             .into(),
         _ => return None,
@@ -2357,4 +2410,90 @@ fn bot_shove_needs_negotiation_and_never_deals_damage() {
     assert!(push.valid_shove() && !push.ragdoll);
     assert_eq!(push.shove_id, Some(9));
     assert_eq!(push.at, [1.; 3]);
+}
+
+#[cfg(test)]
+mod wanted_console_tests {
+    use super::*;
+
+    #[test]
+    fn wanted_console_command_updates_world_and_reports_status() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let options = ServerOptions {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            max_players: 8,
+            ..Default::default()
+        };
+        let server = rt
+            .block_on(larp_net::server::start(options, |_| {}))
+            .unwrap();
+        let admins = Admins {
+            keys: resources::Admins::default(),
+            file: "admins.txt".into(),
+        };
+        assert_eq!(
+            admin(&server, &admins, "wanted").as_deref(),
+            Some("wanted: on (max 6)")
+        );
+        assert!(
+            admin(&server, &admins, "world")
+                .unwrap()
+                .contains("wanted on (max 6)")
+        );
+        assert!(
+            admin(&server, &admins, "help")
+                .unwrap()
+                .contains("wanted [on|off|max 0..6]")
+        );
+
+        assert_eq!(
+            admin(&server, &admins, "wanted max 6").as_deref(),
+            Some("wanted: on (max 6)")
+        );
+        assert_eq!(server.world().max_wanted, Some(6));
+
+        assert_eq!(
+            admin(&server, &admins, "wanted max 3").as_deref(),
+            Some("wanted: on (max 3)")
+        );
+        assert_eq!(server.world().max_wanted, Some(3));
+        assert!(
+            admin(&server, &admins, "world")
+                .unwrap()
+                .contains("wanted on (max 3)")
+        );
+
+        assert_eq!(
+            admin(&server, &admins, "wanted off").as_deref(),
+            Some("wanted: off (max 3)")
+        );
+        assert_eq!(server.world().wanted, Some(false));
+        assert_eq!(server.world().max_wanted, Some(3));
+        assert!(
+            admin(&server, &admins, "world")
+                .unwrap()
+                .contains("wanted off")
+        );
+
+        assert_eq!(
+            admin(&server, &admins, "wanted on").as_deref(),
+            Some("wanted: on (max 3)")
+        );
+        assert_eq!(server.world().wanted, Some(true));
+        assert_eq!(server.world().max_wanted, Some(3));
+
+        for bad in [
+            "wanted max 7",
+            "wanted max -1",
+            "wanted max",
+            "wanted maybe",
+        ] {
+            assert_eq!(
+                admin(&server, &admins, bad).as_deref(),
+                Some("use: wanted [on|off|max 0..6]"),
+                "{bad}"
+            );
+        }
+        assert_eq!(server.world().max_wanted, Some(3));
+    }
 }

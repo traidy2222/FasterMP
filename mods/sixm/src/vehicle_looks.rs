@@ -51,8 +51,15 @@ const VEHICLE_LOOKS_NOT_READY_RETRY: Duration = Duration::from_millis(250);
 const VEHICLE_LOOKS_MAX_NOT_READY_TRIES: u8 = 40;
 /// Retry interval after a pass whose items did not all read back yet.
 const VEHICLE_LOOKS_RETRY_INTERVAL: Duration = Duration::from_secs(2);
+/// Fast retry interval for initial passes on law vehicles while held stopped.
+const VEHICLE_LOOKS_FAST_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 /// Apply passes per looks version on a copy before logging once and stopping.
 const VEHICLE_LOOKS_MAX_APPLY_TRIES: u8 = 5;
+
+/// Preset hashes recorded in `crates/larp-mod-api/natives/ours.json`
+/// (`_APPLY_VEHICLE_PRESET_BY_HASH`) whose body is not drawn (Tempesta `0x1f500350`).
+/// Never dispatched from remote data.
+const KNOWN_BODYLESS_PRESETS: [u32; 1] = [0x1F50_0350];
 /// Wait between checks while a copy is moving or occupied.
 const VEHICLE_LOOKS_DEFER_RETRY: Duration = Duration::from_secs(1);
 /// Checks at [`VEHICLE_LOOKS_DEFER_RETRY`] before slowing down (3 minutes).
@@ -288,6 +295,38 @@ fn wants_preset(want: &VehicleLooks, have: &VehicleLooks) -> bool {
             || want.spawn_preset == Some(want.preset) && !kit_matches(want.kit, have.kit))
 }
 
+/// Picks the preset hash to dispatch before part fitting, if any.
+///
+/// - Rejects [`KNOWN_BODYLESS_PRESETS`] unconditionally.
+/// - Preserves [`wants_preset`] for script-spawned versions and late-joiner `spawn_preset` looks.
+/// - When `allow_law_kit_preset` is set (server-verified remote law vehicles), also allows a
+///   cross-kit preset swap (`!kit_matches(want.kit, have.kit)`) so dual-kit pursuit cruisers
+///   can switch from their civilian default kit into their police kit before fitting catalog-vetted
+///   parts. Same-kit copies never swap presets — catalog-vetted parts handle liveries and lightbars.
+fn select_preset(
+    want: &VehicleLooks,
+    have: &VehicleLooks,
+    allow_law_kit_preset: bool,
+) -> Option<u32> {
+    if KNOWN_BODYLESS_PRESETS.contains(&want.preset) {
+        return None;
+    }
+    if wants_preset(want, have) {
+        return Some(want.preset);
+    }
+    if allow_law_kit_preset
+        && want.kit != 0
+        && want.kit != u32::MAX
+        && !kit_matches(want.kit, have.kit)
+        && want.preset != 0
+        && want.preset != u32::MAX
+        && want.preset != have.preset
+    {
+        return Some(want.preset);
+    }
+    None
+}
+
 /// Items are only fitted on a copy whose kit is the sender's.
 #[inline]
 pub fn kit_matches(want: u32, have: u32) -> bool {
@@ -350,6 +389,8 @@ pub struct VehicleLooksApplyReport {
     pub exact: bool,
     /// The preset was asked for and does not read back yet.
     pub preset_waits: bool,
+    /// Preset hash already dispatched while waiting for it to stream in.
+    pub preset_dispatched: Option<u32>,
 }
 
 /// Outcome returned by [`apply_detailed`].
@@ -479,7 +520,9 @@ impl CopyMods for LiveCopy<'_> {
     }
 
     fn apply_preset(&mut self, preset: u32) -> bool {
-        crate::paint_factory::preset_supported()
+        preset != 0
+            && !KNOWN_BODYLESS_PRESETS.contains(&preset)
+            && crate::paint_factory::preset_supported()
             && self.m.native_exists(n::_APPLY_VEHICLE_PRESET_BY_HASH)
             && self
                 .m
@@ -518,6 +561,7 @@ impl CopyMods for LiveCopy<'_> {
 /// `awaiting` and `siren_on` carry items dispatched by earlier passes and the
 /// siren state from before them: the add native queues its work, so its result
 /// may only show on a later readback.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_detailed(
     m: &Mod,
     car: Guid,
@@ -525,6 +569,8 @@ pub(crate) fn apply_detailed(
     want: &VehicleLooks,
     awaiting: &[u32],
     siren_on: bool,
+    allow_law_kit_preset: bool,
+    preset_dispatched: Option<u32>,
 ) -> VehicleLooksApplyOutcome {
     if !car.is_some() || model == 0 {
         return VehicleLooksApplyOutcome::Skipped("invalid vehicle handle or model");
@@ -583,6 +629,9 @@ pub(crate) fn apply_detailed(
         && s.has_draw_handler
         && model_loaded
     {
+        if KNOWN_BODYLESS_PRESETS.contains(&want.preset) {
+            return VehicleLooksApplyOutcome::Skipped("bodyless preset");
+        }
         let sent = LiveCopy { m, car, model }.apply_preset(want.preset);
         // A call that did not go out is tried again; one that did is not read.
         return VehicleLooksApplyOutcome::Applied(VehicleLooksApplyReport {
@@ -608,6 +657,8 @@ pub(crate) fn apply_detailed(
         have,
         awaiting,
         siren_on,
+        allow_law_kit_preset,
+        preset_dispatched,
         crate::paint_factory::catalog_slot,
         paint_ok,
     )
@@ -624,21 +675,31 @@ pub(crate) fn apply_detailed(
 /// until the siren has been turned back on after the last awaited item
 /// landed. An item that lands on a later frame shows in `have`, after the
 /// siren already went off, so the siren is never read again to decide this.
+#[allow(clippy::too_many_arguments)]
 fn fit_copy(
     copy: &mut impl CopyMods,
     want: &VehicleLooks,
     have: VehicleLooks,
     awaiting: &[u32],
     siren_on: bool,
+    allow_law_kit_preset: bool,
+    preset_dispatched: Option<u32>,
     slot_of: impl Fn(u32) -> Option<u32>,
     paint_ok: impl Fn(u32) -> bool,
 ) -> VehicleLooksApplyOutcome {
     let (mut have, mut siren_on) = (have, siren_on);
-    if wants_preset(want, &have) {
+    let mut tried_siren_reassert = false;
+    let mut siren_reasserted = false;
+    if let Some(target_preset) = select_preset(want, &have, allow_law_kit_preset) {
         siren_on |= copy.siren_on();
-        let sent = copy.apply_preset(want.preset);
+        let already_sent = preset_dispatched == Some(target_preset);
+        let sent = already_sent || copy.apply_preset(target_preset);
+        let kit_differed = !names_version(want) && !kit_matches(want.kit, have.kit);
+        let landed = |now: &VehicleLooks| {
+            now.preset == target_preset || (kit_differed && kit_matches(want.kit, now.kit))
+        };
         match copy.read() {
-            Some(now) if sent && now.preset == want.preset => have = now,
+            Some(now) if sent && landed(&now) => have = now,
             _ => {
                 return VehicleLooksApplyOutcome::Applied(VehicleLooksApplyReport {
                     kit: have.kit,
@@ -647,18 +708,26 @@ fn fit_copy(
                     siren_on,
                     remaining_missing: want.parts.len(),
                     preset_waits: true,
+                    preset_dispatched: sent.then_some(target_preset),
                     ..VehicleLooksApplyReport::default()
                 });
             }
         }
         if siren_on {
-            siren_on = !copy.reassert_siren();
+            tried_siren_reassert = true;
+            siren_reasserted = copy.reassert_siren();
+            siren_on = !siren_reasserted;
         }
     }
     if names_version(want) {
+        if siren_on && !tried_siren_reassert {
+            siren_reasserted = copy.reassert_siren();
+            siren_on = !siren_reasserted;
+        }
         return VehicleLooksApplyOutcome::Applied(VehicleLooksApplyReport {
             kit: have.kit,
             siren_on,
+            siren_reasserted,
             converged: true,
             exact: true,
             ..VehicleLooksApplyReport::default()
@@ -724,10 +793,12 @@ fn fit_copy(
     report.exact = vetted.dropped == 0 && holds_exactly(want, &after);
     // Turn it back on when an item landed, and once nothing is awaited any
     // more until a call goes through.
-    if siren_on && (report.confirmed > 0 || waiting.is_empty()) {
-        report.siren_reasserted = copy.reassert_siren();
+    let mut reasserted_now = false;
+    if siren_on && (report.confirmed > 0 || (waiting.is_empty() && !tried_siren_reassert)) {
+        reasserted_now = copy.reassert_siren();
     }
-    report.siren_on = siren_on && (!waiting.is_empty() || !report.siren_reasserted);
+    report.siren_reasserted = siren_reasserted || reasserted_now;
+    report.siren_on = siren_on && (!waiting.is_empty() || !reasserted_now);
     report.awaiting = waiting;
     VehicleLooksApplyOutcome::Applied(report)
 }
@@ -1159,6 +1230,9 @@ pub struct RemoteVehicleLooksState {
     logged_slow: bool,
     awaiting: Vec<u32>,
     siren_on: bool,
+    allow_law_kit_preset: bool,
+    fast_retry: bool,
+    preset_dispatched: Option<u32>,
 }
 
 impl RemoteVehicleLooksState {
@@ -1176,6 +1250,22 @@ impl RemoteVehicleLooksState {
     #[inline]
     pub const fn is_done(&self) -> bool {
         self.done
+    }
+
+    /// `true` once this copy has no pending initial apply (finished, skipped,
+    /// invalid, or already dispatched an apply pass).
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn is_settled(&self) -> bool {
+        self.done || self.desired.is_none() || self.apply_tries > 0
+    }
+
+    /// `true` once a law vehicle copy has finished its full preset kit-swap +
+    /// part-fit sequence (or terminated/skipped), never releasing early while a
+    /// preset or first-pass lightbar/livery fit is still pending.
+    #[inline]
+    pub(crate) fn is_law_settled(&self) -> bool {
+        self.done || self.desired.is_none()
     }
 
     /// Hands over the work still owed on this copy (when the car changes role).
@@ -1260,6 +1350,7 @@ impl RemoteVehicleLooksState {
         self.exact = false;
         self.logged_terminal = false;
         self.logged_slow = false;
+        self.preset_dispatched = None;
     }
 
     /// Returns `true` when an apply pass is due for a live copy of `copy_model` at `now`.
@@ -1357,6 +1448,11 @@ impl RemoteVehicleLooksState {
                 self.awaiting = report.awaiting.clone();
                 // Kept until the siren is back on, however many passes that takes.
                 self.siren_on = report.siren_on;
+                self.preset_dispatched = if report.preset_waits {
+                    report.preset_dispatched
+                } else {
+                    None
+                };
                 let out_of_tries = self.apply_tries >= VEHICLE_LOOKS_MAX_APPLY_TRIES;
                 if report.converged && (!self.siren_on || out_of_tries) {
                     self.done = true;
@@ -1395,7 +1491,12 @@ impl RemoteVehicleLooksState {
                 } else if report.preset_waits {
                     self.next_try_at = Some(now + VEHICLE_LOOKS_NOT_READY_RETRY);
                 } else {
-                    self.next_try_at = Some(now + VEHICLE_LOOKS_RETRY_INTERVAL);
+                    let retry = if self.fast_retry && self.apply_tries <= 2 {
+                        VEHICLE_LOOKS_FAST_RETRY_INTERVAL
+                    } else {
+                        VEHICLE_LOOKS_RETRY_INTERVAL
+                    };
+                    self.next_try_at = Some(now + retry);
                 }
             }
         }
@@ -1427,8 +1528,19 @@ impl RemoteVehicleLooksState {
         model: u64,
         now: Instant,
     ) -> RemoteLooksStepResult {
+        let allow_law_kit_preset = self.allow_law_kit_preset;
+        let preset_dispatched = self.preset_dispatched;
         let step = self.pass(object_id, now, |want, awaiting, siren_on| {
-            apply_detailed(m, car, model, want, awaiting, siren_on)
+            apply_detailed(
+                m,
+                car,
+                model,
+                want,
+                awaiting,
+                siren_on,
+                allow_law_kit_preset,
+                preset_dispatched,
+            )
         });
         if let Some(ref line) = step.log_line {
             m.log(line);
@@ -1464,12 +1576,24 @@ fn reconcile(
     if !tracker.reconcile.is_due(model, now) || !take_frame_budget(false) {
         return;
     }
+    let preset_dispatched = tracker.reconcile.preset_dispatched;
     let held = reconcile_step(
         tracker,
         object_id,
         now,
         || read(m, car, model),
-        |want, awaiting, siren_on| apply_detailed(m, car, model, want, awaiting, siren_on),
+        |want, awaiting, siren_on| {
+            apply_detailed(
+                m,
+                car,
+                model,
+                want,
+                awaiting,
+                siren_on,
+                false,
+                preset_dispatched,
+            )
+        },
         |line| m.log(line),
     );
     if let Some(version) = held {
@@ -1585,7 +1709,10 @@ pub(crate) fn drive_remote(
     model: u64,
     looks: &VehicleLooks,
     priority: bool,
+    is_law: bool,
 ) -> RemoteLooksStepResult {
+    state.allow_law_kit_preset = is_law;
+    state.fast_retry = is_law;
     state.sync_entity(car);
     state.accept(owner_id, looks);
     state.step(m, object_id, car, model, priority, Instant::now())
@@ -2344,6 +2471,7 @@ mod tests {
         assert!(remote.is_due(cop_model, t0));
 
         // 1. NotReady schedules a 250 ms retry without logging.
+        assert!(!remote.is_settled());
         let nr = remote.record_outcome(
             9,
             VehicleLooksApplyOutcome::NotReady {
@@ -2355,6 +2483,7 @@ mod tests {
         );
         assert!(nr.log_line.is_none());
         assert!(!remote.is_done());
+        assert!(!remote.is_settled());
         assert!(!remote.is_due(cop_model, t0 + Duration::from_millis(100)));
         assert!(remote.is_due(cop_model, t0 + VEHICLE_LOOKS_NOT_READY_RETRY));
 
@@ -2383,6 +2512,7 @@ mod tests {
         };
         let s = remote.record_outcome(9, VehicleLooksApplyOutcome::Applied(queued), t);
         assert!(s.log_line.is_none());
+        assert!(remote.is_settled());
         assert_eq!(remote.awaiting, vec![0xAAAA_0002]);
         assert!(remote.siren_on);
         assert!(remote.is_due(cop_model, t + VEHICLE_LOOKS_RETRY_INTERVAL));
@@ -2665,7 +2795,7 @@ mod tests {
 
     fn fit(copy: &mut FakeCopy, want: &VehicleLooks) -> VehicleLooksApplyOutcome {
         let have = copy.looks.clone();
-        fit_copy(copy, want, have, &[], false, catalog, paint)
+        fit_copy(copy, want, have, &[], false, false, None, catalog, paint)
     }
 
     #[test]
@@ -2767,9 +2897,21 @@ mod tests {
         copy: &mut FakeCopy,
         at: Instant,
     ) -> RemoteLooksStepResult {
+        let allow_law_kit_preset = remote.allow_law_kit_preset;
+        let preset_dispatched = remote.preset_dispatched;
         remote.pass(7, at, |want, awaiting, siren_on| {
             let have = copy.read().expect("readable");
-            fit_copy(copy, want, have, awaiting, siren_on, catalog, paint)
+            fit_copy(
+                copy,
+                want,
+                have,
+                awaiting,
+                siren_on,
+                allow_law_kit_preset,
+                preset_dispatched,
+                catalog,
+                paint,
+            )
         })
     }
 
@@ -2924,6 +3066,7 @@ mod tests {
         assert!(t.reconciling());
         let step = |t: &mut LocalVehicleLooksTracker, copy: &mut FakeCopy, at| {
             let reading = copy.read();
+            let preset_dispatched = t.reconcile.preset_dispatched;
             reconcile_step(
                 t,
                 npc,
@@ -2931,7 +3074,17 @@ mod tests {
                 || reading.clone(),
                 |want, awaiting, siren_on| {
                     let have = copy.read().expect("readable");
-                    fit_copy(copy, want, have, awaiting, siren_on, catalog, paint)
+                    fit_copy(
+                        copy,
+                        want,
+                        have,
+                        awaiting,
+                        siren_on,
+                        false,
+                        preset_dispatched,
+                        catalog,
+                        paint,
+                    )
                 },
                 |_| {},
             )
@@ -2990,6 +3143,7 @@ mod tests {
         assert!(!copy.siren);
         let at = t0 + VEHICLE_LOOKS_RETRY_INTERVAL;
         let reading = copy.read();
+        let preset_dispatched = sender.reconcile.preset_dispatched;
         let held = reconcile_step(
             &mut sender,
             npc,
@@ -2997,7 +3151,17 @@ mod tests {
             || reading.clone(),
             |want, awaiting, siren_on| {
                 let have = copy.read().expect("readable");
-                fit_copy(&mut copy, want, have, awaiting, siren_on, catalog, paint)
+                fit_copy(
+                    &mut copy,
+                    want,
+                    have,
+                    awaiting,
+                    siren_on,
+                    false,
+                    preset_dispatched,
+                    catalog,
+                    paint,
+                )
             },
             |_| {},
         );
@@ -3078,5 +3242,438 @@ mod tests {
         assert!(take_frame_budget(true));
         assert!(take_frame_budget(true));
         assert!(!take_frame_budget(false));
+    }
+
+    #[test]
+    fn known_bodyless_preset_is_never_dispatched_and_same_kit_swaps_are_law_only() {
+        const MODEL: u64 = 0xC09_0001;
+        const CIV_KIT: u32 = 0x100;
+        const POL_KIT: u32 = 0x900;
+        const CIV_PRESET: u32 = 0x10;
+        const POL_PRESET_A: u32 = 0x91;
+        const POL_PRESET_B: u32 = 0x92;
+        const BODYLESS: u32 = 0x1F50_0350;
+
+        assert_eq!(KNOWN_BODYLESS_PRESETS, [BODYLESS]);
+
+        let have = |kit: u32, preset: u32| VehicleLooks {
+            model: MODEL,
+            ..make_looks(kit, preset, Vec::new())
+        };
+
+        // Street cross-kit looks without spawn_preset keep #472's rule for non-law
+        // copies (None) while law copies (allow_same_kit_preset = true) still swap.
+        let cross_kit_want = VehicleLooks {
+            version: 1,
+            model: MODEL,
+            ..make_looks(POL_KIT, POL_PRESET_A, Vec::new())
+        };
+        assert_eq!(
+            select_preset(&cross_kit_want, &have(CIV_KIT, CIV_PRESET), false),
+            None
+        );
+        assert_eq!(
+            select_preset(&cross_kit_want, &have(CIV_KIT, CIV_PRESET), true),
+            Some(POL_PRESET_A)
+        );
+        // Script-spawned cross-kit looks (spawn_preset stamped by the server) work
+        // regardless of allow_same_kit_preset.
+        let spawned_cross_kit = VehicleLooks {
+            spawn_preset: Some(POL_PRESET_A),
+            ..cross_kit_want
+        };
+        assert_eq!(
+            select_preset(&spawned_cross_kit, &have(CIV_KIT, CIV_PRESET), false),
+            Some(POL_PRESET_A)
+        );
+        assert_eq!(
+            select_preset(&spawned_cross_kit, &have(CIV_KIT, CIV_PRESET), true),
+            Some(POL_PRESET_A)
+        );
+
+        // Same-kit preset swap is NEVER dispatched (even for law copies): once the kit
+        // matches, catalog-vetted parts handle liveries, lightbars, and paint directly.
+        let same_kit_want = VehicleLooks {
+            version: 1,
+            model: MODEL,
+            ..make_looks(POL_KIT, POL_PRESET_B, Vec::new())
+        };
+        assert_eq!(
+            select_preset(&same_kit_want, &have(POL_KIT, POL_PRESET_A), false),
+            None
+        );
+        assert_eq!(
+            select_preset(&same_kit_want, &have(POL_KIT, POL_PRESET_A), true),
+            None
+        );
+        assert_eq!(
+            select_preset(&same_kit_want, &have(POL_KIT, POL_PRESET_B), true),
+            None
+        );
+
+        // Missing or sentinel preset returns None even across kits.
+        for bad_preset in [0, u32::MAX] {
+            let want_missing = VehicleLooks {
+                version: 1,
+                model: MODEL,
+                ..make_looks(POL_KIT, bad_preset, Vec::new())
+            };
+            for allow_same_kit in [false, true] {
+                assert_eq!(
+                    select_preset(&want_missing, &have(CIV_KIT, CIV_PRESET), allow_same_kit),
+                    None
+                );
+            }
+        }
+
+        // KNOWN_BODYLESS_PRESETS (0x1f500350) is never selected or dispatched for cross-kit,
+        // same-kit, or names_version looks.
+        struct RecordingCopy {
+            looks: VehicleLooks,
+            presets_applied: Vec<u32>,
+        }
+        impl CopyMods for RecordingCopy {
+            fn siren_on(&mut self) -> bool {
+                false
+            }
+            fn add(&mut self, _item: u32) -> bool {
+                true
+            }
+            fn apply_preset(&mut self, preset: u32) -> bool {
+                self.presets_applied.push(preset);
+                true
+            }
+            fn set_dirt(&mut self, _level: f32) -> bool {
+                true
+            }
+            fn read(&mut self) -> Option<VehicleLooks> {
+                Some(self.looks.clone())
+            }
+            fn reassert_siren(&mut self) -> bool {
+                true
+            }
+        }
+
+        for &bodyless in &KNOWN_BODYLESS_PRESETS {
+            let want_cross_kit = VehicleLooks {
+                version: 1,
+                model: MODEL,
+                spawn_preset: Some(bodyless),
+                ..make_looks(POL_KIT, bodyless, Vec::new())
+            };
+            let want_same_kit = VehicleLooks {
+                version: 1,
+                model: MODEL,
+                ..make_looks(CIV_KIT, bodyless, Vec::new())
+            };
+            let want_named = VehicleLooks {
+                version: 1,
+                model: MODEL,
+                preset: bodyless,
+                ..Default::default()
+            };
+            assert!(names_version(&want_named));
+
+            for want in [&want_cross_kit, &want_same_kit, &want_named] {
+                for allow_same_kit in [false, true] {
+                    assert_eq!(
+                        select_preset(want, &have(CIV_KIT, CIV_PRESET), allow_same_kit),
+                        None
+                    );
+                    let mut copy = RecordingCopy {
+                        looks: have(CIV_KIT, CIV_PRESET),
+                        presets_applied: Vec::new(),
+                    };
+                    let current = copy.looks.clone();
+                    let _ = fit_copy(
+                        &mut copy,
+                        want,
+                        current,
+                        &[],
+                        false,
+                        allow_same_kit,
+                        None,
+                        catalog,
+                        paint,
+                    );
+                    assert!(
+                        copy.presets_applied.is_empty(),
+                        "bodyless preset {bodyless:#x} must never be dispatched"
+                    );
+                }
+            }
+        }
+    }
+
+    struct AsyncPresetCopy {
+        looks: VehicleLooks,
+        presets_applied: Vec<u32>,
+        added: Vec<u32>,
+        pending_kit: Option<(u32, u32)>,
+        immediate_kit: Option<(u32, u32)>,
+        queue_parts: bool,
+    }
+
+    impl AsyncPresetCopy {
+        fn new(looks: VehicleLooks, target_kit: u32) -> Self {
+            Self {
+                looks,
+                presets_applied: Vec::new(),
+                added: Vec::new(),
+                pending_kit: None,
+                immediate_kit: Some((target_kit, 0)),
+                queue_parts: false,
+            }
+        }
+
+        fn land_parts(&mut self) {
+            for &item in &self.added {
+                if let Some(slot) = catalog(item) {
+                    self.looks.parts.retain(|&(s, _)| s != slot);
+                    self.looks.parts.push((slot, item));
+                }
+            }
+            self.looks = self.looks.canonicalized();
+        }
+    }
+
+    impl CopyMods for AsyncPresetCopy {
+        fn siren_on(&mut self) -> bool {
+            false
+        }
+        fn add(&mut self, item: u32) -> bool {
+            self.added.push(item);
+            if !self.queue_parts
+                && let Some(slot) = catalog(item)
+            {
+                self.looks.parts.retain(|&(s, _)| s != slot);
+                self.looks.parts.push((slot, item));
+                self.looks = self.looks.canonicalized();
+            }
+            true
+        }
+        fn set_dirt(&mut self, _level: f32) -> bool {
+            true
+        }
+        fn read(&mut self) -> Option<VehicleLooks> {
+            Some(self.looks.clone())
+        }
+        fn reassert_siren(&mut self) -> bool {
+            true
+        }
+        fn apply_preset(&mut self, preset: u32) -> bool {
+            self.presets_applied.push(preset);
+            if let Some((kit, override_preset)) = self.immediate_kit {
+                let p = if override_preset != 0 {
+                    override_preset
+                } else {
+                    preset
+                };
+                self.pending_kit = Some((kit, p));
+            }
+            true
+        }
+    }
+
+    #[test]
+    fn law_preset_swaps_dispatch_once_across_async_polls_then_fit_parts_and_settle() {
+        const MODEL: u64 = 0xC09_0002;
+        const CIV_KIT: u32 = 0x100;
+        const POL_KIT: u32 = 0x900;
+        const CIV_PRESET: u32 = 0x1001;
+        const POL_PRESET: u32 = 0x9001;
+        const POL_PRESET_2: u32 = 0x9002;
+
+        let t0 = Instant::now();
+        let mut copy = AsyncPresetCopy::new(
+            VehicleLooks {
+                model: MODEL,
+                ..make_looks(CIV_KIT, CIV_PRESET, vec![(VEHICLE_LOOKS_SLOT_LIVERY, 0xB0)])
+            },
+            POL_KIT,
+        );
+        let want = VehicleLooks {
+            version: 1,
+            model: MODEL,
+            ..make_looks(
+                POL_KIT,
+                POL_PRESET,
+                vec![(VEHICLE_LOOKS_SLOT_LIVERY, 0xB5), (LIGHTBAR_SLOT, 0xC2)],
+            )
+        };
+        let mut remote = RemoteVehicleLooksState {
+            allow_law_kit_preset: true,
+            fast_retry: true,
+            ..RemoteVehicleLooksState::default()
+        };
+        remote.sync_entity(Guid { low: 1, high: 99 });
+        assert!(remote.accept(2, &want));
+        assert!(!remote.is_law_settled());
+
+        // Pass 1 (t0): civilian kit differs -> dispatches police preset once and waits.
+        let dispatched = remote.preset_dispatched;
+        let p1 = remote.pass(42, t0, |w, aw, s| {
+            let have = copy.read().unwrap();
+            fit_copy(&mut copy, w, have, aw, s, true, dispatched, catalog, paint)
+        });
+        assert!(!p1.counted_applied);
+        assert_eq!(copy.presets_applied, vec![POL_PRESET]);
+        assert_eq!(remote.preset_dispatched, Some(POL_PRESET));
+        assert!(!remote.is_law_settled());
+        assert!(!remote.is_due(MODEL, t0 + Duration::from_millis(100)));
+        assert!(remote.is_due(MODEL, t0 + VEHICLE_LOOKS_NOT_READY_RETRY));
+
+        // Pass 2 (t0 + 250 ms): still streaming in -> does NOT re-dispatch the preset.
+        let t1 = t0 + VEHICLE_LOOKS_NOT_READY_RETRY;
+        let dispatched = remote.preset_dispatched;
+        let p2 = remote.pass(42, t1, |w, aw, s| {
+            let have = copy.read().unwrap();
+            fit_copy(&mut copy, w, have, aw, s, true, dispatched, catalog, paint)
+        });
+        assert!(!p2.counted_applied);
+        assert_eq!(
+            copy.presets_applied,
+            vec![POL_PRESET],
+            "must not re-dispatch while streaming"
+        );
+        assert_eq!(remote.preset_dispatched, Some(POL_PRESET));
+        assert!(!remote.is_law_settled());
+
+        // Async kit swap completes in game before Pass 3.
+        let (new_kit, new_preset) = copy.pending_kit.take().unwrap();
+        copy.looks.kit = new_kit;
+        copy.looks.preset = new_preset;
+
+        // Pass 3 (t0 + 500 ms): kit matches POL_KIT -> fits exact livery & lightbar and settles.
+        let t2 = t1 + VEHICLE_LOOKS_NOT_READY_RETRY;
+        let dispatched = remote.preset_dispatched;
+        let p3 = remote.pass(42, t2, |w, aw, s| {
+            let have = copy.read().unwrap();
+            fit_copy(&mut copy, w, have, aw, s, true, dispatched, catalog, paint)
+        });
+        assert!(p3.counted_applied);
+        assert!(remote.is_done());
+        assert!(remote.is_law_settled());
+        assert_eq!(remote.preset_dispatched, None);
+        assert_eq!(copy.presets_applied, vec![POL_PRESET]);
+        assert_eq!(copy.added, vec![0xB5, 0xC2]);
+
+        // Same-kit law update (v2) with a different preset hash leaves the preset
+        // alone and applies the vetted livery & lightbar parts directly in one pass.
+        let want_v2 = VehicleLooks {
+            version: 2,
+            model: MODEL,
+            ..make_looks(
+                POL_KIT,
+                POL_PRESET_2,
+                vec![(VEHICLE_LOOKS_SLOT_LIVERY, 0xB6), (LIGHTBAR_SLOT, 0xC3)],
+            )
+        };
+        assert!(remote.accept(2, &want_v2));
+        assert!(!remote.is_law_settled());
+        let t3 = t2 + Duration::from_secs(1);
+        let dispatched = remote.preset_dispatched;
+        let s1 = remote.pass(42, t3, |w, aw, s| {
+            let have = copy.read().unwrap();
+            fit_copy(&mut copy, w, have, aw, s, true, dispatched, catalog, paint)
+        });
+        assert!(s1.counted_applied);
+        assert!(remote.is_law_settled());
+        assert_eq!(remote.preset_dispatched, None);
+        assert_eq!(
+            copy.presets_applied,
+            vec![POL_PRESET],
+            "same-kit law updates must not dispatch a new preset"
+        );
+        assert_eq!(copy.added, vec![0xB5, 0xC2, 0xB6, 0xC3]);
+    }
+
+    #[test]
+    fn law_copy_uses_fast_retry_and_stays_unsettled_until_queued_parts_land() {
+        const MODEL: u64 = 0xC09_0003;
+        const CIV_KIT: u32 = 0x100;
+        const POL_KIT: u32 = 0x900;
+        const CIV_PRESET: u32 = 0x1001;
+        const POL_PRESET: u32 = 0x9001;
+
+        let t0 = Instant::now();
+        let want = VehicleLooks {
+            version: 1,
+            model: MODEL,
+            ..make_looks(
+                POL_KIT,
+                POL_PRESET,
+                vec![(VEHICLE_LOOKS_SLOT_LIVERY, 0xB5), (LIGHTBAR_SLOT, 0xC2)],
+            )
+        };
+        let mut copy = AsyncPresetCopy::new(
+            VehicleLooks {
+                model: MODEL,
+                ..make_looks(CIV_KIT, CIV_PRESET, Vec::new())
+            },
+            POL_KIT,
+        );
+        copy.queue_parts = true;
+
+        let mut remote = RemoteVehicleLooksState {
+            allow_law_kit_preset: true,
+            fast_retry: true,
+            ..RemoteVehicleLooksState::default()
+        };
+        // Default state with no desired looks is law-settled.
+        assert!(remote.is_law_settled());
+        remote.sync_entity(Guid { low: 1, high: 120 });
+        assert!(remote.accept(2, &want));
+        assert!(!remote.is_law_settled());
+
+        // Pass 1 (t0): dispatches POL_PRESET asynchronously.
+        let dispatched = remote.preset_dispatched;
+        let _ = remote.pass(55, t0, |w, aw, s| {
+            let have = copy.read().unwrap();
+            fit_copy(&mut copy, w, have, aw, s, true, dispatched, catalog, paint)
+        });
+        assert_eq!(copy.presets_applied, vec![POL_PRESET]);
+        assert_eq!(remote.preset_dispatched, Some(POL_PRESET));
+        assert!(!remote.is_law_settled());
+
+        // Game lands POL_KIT / POL_PRESET before Pass 2.
+        let (new_kit, new_preset) = copy.pending_kit.take().unwrap();
+        copy.looks.kit = new_kit;
+        copy.looks.preset = new_preset;
+
+        // Pass 2 (t0 + 250 ms): kit & preset match -> dispatches queued parts (not yet read back).
+        // fast_retry schedules a 250 ms retry (not 2 s), and is_law_settled stays false.
+        let t1 = t0 + VEHICLE_LOOKS_NOT_READY_RETRY;
+        let dispatched = remote.preset_dispatched;
+        let p2 = remote.pass(55, t1, |w, aw, s| {
+            let have = copy.read().unwrap();
+            fit_copy(&mut copy, w, have, aw, s, true, dispatched, catalog, paint)
+        });
+        assert!(!p2.counted_applied);
+        assert_eq!(remote.preset_dispatched, None);
+        assert_eq!(copy.added, vec![0xB5, 0xC2]);
+        assert!(remote.is_settled());
+        assert!(
+            !remote.is_law_settled(),
+            "law vehicle must stay unsettled until parts read back converged"
+        );
+        assert!(!remote.is_due(MODEL, t1 + Duration::from_millis(100)));
+        assert!(
+            remote.is_due(MODEL, t1 + VEHICLE_LOOKS_FAST_RETRY_INTERVAL),
+            "fast_retry must schedule 250 ms retry for law copies"
+        );
+
+        // Parts finish streaming in -> Pass 3 confirms and settles.
+        copy.land_parts();
+        let t2 = t1 + VEHICLE_LOOKS_FAST_RETRY_INTERVAL;
+        let dispatched = remote.preset_dispatched;
+        let p3 = remote.pass(55, t2, |w, aw, s| {
+            let have = copy.read().unwrap();
+            fit_copy(&mut copy, w, have, aw, s, true, dispatched, catalog, paint)
+        });
+        assert!(p3.counted_applied);
+        assert!(remote.is_done());
+        assert!(remote.is_law_settled());
+        assert_eq!(copy.presets_applied, vec![POL_PRESET]);
     }
 }

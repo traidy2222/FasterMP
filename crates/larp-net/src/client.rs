@@ -61,6 +61,16 @@ pub enum Event {
     /// A shared object, new or with a new owner.
     Object(NetObject),
     Removed(u32),
+    /// Server requested setting the local player's wanted level (`0..=MAX_WANTED_LEVEL`).
+    WantedSet(u8),
+    /// Server requested clearing the local player's wanted level.
+    WantedClear,
+    /// Server updated the active pursuit cluster authority for our zone.
+    LawAuthority {
+        owner: Option<u32>,
+        level: u8,
+        involved: Vec<u32>,
+    },
 }
 
 impl std::fmt::Display for Event {
@@ -90,6 +100,22 @@ impl std::fmt::Display for Event {
             Event::Respawned(id) => write!(f, "#{id} respawned"),
             Event::Object(o) => write!(f, "object {} ({:?} {:x}) owned by #{}", o.id, o.kind, o.model, o.owner),
             Event::Removed(id) => write!(f, "object {id} removed"),
+            Event::WantedSet(level) => write!(f, "wanted level set to {level}"),
+            Event::WantedClear => write!(f, "wanted level cleared"),
+            Event::LawAuthority {
+                owner: Some(owner),
+                level,
+                involved,
+            } => write!(
+                f,
+                "law authority: owner #{owner}, level {level} ({} involved)",
+                involved.len(),
+            ),
+            Event::LawAuthority {
+                owner: None, level, ..
+            } => {
+                write!(f, "law authority cleared (level {level})")
+            }
         }
     }
 }
@@ -203,6 +229,12 @@ pub struct View {
     pub population_leader: Option<u32>,
     /// While ours: how many players near us show clones of our people.
     pub population_followers: u32,
+    /// Current pursuit cluster authority owner in our zone, if any.
+    pub law_owner: Option<u32>,
+    /// Highest active wanted level in our pursuit cluster (`0..=MAX_WANTED_LEVEL`).
+    pub law_cluster_level: u8,
+    /// Sorted player ids involved in our current pursuit cluster.
+    pub law_involved: Vec<u32>,
 }
 
 impl View {
@@ -414,10 +446,35 @@ enum Cmd {
     Radio(EntityRef, u32, VehicleRadio),
     /// A frame of voice, and whether the Radio key was held for it.
     Voice(u32, Vec<u8>, bool),
+    WantedChanged(u8),
+    Busted([f32; 3], u8),
+    PedKilled {
+        model: u64,
+        weapon: u64,
+        pos: [f32; 3],
+        is_law: bool,
+    },
+    ShareLaw {
+        kind: ObjectKind,
+        model: u64,
+        pos: [f32; 3],
+        heading: f32,
+        tag: u32,
+        law: crate::proto::LawUnit,
+    },
     Msg(ClientMsg),
     Object(u32, PlayerState),
     Close,
     Away,
+}
+
+struct HelloOffer {
+    outfits: Option<bool>,
+    street: bool,
+    build: Option<u32>,
+    things: bool,
+    share: bool,
+    mod_v1: Option<u32>,
 }
 
 /// Says goodbye for a game that is ending, from whichever thread ends it, which
@@ -521,14 +578,48 @@ impl Client {
     fn connect_listed_with(addr: &str, name: &str, identity: Identity, fingerprint: Option<&str>, build: Option<u32>, share: bool, downloads: Option<Arc<crate::streams::Downloads>>) -> Result<Client, Error> {
         let share = share && fingerprint.is_some_and(|f| !f.trim().is_empty());
         let held = OFFER_HELD.load(std::sync::atomic::Ordering::Relaxed);
-        let withheld = if OFFER_STATION_AUDIO.load(std::sync::atomic::Ordering::Relaxed) { 0 } else { crate::world::STATION_AUDIO };
-        Self::connect_by(addr, name, identity, fingerprint, (Some(true), true, build, held, share, withheld), Ways::usual(), downloads)
+        let withheld = if OFFER_STATION_AUDIO.load(std::sync::atomic::Ordering::Relaxed) {
+            0
+        } else {
+            crate::world::STATION_AUDIO
+        };
+        Self::connect_by(
+            addr,
+            name,
+            identity,
+            fingerprint,
+            HelloOffer {
+                outfits: Some(true),
+                street: true,
+                build,
+                things: held,
+                share,
+                mod_v1: crate::world::offer_without(withheld),
+            },
+            Ways::usual(),
+            downloads,
+        )
     }
 
     /// As [`Client::connect_pinned`], asking `ways` for the way in.
     #[cfg(test)]
     pub(crate) fn connect_ways(addr: &str, name: &str, identity: Identity, fingerprint: Option<&str>, ways: Ways) -> Result<Client, Error> {
-        Self::connect_by(addr, name, identity, fingerprint, (Some(true), true, None, false, false, 0), ways, None)
+        Self::connect_by(
+            addr,
+            name,
+            identity,
+            fingerprint,
+            HelloOffer {
+                outfits: Some(true),
+                street: true,
+                build: None,
+                things: false,
+                share: false,
+                mod_v1: crate::world::offer(),
+            },
+            ways,
+            None,
+        )
     }
 
     #[cfg(test)]
@@ -538,30 +629,134 @@ impl Client {
 
     #[cfg(test)]
     pub(crate) fn connect_caps(addr:&str,name:&str,identity:Identity,fingerprint:Option<&str>,outfits:Option<bool>,street:bool)->Result<Client,Error>{
-        Self::connect_by(addr, name, identity, fingerprint, (outfits, street, None, false, false, 0), Ways::usual(), None)
+        Self::connect_by(
+            addr,
+            name,
+            identity,
+            fingerprint,
+            HelloOffer {
+                outfits,
+                street,
+                build: None,
+                things: false,
+                share: false,
+                mod_v1: crate::world::offer(),
+            },
+            Ways::usual(),
+            None,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn connect_with_mod_bits(
+        addr: &str,
+        name: &str,
+        identity: Identity,
+        mod_v1: Option<u32>,
+    ) -> Result<Client, Error> {
+        Self::connect_by(
+            addr,
+            name,
+            identity,
+            None,
+            HelloOffer {
+                outfits: Some(true),
+                street: true,
+                build: None,
+                things: false,
+                share: false,
+                mod_v1,
+            },
+            Ways::usual(),
+            None,
+        )
     }
 
     /// A game from before scripts could set a car's looks: it does not offer [`crate::world::CAR_LOOKS`].
     #[cfg(test)]
     pub(crate) fn connect_without_car_looks(addr: &str, name: &str, identity: Identity) -> Result<Client, Error> {
-        Self::connect_by(addr, name, identity, None, (Some(true), true, None, false, false, crate::world::CAR_LOOKS), Ways::usual(), None)
+        Self::connect_by(
+            addr,
+            name,
+            identity,
+            None,
+            HelloOffer {
+                outfits: Some(true),
+                street: true,
+                build: None,
+                things: false,
+                share: false,
+                mod_v1: crate::world::offer_without(crate::world::CAR_LOOKS),
+            },
+            Ways::usual(),
+            None,
+        )
     }
 
     /// A game from before [`crate::world::PHONE_HELD`].
     #[cfg(test)]
     pub(crate) fn connect_without_phone(addr: &str, name: &str, identity: Identity) -> Result<Client, Error> {
-        Self::connect_by(addr, name, identity, None, (Some(true), true, None, false, false, crate::world::PHONE_HELD), Ways::usual(), None)
+        Self::connect_by(
+            addr,
+            name,
+            identity,
+            None,
+            HelloOffer {
+                outfits: Some(true),
+                street: true,
+                build: None,
+                things: false,
+                share: false,
+                mod_v1: crate::world::offer_without(crate::world::PHONE_HELD),
+            },
+            Ways::usual(),
+            None,
+        )
     }
 
     /// A game from before [`crate::world::COMPACT_VOICE`]: a wideband one still gets each voice frame whole.
     #[cfg(test)]
     pub(crate) fn connect_without_compact_voice(addr: &str, name: &str, identity: Identity) -> Result<Client, Error> {
-        Self::connect_by(addr, name, identity, None, (Some(true), true, None, false, false, crate::world::COMPACT_VOICE), Ways::usual(), None)
+        Self::connect_by(
+            addr,
+            name,
+            identity,
+            None,
+            HelloOffer {
+                outfits: Some(true),
+                street: true,
+                build: None,
+                things: false,
+                share: false,
+                mod_v1: crate::world::offer_without(crate::world::COMPACT_VOICE),
+            },
+            Ways::usual(),
+            None,
+        )
     }
 
     /// A bot always asks for held items; the server decides. It plays no voice and no radio.
     pub fn connect_bot(addr:&str,name:&str,identity:Identity)->Result<Client,Error> {
-        Self::connect_by(addr,name,identity,None,(Some(true),true,Some(crate::BUILD),true,false,crate::world::CAR_LOOKS|crate::world::COMPACT_VOICE|crate::world::STATION_AUDIO),Ways::usual(), None)
+        Self::connect_by(
+            addr,
+            name,
+            identity,
+            None,
+            HelloOffer {
+                outfits: Some(true),
+                street: true,
+                build: Some(crate::BUILD),
+                things: true,
+                share: false,
+                mod_v1: crate::world::offer_without(
+                    crate::world::CAR_LOOKS
+                        | crate::world::COMPACT_VOICE
+                        | crate::world::STATION_AUDIO,
+                ),
+            },
+            Ways::usual(),
+            None,
+        )
     }
 
     pub fn thing(&self, action:crate::proto::ThingAction) {
@@ -570,7 +765,15 @@ impl Client {
         }
     }
 
-    fn connect_by(addr: &str, name: &str, identity: Identity, fingerprint: Option<&str>, hello: (Option<bool>, bool, Option<u32>, bool, bool, u32), ways: Ways, downloads: Option<Arc<crate::streams::Downloads>>) -> Result<Client, Error> {
+    fn connect_by(
+        addr: &str,
+        name: &str,
+        identity: Identity,
+        fingerprint: Option<&str>,
+        hello: HelloOffer,
+        ways: Ways,
+        downloads: Option<Arc<crate::streams::Downloads>>,
+    ) -> Result<Client, Error> {
         // An invite code names the server, not where it is.
         let code = crate::meet::read_code(addr);
         let to = if code.is_some() { None } else { Some(resolve(addr)?) };
@@ -600,6 +803,9 @@ impl Client {
             v.id = None;
             v.map_snapshot=Default::default();
             v.players.clear();
+            v.law_owner = None;
+            v.law_cluster_level = 0;
+            v.law_involved.clear();
             let _ = etx.send(Event::Disconnected(why));
         });
         Ok(Client { downloads, farewell, runtime: Some(runtime), cmd, events: Mutex::new(erx), view, removed: Mutex::new(std::collections::HashMap::new()) })
@@ -760,6 +966,29 @@ impl Client {
         let _ = self.cmd.send(Cmd::Msg(ClientMsg::Respawned));
     }
 
+    /// Reports the local player's wanted level (`0..=MAX_WANTED_LEVEL`).
+    /// Silently dropped when the server did not negotiate [`crate::world::WANTED`].
+    pub fn wanted_changed(&self, level: u8) {
+        let _ = self.cmd.send(Cmd::WantedChanged(level));
+    }
+
+    /// Reports that the local player was busted by law enforcement.
+    /// Silently dropped when the server did not negotiate [`crate::world::WANTED`].
+    pub fn busted(&self, pos: [f32; 3], wanted: u8) {
+        let _ = self.cmd.send(Cmd::Busted(pos, wanted));
+    }
+
+    /// Reports that the local player killed an NPC ped.
+    /// Silently dropped when the server did not negotiate [`crate::world::WANTED`].
+    pub fn ped_killed(&self, model: u64, weapon: u64, pos: [f32; 3], is_law: bool) {
+        let _ = self.cmd.send(Cmd::PedKilled {
+            model,
+            weapon,
+            pos,
+            is_law,
+        });
+    }
+
     /// Asks for a shared object here; it comes back as [`Event::Object`], ours.
     pub fn spawn_object(&self, kind: ObjectKind, model: u64, pos: [f32; 3], heading: f32) {
         let _ = self.cmd.send(Cmd::Msg(ClientMsg::Spawn { kind, model, pos, heading, auto_place: false }));
@@ -775,7 +1004,35 @@ impl Client {
     /// Shares an entity our game has (an NPC): it comes back as
     /// [`Event::Object`], ours, with this `tag`.
     pub fn share(&self, kind: ObjectKind, model: u64, pos: [f32; 3], heading: f32, tag: u32) {
-        let _ = self.cmd.send(Cmd::Msg(ClientMsg::Share { kind, model, pos, heading, tag }));
+        let _ = self.cmd.send(Cmd::Msg(ClientMsg::Share {
+            kind,
+            model,
+            pos,
+            heading,
+            tag,
+            law: None,
+        }));
+    }
+
+    /// Shares a law-enforcement entity our game spawned while we hold pursuit authority.
+    /// Silently dropped when the server did not negotiate [`crate::world::LAW_SYNC`].
+    pub fn share_law(
+        &self,
+        kind: ObjectKind,
+        model: u64,
+        pos: [f32; 3],
+        heading: f32,
+        tag: u32,
+        law: crate::proto::LawUnit,
+    ) {
+        let _ = self.cmd.send(Cmd::ShareLaw {
+            kind,
+            model,
+            pos,
+            heading,
+            tag,
+            law: law.sanitized(),
+        });
     }
 
     /// Asks for object `object` to be ours.
@@ -943,7 +1200,7 @@ async fn run(
     name: String,
     identity: Identity,
     pin: Option<String>,
-    (outfits, street, build, offer_things, share, withheld): (Option<bool>, bool, Option<u32>, bool, bool, u32),
+    offer: HelloOffer,
     mut cmd: mpsc::UnboundedReceiver<Cmd>,
     events: std::sync::mpsc::Sender<Event>,
     view: Arc<Mutex<View>>,
@@ -993,7 +1250,31 @@ async fn run(
     let to = conn.remote_address();
     lock(&view).server = tls::peer_fingerprint(&conn);
     let (mut send, mut recv) = conn.open_bi().await.map_err(|e| Error::Io(e.to_string()))?;
-    write_msg(&mut send, &ClientMsg::Hello { name, key: identity.public_hex(), version: VERSION, build, outfits, street: street.then_some(true), things: offer_things.then_some(true), mod_v1: crate::world::offer_without(if downloads.is_some() { withheld } else { withheld | crate::world::STREAM_FILES }), fluxer: None }).await?;
+    let offered_mod_v1 = offer
+        .mod_v1
+        .map(|bits| {
+            if downloads.is_some() {
+                bits
+            } else {
+                bits & !crate::world::STREAM_FILES
+            }
+        })
+        .filter(|&bits| bits != 0);
+    write_msg(
+        &mut send,
+        &ClientMsg::Hello {
+            name,
+            key: identity.public_hex(),
+            version: VERSION,
+            build: offer.build,
+            outfits: offer.outfits,
+            street: offer.street.then_some(true),
+            things: offer.things.then_some(true),
+            mod_v1: offered_mod_v1,
+            fluxer: None,
+        },
+    )
+    .await?;
     let (nonce, required, catalogue) = match read_msg::<ServerMsg>(&mut recv).await? {
         Some(ServerMsg::Challenge { nonce, fluxer_required, catalogue }) => (nonce, fluxer_required, catalogue),
         Some(ServerMsg::Refused { reason }) => {
@@ -1008,7 +1289,7 @@ async fn run(
     let nonce: [u8; 32] = tls::unhex(&nonce).and_then(|n| n.try_into().ok())
         .ok_or_else(|| Error::Protocol("bad challenge".into()))?;
     let message = crate::identity::join_message(&conn, &nonce)?;
-    let pass = if share { crate::fluxer::for_proof(true, required, &identity.public_hex()) } else { None };
+    let pass = if offer.share { crate::fluxer::for_proof(true, required, &identity.public_hex()) } else { None };
     write_msg(&mut send, &ClientMsg::Proof {
         signature: identity.sign_hex(&nonce),
         connection_signature: Some(identity.sign_hex(&message)),
@@ -1025,9 +1306,9 @@ async fn run(
             v.record_world(world, Instant::now());
             v.same_build = same_build;
             v.console = console;
-            v.things_enabled = offer_things && things == Some(true);
-            v.street_session = street_session.filter(|_| street);
-            v.mod_bits = crate::world::accepted(mod_v1).unwrap_or(0);
+            v.things_enabled = offer.things && things == Some(true);
+            v.street_session = street_session.filter(|_| offer.street);
+            v.mod_bits = crate::world::accepted(mod_v1).unwrap_or(0) & offered_mod_v1.unwrap_or(0);
             let shove = v.mod_bits & crate::world::SHOVE != 0;
             v.vehicle_looks = vehicle_looks.unwrap_or(false);
             v.objects = objects.iter().map(|o| (o.id, o.clone())).collect();
@@ -1035,6 +1316,9 @@ async fn run(
             v.pose_windows.retain(|(npc,_),_| !*npc);
             v.player_radios.clear();
             v.object_radios.clear();
+            v.law_owner = None;
+            v.law_cluster_level = 0;
+            v.law_involved.clear();
             drop(v);
             let _ = events.send(Event::World(world));
             for o in objects {
@@ -1062,6 +1346,8 @@ async fn run(
 
     let compact_poses = lock(&view).mod_bits & crate::world::COMPACT_POSE != 0;
     let compact_states = lock(&view).mod_bits & crate::world::COMPACT_STATE != 0;
+    let wanted_enabled = lock(&view).mod_bits & crate::world::WANTED != 0;
+    let law_sync_enabled = lock(&view).mod_bits & crate::world::LAW_SYNC != 0;
     let out = Outbox::new(conn.clone(), Duration::ZERO);
     let start = Instant::now();
     let mut pings: HashMap<u64, (u32, Instant)> = HashMap::new();
@@ -1120,9 +1406,52 @@ async fn run(
                     let mut b = b"TH1:".to_vec();
                     if serde_json::to_writer(&mut b, &m).is_ok() { let _ = conn.send_datagram(b.into()); }
                 }
+                Some(Cmd::WantedChanged(level)) => {
+                    if wanted_enabled {
+                        write_msg(&mut send, &ClientMsg::WantedChanged { level }).await?;
+                    }
+                }
+                Some(Cmd::Busted(pos, wanted)) => {
+                    if wanted_enabled && pos.iter().all(|v| v.is_finite()) {
+                        write_msg(&mut send, &ClientMsg::Busted { pos, wanted }).await?;
+                    }
+                }
+                Some(Cmd::PedKilled { model, weapon, pos, is_law }) => {
+                    if wanted_enabled && pos.iter().all(|v| v.is_finite()) {
+                        let msg = ClientMsg::PedKilled { model, weapon, pos, is_law };
+                        write_msg(&mut send, &msg).await?;
+                    }
+                }
                 Some(Cmd::Msg(ClientMsg::ShovePose { .. })) if !shove => continue,
                 Some(Cmd::Msg(ClientMsg::Impact { impact })) if impact.player_push() && !shove => continue,
-                Some(Cmd::Msg(m)) => write_msg(&mut send, &m).await?,
+                Some(Cmd::ShareLaw { kind, model, pos, heading, tag, law }) => {
+                    if law_sync_enabled {
+                        write_msg(
+                            &mut send,
+                            &ClientMsg::Share {
+                                kind,
+                                model,
+                                pos,
+                                heading,
+                                tag,
+                                law: Some(law.sanitized()),
+                            },
+                        )
+                        .await?;
+                    }
+                }
+                Some(Cmd::Msg(m)) => {
+                    let allowed = match &m {
+                        ClientMsg::WantedChanged { .. }
+                        | ClientMsg::Busted { .. }
+                        | ClientMsg::PedKilled { .. } => wanted_enabled,
+                        ClientMsg::Share { law: Some(_), .. } => law_sync_enabled,
+                        _ => true,
+                    };
+                    if allowed {
+                        write_msg(&mut send, &m).await?;
+                    }
+                }
                 Some(Cmd::Object(id, s)) => {
                     out.send(Kind::State(Thing::Object(id), said(&s)), Datagram::Object { id, state: s }.encode().into());
                 }
@@ -1253,6 +1582,39 @@ async fn run(
                 Some(ServerMsg::Population { leader, followers }) => {
                     let mut v = lock(&view);
                     (v.population_leader, v.population_followers) = (leader, followers);
+                }
+                Some(ServerMsg::WantedSet { level }) => {
+                    if wanted_enabled {
+                        let level = level.min(crate::proto::MAX_WANTED_LEVEL);
+                        let _ = events.send(Event::WantedSet(level));
+                    }
+                }
+                Some(ServerMsg::WantedClear) => {
+                    if wanted_enabled {
+                        let _ = events.send(Event::WantedClear);
+                    }
+                }
+                Some(ServerMsg::LawAuthority { owner, level, mut involved }) => {
+                    if law_sync_enabled {
+                        let level = level.min(crate::proto::MAX_WANTED_LEVEL);
+                        involved.truncate(64);
+                        let changed = {
+                            let mut v = lock(&view);
+                            if (v.law_owner, v.law_cluster_level, &v.law_involved)
+                                == (owner, level, &involved)
+                            {
+                                false
+                            } else {
+                                v.law_owner = owner;
+                                v.law_cluster_level = level;
+                                v.law_involved = involved.clone();
+                                true
+                            }
+                        };
+                        if changed {
+                            let _ = events.send(Event::LawAuthority { owner, level, involved });
+                        }
+                    }
                 }
                 Some(other) => break format!("out of turn: {other:?}"),
                 None => break "the server closed the stream".to_owned(),
@@ -1398,7 +1760,7 @@ mod order_tests {
         assert!(v.states.is_empty() && v.poses.is_empty());
 
         let object = NetObject { auto_place: false, id, owner: 2, kind: ObjectKind::Vehicle, model: 3, pos: [0.; 3], heading: 0.,
-            tag: 0, parked_source: None, street: None, paint_epoch: None, paint: None, owner_epoch: 0, looks: None };
+            tag: 0, parked_source: None, street: None, paint_epoch: None, paint: None, owner_epoch: 0, looks: None, law: None };
         v.objects.insert(id, object);
         v.heard_motion(id, high, true);
         assert_eq!(v.object_history[&id].len(), 1);
@@ -1415,7 +1777,7 @@ mod order_tests {
         let mut v = View::default();
         let id = 9;
         let object = NetObject { auto_place: false, id, owner: 2, kind: ObjectKind::Vehicle, model: 3, pos: [0.; 3], heading: 0.,
-            tag: 0, parked_source: None, street: None, paint_epoch: None, paint: None, owner_epoch: 0, looks: None };
+            tag: 0, parked_source: None, street: None, paint_epoch: None, paint: None, owner_epoch: 0, looks: None, law: None };
         v.objects.insert(id, object);
         let lit = Some(VehicleLights { flags: 1, siren: 2 });
         v.heard_motion(id, PlayerState { seq: 10, lights: lit, ..Default::default() }, true);
@@ -1443,7 +1805,7 @@ mod order_tests {
         let mut v = View::default();
         let id = 9;
         let object = NetObject { auto_place: false, id, owner: 2, kind: ObjectKind::Vehicle, model: 3, pos: [0.; 3], heading: 0.,
-            tag: 0, parked_source: None, street: None, paint_epoch: None, paint: None, owner_epoch: 0, looks: None };
+            tag: 0, parked_source: None, street: None, paint_epoch: None, paint: None, owner_epoch: 0, looks: None, law: None };
         v.objects.insert(id, object);
         let lit = Some(VehicleLights { flags: 1, siren: 2 });
         let off = Some(VehicleLights::default());
@@ -1550,7 +1912,7 @@ mod order_tests {
 
         let (id, old, new) = (40, 2, 3);
         let car = |owner| NetObject { auto_place: false, id, owner, kind: ObjectKind::Vehicle, model: 3, pos: [0.; 3], heading: 0.,
-            tag: 0, parked_source: None, street: None, paint_epoch: None, paint: None, owner_epoch: 0, looks: None };
+            tag: 0, parked_source: None, street: None, paint_epoch: None, paint: None, owner_epoch: 0, looks: None, law: None };
         // As the server hands it on and the receive loop takes `ServerMsg::Object`.
         let hand_over = |v: &mut View, owner| {
             let mut o = v.objects[&id].clone();
@@ -1604,7 +1966,7 @@ mod order_tests {
 
         let (id, a_id, b_id) = (41, 2, 3);
         let mut car = NetObject { auto_place: false, id, owner: a_id, kind: ObjectKind::Vehicle, model: 3, pos: [0.; 3], heading: 0.,
-            tag: 0, parked_source: None, street: None, paint_epoch: None, paint: None, owner_epoch: 0, looks: None };
+            tag: 0, parked_source: None, street: None, paint_epoch: None, paint: None, owner_epoch: 0, looks: None, law: None };
         let station = |hash| VehicleRadio { flags: RADIO_ENABLED, station_hash: hash, ..Default::default() };
         let (first, second, theirs) = (station(0xA1), station(0xA2), station(0xB));
         let mut v = View::default();
@@ -1722,6 +2084,7 @@ mod old_server_tests {
                 paint: None,
                 owner_epoch: 0,
                 looks: None,
+                law: None,
             })
             .collect();
         let welcome = ServerMsg::Welcome { console: None, id: 2, players: Vec::new(), world: World::default(), objects, resources: Vec::new(), street_session: None, vehicle_looks: None, things: None, mod_v1: None, same_build: None };

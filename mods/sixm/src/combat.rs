@@ -23,6 +23,7 @@
 //!   every second, the weather is set when it changes, and with ambient off
 //!   the game's people and traffic are cleared every frame.
 
+use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -41,6 +42,14 @@ pub const RESPAWN_AFTER: Duration = Duration::from_secs(5);
 /// A resource's hold keeps us down no longer than this after the death.
 pub const HOLD_LIMIT: Duration = Duration::from_secs(10 * 60);
 const CLOCK_SET_EVERY: Duration = Duration::from_secs(1);
+const BUSTED_COOLDOWN: Duration = Duration::from_secs(2);
+const UNSUPPRESS_GRACE: Duration = Duration::from_millis(1000);
+const LAW_AUTHORITY_LOG_EVERY: Duration = Duration::from_secs(1);
+const PED_KILL_SCAN_EVERY: Duration = Duration::from_millis(250);
+const PED_KILL_SCAN_MAX: usize = 64;
+const PED_KILL_ALIVE_SCAN_MAX: usize = 256;
+const PED_KILL_SCAN_RANGE: f32 = 120.0;
+const PED_KILL_SEEN_MAX: usize = 128;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -49,6 +58,15 @@ pub(crate) fn falls() -> bool { FALLS.load(Ordering::Relaxed) }
 static REACT: AtomicBool = AtomicBool::new(true);
 pub fn reactions() -> bool { REACT.load(Ordering::Relaxed) }
 static PAIR: AtomicBool = AtomicBool::new(false);
+static LAW_SUPPRESSED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn set_law_suppressed(on: bool) {
+    LAW_SUPPRESSED.store(on, Ordering::Relaxed);
+}
+
+pub(crate) fn law_suppressed() -> bool {
+    LAW_SUPPRESSED.load(Ordering::Relaxed)
+}
 
 
 pub fn option(name: Option<&str>, value: Option<&str>) -> Result<String, String> {
@@ -140,6 +158,14 @@ struct Combat {
     /// aren't allowed ([`police_allowed`]); put back when they are again,
     /// in the story and on disconnect.
     wanted_before: Option<i32>,
+    /// Per-resource ceilings from `wanted.set_max`.
+    wanted_caps: WantedCaps,
+    /// Active wanted state, arrest edge, and pending server overrides.
+    wanted: WantedTracker,
+    /// Deduplicated watcher for local-player NPC kills (when wanted AI is on).
+    ped_kills: PedKillWatcher,
+    /// Deduplicates and rate-limits `Event::LawAuthority` log lines.
+    law_authority_log: LawAuthorityLog,
     health_trace: HealthTrace,
     /// The resources that asked to keep us down (`health.hold`).
     holds: Holds,
@@ -173,6 +199,10 @@ static COMBAT: Mutex<Combat> = Mutex::new(Combat {
     swings_missed: 0,
     ai_damage_off_at: None,
     wanted_before: None,
+    wanted_caps: WantedCaps::new(),
+    wanted: WantedTracker::new(),
+    ped_kills: PedKillWatcher::new(),
+    law_authority_log: LawAuthorityLog::new(),
     health_trace: HealthTrace { previous: None, last_logged: None },
     holds: Holds(Vec::new()),
     revived: None,
@@ -198,6 +228,7 @@ pub fn attacker() -> Option<u32> {
 
 /// A new connection: the world is applied afresh.
 pub fn reset() {
+    LAW_SUPPRESSED.store(false, Ordering::Relaxed);
     fall::connected();
     let mut c = combat();
     c.body = None;
@@ -208,6 +239,9 @@ pub fn reset() {
     c.swing_edge = SwingEdge::default();
     c.ai_damage_off_at = None;
     c.health_trace = HealthTrace::default();
+    c.wanted = WantedTracker::new();
+    c.ped_kills.reset();
+    c.law_authority_log.reset();
 }
 
 /// On disconnect, restore the title's AI melee damage, and the police
@@ -216,54 +250,64 @@ pub fn disconnected(m: &Mod) {
     crate::money_hud::clear();
     crate::player_limits::clear(m);
     crate::door_probe::disconnected(m);
-    {
+    let was_suppressed = LAW_SUPPRESSED.swap(false, Ordering::Relaxed);
+    crate::law::clear();
+    let (release_weather, prior) = {
         let mut c = combat();
         c.empty_icons.restore();
         c.empty_icons_checked = None;
+        c.swing_edge = SwingEdge::default();
+        c.holds = Holds::default();
+        c.wanted_caps.clear();
+        c.wanted = WantedTracker::new();
+        c.ped_kills.reset();
+        c.law_authority_log.reset();
+        c.ai_damage_off_at = None;
+        (c.weather.release(), c.wanted_before.take())
+    };
+    if release_weather {
+        world::set_weather(m, 0);
     }
-    combat().swing_edge = SwingEdge::default();
-    combat().holds = Holds::default();
-    if combat().weather.release() { world::set_weather(m, 0); }
     world::ai_melee_damage(m, None);
     crate::protection::drain(m);
-    restore_wanted(m);
-    combat().ai_damage_off_at = None;
-}
-
-/// Whether the game's police may chase us in free roam: only on a server
-/// whose welcome took up SHARED_WANTED (`wanted` on, the default) and never
-/// in a race. Otherwise, as before wanted levels: players are peds here and
-/// hitting one would be a crime, so the max wanted level is held at 0.
-pub(crate) fn police_allowed(mod_bits: u32, racing: bool) -> bool {
-    mod_bits & larp_net::world::SHARED_WANTED != 0 && !racing
-}
-
-/// Puts back the game's max wanted level, if we had set it to 0.
-fn restore_wanted(m: &Mod) {
-    let prior = combat().wanted_before.take();
+    if was_suppressed {
+        world::set_create_random_cops(m, true);
+    }
     if let Some(level) = prior {
         script::player::set_max_wanted_level(m, level);
     }
 }
 
-/// Holds the game's max wanted level at 0 while the police aren't allowed
-/// (the game's own is remembered once, when the hold starts, and set again
-/// every `refresh`), and puts it back as soon as they are.
-fn police(m: &Mod, allowed: bool, refresh: bool) {
-    if allowed {
-        restore_wanted(m);
-        return;
+/// Whether the game's police may chase us in free roam on a server without an
+/// explicit `World::wanted` value: only on a server whose welcome took up
+/// `SHARED_WANTED` (`wanted` on, the default) and never in a race.
+pub(crate) fn police_allowed(mod_bits: u32, racing: bool) -> bool {
+    mod_bits & larp_net::world::SHARED_WANTED != 0 && !racing
+}
+
+/// Whether the game's police may chase us for the current server `view` and
+/// race state (honoring `World::wanted` when present, falling back to
+/// [`police_allowed`] for Build 192/193 servers).
+pub(crate) fn police_allowed_for(view: &View, racing: bool) -> bool {
+    if racing {
+        return false;
     }
-    let holding = combat().wanted_before.is_some();
-    if !holding {
-        // A 0 read here can only be a respawn's brief reset
-        // ([`crate::wanted`]): the game's own cap is then the usual 5.
-        let before = script::player::get_max_wanted_level(m).filter(|n| *n > 0).unwrap_or(5);
-        combat().wanted_before = Some(before);
-    } else if !refresh {
-        return;
+    match view.world_now() {
+        Some(w) => w.effective_wanted_with(view.mod_bits),
+        None => police_allowed(view.mod_bits, false),
     }
-    script::player::set_max_wanted_level(m, 0);
+}
+
+/// Puts back the game's max wanted level, if we had changed it.
+fn restore_wanted(m: &Mod) {
+    let prior = {
+        let mut c = combat();
+        c.wanted.last_applied_max = None;
+        c.wanted_before.take()
+    };
+    if let Some(level) = prior {
+        script::player::set_max_wanted_level(m, level);
+    }
 }
 
 #[test]
@@ -275,6 +319,539 @@ fn police_only_on_a_wanted_server_and_never_in_a_race() {
     assert!(!police_allowed(COMPACT_POSE | COMPACT_STATE, false), "an old server, or `wanted = false`");
     assert!(!police_allowed(0, false), "no features at all");
     assert!(!police_allowed(0, true));
+}
+
+/// Per-resource wanted level ceilings (`wanted.set_max`): when more than one
+/// resource sets a cap, the strictest (lowest) ceiling applies until released.
+#[derive(Default)]
+struct WantedCaps(Vec<(String, u8)>);
+
+impl WantedCaps {
+    const fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    fn set(&mut self, owner: &str, max: Option<u8>) {
+        self.release(owner);
+        if let Some(level) = max {
+            self.0
+                .push((owner.to_owned(), level.min(larp_net::MAX_WANTED_LEVEL)));
+        }
+    }
+
+    fn release(&mut self, owner: &str) -> bool {
+        let before = self.0.len();
+        self.0.retain(|(o, _)| o != owner);
+        self.0.len() != before
+    }
+
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    fn min(&self) -> Option<u8> {
+        self.0.iter().map(|(_, max)| *max).min()
+    }
+}
+
+/// Result of a rising arrest edge checked before emitting `WantedChanged(0)`.
+#[derive(Debug, PartialEq, Eq)]
+struct ArrestOutcome {
+    /// If stars rose on the arrest tick itself, report `(new, prev)` first so
+    /// the server accepts `Busted` with matching `p.wanted_level`.
+    pre_bust_change: Option<(u8, u8)>,
+    /// Pre-arrest wanted level (`> 0`), or `None` for a spurious 0-star edge.
+    busted_wanted: Option<u8>,
+    /// Local `(0, prev)` drop emitted after `player_busted` (matches server
+    /// `ClientMsg::Busted`, which also fires `wanted_changed(0, previous)`).
+    post_bust_local_change: Option<(u8, u8)>,
+}
+
+/// Tracks the local player's wanted level, applied ceiling, arrest edge, and
+/// pending server overrides when wanted levels are enabled.
+#[derive(Default)]
+struct WantedTracker {
+    last_level: u8,
+    last_applied_max: Option<i32>,
+    last_busted: Option<Instant>,
+    was_arresting: bool,
+    resetting: bool,
+    pending_set: Option<u8>,
+    pending_clear: bool,
+    was_suppressed: bool,
+    suppressed_level: u8,
+    unsuppress_grace_until: Option<Instant>,
+}
+
+impl WantedTracker {
+    const fn new() -> Self {
+        Self {
+            last_level: 0,
+            last_applied_max: None,
+            last_busted: None,
+            was_arresting: false,
+            resetting: false,
+            pending_set: None,
+            pending_clear: false,
+            was_suppressed: false,
+            suppressed_level: 0,
+            unsuppress_grace_until: None,
+        }
+    }
+
+    fn effective_max(
+        world_enabled: bool,
+        world_max: u8,
+        cap: Option<u8>,
+        racing: bool,
+        law_suppressed: bool,
+    ) -> u8 {
+        if !world_enabled || racing || law_suppressed {
+            return 0;
+        }
+        let max = world_max.min(larp_net::MAX_WANTED_LEVEL);
+        cap.map_or(max, |c| max.min(c.min(larp_net::MAX_WANTED_LEVEL)))
+    }
+
+    fn clear_pending(&mut self) {
+        self.pending_set = None;
+        self.pending_clear = false;
+    }
+
+    /// Discards pending overrides and arrest edge while wanted cannot run
+    /// (`target_max == 0`, dead, or post-respawn reset). When `zero_level` is
+    /// set, also transitions `last_level` to `0` if it was positive.
+    fn clear_blocked(&mut self, zero_level: bool) -> Option<(u8, u8)> {
+        self.clear_pending();
+        self.was_arresting = false;
+        if zero_level {
+            self.observe_level(0)
+        } else {
+            None
+        }
+    }
+
+    /// Non-zero cap lowering: when active stars exceed `target_max`, returns
+    /// `Some(target_max)` so the caller explicitly clamps them down.
+    fn clamp_target(current_level: Option<u8>, target_max: u8) -> Option<u8> {
+        current_level.filter(|&level| level > target_max).map(|_| target_max)
+    }
+
+    fn observe_level(&mut self, level: u8) -> Option<(u8, u8)> {
+        let clamped = level.min(larp_net::MAX_WANTED_LEVEL);
+        if clamped == self.last_level {
+            return None;
+        }
+        let prev = self.last_level;
+        self.last_level = clamped;
+        Some((prev, clamped))
+    }
+
+    fn enter_suppression(&mut self) -> bool {
+        if self.was_suppressed {
+            return false;
+        }
+        self.was_suppressed = true;
+        // Preserve only this player's own wanted level so 0-star bystanders
+        // attached to a nearby pursuit cluster never inherit another player's stars.
+        self.suppressed_level = self.last_level;
+        self.unsuppress_grace_until = None;
+        self.was_arresting = false;
+        true
+    }
+
+    fn drain_pending_while_suppressed(&mut self, unsuppressed_max: u8) -> Option<(u8, u8)> {
+        if std::mem::take(&mut self.pending_clear) {
+            self.pending_set = None;
+            self.suppressed_level = 0;
+            return self.observe_level(0);
+        }
+        if let Some(lvl) = self.pending_set.take() {
+            let clamped = lvl.min(unsuppressed_max).min(larp_net::MAX_WANTED_LEVEL);
+            self.suppressed_level = clamped;
+            return self.observe_level(clamped);
+        }
+        None
+    }
+
+    fn exit_suppression(
+        &mut self,
+        now: Instant,
+        cluster_level_if_owner: u8,
+        target_max: u8,
+    ) -> Option<u8> {
+        if !self.was_suppressed {
+            return None;
+        }
+        self.was_suppressed = false;
+        let saved = std::mem::take(&mut self.suppressed_level);
+        let restore = saved
+            .max(cluster_level_if_owner.min(larp_net::MAX_WANTED_LEVEL))
+            .min(target_max);
+        if restore > 0 {
+            self.unsuppress_grace_until = Some(now + UNSUPPRESS_GRACE);
+            Some(restore)
+        } else {
+            self.unsuppress_grace_until = None;
+            None
+        }
+    }
+
+    fn observe_polled_level(&mut self, now: Instant, level: u8) -> Option<(u8, u8)> {
+        let clamped = level.min(larp_net::MAX_WANTED_LEVEL);
+        if clamped == 0 && self.unsuppress_grace_until.is_some_and(|until| now < until) {
+            return None;
+        }
+        self.unsuppress_grace_until = None;
+        self.observe_level(clamped)
+    }
+
+    fn reset_inactive(&mut self) -> Option<(u8, u8)> {
+        self.pending_set = None;
+        self.pending_clear = false;
+        self.was_arresting = false;
+        self.was_suppressed = false;
+        self.suppressed_level = 0;
+        self.unsuppress_grace_until = None;
+        self.observe_level(0)
+    }
+
+    fn observe_arrest(&mut self, now: Instant, arresting: bool) -> bool {
+        let rising = arresting && !self.was_arresting;
+        self.was_arresting = arresting;
+        if !rising {
+            return false;
+        }
+        if self
+            .last_busted
+            .is_some_and(|at| now.saturating_duration_since(at) < BUSTED_COOLDOWN)
+        {
+            return false;
+        }
+        self.last_busted = Some(now);
+        true
+    }
+
+    /// Evaluates an arrest edge BEFORE emitting `WantedChanged(0)` so same-tick
+    /// star clearing on arrest preserves pre-arrest stars, drops spurious 0-star
+    /// edges, and keeps client/server `player_busted` + `wanted_changed` parity.
+    fn plan_arrest(
+        &mut self,
+        now: Instant,
+        current_level: Option<u8>,
+        target_max: u8,
+        arresting: bool,
+    ) -> Option<ArrestOutcome> {
+        if !self.observe_arrest(now, arresting) {
+            return None;
+        }
+        let prev = self.last_level;
+        let wanted_at_bust = current_level
+            .filter(|&l| l > 0)
+            .unwrap_or(prev)
+            .min(target_max);
+        if wanted_at_bust == 0 {
+            return Some(ArrestOutcome {
+                pre_bust_change: None,
+                busted_wanted: None,
+                post_bust_local_change: None,
+            });
+        }
+        let pre_bust_change = if wanted_at_bust > prev {
+            self.observe_level(wanted_at_bust).map(|(p, n)| (n, p))
+        } else {
+            None
+        };
+        let post_bust_local_change = self.observe_level(0).map(|(p, n)| (n, p));
+        Some(ArrestOutcome {
+            pre_bust_change,
+            busted_wanted: Some(wanted_at_bust),
+            post_bust_local_change,
+        })
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PedKillBudgetStep {
+    Inspect,
+    SkipAlive,
+    Stop,
+}
+
+/// Separate alive-vs-dead ped inspection budget so living crowds do not crowd
+/// out corpses later in the ped pool.
+#[derive(Default)]
+struct PedKillBudget {
+    alive: usize,
+    dead: usize,
+}
+
+impl PedKillBudget {
+    fn step(&mut self, dead: bool) -> PedKillBudgetStep {
+        if !dead {
+            self.alive += 1;
+            if self.alive > PED_KILL_ALIVE_SCAN_MAX {
+                PedKillBudgetStep::Stop
+            } else {
+                PedKillBudgetStep::SkipAlive
+            }
+        } else {
+            self.dead += 1;
+            if self.dead > PED_KILL_SCAN_MAX {
+                PedKillBudgetStep::Stop
+            } else {
+                PedKillBudgetStep::Inspect
+            }
+        }
+    }
+}
+
+/// Deduplicates nearby ambient ped kills attributed to the local player so
+/// each corpse is reported to the server at most once.
+#[derive(Default)]
+struct PedKillWatcher {
+    seen: VecDeque<Guid>,
+    last_scan: Option<Instant>,
+}
+
+impl PedKillWatcher {
+    const fn new() -> Self {
+        Self {
+            seen: VecDeque::new(),
+            last_scan: None,
+        }
+    }
+
+    fn due(&mut self, now: Instant) -> bool {
+        if self
+            .last_scan
+            .is_some_and(|at| now.saturating_duration_since(at) < PED_KILL_SCAN_EVERY)
+        {
+            return false;
+        }
+        self.last_scan = Some(now);
+        true
+    }
+
+    fn mark_seen(&mut self, ped: Guid) -> bool {
+        if self.seen.contains(&ped) {
+            return false;
+        }
+        if self.seen.len() >= PED_KILL_SEEN_MAX {
+            self.seen.pop_front();
+        }
+        self.seen.push_back(ped);
+        true
+    }
+
+    fn reset(&mut self) {
+        self.seen.clear();
+        self.last_scan = None;
+    }
+}
+
+/// Deduplicates and rate-limits `Event::LawAuthority` log output so repeated or
+/// rapid server broadcasts cannot flood the client log.
+struct LawAuthorityLog {
+    last: Option<(Option<u32>, u8, Vec<u32>)>,
+    last_logged: Option<Instant>,
+}
+
+impl LawAuthorityLog {
+    const fn new() -> Self {
+        Self {
+            last: None,
+            last_logged: None,
+        }
+    }
+
+    fn should_log(
+        &mut self,
+        now: Instant,
+        owner: Option<u32>,
+        level: u8,
+        involved: &[u32],
+    ) -> bool {
+        let unchanged =
+            self.last
+                .as_ref()
+                .is_some_and(|(prev_owner, prev_level, prev_involved)| {
+                    *prev_owner == owner
+                        && *prev_level == level
+                        && prev_involved.as_slice() == involved
+                });
+        if unchanged {
+            return false;
+        }
+        if self
+            .last_logged
+            .is_some_and(|at| now.saturating_duration_since(at) < LAW_AUTHORITY_LOG_EVERY)
+        {
+            return false;
+        }
+        self.last = Some((owner, level, involved.to_vec()));
+        self.last_logged = Some(now);
+        true
+    }
+
+    fn reset(&mut self) {
+        self.last = None;
+        self.last_logged = None;
+    }
+}
+
+/// Target wanted level for `wanted.set(level)`, or `None` when refused (story
+/// mode, race lock, wanted off, follower suppression, or positive level
+/// capped to 0).
+fn wanted_set_target(
+    level: u8,
+    free_roam: bool,
+    racing: bool,
+    world_enabled: bool,
+    world_max: u8,
+    cap: Option<u8>,
+    law_suppressed: bool,
+) -> Option<u8> {
+    if !free_roam || racing || !world_enabled {
+        return None;
+    }
+    let max = WantedTracker::effective_max(world_enabled, world_max, cap, racing, law_suppressed);
+    if level == 0 {
+        return Some(0);
+    }
+    (max > 0).then(|| level.min(max))
+}
+
+/// `wanted.get()`: the local player's current wanted level (`0..=6`).
+pub fn wanted_get(m: &Mod) -> u8 {
+    game::player_ped(m)
+        .and_then(|ped| world::wanted_level(m, ped))
+        .unwrap_or(0)
+}
+
+/// `wanted.set(level)`: sets the local player's wanted level in free roam when
+/// wanted levels are enabled and no race lock is active, respecting `effective_max`.
+pub fn wanted_set(m: &Mod, view: Option<&View>, level: u8) -> bool {
+    let Some(v) = view else {
+        return false;
+    };
+    let Some(w) = v.world_now() else {
+        return false;
+    };
+    let free = crate::story::free(m);
+    let racing = crate::race::current_lock().is_some();
+    let (cap, blocked) = {
+        let c = combat();
+        (c.wanted_caps.min(), c.dead.is_some() || c.wanted.resetting)
+    };
+    if level > 0 && blocked {
+        return false;
+    }
+    let suppressed = crate::law::is_suppressed();
+    let enabled = w.effective_wanted_with(v.mod_bits);
+    let Some(target) = wanted_set_target(
+        level,
+        free,
+        racing,
+        enabled,
+        w.effective_max_wanted_with(v.mod_bits),
+        cap,
+        suppressed,
+    ) else {
+        return false;
+    };
+    let Some(ped) = game::player_ped(m) else {
+        return false;
+    };
+    if target > 0 {
+        // Keep SET_MAX_WANTED_LEVEL current before raising stars so same-tick
+        // `wanted.set_max(5); wanted.set(4)` takes effect immediately.
+        apply_wanted_cap(m, enabled && !racing && !suppressed, w.max_wanted, cap, false);
+    }
+    world::force_wanted(m, ped, target)
+}
+
+/// `wanted.clear()`: clears the local player's wanted level in free roam
+/// outside races.
+pub fn wanted_clear(m: &Mod) -> bool {
+    if !crate::story::free(m) || crate::race::current_lock().is_some() {
+        return false;
+    }
+    let Some(ped) = game::player_ped(m) else {
+        return false;
+    };
+    world::clear_wanted(m, ped)
+}
+
+/// `wanted.set_max(level?)`: sets or clears `owner`'s wanted ceiling.
+pub fn set_wanted_cap(owner: &str, max: Option<u8>) {
+    combat().wanted_caps.set(owner, max);
+}
+
+/// Immediately applies the active wanted cap (and clamps active stars down when
+/// lowered) so same-tick `wanted.set_max` + `wanted.set` sees the updated cap.
+pub fn sync_wanted_cap(m: &Mod, view: Option<&View>) {
+    if !crate::story::free(m) {
+        return;
+    }
+    let Some(v) = view else {
+        return;
+    };
+    let Some(w) = v.world_now() else {
+        return;
+    };
+    let w = crate::race::locked(w);
+    let racing = crate::race::current_lock().is_some();
+    let (cap, dead, resetting) = {
+        let c = combat();
+        (c.wanted_caps.min(), c.dead.is_some(), c.wanted.resetting)
+    };
+    if resetting {
+        return;
+    }
+    let suppressed = LAW_SUPPRESSED.load(Ordering::Relaxed);
+    let enabled = w.effective_wanted_with(v.mod_bits);
+    apply_wanted_cap(m, enabled && !racing && !suppressed, w.max_wanted, cap, false);
+    let target_max = WantedTracker::effective_max(
+        enabled,
+        w.effective_max_wanted_with(v.mod_bits),
+        cap,
+        racing,
+        suppressed,
+    );
+    if target_max == 0 && !suppressed {
+        combat().wanted.clear_pending();
+    }
+    if dead {
+        return;
+    }
+    let Some(ped) = game::player_ped(m) else {
+        return;
+    };
+    if let Some(level) = world::wanted_level(m, ped)
+        && level > target_max
+    {
+        if target_max == 0 {
+            world::clear_wanted(m, ped);
+        } else {
+            world::force_wanted(m, ped, target_max);
+        }
+    }
+}
+
+/// A resource stopped, failed to start, or unloaded: its wanted cap goes.
+pub fn release_wanted_cap(owner: &str) {
+    combat().wanted_caps.release(owner);
+}
+
+#[cfg(test)]
+pub fn wanted_cap_of(owner: &str) -> Option<u8> {
+    combat()
+        .wanted_caps
+        .0
+        .iter()
+        .find(|(o, _)| o == owner)
+        .map(|(_, max)| *max)
 }
 
 /// The resources keeping our player down, each with the ped it asked for:
@@ -469,9 +1046,12 @@ pub fn event(m: &Mod, client: &Client, view: &View, e: &Event) {
                 { fall::shove(m, me, actor, from, impact); }
                 return;
             }
-            // On one of our NPCs: its owner's job is ours.
+            // On one of our NPCs or law officers: its owner's job is ours.
             let source = puppets::ped_of(from).filter(|&ped| world::exists(m, ped));
-            if crate::npcs::apply(m, impact, source) || crate::objects::apply(m, impact) {
+            if crate::npcs::apply(m, impact, source)
+                || crate::law::apply(m, impact, source)
+                || crate::objects::apply(m, impact)
+            {
                 return;
             }
             // The rest is for our ped.
@@ -538,7 +1118,37 @@ pub fn event(m: &Mod, client: &Client, view: &View, e: &Event) {
             trace(m, "received", reason, 0, -1);
         }
         Event::World(w) => {
-            m.log(&format!("combat: world {:02}:{:02} weather {:08x} ambient {}", w.hour, w.minute, w.weather, w.ambient));
+            m.log(&format!(
+                "combat: world {:02}:{:02} weather {:08x} ambient {} wanted {} max_wanted {}",
+                w.hour,
+                w.minute,
+                w.weather,
+                w.ambient,
+                w.effective_wanted_with(view.mod_bits),
+                w.effective_max_wanted_with(view.mod_bits)
+            ));
+        }
+        Event::WantedSet(level) => {
+            let mut c = combat();
+            c.wanted.pending_clear = false;
+            c.wanted.pending_set = Some(level.min(larp_net::MAX_WANTED_LEVEL));
+        }
+        Event::WantedClear => {
+            let mut c = combat();
+            c.wanted.pending_clear = true;
+            c.wanted.pending_set = None;
+        }
+        Event::LawAuthority {
+            owner,
+            level,
+            ref involved,
+        } => {
+            if combat()
+                .law_authority_log
+                .should_log(Instant::now(), owner, level, involved)
+            {
+                m.log(&format!("law: authority owner={owner:?} level={level}"));
+            }
         }
         _ => {}
     }
@@ -861,6 +1471,12 @@ pub fn tick(m: &Mod, client: &Client, view: &View, wanted: &mut crate::wanted::S
     if changed {
         // Both instant resurrection and a later revival reach this edge.
         if was_dead {
+            {
+                let mut c = combat();
+                c.wanted.pending_set = None;
+                c.wanted.pending_clear = false;
+                c.wanted.was_arresting = false;
+            }
             wanted.respawned(m, player, view);
         } else {
             wanted.died(m, player);
@@ -876,7 +1492,8 @@ pub fn tick(m: &Mod, client: &Client, view: &View, wanted: &mut crate::wanted::S
         m.log(&line);
         crate::stats::event(line);
     }
-    apply_world(m, view);
+    let is_dead = combat().dead.is_some() || life == Some(true);
+    apply_world_inner(m, Some(client), view, wanted.is_resetting(), is_dead);
     // Skip the transition frame itself (including an in-tick resurrection).
     (life == Some(false) && !changed).then_some(player)
 }
@@ -1227,8 +1844,339 @@ impl LocalWeather {
     }
 }
 
-/// Keeps this game's clock, weather and ambient in step with the server's.
+fn save_wanted_before(m: &Mod) {
+    if combat().wanted_before.is_none() {
+        // A 0 read here can only be a respawn's brief reset
+        // ([`crate::wanted`]): the game's own cap is then the usual 5.
+        let before = script::player::get_max_wanted_level(m)
+            .filter(|n| *n > 0)
+            .unwrap_or(i32::from(larp_net::MAX_WANTED_LEVEL));
+        combat().wanted_before = Some(before);
+    }
+}
+
+/// Applies or restores the game's max wanted ceiling. When wanted is allowed
+/// and neither the server (`world_max`) nor any script (`cap`) sets an
+/// explicit ceiling, restores the title's own cap and leaves it untouched.
+fn apply_wanted_cap(m: &Mod, allowed: bool, world_max: Option<u8>, cap: Option<u8>, refresh: bool) {
+    let prev = combat().wanted.last_applied_max;
+    if !allowed {
+        if prev != Some(0) || refresh {
+            save_wanted_before(m);
+            script::player::set_max_wanted_level(m, 0);
+            combat().wanted.last_applied_max = Some(0);
+        }
+        return;
+    }
+    let explicit = match (world_max, cap) {
+        (Some(w), Some(c)) => Some(w.min(c).min(larp_net::MAX_WANTED_LEVEL)),
+        (Some(w), None) => Some(w.min(larp_net::MAX_WANTED_LEVEL)),
+        (None, Some(c)) => Some(c.min(larp_net::MAX_WANTED_LEVEL)),
+        (None, None) => None,
+    };
+    let Some(limit) = explicit else {
+        restore_wanted(m);
+        return;
+    };
+    let target = i32::from(limit);
+    if prev != Some(target) || refresh {
+        save_wanted_before(m);
+        script::player::set_max_wanted_level(m, target);
+        combat().wanted.last_applied_max = Some(target);
+    }
+}
+
+/// Applies server wanted rules, polls wanted/arrest transitions, and scans
+/// nearby ped kills when wanted is enabled. When wanted is disabled, holds
+/// `SET_MAX_WANTED_LEVEL(0)` on the 1 s cadence with zero polling and zero
+/// ped-pool scanning. Cooperates with [`crate::wanted::Sharing`]'s post-respawn
+/// pursuit reset and [`crate::law`]'s follower suppression.
+fn apply_wanted(
+    m: &Mod,
+    client: Option<&Client>,
+    view: &View,
+    w: World,
+    periodic: bool,
+    resetting: bool,
+    dead: bool,
+) {
+    let mod_bits = view.mod_bits;
+    let enabled = w.effective_wanted_with(mod_bits);
+    let (cap, prev_max, had_active) = {
+        let mut c = combat();
+        c.wanted.resetting = resetting;
+        if resetting {
+            c.wanted.last_applied_max = None;
+        }
+        let prev = c.wanted.last_applied_max;
+        let active = prev != Some(0) || c.wanted.was_suppressed || c.wanted.last_level > 0;
+        if !enabled && !active {
+            c.wanted.clear_blocked(false);
+        }
+        (c.wanted_caps.min(), prev, active)
+    };
+    let racing = crate::race::current_lock().is_some();
+    if !enabled && !had_active {
+        if !resetting {
+            apply_wanted_cap(m, false, None, None, periodic);
+        }
+        return;
+    }
+    let suppressed = LAW_SUPPRESSED.load(Ordering::Relaxed);
+    let world_max = w.effective_max_wanted_with(mod_bits);
+    let unsuppressed_max = WantedTracker::effective_max(enabled, world_max, cap, racing, false);
+    let target_max = WantedTracker::effective_max(enabled, world_max, cap, racing, suppressed);
+    if !resetting {
+        apply_wanted_cap(
+            m,
+            enabled && !racing && !suppressed,
+            w.max_wanted,
+            cap,
+            periodic,
+        );
+    }
+    let is_law_owner = view.id.is_some() && view.law_owner == view.id;
+    let cluster_level_if_owner = if is_law_owner {
+        view.law_cluster_level
+    } else {
+        0
+    };
+
+    if target_max == 0 {
+        if suppressed && unsuppressed_max > 0 {
+            if dead || resetting {
+                let dropped = {
+                    let mut c = combat();
+                    c.wanted.was_suppressed = false;
+                    c.wanted.suppressed_level = 0;
+                    c.wanted.unsuppress_grace_until = None;
+                    c.wanted.clear_blocked(true)
+                };
+                if let Some((prev, now_level)) = dropped {
+                    if let Some(client) = client {
+                        client.wanted_changed(now_level);
+                    }
+                    crate::resources::wanted_changed(now_level, prev);
+                }
+                return;
+            }
+            let (just_suppressed, changed) = {
+                let mut c = combat();
+                let entered = c.wanted.enter_suppression();
+                let changed = c.wanted.drain_pending_while_suppressed(unsuppressed_max);
+                (entered, changed)
+            };
+            let player = game::player_ped(m);
+            if (just_suppressed || prev_max != Some(0))
+                && let Some(p) = player
+            {
+                world::clear_wanted(m, p);
+            }
+            if let Some((prev, now_level)) = changed {
+                if let Some(client) = client {
+                    client.wanted_changed(now_level);
+                }
+                crate::resources::wanted_changed(now_level, prev);
+            }
+            if let Some(client) = client
+                && mod_bits & larp_net::world::WANTED != 0
+                && let Some(p) = player
+            {
+                scan_ped_kills(m, client, p);
+            }
+        } else {
+            // Always drop pending_set/pending_clear while target_max == 0 so
+            // server overrides received during races or safezones never leak.
+            let dropped = {
+                let mut c = combat();
+                if had_active {
+                    c.ped_kills.reset();
+                    c.wanted.reset_inactive()
+                } else {
+                    c.wanted.clear_blocked(false)
+                }
+            };
+            if had_active {
+                if !resetting && let Some(player) = game::player_ped(m) {
+                    world::clear_wanted(m, player);
+                }
+                if let Some((prev, now_level)) = dropped {
+                    if let Some(client) = client {
+                        client.wanted_changed(now_level);
+                    }
+                    crate::resources::wanted_changed(now_level, prev);
+                }
+            }
+        }
+        return;
+    }
+    if dead || resetting {
+        let dropped = {
+            let mut c = combat();
+            c.wanted.was_suppressed = false;
+            c.wanted.suppressed_level = 0;
+            c.wanted.unsuppress_grace_until = None;
+            c.wanted.clear_blocked(true)
+        };
+        if let Some((prev, now_level)) = dropped {
+            if let Some(client) = client {
+                client.wanted_changed(now_level);
+            }
+            crate::resources::wanted_changed(now_level, prev);
+        }
+        return;
+    }
+    let Some(player) = game::player_ped(m) else {
+        return;
+    };
+    let now = Instant::now();
+    let (pending_clear, pending_set, restore_level) = {
+        let mut c = combat();
+        let pending_clear = std::mem::take(&mut c.wanted.pending_clear);
+        let pending_set = c.wanted.pending_set.take();
+        let was_suppressed = c.wanted.was_suppressed;
+        let restore = if pending_clear {
+            c.wanted.was_suppressed = false;
+            c.wanted.suppressed_level = 0;
+            c.wanted.unsuppress_grace_until = None;
+            None
+        } else if let Some(lvl) = pending_set {
+            c.wanted.was_suppressed = false;
+            c.wanted.suppressed_level = 0;
+            let clamped = lvl.min(target_max);
+            if clamped == 0 {
+                c.wanted.unsuppress_grace_until = None;
+            } else if was_suppressed {
+                c.wanted.unsuppress_grace_until = Some(now + UNSUPPRESS_GRACE);
+            }
+            None
+        } else {
+            c.wanted
+                .exit_suppression(now, cluster_level_if_owner, target_max)
+        };
+        (pending_clear, pending_set, restore)
+    };
+    if pending_clear {
+        world::clear_wanted(m, player);
+    } else if let Some(lvl) = pending_set {
+        world::force_wanted(m, player, lvl.min(target_max));
+    } else if let Some(restore) = restore_level {
+        world::force_wanted(m, player, restore);
+    }
+    let mut current_level = world::wanted_level(m, player);
+    // Check arrest BEFORE emitting WantedChanged(0) so same-tick star clearing
+    // on arrest preserves pre-arrest stars for Busted and keeps event parity.
+    let arresting = world::being_arrested(m, player);
+    if let Some(outcome) =
+        combat()
+            .wanted
+            .plan_arrest(now, current_level, target_max, arresting)
+    {
+        world::reset_arrest_state(m, player);
+        world::clear_wanted(m, player);
+        if let Some((now_level, prev)) = outcome.pre_bust_change {
+            if let Some(client) = client {
+                client.wanted_changed(now_level);
+            }
+            crate::resources::wanted_changed(now_level, prev);
+        }
+        if let Some(wanted_at_bust) = outcome.busted_wanted {
+            let pos = game::coords(m, player).map_or([0.0; 3], |v| [v.x, v.y, v.z]);
+            if let Some(client) = client {
+                client.busted(pos, wanted_at_bust);
+            }
+            crate::resources::player_busted(pos, wanted_at_bust);
+        }
+        if let Some((now_level, prev)) = outcome.post_bust_local_change {
+            crate::resources::wanted_changed(now_level, prev);
+        }
+        return;
+    }
+    if let Some(clamped) = WantedTracker::clamp_target(current_level, target_max) {
+        world::force_wanted(m, player, clamped);
+        current_level = world::wanted_level(m, player);
+    }
+    if let Some(level) = current_level {
+        let changed = combat().wanted.observe_polled_level(now, level);
+        if let Some((prev, now_level)) = changed {
+            if let Some(client) = client {
+                client.wanted_changed(now_level);
+            }
+            crate::resources::wanted_changed(now_level, prev);
+        }
+    }
+    if let Some(client) = client
+        && mod_bits & larp_net::world::WANTED != 0
+    {
+        scan_ped_kills(m, client, player);
+    }
+}
+
+fn scan_ped_kills(m: &Mod, client: &Client, player: Guid) {
+    let already_seen: Vec<Guid> = {
+        let mut c = combat();
+        if !c.ped_kills.due(Instant::now()) {
+            return;
+        }
+        c.ped_kills.seen.iter().copied().collect()
+    };
+    let Some(me) = game::coords(m, player) else {
+        return;
+    };
+    let Some(peds) = crate::pool::peds() else {
+        return;
+    };
+    let mut budget = PedKillBudget::default();
+    for ped in peds {
+        if ped == player
+            || puppets::player_of(ped).is_some()
+            || puppets::retired(ped)
+            || already_seen.contains(&ped)
+        {
+            continue;
+        }
+        if !world::exists(m, ped) {
+            continue;
+        }
+        let Some(at) = game::coords(m, ped) else {
+            continue;
+        };
+        let dist = at.distance(me);
+        if !dist.is_finite() || dist > PED_KILL_SCAN_RANGE {
+            continue;
+        }
+        let dead = m
+            .call(n::IS_ENTITY_DEAD, &Args::new().guid(ped))
+            .is_some_and(|r| r.bool())
+            || game::health(m, ped).is_some_and(|hp| hp <= 0);
+        match budget.step(dead) {
+            PedKillBudgetStep::SkipAlive => continue,
+            PedKillBudgetStep::Stop => break,
+            PedKillBudgetStep::Inspect => {}
+        }
+        if world::ped_source_of_death(m, ped) != Some(player) {
+            continue;
+        }
+        let Some(model) = world::model_of(m, ped).filter(|&v| v != 0) else {
+            continue;
+        };
+        if !combat().ped_kills.mark_seen(ped) {
+            continue;
+        }
+        let weapon = world::ped_cause_of_death(m, ped).unwrap_or(0);
+        let is_law = world::rel_group_default(m, ped).is_some_and(world::is_law_rel_group)
+            || crate::law::is_law_ped_model(model);
+        client.ped_killed(model, weapon, [at.x, at.y, at.z], is_law);
+    }
+}
+
+/// Keeps this game's clock, weather, ambient and wanted rules in step with the server's.
 pub(crate) fn apply_world(m: &Mod, view: &View) {
+    let dead = combat().dead.is_some();
+    apply_world_inner(m, None, view, false, dead);
+}
+
+fn apply_world_inner(m: &Mod, client: Option<&Client>, view: &View, resetting: bool, dead: bool) {
     // Not while the game loads (a connection made at the loading screen
     // waits, as puppets and objects do). Deaths are still watched: a death
     // may fade the screen out.
@@ -1237,13 +2185,20 @@ pub(crate) fn apply_world(m: &Mod, view: &View) {
     }
     // The story has its own AI, police, clock and weather.
     if crate::story::active(m) {
-        if combat().weather.release() { world::set_weather(m, 0); }
-        combat().applied = None;
+        let release = {
+            let mut c = combat();
+            c.applied = None;
+            c.wanted.clear_blocked(false);
+            c.weather.release()
+        };
+        if release {
+            world::set_weather(m, 0);
+        }
         restore_wanted(m);
         return;
     }
     // Suppress duplicate melee damage from puppets.
-    let refresh = {
+    let periodic = {
         let mut c = combat();
         let due = c.ai_damage_off_at.is_none_or(|at| at.elapsed() >= CLOCK_SET_EVERY);
         if due {
@@ -1253,12 +2208,22 @@ pub(crate) fn apply_world(m: &Mod, view: &View) {
         }
         due
     };
-    // The title handles wanted levels where the server shares them, outside
-    // races; elsewhere no police (see [`police_allowed`]).
-    police(m, police_allowed(view.mod_bits, crate::race::current_lock().is_some()), refresh);
-    let Some(w) = view.world_now() else { return };
+    let Some(w) = view.world_now() else {
+        if !resetting {
+            let cap = combat().wanted_caps.min();
+            apply_wanted_cap(
+                m,
+                police_allowed(view.mod_bits, crate::race::current_lock().is_some()),
+                None,
+                cap,
+                periodic,
+            );
+        }
+        return;
+    };
     // A racer sees the race's own time, weather and traffic.
     let w = crate::race::locked(w);
+    apply_wanted(m, client, view, w, periodic, resetting, dead);
     if !w.ambient {
         world::no_ambient_this_frame(m);
     }
@@ -1340,12 +2305,457 @@ pub fn report(view: Option<&View>) -> String {
         Some(since) => format!("dead for {:.1} s", since.elapsed().as_secs_f32()),
         None => "alive".into(),
     };
-    let world = view.and_then(View::world_now).map_or("no world yet".to_owned(), |w| {
-        format!("server time {:02}:{:02}, weather {:08x}, ambient {}", w.hour, w.minute, w.weather, if w.ambient { "on" } else { "off" })
+    let wanted_on = view
+        .and_then(|v| v.world_now().map(|w| w.effective_wanted_with(v.mod_bits)))
+        .unwrap_or(false);
+    let world = view.and_then(|v| v.world_now().map(|w| (v.mod_bits, w))).map_or("no world yet".to_owned(), |(bits, w)| {
+        let enabled = w.effective_wanted_with(bits);
+        let eff_max = WantedTracker::effective_max(
+            enabled,
+            w.effective_max_wanted_with(bits),
+            c.wanted_caps.min(),
+            crate::race::current_lock().is_some(),
+            LAW_SUPPRESSED.load(Ordering::Relaxed),
+        );
+        format!(
+            "server time {:02}:{:02}, weather {:08x}, ambient {}, wanted {} (max {})",
+            w.hour,
+            w.minute,
+            w.weather,
+            if w.ambient { "on" } else { "off" },
+            if enabled { "on" } else { "off" },
+            eff_max
+        )
     });
     let weather = c.weather.report();
-    format!(
+    let mut out = format!(
         "{state}; gave {} hits ({} health), took {} hits ({} health); {} deaths, {} kills; swung {} times, {} remote swings accepted ({} not)\n{world}\n{weather}",
         c.hits_given, c.damage_given, c.hits_taken, c.damage_taken, c.deaths, c.kills, c.swings_thrown, c.swings_replayed, c.swings_missed
-    )
+    );
+    drop(c);
+    if wanted_on {
+        let law_report = crate::law::report(view);
+        out.push('\n');
+        out.push_str(&law_report);
+    }
+    out
+}
+
+#[cfg(test)]
+mod wanted_tests {
+    use super::*;
+
+    #[test]
+    fn wanted_caps_pick_lowest_and_release_per_owner() {
+        let mut caps = WantedCaps::new();
+        assert_eq!(caps.min(), None);
+        caps.set("police", Some(4));
+        caps.set("safezone", Some(1));
+        assert_eq!(caps.min(), Some(1));
+        // Updating an owner replaces its previous cap instead of stacking.
+        caps.set("safezone", Some(3));
+        assert_eq!(caps.min(), Some(3));
+        // Values above MAX_WANTED_LEVEL clamp cleanly.
+        caps.set("over", Some(99));
+        assert_eq!(caps.min(), Some(3));
+        assert!(caps.release("safezone"));
+        assert!(!caps.release("safezone"));
+        assert_eq!(caps.min(), Some(4));
+        caps.set("police", None);
+        assert_eq!(caps.min(), Some(larp_net::MAX_WANTED_LEVEL));
+        caps.clear();
+        assert_eq!(caps.min(), None);
+    }
+
+    #[test]
+    fn effective_max_combines_world_cap_and_race_lock() {
+        assert_eq!(
+            WantedTracker::effective_max(false, 6, None, false, false),
+            0
+        );
+        assert_eq!(WantedTracker::effective_max(true, 6, None, true, false), 0);
+        assert_eq!(WantedTracker::effective_max(true, 6, None, false, false), 6);
+        assert_eq!(
+            WantedTracker::effective_max(true, 9, None, false, false),
+            larp_net::MAX_WANTED_LEVEL
+        );
+        assert_eq!(
+            WantedTracker::effective_max(true, 4, Some(2), false, false),
+            2
+        );
+        assert_eq!(
+            WantedTracker::effective_max(true, 2, Some(6), false, false),
+            2
+        );
+        assert_eq!(
+            WantedTracker::effective_max(true, 6, Some(0), false, false),
+            0
+        );
+    }
+
+    #[test]
+    fn effective_max_forces_zero_when_law_suppressed() {
+        assert_eq!(WantedTracker::effective_max(true, 6, None, false, true), 0);
+        assert_eq!(
+            WantedTracker::effective_max(true, 3, Some(6), false, true),
+            0
+        );
+        assert_eq!(WantedTracker::effective_max(true, 6, None, true, true), 0);
+        assert_eq!(WantedTracker::effective_max(false, 6, None, false, true), 0);
+    }
+
+    #[test]
+    fn wanted_set_target_enforces_free_roam_race_and_caps() {
+        assert_eq!(
+            wanted_set_target(3, false, false, true, 6, None, false),
+            None
+        );
+        assert_eq!(wanted_set_target(3, true, true, true, 6, None, false), None);
+        assert_eq!(
+            wanted_set_target(3, true, false, false, 6, None, false),
+            None
+        );
+        assert_eq!(
+            wanted_set_target(3, true, false, true, 0, None, false),
+            None
+        );
+        assert_eq!(
+            wanted_set_target(3, true, false, true, 6, Some(0), false),
+            None
+        );
+        assert_eq!(
+            wanted_set_target(0, true, false, true, 6, Some(0), false),
+            Some(0)
+        );
+        assert_eq!(
+            wanted_set_target(6, true, false, true, 6, None, false),
+            Some(6)
+        );
+        assert_eq!(
+            wanted_set_target(6, true, false, true, 3, None, false),
+            Some(3)
+        );
+        assert_eq!(
+            wanted_set_target(6, true, false, true, 6, Some(2), false),
+            Some(2)
+        );
+        // Follower suppression refuses positive client script sets while allowing clear.
+        assert_eq!(wanted_set_target(3, true, false, true, 6, None, true), None);
+        assert_eq!(
+            wanted_set_target(0, true, false, true, 6, None, true),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn follower_suppression_preserves_wanted_level_and_promotion_restores_without_zero_drop() {
+        let mut tracker = WantedTracker::new();
+        let t0 = Instant::now();
+
+        // Player reaches 3 stars, then becomes a LAW_SYNC follower.
+        assert_eq!(tracker.observe_polled_level(t0, 3), Some((0, 3)));
+        assert!(tracker.enter_suppression());
+        assert!(
+            !tracker.enter_suppression(),
+            "re-entering suppression is a no-op"
+        );
+        assert_eq!(tracker.suppressed_level, 3);
+        assert_eq!(tracker.last_level, 3);
+
+        // Server raises wanted level to 4 while suppressed; tracker records it and notifies.
+        tracker.pending_set = Some(4);
+        assert_eq!(tracker.drain_pending_while_suppressed(6), Some((3, 4)));
+        assert_eq!(tracker.suppressed_level, 4);
+        assert_eq!(tracker.last_level, 4);
+
+        // Follower is promoted to law_owner: exit restores 4 stars and arms grace window.
+        let t_promo = t0 + Duration::from_secs(5);
+        assert_eq!(tracker.exit_suppression(t_promo, 4, 6), Some(4));
+        // Transient 0 readbacks before engine processes _RAISE_PLAYER_WANTED_LEVEL
+        // must NOT report WantedChanged(0).
+        assert_eq!(tracker.observe_polled_level(t_promo, 0), None);
+        assert_eq!(
+            tracker.observe_polled_level(t_promo + Duration::from_millis(500), 0),
+            None
+        );
+        // Once the engine reflects 4 stars, grace clears cleanly with no 4->0->4 bounce.
+        assert_eq!(
+            tracker.observe_polled_level(t_promo + Duration::from_millis(600), 4),
+            None
+        );
+        assert_eq!(tracker.unsuppress_grace_until, None);
+        // Subsequent genuine evasion to 0 reports normally.
+        assert_eq!(
+            tracker.observe_polled_level(t_promo + Duration::from_millis(700), 0),
+            Some((4, 0))
+        );
+    }
+
+    #[test]
+    fn follower_suppression_grace_expires_if_restore_never_lands_and_clear_zeroes_saved() {
+        let mut tracker = WantedTracker::new();
+        let t0 = Instant::now();
+
+        // Innocent 0-star bystander attached to a 4-star cluster (`law_involved`
+        // with `law_cluster_level == 4`) must NEVER inherit stars on entry or exit.
+        assert!(tracker.enter_suppression());
+        assert_eq!(tracker.suppressed_level, 0);
+        assert_eq!(tracker.last_level, 0);
+        assert_eq!(tracker.exit_suppression(t0, 0, 6), None);
+        assert_eq!(tracker.unsuppress_grace_until, None);
+
+        // Wanted follower cleared by server while suppressed restores nothing on exit.
+        assert_eq!(tracker.observe_polled_level(t0, 3), Some((0, 3)));
+        assert!(tracker.enter_suppression());
+        tracker.pending_clear = true;
+        assert_eq!(tracker.drain_pending_while_suppressed(6), Some((3, 0)));
+        assert_eq!(tracker.suppressed_level, 0);
+        assert_eq!(
+            tracker.exit_suppression(t0 + Duration::from_secs(1), 0, 6),
+            None
+        );
+
+        // If promotion restore never lands, grace expires after UNSUPPRESS_GRACE and reports 0.
+        assert_eq!(
+            tracker.observe_polled_level(t0 + Duration::from_secs(2), 2),
+            Some((0, 2))
+        );
+        assert!(tracker.enter_suppression());
+        let t_exit = t0 + Duration::from_secs(3);
+        assert_eq!(tracker.exit_suppression(t_exit, 3, 6), Some(3));
+        assert_eq!(
+            tracker.observe_polled_level(t_exit + UNSUPPRESS_GRACE - Duration::from_millis(1), 0),
+            None
+        );
+        assert_eq!(
+            tracker.observe_polled_level(t_exit + UNSUPPRESS_GRACE, 0),
+            Some((2, 0))
+        );
+    }
+
+    #[test]
+    fn wanted_tracker_observes_level_changes_and_arrest_cooldown() {
+        let mut tracker = WantedTracker::new();
+        assert_eq!(tracker.observe_level(0), None);
+        assert_eq!(tracker.observe_level(2), Some((0, 2)));
+        assert_eq!(tracker.observe_level(2), None);
+        assert_eq!(
+            tracker.observe_level(9),
+            Some((2, larp_net::MAX_WANTED_LEVEL))
+        );
+        assert_eq!(
+            tracker.observe_level(0),
+            Some((larp_net::MAX_WANTED_LEVEL, 0))
+        );
+
+        let t = Instant::now();
+        assert!(!tracker.observe_arrest(t, false));
+        // First rising edge triggers bust.
+        assert!(tracker.observe_arrest(t, true));
+        // Sustained true never re-triggers, even past cooldown.
+        assert!(!tracker.observe_arrest(t + Duration::from_millis(50), true));
+        assert!(!tracker.observe_arrest(t + Duration::from_secs(5), true));
+        // Release and re-trigger inside cooldown is suppressed.
+        let t2 = t + Duration::from_millis(500);
+        let mut fresh = WantedTracker::new();
+        assert!(fresh.observe_arrest(t, true));
+        assert!(!fresh.observe_arrest(t + Duration::from_millis(200), false));
+        assert!(!fresh.observe_arrest(t2, true));
+        assert!(!fresh.observe_arrest(t + Duration::from_millis(1900), false));
+        assert!(!fresh.observe_arrest(t + Duration::from_millis(1999), true));
+        // Release and re-trigger at/after 2 s cooldown fires again.
+        assert!(!fresh.observe_arrest(t + Duration::from_millis(1999), false));
+        assert!(fresh.observe_arrest(t + BUSTED_COOLDOWN, true));
+    }
+
+    #[test]
+    fn ped_kill_watcher_deduplicates_throttles_and_evicts_at_128() {
+        let mut watcher = PedKillWatcher::new();
+        let t = Instant::now();
+        assert!(watcher.due(t));
+        assert!(!watcher.due(t + Duration::from_millis(249)));
+        assert!(watcher.due(t + PED_KILL_SCAN_EVERY));
+
+        let g = |i: u64| Guid { low: i, high: 1 };
+        for i in 1..=PED_KILL_SEEN_MAX as u64 {
+            assert!(watcher.mark_seen(g(i)), "first insert {i}");
+            assert!(!watcher.mark_seen(g(i)), "duplicate {i}");
+        }
+        assert_eq!(watcher.seen.len(), PED_KILL_SEEN_MAX);
+        // 129th evicts #1 while #2..=#129 stay remembered.
+        assert!(watcher.mark_seen(g(PED_KILL_SEEN_MAX as u64 + 1)));
+        assert_eq!(watcher.seen.len(), PED_KILL_SEEN_MAX);
+        assert!(!watcher.mark_seen(g(2)));
+        assert!(
+            watcher.mark_seen(g(1)),
+            "evicted oldest can be recorded again"
+        );
+
+        watcher.reset();
+        assert!(watcher.seen.is_empty());
+        assert!(watcher.due(t));
+    }
+
+    #[test]
+    fn police_allowed_for_handles_build192_build193_and_world_overrides() {
+        use larp_net::world::{SHARED_WANTED, WANTED};
+        let now = Instant::now();
+        // Build 192 server (no SHARED_WANTED, no World.wanted) -> off.
+        let mut v = View::default();
+        assert!(!police_allowed_for(&v, false));
+        v.world = Some((World::default(), now));
+        assert!(!police_allowed_for(&v, false));
+        // Build 193 server (SHARED_WANTED, no World.wanted) -> on outside races.
+        v.mod_bits = SHARED_WANTED;
+        assert!(police_allowed_for(&v, false));
+        assert!(!police_allowed_for(&v, true));
+        // Explicit World::wanted = false disables police even when SHARED_WANTED was welcomed.
+        v.mod_bits = SHARED_WANTED | WANTED;
+        v.world = Some((
+            World {
+                wanted: Some(false),
+                ..World::default()
+            },
+            now,
+        ));
+        assert!(!police_allowed_for(&v, false));
+        // Explicit World::wanted = true enables police outside races even without SHARED_WANTED.
+        v.mod_bits = WANTED;
+        v.world = Some((
+            World {
+                wanted: Some(true),
+                ..World::default()
+            },
+            now,
+        ));
+        assert!(police_allowed_for(&v, false));
+        assert!(!police_allowed_for(&v, true));
+    }
+
+    #[test]
+    fn law_authority_log_deduplicates_and_throttles_bursts() {
+        let mut log = LawAuthorityLog::new();
+        let t0 = Instant::now();
+        assert!(log.should_log(t0, Some(1), 2, &[1, 2]));
+        // Identical state never logs again, even well past the throttle window.
+        assert!(!log.should_log(t0 + Duration::from_secs(5), Some(1), 2, &[1, 2]));
+        // Rapidly changing state within 1 s is throttled.
+        assert!(!log.should_log(t0 + Duration::from_millis(500), Some(2), 3, &[2]));
+        assert!(!log.should_log(t0 + Duration::from_millis(999), Some(2), 3, &[2]));
+        // Once the 1 s window passes, the changed state logs.
+        assert!(log.should_log(t0 + LAW_AUTHORITY_LOG_EVERY, Some(2), 3, &[2]));
+        // Involved-list change after the window also counts as a change.
+        assert!(log.should_log(t0 + LAW_AUTHORITY_LOG_EVERY * 2, Some(2), 3, &[2, 3]));
+        log.reset();
+        assert!(log.should_log(t0 + LAW_AUTHORITY_LOG_EVERY * 2, Some(2), 3, &[2, 3]));
+    }
+
+    #[test]
+    fn zero_cap_and_blocked_states_always_clear_pending_overrides() {
+        let mut tracker = WantedTracker::new();
+        tracker.last_applied_max = Some(0);
+        tracker.last_level = 0;
+        tracker.pending_set = Some(4);
+        tracker.pending_clear = true;
+        tracker.was_arresting = true;
+        // Already at max=0 and level=0 (e.g. mid-race or wanted.set_max(0) safezone):
+        // pending_set must still be discarded so it never leaks when leaving.
+        assert_eq!(tracker.clear_blocked(false), None);
+        assert_eq!(tracker.pending_set, None);
+        assert!(!tracker.pending_clear);
+        assert!(!tracker.was_arresting);
+
+        // When dead or resetting with active stars, pending overrides clear and level drops to 0.
+        assert_eq!(tracker.observe_level(3), Some((0, 3)));
+        tracker.pending_set = Some(5);
+        assert_eq!(tracker.clear_blocked(true), Some((3, 0)));
+        assert_eq!(tracker.pending_set, None);
+        assert_eq!(tracker.last_level, 0);
+    }
+
+    #[test]
+    fn non_zero_cap_lowering_clamps_active_stars_down() {
+        assert_eq!(WantedTracker::clamp_target(Some(4), 2), Some(2));
+        assert_eq!(WantedTracker::clamp_target(Some(2), 2), None);
+        assert_eq!(WantedTracker::clamp_target(Some(1), 2), None);
+        assert_eq!(WantedTracker::clamp_target(None, 2), None);
+    }
+
+    #[test]
+    fn arrest_checked_before_zero_level_preserves_stars_and_event_parity() {
+        let t0 = Instant::now();
+
+        // Same-tick game clears stars as arrest flips true: preserves pre-arrest level (3),
+        // emits Busted(3) and post-bust local wanted_changed(0, 3), and zeroes tracker so
+        // the next tick observing 0 emits nothing.
+        let mut same_tick = WantedTracker::new();
+        assert_eq!(same_tick.observe_level(3), Some((0, 3)));
+        assert_eq!(
+            same_tick.plan_arrest(t0, Some(0), 5, true),
+            Some(ArrestOutcome {
+                pre_bust_change: None,
+                busted_wanted: Some(3),
+                post_bust_local_change: Some((0, 3)),
+            })
+        );
+        assert_eq!(same_tick.last_level, 0);
+        assert_eq!(same_tick.observe_level(0), None);
+
+        // Normal arrest path (current_level == 3): emits Busted(3) + local wanted_changed(0, 3).
+        let mut normal = WantedTracker::new();
+        assert_eq!(normal.observe_level(3), Some((0, 3)));
+        assert_eq!(
+            normal.plan_arrest(t0, Some(3), 5, true),
+            Some(ArrestOutcome {
+                pre_bust_change: None,
+                busted_wanted: Some(3),
+                post_bust_local_change: Some((0, 3)),
+            })
+        );
+        assert_eq!(normal.last_level, 0);
+        assert_eq!(normal.observe_level(0), None);
+
+        // Spurious arrest edge with 0 stars resets native state without firing Busted(0).
+        let mut spurious = WantedTracker::new();
+        assert_eq!(
+            spurious.plan_arrest(t0, Some(0), 5, true),
+            Some(ArrestOutcome {
+                pre_bust_change: None,
+                busted_wanted: None,
+                post_bust_local_change: None,
+            })
+        );
+
+        // Stars rising on the exact same tick as arrest emit pre_bust_change before Busted.
+        let mut rising = WantedTracker::new();
+        assert_eq!(
+            rising.plan_arrest(t0, Some(2), 5, true),
+            Some(ArrestOutcome {
+                pre_bust_change: Some((2, 0)),
+                busted_wanted: Some(2),
+                post_bust_local_change: Some((0, 2)),
+            })
+        );
+        assert_eq!(rising.last_level, 0);
+    }
+
+    #[test]
+    fn ped_kill_budget_does_not_starve_corpses_behind_living_crowds() {
+        let mut budget = PedKillBudget::default();
+        // 100 living peds (> PED_KILL_SCAN_MAX = 64) still allow inspecting corpses later in pool.
+        for _ in 0..100 {
+            assert_eq!(budget.step(false), PedKillBudgetStep::SkipAlive);
+        }
+        for _ in 0..PED_KILL_SCAN_MAX {
+            assert_eq!(budget.step(true), PedKillBudgetStep::Inspect);
+        }
+        assert_eq!(budget.step(true), PedKillBudgetStep::Stop);
+
+        // Living scan also has a bounded ceiling so huge pools stay capped.
+        let mut alive_only = PedKillBudget::default();
+        for _ in 0..PED_KILL_ALIVE_SCAN_MAX {
+            assert_eq!(alive_only.step(false), PedKillBudgetStep::SkipAlive);
+        }
+        assert_eq!(alive_only.step(false), PedKillBudgetStep::Stop);
+    }
 }

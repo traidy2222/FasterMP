@@ -35,9 +35,42 @@ pub const STATION_AUDIO: u32 = 4096;
 /// ([`crate::proto::PlayerState::phone`], the `"PH01"` extension): a game
 /// that sends it and shows it on the copies of others.
 pub const PHONE_HELD: u32 = 8192;
-const ENABLED: u32 = SHOVE | COMPACT_POSE | COMPACT_STATE | SHARED_WANTED | CAR_LOOKS | LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | EMPTY_WORLD | STREAM_FILES | STATION_AUDIO | PHONE_HELD; // MAP stays off
+/// Extended wanted/police AI controls, arrest interception, and ped-kill events.
+pub const WANTED: u32 = 16384;
+/// Synchronized law-enforcement units and server pursuit ownership.
+pub const LAW_SYNC: u32 = 32768;
+const ENABLED: u32 = SHOVE
+    | COMPACT_POSE
+    | COMPACT_STATE
+    | SHARED_WANTED
+    | CAR_LOOKS
+    | LARGE_LOOKS
+    | COMPACT_VOICE
+    | RADIO_VOICE
+    | EMPTY_WORLD
+    | STREAM_FILES
+    | STATION_AUDIO
+    | PHONE_HELD
+    | WANTED
+    | LAW_SYNC; // MAP stays off
 /// Every feature, MAP too. A new one goes here as well.
-const FEATURES: [u32; 13] = [MAP, SHOVE, COMPACT_POSE, COMPACT_STATE, SHARED_WANTED, CAR_LOOKS, LARGE_LOOKS, COMPACT_VOICE, RADIO_VOICE, EMPTY_WORLD, STREAM_FILES, STATION_AUDIO, PHONE_HELD];
+const FEATURES: [u32; 15] = [
+    MAP,
+    SHOVE,
+    COMPACT_POSE,
+    COMPACT_STATE,
+    SHARED_WANTED,
+    CAR_LOOKS,
+    LARGE_LOOKS,
+    COMPACT_VOICE,
+    RADIO_VOICE,
+    EMPTY_WORLD,
+    STREAM_FILES,
+    STATION_AUDIO,
+    PHONE_HELD,
+    WANTED,
+    LAW_SYNC,
+];
 // Each feature is a bit of its own: none is two bits, two never share one, and none is left out.
 const _: () = {
     let (mut i, mut all) = (0, 0);
@@ -121,11 +154,36 @@ mod tests {
         assert_eq!(negotiate(0, Some(MAP)), None);
         assert_eq!(negotiate(MAP, Some(2)), None);
         assert_eq!(negotiate(MAP, Some(u32::MAX)), Some(MAP));
-        assert_eq!(offer(), Some(SHOVE | COMPACT_POSE | COMPACT_STATE | SHARED_WANTED | CAR_LOOKS | LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | EMPTY_WORLD | STREAM_FILES | STATION_AUDIO | PHONE_HELD));
+        assert_eq!(
+            offer(),
+            Some(
+                SHOVE
+                    | COMPACT_POSE
+                    | COMPACT_STATE
+                    | SHARED_WANTED
+                    | CAR_LOOKS
+                    | LARGE_LOOKS
+                    | COMPACT_VOICE
+                    | RADIO_VOICE
+                    | EMPTY_WORLD
+                    | STREAM_FILES
+                    | STATION_AUDIO
+                    | PHONE_HELD
+                    | WANTED
+                    | LAW_SYNC
+            )
+        );
         let old = COMPACT_POSE | COMPACT_STATE;
         assert_eq!(accepted(Some(old)), Some(old));
         assert_eq!(negotiate(old, offer()), Some(old));
         assert_eq!(accepted(Some(SHARED_WANTED)), Some(SHARED_WANTED));
+        assert_eq!(accepted(Some(WANTED)), Some(WANTED));
+        assert_eq!(accepted(Some(LAW_SYNC)), Some(LAW_SYNC));
+        assert_eq!(negotiate(WANTED, None), None);
+        assert_eq!(negotiate(WANTED, Some(WANTED)), Some(WANTED));
+        assert_eq!(negotiate(LAW_SYNC, None), None);
+        assert_eq!(negotiate(LAW_SYNC, Some(LAW_SYNC)), Some(LAW_SYNC));
+        assert_eq!(negotiate(WANTED, Some(LAW_SYNC)), None);
         assert_eq!(accepted(Some(COMPACT_STATE | SHOVE)), Some(COMPACT_STATE | SHOVE));
         assert_eq!(accepted(None), None);
         assert_eq!(accepted(Some(MAP)), None);
@@ -152,7 +210,23 @@ mod tests {
         // answer has no car looks, so the new client sees it was not agreed.
         assert_eq!(offer().unwrap() & before, before);
         assert_eq!(offer_without(0), offer());
-        assert_eq!(offer_without(CAR_LOOKS), Some(before | SHARED_WANTED | SHOVE | LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | EMPTY_WORLD | STREAM_FILES | STATION_AUDIO | PHONE_HELD));
+        assert_eq!(
+            offer_without(CAR_LOOKS),
+            Some(
+                before
+                    | SHARED_WANTED
+                    | SHOVE
+                    | LARGE_LOOKS
+                    | COMPACT_VOICE
+                    | RADIO_VOICE
+                    | EMPTY_WORLD
+                    | STREAM_FILES
+                    | STATION_AUDIO
+                    | PHONE_HELD
+                    | WANTED
+                    | LAW_SYNC
+            )
+        );
     }
     #[test]
     fn compact_voice_needs_both_sides() {
@@ -216,6 +290,29 @@ mod tests {
         assert_eq!(negotiate(COMPACT_POSE | COMPACT_STATE, offer()).unwrap() & STATION_AUDIO, 0);
         assert_eq!(accepted(offer()).unwrap() & STATION_AUDIO, STATION_AUDIO);
         assert_eq!(accepted(Some(STATION_AUDIO)), Some(STATION_AUDIO), "a bit of its own: it does not ride on another");
+    }
+    #[test]
+    fn wanted_and_law_sync_need_both_sides() {
+        let b193 = SHOVE
+            | COMPACT_POSE
+            | COMPACT_STATE
+            | SHARED_WANTED
+            | CAR_LOOKS
+            | LARGE_LOOKS
+            | COMPACT_VOICE
+            | RADIO_VOICE;
+        let b194 = b193 | EMPTY_WORLD | STREAM_FILES | STATION_AUDIO | PHONE_HELD;
+        assert_eq!(accepted(Some(b193)), Some(b193));
+        assert_eq!(accepted(Some(b194)), Some(b194));
+        assert_eq!(negotiate(b193, offer()).unwrap() & (WANTED | LAW_SYNC), 0);
+        assert_eq!(negotiate(b194, offer()).unwrap() & (WANTED | LAW_SYNC), 0);
+        assert_eq!(
+            accepted(offer()).unwrap() & (WANTED | LAW_SYNC),
+            WANTED | LAW_SYNC
+        );
+        assert_eq!(offer_without(WANTED).unwrap() & WANTED, 0);
+        assert_eq!(offer_without(LAW_SYNC).unwrap() & LAW_SYNC, 0);
+        assert_eq!((WANTED | LAW_SYNC) & (MAP | b194), 0);
     }
     #[test]
     fn snapshot_checks() {

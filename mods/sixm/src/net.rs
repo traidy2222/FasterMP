@@ -763,6 +763,7 @@ fn clear_replicas(m: &Mod) {
     crate::damage::clear();
     npcs::release_population(m);
     npcs::clear();
+    crate::law::clear();
     combat::reset();
     crate::things::stop();
     combat::disconnected(m);
@@ -1163,6 +1164,7 @@ fn shared_objects_are_counted_not_logged_one_by_one() {
             paint: None,
             owner_epoch: 0,
             looks: None,
+            law: None,
         })
     };
     assert!(seen.due(t + OBJECTS_EVERY).is_none());
@@ -1631,6 +1633,7 @@ pub fn tick(m: &Mod) {
             combat::hits_given(m, client, &hits);
         }
         crate::timed(m, "net/objects", || objects::tick(m, client, &view));
+        crate::timed(m, "net/law", || crate::law::tick(m, client, &view));
         crate::timed(m, "net/radio", || crate::radio::tick(m, client, &view));
         crate::timed(m, "net/server_radio", || crate::server_radio::tick(m, client, &view));
         n.wanted.tick(m, client, &view);

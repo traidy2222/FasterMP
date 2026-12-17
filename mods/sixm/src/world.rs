@@ -431,6 +431,20 @@ pub fn existence(m: &Mod, entity: Guid) -> Option<bool> {
     m.call(n::DOES_ENTITY_EXIST,&Args::new().guid(entity)).map(|r|r.bool())
 }
 
+/// Confirmed not a mission/script-claimed entity (`IS_ENTITY_A_MISSION_ENTITY == false`).
+/// Fails closed (`false`) when the native is unavailable.
+pub fn non_mission_entity(m: &Mod, g: Guid) -> bool {
+    m.call(n::IS_ENTITY_A_MISSION_ENTITY, &Args::new().guid(g))
+        .is_some_and(|r| !r.bool())
+}
+
+/// Entity population type (`GET_ENTITY_POPULATION_TYPE`): crowd/patrol/ambient is `< 7`,
+/// player is `7`, script-created ped is `8`. `None` when unreadable.
+pub fn population_type(m: &Mod, g: Guid) -> Option<i32> {
+    m.call(n::GET_ENTITY_POPULATION_TYPE, &Args::new().guid(g))
+        .map(|r| r.int())
+}
+
 /// Keeps `ped` to its tasks: no reactions to the world (shots, threats,
 /// bumps), its task kept, ours to delete.
 pub fn make_obedient(m: &Mod, ped: Guid) {
@@ -838,6 +852,17 @@ pub fn capped_passengers(n: i32) -> Option<i32> {
     (n >= 0).then_some(n.min(MAX_PASSENGERS))
 }
 
+/// Passenger seat count (`0..=MAX_PASSENGERS`) from `GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS`,
+/// capped to the engine's 16-seat table (`-1..count`). `None` when unreadable or negative.
+pub fn max_passengers(m: &Mod, vehicle: Guid) -> Option<i32> {
+    m.call(
+        n::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS,
+        &Args::new().guid(vehicle),
+    )
+    .map(|r| r.int())
+    .and_then(capped_passengers)
+}
+
 /// Where a vehicle's total seat count came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SeatCountSource {
@@ -1186,10 +1211,22 @@ const PISTOL: u64 = 0x362c_337e;
 /// A shot that is only seen and heard: from `ped`'s chest to `at`, with no
 /// damage (the shooter's game decides what it hit).
 pub fn shoot(m: &Mod, ped: Guid, at: Vector3, weapon: u64) {
+    if !at.x.is_finite()
+        || !at.y.is_finite()
+        || !at.z.is_finite()
+        || at.x.abs() > 100_000.0
+        || at.y.abs() > 100_000.0
+        || at.z.abs() > 100_000.0
+    {
+        return;
+    }
     let Some(p) = game::coords(m, ped) else { return };
     let (dx, dy) = (at.x - p.x, at.y - p.y);
     let flat = dx.hypot(dy).max(0.001);
     let from = Vector3::new(p.x + dx / flat * 0.7, p.y + dy / flat * 0.7, p.z + 0.45);
+    if !from.x.is_finite() || !from.y.is_finite() || !from.z.is_finite() {
+        return;
+    }
     m.call(
         n::SHOOT_SINGLE_BULLET_BETWEEN_COORDS,
         &Args::new().vector(from).vector(at).int(0).bool(true).int(if weapon == 0 || weapon == UNARMED { PISTOL } else { weapon } as i32).guid(ped).bool(true).float(-1.0).bool(false),
@@ -1611,3 +1648,246 @@ mod camera_tests {
 #[cfg(test)]
 #[path = "world_retirement_tests.rs"]
 mod retirement_tests;
+/// The local player's current wanted level (`GET_PLAYER_WANTED_LEVEL`),
+/// clamped to `0..=larp_net::MAX_WANTED_LEVEL`. The game (1.0.2.1) takes the
+/// 128-bit player ped [`Guid`] (`q q -> q`), not a 1-slot player index.
+pub fn wanted_level(m: &Mod, ped: Guid) -> Option<u8> {
+    larp_mod_api::script::player::get_player_wanted_level(m, ped)
+        .map(|n| n.clamp(0, i32::from(larp_net::MAX_WANTED_LEVEL)) as u8)
+}
+
+/// Clears the local player's wanted level (`CLEAR_PLAYER_WANTED_LEVEL`,
+/// `q q -> void`).
+pub fn clear_wanted(m: &Mod, ped: Guid) -> bool {
+    larp_mod_api::script::player::clear_player_wanted_level(m, ped).is_some()
+}
+
+/// Sets the local player's wanted level (`0` clears via [`clear_wanted`]).
+///
+/// Uses Build 193's tested `LAW::_RAISE_PLAYER_WANTED_LEVEL` (`q q i -> void`),
+/// clearing first when lowering from a higher level.
+pub fn force_wanted(m: &Mod, ped: Guid, level: u8) -> bool {
+    if level == 0 {
+        return clear_wanted(m, ped);
+    }
+    let clamped = i32::from(level.min(larp_net::MAX_WANTED_LEVEL));
+    let current = wanted_level(m, ped).map_or(0, i32::from);
+    if current == clamped {
+        return true;
+    }
+    if current > clamped {
+        let _ = clear_wanted(m, ped);
+    }
+    larp_mod_api::script::law::raise_player_wanted_level(m, ped, clamped).is_some()
+}
+
+/// Whether the local player is currently being arrested
+/// (`IS_PLAYER_BEING_ARRESTED(ped, false)`, `q q i -> q`).
+pub fn being_arrested(m: &Mod, ped: Guid) -> bool {
+    m.call(
+        n::IS_PLAYER_BEING_ARRESTED,
+        &Args::new().guid(ped).bool(false),
+    )
+    .is_some_and(|r| r.bool())
+}
+
+/// Resets the local player's arrest state (`RESET_PLAYER_ARREST_STATE`,
+/// `q q -> void`) so the single-player busted sequence does not trigger.
+pub fn reset_arrest_state(m: &Mod, ped: Guid) -> bool {
+    m.call(n::RESET_PLAYER_ARREST_STATE, &Args::new().guid(ped))
+        .is_some()
+}
+
+/// Enables or disables random ambient police spawns (`SET_CREATE_RANDOM_COPS`,
+/// `i -> void`).
+pub fn set_create_random_cops(m: &Mod, on: bool) {
+    m.call(n::SET_CREATE_RANDOM_COPS, &Args::new().bool(on));
+}
+
+/// Cancels pending police dispatch audio reports (`CANCEL_ALL_POLICE_REPORTS`,
+/// `-> void`).
+pub fn cancel_police_reports(m: &Mod) {
+    m.call(n::CANCEL_ALL_POLICE_REPORTS, &Args::new());
+}
+
+/// Suppresses a crime type for `ped` this frame (`LAW::SUPPRESS_CRIME_THIS_FRAME`,
+/// `q q i i i i -> void`).
+pub fn suppress_crime_this_frame(
+    m: &Mod,
+    ped: Guid,
+    crime_type: i32,
+    p2: i32,
+    p3: i32,
+    p4: i32,
+) -> bool {
+    m.call(
+        n::SUPPRESS_CRIME_THIS_FRAME,
+        &Args::new()
+            .guid(ped)
+            .int(crime_type)
+            .int(p2)
+            .int(p3)
+            .int(p4),
+    )
+    .is_some()
+}
+
+/// The entity that killed `ped` (`GET_PED_SOURCE_OF_DEATH`, `v -> v`), or
+/// `None` if unknown or `Guid::NONE`.
+pub fn ped_source_of_death(m: &Mod, ped: Guid) -> Option<Guid> {
+    m.call(n::GET_PED_SOURCE_OF_DEATH, &Args::new().guid(ped))
+        .map(|r| r.guid())
+        .filter(|g| g.is_some())
+}
+
+/// The weapon or damage hash that killed `ped` (`GET_PED_CAUSE_OF_DEATH`,
+/// `v -> q`).
+pub fn ped_cause_of_death(m: &Mod, ped: Guid) -> Option<u64> {
+    m.call(n::GET_PED_CAUSE_OF_DEATH, &Args::new().guid(ped))
+        .map(|r| r.0[0])
+}
+
+/// `ped`'s current relationship group hash
+/// (`GET_PED_RELATIONSHIP_GROUP_HASH`, `v -> q`).
+pub fn rel_group(m: &Mod, ped: Guid) -> Option<u32> {
+    m.call(n::GET_PED_RELATIONSHIP_GROUP_HASH, &Args::new().guid(ped))
+        .map(|r| r.uint())
+}
+
+/// `ped`'s default relationship group hash
+/// (`GET_PED_RELATIONSHIP_GROUP_DEFAULT_HASH`, `v -> q`).
+pub fn rel_group_default(m: &Mod, ped: Guid) -> Option<u32> {
+    m.call(
+        n::GET_PED_RELATIONSHIP_GROUP_DEFAULT_HASH,
+        &Args::new().guid(ped),
+    )
+    .map(|r| r.uint())
+}
+
+/// Sets `ped`'s relationship group hash (`SET_PED_RELATIONSHIP_GROUP_HASH`).
+pub fn set_rel_group(m: &Mod, ped: Guid, group: u32) {
+    m.call(
+        n::SET_PED_RELATIONSHIP_GROUP_HASH,
+        &Args::new().guid(ped).uint(group),
+    );
+}
+
+/// Whether `ped` fired a shot this frame (`IS_PED_SHOOTING`, `q q -> q`).
+pub fn is_ped_shooting(m: &Mod, ped: Guid) -> bool {
+    shooting(m, ped)
+}
+
+/// Whether `ped` is currently reloading (`IS_PED_RELOADING`, `v -> q`).
+pub fn is_reloading(m: &Mod, ped: Guid) -> bool {
+    m.call(n::IS_PED_RELOADING, &Args::new().guid(ped))
+        .is_some_and(|r| r.bool())
+}
+
+/// Whether `ped` is performing a vehicle drive-by (`IS_PED_DOING_DRIVEBY`,
+/// `q q -> q`).
+pub fn is_doing_driveby(m: &Mod, ped: Guid) -> bool {
+    m.call(n::IS_PED_DOING_DRIVEBY, &Args::new().guid(ped))
+        .is_some_and(|r| r.bool())
+}
+
+/// Whether `ped` is entering cover (`IS_PED_GOING_INTO_COVER`, `q q -> q`).
+pub fn is_going_into_cover(m: &Mod, ped: Guid) -> bool {
+    m.call(n::IS_PED_GOING_INTO_COVER, &Args::new().guid(ped))
+        .is_some_and(|r| r.bool())
+}
+
+/// The entity `ped` is currently targeting in combat
+/// (`GET_CURRENT_TARGET_FOR_PED`, `q q -> v`), or `None` when none.
+pub fn current_target(m: &Mod, ped: Guid) -> Option<Guid> {
+    m.call(n::GET_CURRENT_TARGET_FOR_PED, &Args::new().guid(ped))
+        .map(|r| r.guid())
+        .filter(|g| g.is_some())
+}
+
+/// `entity`'s unit forward direction (`GET_ENTITY_FORWARD_VECTOR`, `v -> v`).
+pub fn forward_vector(m: &Mod, entity: Guid) -> Option<Vector3> {
+    m.call(n::GET_ENTITY_FORWARD_VECTOR, &Args::new().guid(entity))
+        .map(|r| r.vector())
+        .filter(|v| v.x.is_finite() && v.y.is_finite() && v.z.is_finite())
+}
+
+/// Aims `ped`'s weapon from a vehicle at world coordinate `at`
+/// (`TASK_VEHICLE_AIM_AT_COORD`, `v v -> void`).
+pub fn task_vehicle_aim_at_coord(m: &Mod, ped: Guid, at: Vector3) {
+    m.call(
+        n::TASK_VEHICLE_AIM_AT_COORD,
+        &Args::new().guid(ped).vector(at),
+    );
+}
+
+/// Tasks `ped` to engage hated targets within `radius` metres
+/// (`TASK_COMBAT_HATED_TARGETS`, `v v f i i i i f -> void`).
+pub fn task_combat_hated_targets(m: &Mod, ped: Guid, radius: f32) {
+    m.call(
+        n::TASK_COMBAT_HATED_TARGETS,
+        &Args::new()
+            .guid(ped)
+            .guid(Guid::NONE)
+            .float(radius)
+            .int(0)
+            .int(0)
+            .int(0)
+            .int(0)
+            .float(0.0),
+    );
+}
+
+/// Whether `veh`'s emergency siren is active (`IS_VEHICLE_SIREN_ON`, `v -> q`).
+pub fn is_siren_on(m: &Mod, veh: Guid) -> bool {
+    m.call(n::IS_VEHICLE_SIREN_ON, &Args::new().guid(veh))
+        .is_some_and(|r| r.bool())
+}
+
+/// Compile-time ASCII-lowercasing Jenkins one-at-a-time hash matching the
+/// title's name hashes (`crate::script_markers::joaat`).
+const fn joaat(text: &str) -> u32 {
+    let bytes = text.as_bytes();
+    let mut h: u32 = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        h = h.wrapping_add(bytes[i].to_ascii_lowercase() as u32);
+        h = h.wrapping_add(h << 10);
+        h ^= h >> 6;
+        i += 1;
+    }
+    h = h.wrapping_add(h << 3);
+    h ^= h >> 11;
+    h.wrapping_add(h << 15)
+}
+
+pub(crate) const REL_GROUP_COP: u32 = joaat("COP");
+const REL_GROUP_ARMY: u32 = joaat("ARMY");
+const REL_GROUP_SECURITY_GUARD: u32 = joaat("SECURITY_GUARD");
+const REL_GROUP_LAW: u32 = joaat("LAW");
+
+/// Whether `hash` is one of the title's law-enforcement relationship groups.
+pub fn is_law_rel_group(hash: u32) -> bool {
+    matches!(
+        hash,
+        REL_GROUP_COP | REL_GROUP_ARMY | REL_GROUP_SECURITY_GUARD | REL_GROUP_LAW
+    )
+}
+
+#[cfg(test)]
+mod wanted_tests {
+    use super::*;
+
+    #[test]
+    fn law_relationship_groups_match_title_joaat() {
+        for name in ["COP", "ARMY", "SECURITY_GUARD", "LAW"] {
+            assert!(
+                is_law_rel_group(crate::script_markers::joaat(name)),
+                "{name}"
+            );
+        }
+        assert_eq!(joaat("CRIMINAL"), CRIMINAL);
+        assert!(!is_law_rel_group(0));
+        assert!(!is_law_rel_group(CRIMINAL));
+        assert!(!is_law_rel_group(REL_GROUP_FRIEND));
+    }
+}
