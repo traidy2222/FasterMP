@@ -1106,6 +1106,14 @@ pub fn clear_stuck(m: &Mod, client: &Client, ids: &[u32]) -> usize {
         let Some(driver) = driver else { continue };
         let Some(car) = world::vehicle_of(m, driver) else { continue };
         if world::ped_in_seat(m, car, -1) != Some(driver) { continue; }
+        // The car the driver is in now must still be the game's own traffic:
+        // a driver that moved to a car someone claims, a mission or a kept
+        // car, or one our player has used, keeps it.
+        let native = traffic_driver(m, car, player) == Some(driver)
+            && m.call(n::GET_ENTITY_POPULATION_TYPE, &Args::new().guid(driver)).is_some_and(|r| matches!(r.int(), 4 | 6))
+            && m.call(n::IS_ENTITY_A_MISSION_ENTITY, &Args::new().guid(car)).is_some_and(|r| !r.bool())
+            && !crate::parked::protected_car(car);
+        if !native { continue; }
         let aboard = occupants(m, car);
         let aboard_ok = aboard.as_ref().is_some_and(|people| people.iter().all(|&p| p != player
             && !puppets::is_puppet(p) && !crate::is_ours(p)

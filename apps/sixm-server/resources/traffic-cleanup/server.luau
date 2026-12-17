@@ -142,6 +142,8 @@ end
 local function pass()
 	thin_when_busy()
 	if not settings.enabled then
+		-- Off: no clock runs on, so turning it on starts every count afresh.
+		seen = {}
 		return
 	end
 	local t = now()
@@ -153,6 +155,11 @@ local function pass()
 	local removed = 0
 	for _, o in all do
 		alive[o.id] = true
+		-- A car's clock counts only time seen empty and still: anyone aboard,
+		-- or a position we can't trust, starts it again.
+		if o.kind == "vehicle" and (o.riders > 0 or not o.quiet or o.quiet >= QUIET_MOST) then
+			seen[o.id] = nil
+		end
 		local still = standing(o, t)
 		if o.kind == "ped" and o.driving and o.riders == 0 and o.quiet and o.quiet < QUIET_MOST then
 			if still >= math.min(settings.jam, settings.stuck) then
@@ -241,7 +248,7 @@ local LIMITS: { [string]: { number } } = {
 	jam = { 15, 900 },
 	jam_size = { 2, 20 },
 	abandoned = { 0, 240 },
-	busy_players = { 0, 1000 },
+	busy_players = { 0, 1000 }, -- 0 (never) or 4 and up
 	busy_traffic = { 0, 1 },
 }
 
@@ -258,6 +265,10 @@ register_command("trafficclean", function(src, args)
 	elseif what == "set" then
 		local key, value = string.lower(args[2] or ""), tonumber(args[3] or "")
 		local limit = LIMITS[key]
+		-- busy_players 1-3 could never drop 3 below the line to put traffic back.
+		if key == "busy_players" and value and value > 0 and value < 4 then
+			value = nil
+		end
 		if not limit or not value or value < limit[1] or value > limit[2] then
 			local keys = {}
 			for k, l in LIMITS do
@@ -282,6 +293,11 @@ register_command("trafficclean", function(src, args)
 		settings = table.clone(DEFAULTS)
 		settings.enabled = on
 		save()
+		if base_traffic then
+			world.set_traffic(base_traffic)
+			base_traffic = nil
+		end
+		thin_when_busy()
 	elseif what ~= "" then
 		return tell(src, "Try /trafficclean on, off, set <name> <number> or reset")
 	end

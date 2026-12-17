@@ -3291,7 +3291,10 @@ fn traffic_cleanup_clears_far_jams_and_old_abandoned_cars_only() {
         for i = 1, 5 do table.insert(things, driver(200 + i, 3, 50 + i * 6)) end
         -- A player's car left 600 m off.
         table.insert(things, { id = 300, owner = 4, zone = 0, kind = "vehicle", model = "2", pos = { x = 600, y = 0, z = 0 },
-                               ambient = false, parked = false, driving = false, riders = 0 })
+                               ambient = false, parked = false, driving = false, riders = 0, quiet = 0.1 })
+        -- A car someone sat in until 500 s: its empty clock starts then.
+        table.insert(things, { id = 301, owner = 4, zone = 0, kind = "vehicle", model = "2", pos = { x = 700, y = 0, z = 0 },
+                               ambient = false, parked = false, driving = false, riders = 1, quiet = 0.1 })
     "#).unwrap();
     vm.load("server.luau", source).unwrap();
     let run = |at: u32| -> serde_json::Value {
@@ -3314,8 +3317,13 @@ fn traffic_cleanup_clears_far_jams_and_old_abandoned_cars_only() {
     let did = run(55);
     assert_eq!(did["asked"].as_array().unwrap().len(), 1);
     assert!(did["removed"].as_array().is_none_or(|a| a.is_empty()));
+    vm.eval("things[#things].riders = 0").unwrap();
+    run(500);
     let did = run(601);
-    assert_eq!(did["removed"], serde_json::json!([300]));
+    assert_eq!(did["removed"], serde_json::json!([300]), "301 has been empty only 101 s: {did}");
+    // A busy line of 1-3 is refused: traffic could never go back.
+    assert!(vm.command("trafficclean", 0, &["set".into(), "busy_players".into(), "2".into()], "trafficclean set busy_players 2").unwrap().is_ok());
+    assert_eq!(vm.eval("return saved.settings.busy_players").unwrap(), serde_json::json!(24));
     // Busy: traffic lowered while 24 are in, back when they go.
     vm.eval("for i = 2, 24 do table.insert(people, { id = i, zone = 1, pos = { x = 0, y = 0, z = 0 } }) end").unwrap();
     let did = run(610);
