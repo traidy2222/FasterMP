@@ -10,7 +10,7 @@
 use larp_mod_api::{Band, Panel, Surface};
 use sixm_egui::egui::{self, Color32, FontId, Pos2, Rect, Stroke, vec2};
 
-use super::browser::PINK;
+use super::browser::LIME;
 
 /// The text's size, in points.
 const SIZE: f32 = 15.0;
@@ -97,14 +97,14 @@ pub fn paint(ui: &egui::Ui, surface: Surface, panel: &Panel) {
         let mut text_top = y + (h - cell.y) / 2.0;
         match row.band {
             Band::Title => {
-                painter.rect_filled(band, 5.0, PINK.gamma_multiply(0.28));
+                painter.rect_filled(band, 5.0, LIME.gamma_multiply(0.28));
             }
             Band::Selected => {
                 painter.rect_filled(band, 5.0, Color32::from_white_alpha(22));
                 painter.rect_stroke(
                     band,
                     5.0,
-                    Stroke::new(1.0, PINK.gamma_multiply(0.8)),
+                    Stroke::new(1.0, LIME.gamma_multiply(0.8)),
                     egui::StrokeKind::Inside,
                 );
             }
@@ -170,7 +170,7 @@ pub fn notice(ui: &egui::Ui, key: &str, fade: f32) {
             Color32::from_gray(150),
         ),
     ];
-    let heading = painter.layout_no_wrap("SixM is loaded".into(), title.clone(), PINK);
+    let heading = painter.layout_no_wrap("FasterMP is loaded".into(), title.clone(), LIME);
     let widest = lines
         .iter()
         .map(|(t, f, _)| {
@@ -186,7 +186,7 @@ pub fn notice(ui: &egui::Ui, key: &str, fade: f32) {
     painter.rect_filled(
         rect,
         10.0,
-        alpha(Color32::from_rgba_unmultiplied(18, 18, 24, 235)),
+        alpha(Color32::from_rgba_unmultiplied(17, 20, 24, 235)),
     );
     painter.rect_stroke(
         rect,
@@ -195,15 +195,15 @@ pub fn notice(ui: &egui::Ui, key: &str, fade: f32) {
         egui::StrokeKind::Inside,
     );
     let bar = Rect::from_min_size(rect.min + vec2(0.0, 12.0), vec2(4.0, rect.height() - 24.0));
-    painter.rect_filled(bar, 2.0, alpha(PINK));
+    painter.rect_filled(bar, 2.0, alpha(LIME));
     let x = rect.left() + 22.0;
     let mut y = rect.top() + 14.0;
     painter.text(
         egui::pos2(x, y),
         egui::Align2::LEFT_TOP,
-        "SixM is loaded",
+        "FasterMP is loaded",
         title,
-        alpha(PINK),
+        alpha(LIME),
     );
     y += 32.0;
     for (text, font, colour) in lines {
@@ -241,7 +241,7 @@ impl Toast {
 /// The most notifications shown at once; older ones go first.
 const TOASTS: usize = 4;
 
-/// Adds a notification: `sixm:` before it goes (the card says SixM), and
+/// Adds a notification: `sixm:` before it goes (the card says FasterMP), and
 /// the same one again only shows longer.
 pub fn add_toast(toasts: &mut Vec<Toast>, text: &str, ms: u32) {
     let text = strip_prefix(text).chars().take(300).collect::<String>();
@@ -312,7 +312,7 @@ pub fn toasts(ui: &egui::Ui, toasts: &[Toast]) {
         painter.rect_filled(
             rect,
             8.0,
-            alpha(Color32::from_rgba_unmultiplied(18, 18, 24, 235)),
+            alpha(Color32::from_rgba_unmultiplied(17, 20, 24, 235)),
         );
         painter.rect_stroke(
             rect,
@@ -321,14 +321,14 @@ pub fn toasts(ui: &egui::Ui, toasts: &[Toast]) {
             egui::StrokeKind::Inside,
         );
         let bar = Rect::from_min_size(rect.min + vec2(0.0, 10.0), vec2(4.0, rect.height() - 20.0));
-        painter.rect_filled(bar, 2.0, alpha(PINK));
+        painter.rect_filled(bar, 2.0, alpha(LIME));
         let x = rect.left() + 18.0;
         painter.text(
             egui::pos2(x, rect.top() + 8.0),
             egui::Align2::LEFT_TOP,
-            "SIXM",
+            "FASTERMP",
             label.clone(),
-            alpha(PINK),
+            alpha(LIME),
         );
         painter.galley(
             egui::pos2(x, rect.top() + 8.0 + 14.0 + 4.0),
@@ -341,7 +341,7 @@ pub fn toasts(ui: &egui::Ui, toasts: &[Toast]) {
             egui::pos2(rect.left() + 8.0, rect.bottom() - 4.0),
             vec2((rect.width() - 16.0) * left.clamp(0.0, 1.0), 2.0),
         );
-        painter.rect_filled(line, 1.0, alpha(PINK.gamma_multiply(0.5)));
+        painter.rect_filled(line, 1.0, alpha(LIME.gamma_multiply(0.5)));
         bottom = rect.top() - 8.0;
     }
 }
