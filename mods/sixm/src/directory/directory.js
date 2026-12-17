@@ -28,6 +28,11 @@ function tile(name,cls,id){
   if(id){t.dataset.icon=id;showIcon(t);}
   return t;
 }
+// Icons of servers the list no longer shows are dropped: the game forgets them too.
+function keepIcons(servers){
+  const live=new Set(servers.map(s=>s?.id));
+  for(const id of ICONS.keys())if(!live.has(id))ICONS.delete(id);
+}
 function showIcon(t){
   t.querySelector('img')?.remove();
   const src=ICONS.get(t.dataset.icon);if(!src)return;
@@ -419,12 +424,12 @@ window.addEventListener('message',({data})=>{
   if (data?.type === 'sixm-directory-part') {
     if(!ui.building || !Array.isArray(data.servers)) return;
     ui.building.servers.push(...data.servers);
-    if(data.done){ ui.model=ui.building; ui.building=null; window.SixMRebinds?.hide(); hide('app',false); render(); afterSettings(); }
+    if(data.done){ ui.model=ui.building; ui.building=null; keepIcons(ui.model.servers); window.SixMRebinds?.hide(); hide('app',false); render(); afterSettings(); }
     return;
   }
   if(data?.type!=='sixm-directory' || !Array.isArray(data.servers))return;
   // The browser is back: Settings starts afresh next time it opens.
-  ui.model=data; window.SixMRebinds?.hide(); hide('app',false);render();afterSettings();
+  ui.model=data; keepIcons(data.servers); window.SixMRebinds?.hide(); hide('app',false);render();afterSettings();
 });
 // What was asked for from Settings, once the browser is back.
 function afterSettings(){

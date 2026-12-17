@@ -47,8 +47,12 @@ static ICONS: LazyLock<larp_net::list::icon::Icons> = LazyLock::new(Default::def
 const ICONS_A_FRAME: usize = 4;
 /// Icons one background fetch takes at most, before the next frame hands it more.
 const ICONS_A_BATCH: usize = 32;
-/// An icon fetch is under way: one at a time.
-static FETCHING: AtomicBool = AtomicBool::new(false);
+/// The background icon fetch, one at a time. Joined when the mod unloads
+/// ([`stop_icons`]): the host frees the DLL after that, and a thread still
+/// in it would come back into freed code.
+static WORKER: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
+/// Set on unload: the fetch stops after the icon under way, and no other starts.
+static STOP: AtomicBool = AtomicBool::new(false);
 static STATE: LazyLock<Mutex<Screen>> = LazyLock::new(|| Mutex::new(Screen::default()));
 fn state() -> std::sync::MutexGuard<'static, Screen> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
@@ -201,55 +205,18 @@ pub fn icons(rows: &[(String, Option<String>)], site: impl Fn() -> String) {
     if !s.activated || !crate::nui::page_ready(OWNER) {
         return;
     }
-    let mut sent = 0;
-    let mut fetch = Vec::new();
-    let worker_free = !FETCHING.load(Ordering::Acquire);
-    for (id, hash) in rows {
-        if sent == ICONS_A_FRAME {
-            break;
-        }
-        let want = hash.clone().filter(|h| larp_net::list::icon::valid_hash(h));
-        if s.icons.get(id) == Some(&want) {
-            continue;
-        }
-        let Some(h) = want else {
-            // No icon now: the page is told only if it showed one.
-            if s.icons.get(id).is_some_and(Option::is_some) {
-                if crate::nui::send(
-                    OWNER,
-                    serde_json::json!({"type":"sixm-icon","id":id,"icon":null}),
-                )
-                .is_err()
-                {
-                    return;
-                }
-                sent += 1;
-            }
-            s.icons.insert(id.clone(), None);
-            continue;
-        };
-        if let Some(png) = ICONS.cached(&h) {
-            if crate::nui::send(OWNER, icon_message(id, &png)).is_err() {
-                return;
-            }
-            sent += 1;
-            s.icons.insert(id.clone(), Some(h));
-            continue;
-        }
-        // Not here yet: fetched in the background, asked again only after
-        // the cache would try again (a list without the PNG: 404).
-        if !worker_free
-            || fetch.len() == ICONS_A_BATCH
-            || fetch.contains(&h)
-            || s.asked
-                .get(&h)
-                .is_some_and(|at| at.elapsed() < larp_net::list::icon::RETRY_AFTER)
+    keep_live(&mut s.icons, rows);
+    let busy = worker().as_ref().is_some_and(|t| !t.is_finished());
+    let (changes, fetch) = plan_icons(rows, &s.icons, &s.asked, |h| ICONS.cached(h), !busy);
+    for change in changes {
+        if let Some(tell) = change.tell
+            && crate::nui::send(OWNER, tell).is_err()
         {
-            continue;
+            return;
         }
-        fetch.push(h);
+        s.icons.insert(change.id, change.now);
     }
-    if fetch.is_empty() || FETCHING.swap(true, Ordering::AcqRel) {
+    if fetch.is_empty() {
         return;
     }
     if s.asked.len() > 4 * ICONS_A_BATCH {
@@ -261,26 +228,116 @@ pub fn icons(rows: &[(String, Option<String>)], site: impl Fn() -> String) {
         s.asked.insert(h.clone(), now);
     }
     drop(s);
+    let site = site();
+    let mut worker = worker();
+    if STOP.load(Ordering::Acquire) || worker.as_ref().is_some_and(|t| !t.is_finished()) {
+        return;
+    }
+    if let Some(done) = worker.take() {
+        let _ = done.join();
+    }
     // One thread, one icon after another: a list of 240 servers must not
     // start 240 downloads at once, and the list's agent keeps the connection.
-    let site = site();
-    let spawned = std::thread::Builder::new()
+    *worker = std::thread::Builder::new()
         .name("sixm-icons".into())
         .spawn(move || {
-            struct Done;
-            impl Drop for Done {
-                fn drop(&mut self) {
-                    FETCHING.store(false, Ordering::Release);
-                }
-            }
-            let _done = Done;
             for h in fetch {
+                if STOP.load(Ordering::Acquire) {
+                    return;
+                }
                 let _ = ICONS.get(&site, &h);
             }
-        });
-    if spawned.is_err() {
-        FETCHING.store(false, Ordering::Release);
+        })
+        .ok();
+}
+
+fn worker() -> std::sync::MutexGuard<'static, Option<std::thread::JoinHandle<()>>> {
+    WORKER.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// On unload: the icon fetch ends (after the one under way, at most the
+/// fetch's 8 s timeout) before the DLL goes.
+pub fn stop_icons() {
+    STOP.store(true, Ordering::Release);
+    if let Some(t) = worker().take() {
+        let _ = t.join();
     }
+}
+
+/// Rows no longer listed are forgotten (the page forgets them too, from the
+/// model): what is kept is no more than the list shows.
+fn keep_live(shown: &mut HashMap<String, Option<String>>, rows: &[(String, Option<String>)]) {
+    let live: std::collections::HashSet<&str> = rows.iter().map(|(id, _)| id.as_str()).collect();
+    shown.retain(|id, _| live.contains(id.as_str()));
+}
+
+/// One row's icon on the page: what it has once `tell` (if any) is sent.
+struct IconChange {
+    id: String,
+    now: Option<String>,
+    tell: Option<Value>,
+}
+
+/// What to tell the page this frame (at most [`ICONS_A_FRAME`] messages),
+/// and which icons to fetch (when `may_fetch`). `shown` is what the page
+/// has; `cached` the icons already fetched. A row whose icon changed goes
+/// back to the initials until the new one is here, so a picture that never
+/// comes doesn't leave the old one up.
+fn plan_icons(
+    rows: &[(String, Option<String>)],
+    shown: &HashMap<String, Option<String>>,
+    asked: &HashMap<String, Instant>,
+    cached: impl Fn(&str) -> Option<std::sync::Arc<[u8]>>,
+    may_fetch: bool,
+) -> (Vec<IconChange>, Vec<String>) {
+    let mut changes = Vec::new();
+    let mut fetch: Vec<String> = Vec::new();
+    let mut told = 0;
+    for (id, hash) in rows {
+        if told == ICONS_A_FRAME {
+            break;
+        }
+        let want = hash.clone().filter(|h| larp_net::list::icon::valid_hash(h));
+        let has = shown.get(id);
+        if has == Some(&want) {
+            continue;
+        }
+        if let Some(png) = want.as_deref().and_then(&cached) {
+            changes.push(IconChange {
+                id: id.clone(),
+                now: want,
+                tell: Some(icon_message(id, &png)),
+            });
+            told += 1;
+            continue;
+        }
+        // No icon, or not here yet: the initials meanwhile. The page is
+        // told only if it shows a picture now.
+        let tell = has.is_some_and(Option::is_some).then(|| {
+            told += 1;
+            serde_json::json!({"type":"sixm-icon","id":id,"icon":null})
+        });
+        if tell.is_some() || has.is_none() {
+            changes.push(IconChange {
+                id: id.clone(),
+                now: None,
+                tell,
+            });
+        }
+        // Fetched in the background, asked again only after the cache
+        // would try again (a list without the PNG: 404).
+        if let Some(h) = want
+            && may_fetch
+            && fetch.len() < ICONS_A_BATCH
+            && !fetch.contains(&h)
+            && asked
+                .get(&h)
+                .is_none_or(|at| at.elapsed() >= larp_net::list::icon::RETRY_AFTER)
+        {
+            fetch.push(h);
+        }
+    }
+    (changes, fetch)
 }
 
 /// A server's icon for the page, as a `data:` URL in a message of its own.
@@ -552,6 +609,89 @@ mod tests {
         assert!(!ok(r"\\.\pipe\directory"), "a device");
         assert!(!ok(r"directory"), "relative");
         assert!(!ok(r"\directory"), "no drive");
+    }
+
+    fn row(id: &str, hash: Option<char>) -> (String, Option<String>) {
+        (id.into(), hash.map(|c| c.to_string().repeat(64)))
+    }
+    fn png() -> std::sync::Arc<[u8]> {
+        std::sync::Arc::from(&b"png"[..])
+    }
+
+    #[test]
+    fn an_icon_here_is_sent_and_one_not_here_is_fetched() {
+        let rows = [row("a", Some('a')), row("b", Some('b')), row("c", None)];
+        let cached = |h: &str| h.starts_with('a').then(png);
+        let (changes, fetch) = plan_icons(&rows, &HashMap::new(), &HashMap::new(), cached, true);
+        assert_eq!(changes.len(), 3);
+        assert_eq!(changes[0].now.as_deref(), Some(&*"a".repeat(64)));
+        assert!(changes[0].tell.as_ref().unwrap()["icon"].is_string());
+        assert!(
+            changes[1].now.is_none() && changes[1].tell.is_none(),
+            "initials, nothing to undo"
+        );
+        assert!(changes[2].now.is_none() && changes[2].tell.is_none());
+        assert_eq!(fetch, ["b".repeat(64)]);
+        let (_, fetch) = plan_icons(&rows, &HashMap::new(), &HashMap::new(), cached, false);
+        assert!(fetch.is_empty(), "a fetch is under way");
+    }
+
+    #[test]
+    fn a_changed_icon_shows_the_initials_until_the_new_one_is_here() {
+        let shown = HashMap::from([("a".to_string(), Some("a".repeat(64)))]);
+        let rows = [row("a", Some('b'))];
+        let (changes, fetch) = plan_icons(&rows, &shown, &HashMap::new(), |_| None, true);
+        assert_eq!(changes.len(), 1);
+        assert!(changes[0].now.is_none());
+        assert!(
+            changes[0].tell.as_ref().unwrap()["icon"].is_null(),
+            "the old picture is taken down"
+        );
+        assert_eq!(fetch, ["b".repeat(64)]);
+        // Once here, it goes up; until then nothing more is said.
+        let shown = HashMap::from([("a".to_string(), None)]);
+        let (changes, _) = plan_icons(&rows, &shown, &HashMap::new(), |_| None, true);
+        assert!(changes.is_empty());
+        let (changes, _) = plan_icons(&rows, &shown, &HashMap::new(), |_| Some(png()), true);
+        assert!(changes[0].tell.as_ref().unwrap()["icon"].is_string());
+        // An icon taken away (hidden by the list) goes back to the initials.
+        let shown = HashMap::from([("a".to_string(), Some("a".repeat(64)))]);
+        let (changes, fetch) =
+            plan_icons(&[row("a", None)], &shown, &HashMap::new(), |_| None, true);
+        assert!(changes[0].tell.as_ref().unwrap()["icon"].is_null());
+        assert!(fetch.is_empty());
+    }
+
+    #[test]
+    fn a_frame_says_a_few_and_asks_once_in_a_while() {
+        let rows: Vec<_> = (0..10)
+            .map(|i| (format!("r{i}"), Some(format!("{i:064}"))))
+            .collect();
+        let (changes, _) = plan_icons(
+            &rows,
+            &HashMap::new(),
+            &HashMap::new(),
+            |_| Some(png()),
+            true,
+        );
+        assert_eq!(changes.len(), ICONS_A_FRAME);
+        let asked = HashMap::from([(format!("{:064}", 0), Instant::now())]);
+        let (_, fetch) = plan_icons(&rows[..2], &HashMap::new(), &asked, |_| None, true);
+        assert_eq!(
+            fetch,
+            [format!("{:064}", 1)],
+            "asked a moment ago: not again"
+        );
+    }
+
+    #[test]
+    fn rows_no_longer_listed_are_forgotten() {
+        let mut shown = HashMap::from([
+            ("a".to_string(), Some("a".repeat(64))),
+            ("gone".to_string(), Some("g".repeat(64))),
+        ]);
+        keep_live(&mut shown, &[row("a", Some('a')), row("new", None)]);
+        assert_eq!(shown.keys().collect::<Vec<_>>(), ["a"]);
     }
 
     #[test]
