@@ -4375,6 +4375,8 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
     if !fight(m, p, ped, s, matches!(entity, EntityRef::Object(_)), on_foot) {
         if let EntityRef::Player(id) = entity { crate::ride::release_driver(m, id); }
         p.air.reset_active(s.time);
+        // Down or dead: the phone goes away at once, as on its player's screen.
+        phone_on_copy(m, p, ped, None);
         // A locally lethal hit must be sent from this guid now, not a later replacement.
         if p.hurt > 0 { struck(m, p, ped, entity); }
         return;
