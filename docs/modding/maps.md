@@ -37,7 +37,22 @@ Every player's game places the `objects` itself, with no script needed:
 - Restarting the resource replaces its objects; stopping it or leaving the
   server removes them.
 
-`hide` entries are checked but **not applied yet**.
+## Hiding the game's own parts
+
+A `hide` entry takes the game's own parts of `model` out of a sphere (`pos`,
+`radius` in metres) in every player's game. Anything whose shape reaches into
+the sphere goes, so keep `radius` small where the same model stands nearby.
+
+- It hides what the map itself put there (posts, signs, benches, a whole
+  pier), never objects that scripts made. Your map's own `objects` are never
+  hidden, so a map can take a stock part out and put its own in its place.
+- The game drops a hide when the place streams out, so every player's game
+  keeps it up while they are within 500 m of the sphere. It is made again
+  every 2 s, so a part that streams in may show for up to 2 s.
+- Stopping the resource or leaving the server brings the parts back.
+- At most 1024 hides in a game at once.
+
+The model of a stock part is its 16-hex key, as in `objects`.
 
 Only the game's own models can be placed. A model that is not in the game
 (new shapes, buildings of your own) is the next step.

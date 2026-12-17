@@ -11,8 +11,16 @@
 //!
 //! The game makes an object a few frames after it is asked to and says nothing
 //! about which one it made: the one found at that place, with that model, that
-//! belongs to us and is no other entry's, is the one. Hide entries are checked,
-//! kept and not applied (the game's call for that is untested in this build).
+//! belongs to us and is no other entry's, is the one.
+//!
+//! A hide entry takes the game's own parts of that model out of a sphere. The
+//! game's hide acts only on the parts loaded when it is made (one made far away,
+//! or before the place streams out and in again, takes nothing: tested
+//! 2026-12-17), so while the player is within [`HIDE_RANGE`] of it it is made
+//! again every [`HIDE_REFRESH`] (taken back and made in the same tick: nothing
+//! shows in between), and beyond that it is taken back. It never takes objects
+//! that scripts made (map files' objects included), so a map can swap a stock
+//! part for its own at the same place.
 
 use crate::world;
 use larp_mod_api::natives as n;
@@ -41,6 +49,54 @@ const RETRY_AFTER: Duration = Duration::from_secs(5);
 const FIND_WITHIN: f32 = 5.0;
 /// How many shown objects are checked for still being there in one look.
 const CHECK_A_LOOK: usize = 32;
+
+/// The most hide entries in this game at once.
+const HIDES_MAX: usize = 1024;
+/// The most hides applied or taken back in one look.
+const HIDE_A_LOOK: usize = 64;
+/// A hide is kept while the player is this far beyond its sphere (m).
+const HIDE_RANGE: f32 = 500.0;
+/// How often a kept hide is made again, for parts that streamed in since.
+const HIDE_REFRESH: Duration = Duration::from_secs(2);
+
+/// What a hide needs now.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum HideStep {
+    Nothing,
+    /// Make it (it is not in the game).
+    Apply,
+    /// Take it back and make it again (parts may have streamed in).
+    Refresh,
+    /// Take it back (the player is out of range).
+    Withdraw,
+}
+
+/// `made`: when it was last made, if it is in the game; `near`: the player is
+/// within range of it.
+pub(crate) fn hide_step(made: Option<Instant>, near: bool, now: Instant) -> HideStep {
+    match (made, near) {
+        (None, true) => HideStep::Apply,
+        (Some(at), true) if now.duration_since(at) >= HIDE_REFRESH => HideStep::Refresh,
+        (Some(_), false) => HideStep::Withdraw,
+        _ => HideStep::Nothing,
+    }
+}
+
+/// One hide entry of a map file: the game's parts of `model` in the sphere.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct HideSpec {
+    pub model: u64,
+    pub pos: [f32; 3],
+    pub radius: f32,
+}
+
+struct Hide {
+    owner: String,
+    generation: u64,
+    spec: HideSpec,
+    /// When it was last made, while it is in the game.
+    made: Option<Instant>,
+}
 
 /// One object of a map file, as a server may give it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -78,12 +134,15 @@ struct Entry {
 #[derive(Default)]
 struct Placer {
     entries: Vec<Entry>,
+    hides: Vec<Hide>,
     /// Owners whose entries from before a generation go at the next looks.
     leaving: Vec<(String, u64)>,
     generations: u64,
     looked: Option<Instant>,
     /// Where the existence check goes on from.
     check_from: usize,
+    /// Where the hides' look goes on from.
+    hide_from: usize,
 }
 
 static PLACER: Mutex<Option<Placer>> = Mutex::new(None);
@@ -93,8 +152,9 @@ fn with<R>(f: impl FnOnce(&mut Placer) -> R) -> R {
     f(p.get_or_insert_with(Placer::default))
 }
 
-/// Reads one map file. `None` for a file that breaks the server's rules.
-pub(crate) fn parse(text: &str) -> Option<Vec<Spec>> {
+/// Reads one map file: its objects and hides. `None` for a file that breaks
+/// the server's rules.
+pub(crate) fn parse(text: &str) -> Option<(Vec<Spec>, Vec<HideSpec>)> {
     let v: serde_json::Value = serde_json::from_str(text).ok()?;
     if v.get("version")?.as_u64()? != 1 {
         return None;
@@ -113,14 +173,18 @@ pub(crate) fn parse(text: &str) -> Option<Vec<Spec>> {
         Some(out)
     };
     let none = Vec::new();
-    let objects = match v.get("objects") {
-        Some(o) => o.as_array()?,
-        None => &none,
+    let list = |key: &str| match v.get(key) {
+        Some(o) => o.as_array(),
+        None => Some(&none),
     };
+    let model = |o: &serde_json::Value| {
+        let m = o.get("model")?.as_str()?.strip_prefix("0x").filter(|s| s.len() == 16)?;
+        u64::from_str_radix(m, 16).ok().filter(|&m| m != 0)
+    };
+    let objects = list("objects")?;
     let mut out = Vec::new();
     for o in objects {
-        let model = o.get("model")?.as_str()?.strip_prefix("0x").filter(|s| s.len() == 16)?;
-        let model = u64::from_str_radix(model, 16).ok().filter(|&m| m != 0)?;
+        let model = model(o)?;
         let distance = num(o.get("distance")?).filter(|d| (1.0..=1000.0).contains(d))? as f32;
         out.push(Spec {
             model,
@@ -131,19 +195,31 @@ pub(crate) fn parse(text: &str) -> Option<Vec<Spec>> {
             distance,
         });
     }
-    Some(out)
+    let mut hides = Vec::new();
+    for h in list("hide")? {
+        hides.push(HideSpec {
+            model: model(h)?,
+            pos: three(h.get("pos"), 100_000.0)?,
+            radius: num(h.get("radius")?).filter(|r| (0.1..=25.0).contains(r))? as f32,
+        });
+    }
+    Some((out, hides))
 }
 
 /// The map files of a resource that starts: its objects from now on, in
 /// place of any it had (`files` is the bundle's, path to text).
 pub fn load<'a>(m: &Mod, owner: &str, files: impl IntoIterator<Item = (&'a String, &'a String)>) {
     let mut specs = Vec::new();
+    let mut hides = Vec::new();
     for (path, text) in files {
         if !(path.starts_with("maps/") && path.ends_with(".map.json")) {
             continue;
         }
         match parse(text) {
-            Some(s) => specs.extend(s),
+            Some((s, h)) => {
+                specs.extend(s);
+                hides.extend(h);
+            }
             None => m.log(&format!("map objects: [{owner}] {path} is not a map file this game takes")),
         }
     }
@@ -152,10 +228,19 @@ pub fn load<'a>(m: &Mod, owner: &str, files: impl IntoIterator<Item = (&'a Strin
         p.generations += 1;
         let generation = p.generations;
         // A restart: the old objects go over the next looks, the new come in.
-        if p.entries.iter().any(|e| e.owner == owner) {
+        if p.entries.iter().any(|e| e.owner == owner) || p.hides.iter().any(|h| h.owner == owner) {
             p.leaving.push((owner.to_owned(), generation));
         }
-        let room = ALL.saturating_sub(p.entries.iter().filter(|e| !leaves(&p.leaving, e)).count());
+        let hide_room = HIDES_MAX.saturating_sub(p.hides.iter().filter(|h| !leaves(&p.leaving, &h.owner, h.generation)).count());
+        if hides.len() > hide_room {
+            m.log(&format!("map objects: [{owner}] {} hides over this game's limit are left out", hides.len() - hide_room));
+            hides.truncate(hide_room);
+        }
+        if !hides.is_empty() {
+            m.log(&format!("map objects: [{owner}] {} hides", hides.len()));
+        }
+        p.hides.extend(hides.into_iter().map(|spec| Hide { owner: owner.to_owned(), generation, spec, made: None }));
+        let room = ALL.saturating_sub(p.entries.iter().filter(|e| !leaves(&p.leaving, &e.owner, e.generation)).count());
         if specs.len() > room {
             m.log(&format!("map objects: [{owner}] {} entries over this game's limit are left out", specs.len() - room));
             specs.truncate(room);
@@ -167,30 +252,45 @@ pub fn load<'a>(m: &Mod, owner: &str, files: impl IntoIterator<Item = (&'a Strin
     });
 }
 
-/// Whether `e` is on its way out.
-fn leaves(leaving: &[(String, u64)], e: &Entry) -> bool {
-    leaving.iter().any(|(o, before)| *o == e.owner && e.generation < *before)
+/// Whether what `owner` brought with `generation` is on its way out.
+fn leaves(leaving: &[(String, u64)], owner: &str, generation: u64) -> bool {
+    leaving.iter().any(|(o, before)| o == owner && generation < *before)
 }
 
 /// A resource stops or fails to start: its objects go at the next look.
 pub fn release(owner: &str) {
     with(|p| {
-        if p.entries.iter().any(|e| e.owner == owner) {
+        if p.entries.iter().any(|e| e.owner == owner) || p.hides.iter().any(|h| h.owner == owner) {
             p.leaving.push((owner.to_owned(), u64::MAX));
         }
     });
 }
 
-/// The player leaves the server: every object goes now.
+/// The player leaves the server: every object goes and every hide is taken
+/// back, now.
 pub fn clear(m: &Mod) {
-    let shown: Vec<Guid> = with(|p| {
+    let (shown, hidden): (Vec<Guid>, Vec<HideSpec>) = with(|p| {
         let g = p.entries.iter().filter_map(|e| if let State::Shown(g) = e.state { Some(g) } else { None }).collect();
+        let h = p.hides.iter().filter(|h| h.made.is_some()).map(|h| h.spec).collect();
         *p = Placer::default();
-        g
+        (g, h)
     });
     for g in shown {
         world::delete_object(m, g);
     }
+    for h in hidden {
+        unhide(m, &h);
+    }
+}
+
+/// The game's call takes the hide's sphere as (place, radius) and a last flag
+/// that is read as "apply now" when 0 (title+0x3C06B50, 0x3C35A10).
+fn hide(m: &Mod, h: &HideSpec) {
+    m.call(n::CREATE_MODEL_HIDE_EXCLUDING_SCRIPT_OBJECTS, &Args::new().vector(v3(h.pos)).float(h.radius).u64(h.model).int(0));
+}
+
+fn unhide(m: &Mod, h: &HideSpec) {
+    m.call(n::REMOVE_MODEL_HIDE, &Args::new().vector(v3(h.pos)).float(h.radius).u64(h.model).int(0));
 }
 
 /// Which entries to ask for now: the nearest of those wanted, as many as
@@ -248,7 +348,7 @@ fn settle(m: &Mod, g: Guid, s: &Spec) {
 /// Looks at the entries every [`LOOK_EVERY`]: makes, finds, keeps and removes.
 pub fn tick(m: &Mod, now: Instant) {
     with(|p| {
-        if p.looked.is_some_and(|at| now.duration_since(at) < LOOK_EVERY) || (p.entries.is_empty() && p.leaving.is_empty()) {
+        if p.looked.is_some_and(|at| now.duration_since(at) < LOOK_EVERY) || (p.entries.is_empty() && p.hides.is_empty() && p.leaving.is_empty()) {
             return;
         }
         p.looked = Some(now);
@@ -257,12 +357,54 @@ pub fn tick(m: &Mod, now: Instant) {
 }
 
 fn look(m: &Mod, p: &mut Placer, now: Instant) {
-    // Leaving entries first: their objects go, a few a look.
+    // Hides: the leaving ones taken back, then the rest kept near the player.
+    let me = game::player_ped(m).and_then(|ped| game::coords(m, ped));
+    let mut budget = HIDE_A_LOOK;
+    let leaving = p.leaving.clone();
+    p.hides.retain(|h| {
+        if !leaves(&leaving, &h.owner, h.generation) {
+            return true;
+        }
+        if h.made.is_some() {
+            if budget == 0 {
+                return true;
+            }
+            budget -= 1;
+            unhide(m, &h.spec);
+        }
+        false
+    });
+    let count = p.hides.len();
+    let mut looked = 0;
+    while looked < count && budget > 0 {
+        let i = (p.hide_from + looked) % count;
+        looked += 1;
+        let h = &mut p.hides[i];
+        let near = me.is_some_and(|me| dist(h.spec.pos, me) <= h.spec.radius + HIDE_RANGE);
+        match hide_step(h.made, near, now) {
+            HideStep::Nothing => continue,
+            HideStep::Apply => hide(m, &h.spec),
+            HideStep::Refresh => {
+                unhide(m, &h.spec);
+                hide(m, &h.spec);
+            }
+            HideStep::Withdraw => {
+                unhide(m, &h.spec);
+                h.made = None;
+                budget -= 1;
+                continue;
+            }
+        }
+        h.made = Some(now);
+        budget -= 1;
+    }
+    p.hide_from = if count == 0 { 0 } else { (p.hide_from + looked) % count };
+    // Leaving entries: their objects go, a few a look.
     if !p.leaving.is_empty() {
         let leaving = std::mem::take(&mut p.leaving);
         let mut gone = 0;
         p.entries.retain(|e| {
-            if !leaves(&leaving, e) {
+            if !leaves(&leaving, &e.owner, e.generation) {
                 return true;
             }
             if let State::Shown(g) = e.state {
@@ -274,9 +416,15 @@ fn look(m: &Mod, p: &mut Placer, now: Instant) {
             }
             false
         });
-        p.leaving = leaving.into_iter().filter(|l| p.entries.iter().any(|e| leaves(std::slice::from_ref(l), e))).collect();
+        p.leaving = leaving
+            .into_iter()
+            .filter(|l| {
+                let l = std::slice::from_ref(l);
+                p.entries.iter().any(|e| leaves(l, &e.owner, e.generation)) || p.hides.iter().any(|h| leaves(l, &h.owner, h.generation))
+            })
+            .collect();
     }
-    let Some(me) = game::player_ped(m).and_then(|ped| game::coords(m, ped)) else { return };
+    let Some(me) = me else { return };
     let len = p.entries.len();
     // Shown: still there (a few a look), still wanted.
     let mut checked = 0;
@@ -364,7 +512,10 @@ fn look(m: &Mod, p: &mut Placer, now: Instant) {
 pub fn status() -> String {
     with(|p| {
         // entries, shown, loading, asked, waiting, refused
-        let mut by: std::collections::BTreeMap<&str, [usize; 6]> = Default::default();
+        let mut by: std::collections::BTreeMap<&str, [usize; 7]> = Default::default();
+        for h in &p.hides {
+            by.entry(h.owner.as_str()).or_default()[6] += usize::from(h.made.is_some());
+        }
         for e in &p.entries {
             let c = by.entry(e.owner.as_str()).or_default();
             c[0] += 1;
@@ -381,7 +532,9 @@ pub fn status() -> String {
             return "map objects: none".to_owned();
         }
         by.iter()
-            .map(|(o, c)| format!("map objects: [{o}] {} entries, {} in the game, {} loading, {} asked for, {} waiting, {} refused", c[0], c[1], c[2], c[3], c[4], c[5]))
+            .map(|(o, c)| {
+                format!("map objects: [{o}] {} entries, {} in the game, {} loading, {} asked for, {} waiting, {} refused; {} hides in the game", c[0], c[1], c[2], c[3], c[4], c[5], c[6])
+            })
             .collect::<Vec<_>>()
             .join("\n")
     })
@@ -395,9 +548,11 @@ mod tests {
 
     #[test]
     fn a_map_file_is_read_as_the_server_checks_it() {
-        let s = parse(ONE).unwrap();
-        assert_eq!(s, vec![Spec { model: 0x29d3_6e39_2298_8b3d, pos: [10.0, 20.0, 30.0], rotation: [0.0, 0.0, 90.0], solid: true, frozen: true, distance: 150.0 }]);
-        assert_eq!(parse(r#"{"version":1,"hide":[]}"#), Some(vec![]));
+        let (objects, hides) = parse(ONE).unwrap();
+        assert_eq!(objects, vec![Spec { model: 0x29d3_6e39_2298_8b3d, pos: [10.0, 20.0, 30.0], rotation: [0.0, 0.0, 90.0], solid: true, frozen: true, distance: 150.0 }]);
+        assert_eq!(hides, vec![HideSpec { model: 0x2222_2222_2222_2222, pos: [1.0, 2.0, 3.0], radius: 1.0 }]);
+        assert_eq!(parse(r#"{"version":1,"hide":[]}"#), Some((vec![], vec![])));
+        assert_eq!(parse(r#"{"version":1}"#), Some((vec![], vec![])));
         for bad in [
             ONE.replace("\"version\":1", "\"version\":2"),
             ONE.replace("0x29d36e3922988b3d", "0x29d36e39"),
@@ -407,6 +562,10 @@ mod tests {
             ONE.replace("[0,0,90]", "[0,0,400]"),
             ONE.replace("\"distance\":150", "\"distance\":0.5"),
             ONE.replace("\"solid\":true", "\"solid\":1"),
+            ONE.replace("\"radius\":1", "\"radius\":30"),
+            ONE.replace("\"radius\":1", "\"radius\":0.05"),
+            ONE.replace("0x2222222222222222", "2222222222222222"),
+            ONE.replace("\"hide\":[", "\"hide\":{\"x\":[").replace("}]}", "}]}}"),
             "not json".to_owned(),
         ] {
             assert_eq!(parse(&bad), None, "{bad}");
@@ -430,14 +589,23 @@ mod tests {
     }
 
     #[test]
+    fn a_hide_is_kept_fresh_near_the_player_and_taken_back_beyond() {
+        let t = Instant::now();
+        let later = t + HIDE_REFRESH;
+        assert_eq!(hide_step(None, true, t), HideStep::Apply);
+        assert_eq!(hide_step(None, false, t), HideStep::Nothing);
+        assert_eq!(hide_step(Some(t), true, t + Duration::from_millis(500)), HideStep::Nothing);
+        assert_eq!(hide_step(Some(t), true, later), HideStep::Refresh);
+        assert_eq!(hide_step(Some(t), false, t), HideStep::Withdraw);
+    }
+
+    #[test]
     fn a_restart_replaces_and_a_stop_removes_a_resources_entries() {
-        let spec = parse(ONE).unwrap()[0];
-        let e = |owner: &str, generation| Entry { owner: owner.into(), generation, spec, state: State::Away };
-        // Restarted at generation 3: its entries from 1 and 2 go, 3 stays, others stay.
+        // Restarted at generation 3: its entries and hides from 1 and 2 go, 3 stays, others stay.
         let leaving = vec![("a".to_owned(), 3)];
-        assert!(leaves(&leaving, &e("a", 1)) && leaves(&leaving, &e("a", 2)));
-        assert!(!leaves(&leaving, &e("a", 3)) && !leaves(&leaving, &e("b", 1)));
+        assert!(leaves(&leaving, "a", 1) && leaves(&leaving, "a", 2));
+        assert!(!leaves(&leaving, "a", 3) && !leaves(&leaving, "b", 1));
         // Stopped: all of them.
-        assert!(leaves(&[("a".to_owned(), u64::MAX)], &e("a", 3)));
+        assert!(leaves(&[("a".to_owned(), u64::MAX)], "a", 3));
     }
 }

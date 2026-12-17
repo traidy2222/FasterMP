@@ -1919,6 +1919,8 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<View>, local_server: 
                 rt.stop(m, &n);
             }
             rt.wanted.clear();
+            // The map tick runs only while connected: the map's objects and hides go now.
+            crate::map_objects::clear(m);
         }
         if let Some((id,stamp,anchors,slot)) = rt.visit.take() && let Some(c) = client {
             let v = c.view();
@@ -2467,6 +2469,7 @@ impl Runtime {
                     self.stop(m, &n);
                 }
                 self.wanted.clear();
+                crate::map_objects::clear(m);
             }
             // A welcome names every resource that runs; it comes before the
             // client's Connected, so that one changes nothing here.
