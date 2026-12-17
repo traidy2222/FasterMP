@@ -1206,7 +1206,10 @@ fn is_gun(m: &Mod, weapon: u32) -> bool {
         None => {
             let Some(r) = m.call(n::GET_WEAPONTYPE_GROUP, &Args::new().int(weapon as i32)) else { return false };
             let g = r.int() as u32;
-            groups.insert(weapon, g);
+            // 0 (no group yet, e.g. a weapon still loading) is asked again.
+            if g != 0 {
+                groups.insert(weapon, g);
+            }
             g
         }
     };
@@ -1236,7 +1239,7 @@ mod shot_weapon_tests {
     use super::fires_bullets;
 
     /// The 32 weapons players held on a busy server, with the groups the
-    /// game gave them (measured 2026-12-17): 24 guns, 8 not.
+    /// game gave them (measured 2026-12-17), plus bare hands: 24 guns, 9 not.
     const SEEN: [(u32, u32); 33] = [
         (0x01b4_2dd9, 0x39d5_c192), (0x13a8_dc79, 0xb7bb_d827), (0x1fef_3cbd, 0x9928_27f7), (0x25ea_e03c, 0x5c4c_5883),
         (0x298d_4e30, 0x39d5_c192), (0x29e4_8687, 0xd493_21d4), (0x29eb_8ae0, 0x18d5_fa97), (0x2e40_179c, 0x3343_1399),
