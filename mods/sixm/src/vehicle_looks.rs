@@ -2938,7 +2938,7 @@ mod tests {
             assert_eq!(base_preset(&other, &have), Some(preset));
             let mut named = other.clone();
             named.preset = 17;
-            named.spawn_preset = Some(17);
+            named.spawn_preset = Some(5); // not the preset it names, so wants_preset turns it down
             assert_eq!(base_preset(&named, &have), None, "a turned-down script preset keeps its provenance");
             let mut copy = FakeCopy {
                 looks: have,
