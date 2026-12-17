@@ -34,8 +34,11 @@ const KEEP_BEYOND: f32 = 25.0;
 /// How long the game may take to load a model, or to make an object, before
 /// it is asked again (after [`RETRY_AFTER`]).
 const LOAD_FOR: Duration = Duration::from_secs(10);
-const MAKE_FOR: Duration = Duration::from_secs(3);
+const MAKE_FOR: Duration = Duration::from_secs(6);
 const RETRY_AFTER: Duration = Duration::from_secs(5);
+/// How far from its place a new object is looked for (m): the game may put
+/// a tall model's origin off the place it was asked for.
+const FIND_WITHIN: f32 = 5.0;
 /// How many shown objects are checked for still being there in one look.
 const CHECK_A_LOOK: usize = 32;
 
@@ -222,7 +225,7 @@ fn ask(m: &Mod, s: &Spec) {
 /// The object made for `s`, once the game has it: ours, at its place, with
 /// its model, and none of `taken`.
 fn made(m: &Mod, s: &Spec, taken: &[Guid]) -> Option<Guid> {
-    let args = Args::new().vector(v3(s.pos)).float(1.0).u64(s.model).bool(false).bool(false).bool(false);
+    let args = Args::new().vector(v3(s.pos)).float(FIND_WITHIN).u64(s.model).bool(false).bool(false).bool(false);
     let g = m.call(n::GET_CLOSEST_OBJECT_OF_TYPE, &args)?.guid();
     if g == Guid::NONE || taken.contains(&g) {
         return None;
@@ -236,7 +239,7 @@ fn made(m: &Mod, s: &Spec, taken: &[Guid]) -> Option<Guid> {
 fn settle(m: &Mod, g: Guid, s: &Spec) {
     m.call(n::SET_ENTITY_AS_MISSION_ENTITY, &Args::new().guid(g).bool(true).bool(true));
     m.call(n::SET_ENTITY_COORDS_NO_OFFSET, &Args::new().guid(g).vector(v3(s.pos)).bool(false).bool(false).bool(false));
-    m.call(n::SET_ENTITY_ROTATION, &Args::new().guid(g).vector(v3(s.rotation)).int(2).bool(true));
+    world::set_rotation(m, g, v3(s.rotation));
     m.call(n::FREEZE_ENTITY_POSITION, &Args::new().guid(g).bool(s.frozen));
     m.call(n::SET_ENTITY_COLLISION, &Args::new().guid(g).bool(s.solid).bool(false));
     m.call(n::SET_MODEL_AS_NO_LONGER_NEEDED, &Args::new().u64(s.model));
@@ -303,6 +306,7 @@ fn look(m: &Mod, p: &mut Placer, now: Instant) {
                     settle(m, g, &spec);
                     p.entries[i].state = State::Shown(g);
                 } else if now.duration_since(at) > MAKE_FOR {
+                    m.log(&format!("map objects: [{}] {:016x} at {:?} not found {} s after asking", p.entries[i].owner, spec.model, spec.pos, MAKE_FOR.as_secs()));
                     p.entries[i].state = State::Wait(now + RETRY_AFTER);
                 } else {
                     busy += 1;
@@ -314,6 +318,7 @@ fn look(m: &Mod, p: &mut Placer, now: Instant) {
                     p.entries[i].state = State::Asked(now);
                     busy += 1;
                 } else if now.duration_since(since) > LOAD_FOR {
+                    m.log(&format!("map objects: [{}] {:016x} not loaded in {} s", p.entries[i].owner, spec.model, LOAD_FOR.as_secs()));
                     p.entries[i].state = State::Wait(now + RETRY_AFTER);
                 } else {
                     busy += 1;
@@ -340,6 +345,13 @@ fn look(m: &Mod, p: &mut Placer, now: Instant) {
             }
             continue;
         }
+        // One made for an earlier ask that was given up on: take it.
+        let taken: Vec<Guid> = p.entries.iter().filter_map(|e| if let State::Shown(g) = e.state { Some(g) } else { None }).collect();
+        if let Some(g) = made(m, &spec, &taken) {
+            settle(m, g, &spec);
+            p.entries[i].state = State::Shown(g);
+            continue;
+        }
         p.entries[i].state = State::Loading(now);
         if world::load_model(m, spec.model) {
             ask(m, &spec);
@@ -351,20 +363,27 @@ fn look(m: &Mod, p: &mut Placer, now: Instant) {
 /// What `mod sixm maps` shows: entries and objects in the game, by resource.
 pub fn status() -> String {
     with(|p| {
-        let mut by: std::collections::BTreeMap<&str, (usize, usize, usize)> = Default::default();
+        // entries, shown, loading, asked, waiting, refused
+        let mut by: std::collections::BTreeMap<&str, [usize; 6]> = Default::default();
         for e in &p.entries {
             let c = by.entry(e.owner.as_str()).or_default();
-            c.0 += 1;
-            match e.state {
-                State::Shown(_) => c.1 += 1,
-                State::Refused => c.2 += 1,
-                _ => {}
-            }
+            c[0] += 1;
+            c[match e.state {
+                State::Shown(_) => 1,
+                State::Loading(_) => 2,
+                State::Asked(_) => 3,
+                State::Wait(_) => 4,
+                State::Refused => 5,
+                State::Away => continue,
+            }] += 1;
         }
         if by.is_empty() {
             return "map objects: none".to_owned();
         }
-        by.iter().map(|(o, (n, s, r))| format!("map objects: [{o}] {n} entries, {s} in the game, {r} refused")).collect::<Vec<_>>().join("\n")
+        by.iter()
+            .map(|(o, c)| format!("map objects: [{o}] {} entries, {} in the game, {} loading, {} asked for, {} waiting, {} refused", c[0], c[1], c[2], c[3], c[4], c[5]))
+            .collect::<Vec<_>>()
+            .join("\n")
     })
 }
 
