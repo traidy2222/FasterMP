@@ -160,6 +160,7 @@ commands you don't understand.
 | `boats` | none | Show boat diagnostics. |
 | `fight` | `falls on`, `falls off`, `react on`, `react off`, `pair on` or `pair off` | `falls`: whether a blow from another player can knock you over (on at first). The others are for tests: how reactions to a hit end, and labels for a two-player fight check. |
 | `fights` | none | Show combat state. |
+| `costs` | none | How fast FasterMP's own work runs, joined or not: ticks a second over the last 5 s, how long each tick of ours took and its biggest parts, and how many repeat ticks in one game frame were skipped. Use it when the frame rate drops on a server. A runner that ticks more than once a frame is run once a frame; the environment variable `SIXM_EVERY_TICK=1` turns that off. |
 | `pvplog` | `[on/off]` | For developers: a log of how other players' movement, shots and blows arrive and are shown on your screen, next to your own, for work on how fights look. `on` starts it and keeps it on over restarts; `off` stops it; without a word it says whether it is on. It writes `sixm-pvp-<time>.txt` in `%LOCALAPPDATA%\larp\logs` on your computer and sends nothing: positions, weapons and health of you and of the players your game is sent, by player number: no names and no chat. `python tools/pvplog.py <file>` sums one up. |
 | `damage` | none | Show damage diagnostics. |
 | `spawnpoint` | `[here/clear]` | Set your respawn point here; clear to respawn where you die. |
