@@ -7843,8 +7843,6 @@ pub mod draw {
 pub mod mobile {
     use crate::{Args, Guid, Mod, Vector3};
     /// `int _GET_MOBILE_PHONE_STATE_FOR_PED(Ped ped)`
-    ///
-    /// **Not live-tested**: named and laid out from IDA only; see `natives::` for what is known.
     pub fn get_mobile_phone_state_for_ped(m: &Mod, ped: Guid) -> Option<i32> {
         m.call(crate::natives::mobile::_GET_MOBILE_PHONE_STATE_FOR_PED, &Args::new().guid(ped)).map(|r| r.int())
     }
@@ -7855,8 +7853,6 @@ pub mod mobile {
         m.call(crate::natives::mobile::_SET_MOBILE_PHONE_STATE_FOR_PED, &Args::new().guid(ped).int(state)).map(|_| ())
     }
     /// `bool _IS_PED_MOBILE_PHONE_ACTIVE(Ped ped)`
-    ///
-    /// **Not live-tested**: named and laid out from IDA only; see `natives::` for what is known.
     pub fn is_ped_mobile_phone_active(m: &Mod, ped: Guid) -> Option<bool> {
         m.call(crate::natives::mobile::_IS_PED_MOBILE_PHONE_ACTIVE, &Args::new().guid(ped)).map(|r| r.bool())
     }
@@ -7885,8 +7881,6 @@ pub mod mobile {
         m.call(crate::natives::mobile::_SET_MOBILE_PHONE_TASK_STATE_FOR_PED, &Args::new().guid(ped).int(state).bool(p2).float(p3)).map(|_| ())
     }
     /// `int _GET_PLAYER_MOBILE_PHONE_MODE(Ped ped)`
-    ///
-    /// **Not live-tested**: named and laid out from IDA only; see `natives::` for what is known.
     pub fn get_player_mobile_phone_mode(m: &Mod, ped: Guid) -> Option<i32> {
         m.call(crate::natives::mobile::_GET_PLAYER_MOBILE_PHONE_MODE, &Args::new().guid(ped)).map(|r| r.int())
     }
@@ -7897,8 +7891,6 @@ pub mod mobile {
         m.call(crate::natives::mobile::_SET_PLAYER_MOBILE_PHONE_MODE, &Args::new().guid(ped).int(mode)).map(|_| ())
     }
     /// `Any _GET_MOBILE_PHONE_MODEL_FOR_PED(Ped ped)`
-    ///
-    /// **Not live-tested**: named and laid out from IDA only; see `natives::` for what is known.
     pub fn get_mobile_phone_model_for_ped(m: &Mod, ped: Guid) -> Option<u64> {
         m.call(crate::natives::mobile::_GET_MOBILE_PHONE_MODEL_FOR_PED, &Args::new().guid(ped)).map(|r| r.0[0])
     }
@@ -7909,14 +7901,10 @@ pub mod mobile {
         m.call(crate::natives::mobile::_GET_MOBILE_PHONE_ITEM_INTERACTION_FOR_STATE, &Args::new().guid(ped).int(state)).map(|r| r.0[0])
     }
     /// `bool _CAN_PED_USE_MOBILE_PHONE(Ped ped)`
-    ///
-    /// **Not live-tested**: named and laid out from IDA only; see `natives::` for what is known.
     pub fn can_ped_use_mobile_phone(m: &Mod, ped: Guid) -> Option<bool> {
         m.call(crate::natives::mobile::_CAN_PED_USE_MOBILE_PHONE, &Args::new().guid(ped)).map(|r| r.bool())
     }
     /// `bool _CAN_PED_USE_PHONE_CAMERA(Ped ped)`
-    ///
-    /// **Not live-tested**: named and laid out from IDA only; see `natives::` for what is known.
     pub fn can_ped_use_phone_camera(m: &Mod, ped: Guid) -> Option<bool> {
         m.call(crate::natives::mobile::_CAN_PED_USE_PHONE_CAMERA, &Args::new().guid(ped)).map(|r| r.bool())
     }
@@ -7933,14 +7921,10 @@ pub mod mobile {
         m.call(crate::natives::mobile::_EXIT_CELL_CAM_FOR_PED, &Args::new().guid(ped)).map(|_| ())
     }
     /// `int _GET_CELL_CAM_FILTER_INDEX(Ped ped)`
-    ///
-    /// **Not live-tested**: named and laid out from IDA only; see `natives::` for what is known.
     pub fn get_cell_cam_filter_index(m: &Mod, ped: Guid) -> Option<i32> {
         m.call(crate::natives::mobile::_GET_CELL_CAM_FILTER_INDEX, &Args::new().guid(ped)).map(|r| r.int())
     }
     /// `int _GET_CELL_CAM_LENS_INDEX(Ped ped)`
-    ///
-    /// **Not live-tested**: named and laid out from IDA only; see `natives::` for what is known.
     pub fn get_cell_cam_lens_index(m: &Mod, ped: Guid) -> Option<i32> {
         m.call(crate::natives::mobile::_GET_CELL_CAM_LENS_INDEX, &Args::new().guid(ped)).map(|r| r.int())
     }

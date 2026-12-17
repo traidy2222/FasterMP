@@ -4556,11 +4556,12 @@ pub mod draw {
 pub mod mobile {
     /// `int _GET_MOBILE_PHONE_STATE_FOR_PED(Ped ped)`
     ///
-    /// Static only, title+0x4C135F0 -> 0x4C1FCD0. The state of the ped's phone: its phone component's
-    /// +0x70, else a phone task's +0x290; -1 when it has none. What each value means is not known yet. Name
-    /// from NotHGM/gta6-hash-database (MIT; sources onlymoisties, openrage).
-    ///
-    /// **Not live-tested**: named and laid out from IDA only.
+    /// title+0x4C135F0 -> 0x4C1FCD0. The state of the ped's phone: its phone component's +0x70, else a
+    /// phone task's +0x290; -1 when it has none. What each value means is not known yet. Name from
+    /// NotHGM/gta6-hash-database (MIT; sources onlymoisties, openrage). Live 194 (player, offline,
+    /// 2026-12-16): -1 no phone in hand; 9 out on the home screen or an app's screen; 13 the camera (Camera
+    /// launched); 5 putting it away after back; 0 right after picking a contact to call, then 4 about 2 s
+    /// later until the call ended (-1). Other values not seen.
     pub const _GET_MOBILE_PHONE_STATE_FOR_PED: u64 = 0xa0567ffc02a30d36;
     /// `void _SET_MOBILE_PHONE_STATE_FOR_PED(Ped ped, int state)`
     ///
@@ -4573,10 +4574,9 @@ pub mod mobile {
     pub const _SET_MOBILE_PHONE_STATE_FOR_PED: u64 = 0xc0e4642e65478112;
     /// `bool _IS_PED_MOBILE_PHONE_ACTIVE(Ped ped)`
     ///
-    /// Static only, title+0x4C18200 -> 0x5E90680. Name from NotHGM/gta6-hash-database (MIT; sources
-    /// onlymoisties, openrage).
-    ///
-    /// **Not live-tested**: named and laid out from IDA only.
+    /// title+0x4C18200 -> 0x5E90680. Name from NotHGM/gta6-hash-database (MIT; sources onlymoisties,
+    /// openrage). Live 194: true for 20 ms to 1 s at each change of state (a move between states under
+    /// way), false while the phone sits in one state or is away. Not 'the phone is out'.
     pub const _IS_PED_MOBILE_PHONE_ACTIVE: u64 = 0x7030af245d52aa90;
     /// `void _CREATE_MOBILE_PHONE_FOR_PED(Ped ped, Any unused, int state, float p3, bool p4, uint64_t model, bool p6)`
     ///
@@ -4611,10 +4611,9 @@ pub mod mobile {
     pub const _SET_MOBILE_PHONE_TASK_STATE_FOR_PED: u64 = 0x5014cbd0304182e2;
     /// `int _GET_PLAYER_MOBILE_PHONE_MODE(Ped ped)`
     ///
-    /// Static only, title+0x4C13B90 -> 0x4C1F0F0. The phone component's +0x90; 0 for a ped without one or
-    /// not of kind 2. Name from NotHGM/gta6-hash-database (MIT; sources onlymoisties, openrage).
-    ///
-    /// **Not live-tested**: named and laid out from IDA only.
+    /// title+0x4C13B90 -> 0x4C1F0F0. The phone component's +0x90; 0 for a ped without one or not of kind 2.
+    /// Name from NotHGM/gta6-hash-database (MIT; sources onlymoisties, openrage). Live 194: 0 until the
+    /// camera was first opened, 1 from then on (also after the phone was put away). Meaning not known.
     pub const _GET_PLAYER_MOBILE_PHONE_MODE: u64 = 0xee08aeb317290c94;
     /// `void _SET_PLAYER_MOBILE_PHONE_MODE(Ped ped, int mode)`
     ///
@@ -4625,10 +4624,9 @@ pub mod mobile {
     pub const _SET_PLAYER_MOBILE_PHONE_MODE: u64 = 0xfb2f78a04fc0c8ee;
     /// `Any _GET_MOBILE_PHONE_MODEL_FOR_PED(Ped ped)`
     ///
-    /// Static only, title+0x4C18300 -> 0x4C18550. A 64-bit model hash, 0 for no ped. Name from
-    /// NotHGM/gta6-hash-database (MIT; sources onlymoisties, openrage).
-    ///
-    /// **Not live-tested**: named and laid out from IDA only.
+    /// title+0x4C18300 -> 0x4C18550. A 64-bit model hash, 0 for no ped. Name from NotHGM/gta6-hash-database
+    /// (MIT; sources onlymoisties, openrage). Live 194: 27ff07a669b198f4 for the player throughout, the
+    /// phone away or out.
     pub const _GET_MOBILE_PHONE_MODEL_FOR_PED: u64 = 0xc9c4698b309482ae;
     /// `Any _GET_MOBILE_PHONE_ITEM_INTERACTION_FOR_STATE(Ped ped, int state)`
     ///
@@ -4639,17 +4637,13 @@ pub mod mobile {
     pub const _GET_MOBILE_PHONE_ITEM_INTERACTION_FOR_STATE: u64 = 0x1dc671ca5dd91a31;
     /// `bool _CAN_PED_USE_MOBILE_PHONE(Ped ped)`
     ///
-    /// Static only, title+0x4C12660 -> 0x4C22CC0. Name from NotHGM/gta6-hash-database (MIT; sources
-    /// onlymoisties, openrage).
-    ///
-    /// **Not live-tested**: named and laid out from IDA only.
+    /// title+0x4C12660 -> 0x4C22CC0. Name from NotHGM/gta6-hash-database (MIT; sources onlymoisties,
+    /// openrage). Live 194: true throughout on foot (in a car not tried).
     pub const _CAN_PED_USE_MOBILE_PHONE: u64 = 0xc8fca87acd4a3fa2;
     /// `bool _CAN_PED_USE_PHONE_CAMERA(Ped ped)`
     ///
-    /// Static only, title+0x4C126C0 -> 0x4C22C80. Name from NotHGM/gta6-hash-database (MIT; sources
-    /// onlymoisties, openrage).
-    ///
-    /// **Not live-tested**: named and laid out from IDA only.
+    /// title+0x4C126C0 -> 0x4C22C80. Name from NotHGM/gta6-hash-database (MIT; sources onlymoisties,
+    /// openrage). Live 194: true throughout on foot.
     pub const _CAN_PED_USE_PHONE_CAMERA: u64 = 0xca39fc3f1ee623a8;
     /// `bool _CAN_PED_ENTER_MOBILE_PHONE_STATE(Ped ped, int state, bool p2)`
     ///
@@ -4667,17 +4661,15 @@ pub mod mobile {
     pub const _EXIT_CELL_CAM_FOR_PED: u64 = 0x63f2cfdeda1dc8d3;
     /// `int _GET_CELL_CAM_FILTER_INDEX(Ped ped)`
     ///
-    /// Static only, title+0x4C13170 -> 0x4C20210. Name from NotHGM/gta6-hash-database (MIT; sources
-    /// onlymoisties, openrage).
-    ///
-    /// **Not live-tested**: named and laid out from IDA only.
+    /// title+0x4C13170 -> 0x4C20210. Name from NotHGM/gta6-hash-database (MIT; sources onlymoisties,
+    /// openrage). Live 194: 0 throughout, also with the camera open (whether the filter was changed is not
+    /// known).
     pub const _GET_CELL_CAM_FILTER_INDEX: u64 = 0x19a0c5033bdc7ebe;
     /// `int _GET_CELL_CAM_LENS_INDEX(Ped ped)`
     ///
-    /// Static only, title+0x4C131D0 -> 0x4C201C0. Name from NotHGM/gta6-hash-database (MIT; sources
-    /// onlymoisties, openrage).
-    ///
-    /// **Not live-tested**: named and laid out from IDA only.
+    /// title+0x4C131D0 -> 0x4C201C0. Name from NotHGM/gta6-hash-database (MIT; sources onlymoisties,
+    /// openrage). Live 194: 0 throughout, also with the camera open (whether the lens was changed is not
+    /// known).
     pub const _GET_CELL_CAM_LENS_INDEX: u64 = 0x94dee5e8b9daf941;
     /// `int _GET_CELL_CAM_NUM_FILTERS(Ped ped)`
     ///
