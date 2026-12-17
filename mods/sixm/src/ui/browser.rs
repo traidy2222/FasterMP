@@ -25,8 +25,9 @@ pub(super) const PANEL2: Color32 = Color32::from_rgb(22, 26, 31);
 pub(super) const HOVER: Color32 = Color32::from_rgb(30, 35, 41);
 pub(super) const LINE: Color32 = Color32::from_rgb(41, 45, 50);
 pub(super) const LINE2: Color32 = Color32::from_rgb(58, 63, 70);
-const INK: Color32 = Color32::from_rgb(246, 247, 243);
-const SOFT: Color32 = Color32::from_rgb(214, 217, 222);
+pub(super) const INK: Color32 = Color32::from_rgb(246, 247, 243);
+pub(super) const SOFT: Color32 = Color32::from_rgb(214, 217, 222);
+pub(super) const MUTE: Color32 = Color32::from_rgb(125, 131, 141);
 
 /// The name being asked for.
 pub struct Naming<'a> {

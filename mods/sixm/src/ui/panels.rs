@@ -7,10 +7,12 @@
 //! A panel with no title (chat lines fading while the box is closed) has
 //! only a faint backing, as FiveM's chat has.
 
-use larp_mod_api::{Band, Panel, Surface};
-use sixm_egui::egui::{self, Color32, FontId, Pos2, Rect, Stroke, vec2};
+use std::sync::Arc;
 
-use super::browser::LIME;
+use larp_mod_api::{Band, Panel, Surface};
+use sixm_egui::egui::{self, Color32, FontId, Galley, Pos2, Rect, Stroke, vec2};
+
+use super::browser::{INK, LIME, LINE, MUTE, SOFT};
 
 /// The text's size, in points.
 const SIZE: f32 = 15.0;
@@ -147,6 +149,55 @@ pub fn paint(ui: &egui::Ui, surface: Surface, panel: &Panel) {
     }
 }
 
+/// A card's corners, as the page's `--r`.
+const ROUND: f32 = 8.0;
+/// From a card's left edge to its text: the lime strip and the space after it.
+const INSET: f32 = 17.0;
+/// Space right of a card's text, and above and below it.
+const CARD_PAD: f32 = 18.0;
+const CARD_PAD_Y: f32 = 11.0;
+
+/// A FasterMP card: a soft shadow, the dark panel with a thin edge, and a
+/// lime strip down its left that follows the rounded corners.
+fn card(painter: &egui::Painter, rect: Rect, fade: f32) {
+    let alpha = |c: Color32| c.gamma_multiply(fade);
+    let shadow = egui::Shadow {
+        offset: [0, 6],
+        blur: 18,
+        spread: 0,
+        color: alpha(Color32::from_black_alpha(110)),
+    };
+    painter.add(shadow.as_shape(rect, ROUND));
+    painter.rect_filled(
+        rect,
+        ROUND,
+        alpha(Color32::from_rgba_unmultiplied(17, 20, 24, 242)),
+    );
+    painter.rect_stroke(
+        rect,
+        ROUND,
+        Stroke::new(1.0, alpha(LINE)),
+        egui::StrokeKind::Inside,
+    );
+    let strip = Rect::from_min_max(rect.min, egui::pos2(rect.left() + 3.0, rect.bottom()));
+    painter
+        .with_clip_rect(strip)
+        .rect_filled(rect, ROUND, alpha(LIME));
+}
+
+/// The small letter-spaced capitals over a card's text, as the page's kicker.
+fn kicker(painter: &egui::Painter, text: &str, colour: Color32) -> Arc<Galley> {
+    let mut job = egui::text::LayoutJob::default();
+    let format = egui::TextFormat {
+        font_id: FontId::proportional(10.5),
+        color: colour,
+        extra_letter_spacing: 1.5,
+        ..Default::default()
+    };
+    job.append(text, 0.0, format);
+    painter.layout_job(job)
+}
+
 /// The note that sixm is loaded and how the browser opens, where the
 /// left panels go; `fade` from 1 (shown) to 0 (gone).
 pub fn notice(ui: &egui::Ui, key: &str, fade: f32) {
@@ -155,66 +206,36 @@ pub fn notice(ui: &egui::Ui, key: &str, fade: f32) {
     }
     let screen = ui.max_rect();
     let painter = ui.painter();
-    let title = FontId::proportional(20.0);
-    let body = FontId::proportional(15.0);
-    let small = FontId::proportional(12.0);
+    let alpha = |c: Color32| c.gamma_multiply(fade);
     let lines = [
+        ("FasterMP is loaded".to_owned(), 20.0, INK, 6.0),
         (
             format!("Press {key} to open the server browser"),
-            &body,
-            Color32::from_gray(235),
+            15.0,
+            SOFT,
+            4.0,
         ),
+        (format!("On a laptop it may be Fn+{key}"), 12.0, MUTE, 0.0),
+    ]
+    .map(|(text, size, colour, gap)| {
         (
-            format!("On a laptop it may be Fn+{key}"),
-            &small,
-            Color32::from_gray(150),
-        ),
-    ];
-    let heading = painter.layout_no_wrap("FasterMP is loaded".into(), title.clone(), LIME);
-    let widest = lines
-        .iter()
-        .map(|(t, f, _)| {
-            painter
-                .layout_no_wrap(t.clone(), (*f).clone(), Color32::WHITE)
-                .size()
-                .x
-        })
-        .fold(heading.size().x, f32::max);
-    let size = vec2(widest + 22.0 + 18.0, 14.0 + 32.0 + 23.0 + 20.0 + 12.0);
+            painter.layout_no_wrap(text, FontId::proportional(size), alpha(colour)),
+            gap,
+        )
+    });
+    let widest = lines.iter().map(|(g, _)| g.size().x).fold(0.0, f32::max);
+    let tall: f32 = lines.iter().map(|(g, gap)| g.size().y + gap).sum();
+    let size = vec2(
+        INSET + widest + CARD_PAD,
+        CARD_PAD_Y + 3.0 + tall + CARD_PAD_Y + 3.0,
+    );
     let rect = place(Surface::Menu, screen, size);
-    let alpha = |c: Color32| c.gamma_multiply(fade);
-    painter.rect_filled(
-        rect,
-        10.0,
-        alpha(Color32::from_rgba_unmultiplied(17, 20, 24, 235)),
-    );
-    painter.rect_stroke(
-        rect,
-        10.0,
-        Stroke::new(1.0, alpha(Color32::from_white_alpha(30))),
-        egui::StrokeKind::Inside,
-    );
-    let bar = Rect::from_min_size(rect.min + vec2(0.0, 12.0), vec2(4.0, rect.height() - 24.0));
-    painter.rect_filled(bar, 2.0, alpha(LIME));
-    let x = rect.left() + 22.0;
-    let mut y = rect.top() + 14.0;
-    painter.text(
-        egui::pos2(x, y),
-        egui::Align2::LEFT_TOP,
-        "FasterMP is loaded",
-        title,
-        alpha(LIME),
-    );
-    y += 32.0;
-    for (text, font, colour) in lines {
-        painter.text(
-            egui::pos2(x, y),
-            egui::Align2::LEFT_TOP,
-            text,
-            font.clone(),
-            alpha(colour),
-        );
-        y += font.size + 8.0;
+    card(painter, rect, fade);
+    let mut at = egui::pos2(rect.left() + INSET, rect.top() + CARD_PAD_Y + 3.0);
+    for (galley, gap) in lines {
+        let below = galley.size().y + gap;
+        painter.galley(at, galley, Color32::WHITE);
+        at.y += below;
     }
 }
 
@@ -275,6 +296,12 @@ fn strip_prefix(text: &str) -> &str {
     trimmed
 }
 
+/// How wide a notification's card is: as wide as its text, so a short line
+/// is a short card, between 220 and `widest`.
+fn toast_width(text: f32, widest: f32) -> f32 {
+    (INSET + text + CARD_PAD).clamp(220.0, widest)
+}
+
 /// The notifications on the right of the screen, the newest lowest, just
 /// below the middle of its height.
 pub fn toasts(ui: &egui::Ui, toasts: &[Toast]) {
@@ -285,9 +312,8 @@ pub fn toasts(ui: &egui::Ui, toasts: &[Toast]) {
     let screen = ui.max_rect();
     let painter = ui.painter();
     let margin = (screen.width() * 0.015).max(16.0);
-    let width = (screen.width() * 0.28).clamp(300.0, 460.0);
+    let widest = (screen.width() * 0.28).clamp(300.0, 420.0);
     let body = FontId::proportional(15.0);
-    let label = FontId::proportional(11.0);
     let mut bottom = screen.top() + screen.height() * 0.62;
     for toast in toasts.iter().rev() {
         let fade = toast.shown(now);
@@ -295,13 +321,15 @@ pub fn toasts(ui: &egui::Ui, toasts: &[Toast]) {
             continue;
         }
         let alpha = |c: Color32| c.gamma_multiply(fade);
-        let galley = painter.layout(
+        let label = kicker(painter, "FASTERMP", alpha(MUTE));
+        let text = painter.layout(
             toast.text.clone(),
             body.clone(),
-            alpha(Color32::from_gray(235)),
-            width - 34.0,
+            alpha(INK),
+            widest - INSET - CARD_PAD,
         );
-        let height = galley.size().y + 8.0 + 14.0 + 4.0 + 12.0;
+        let width = toast_width(text.size().x.max(label.size().x), widest);
+        let height = CARD_PAD_Y + label.size().y + 3.0 + text.size().y + CARD_PAD_Y;
         // Slides in from the right as it fades in.
         let slide = (1.0 - fade) * 24.0;
         let rect = Rect::from_min_size(
@@ -309,40 +337,22 @@ pub fn toasts(ui: &egui::Ui, toasts: &[Toast]) {
             vec2(width, height),
         )
         .round();
-        painter.rect_filled(
-            rect,
-            8.0,
-            alpha(Color32::from_rgba_unmultiplied(17, 20, 24, 235)),
+        card(painter, rect, fade);
+        let at = egui::pos2(rect.left() + INSET, rect.top() + CARD_PAD_Y);
+        let under = at + vec2(0.0, label.size().y + 3.0);
+        painter.galley(at, label, Color32::WHITE);
+        painter.galley(under, text, Color32::WHITE);
+        // The time left: a hairline along the bottom edge, round at its corners.
+        let age = now.duration_since(toast.from).as_secs_f32();
+        let left = (1.0 - age / toast.lasts.as_secs_f32()).clamp(0.0, 1.0);
+        let line = Rect::from_min_max(
+            egui::pos2(rect.left(), rect.bottom() - 2.0),
+            egui::pos2(rect.left() + rect.width() * left, rect.bottom()),
         );
-        painter.rect_stroke(
-            rect,
-            8.0,
-            Stroke::new(1.0, alpha(Color32::from_white_alpha(28))),
-            egui::StrokeKind::Inside,
-        );
-        let bar = Rect::from_min_size(rect.min + vec2(0.0, 10.0), vec2(4.0, rect.height() - 20.0));
-        painter.rect_filled(bar, 2.0, alpha(LIME));
-        let x = rect.left() + 18.0;
-        painter.text(
-            egui::pos2(x, rect.top() + 8.0),
-            egui::Align2::LEFT_TOP,
-            "FASTERMP",
-            label.clone(),
-            alpha(LIME),
-        );
-        painter.galley(
-            egui::pos2(x, rect.top() + 8.0 + 14.0 + 4.0),
-            galley,
-            Color32::WHITE,
-        );
-        // A thin line of the time left.
-        let left = 1.0 - now.duration_since(toast.from).as_secs_f32() / toast.lasts.as_secs_f32();
-        let line = Rect::from_min_size(
-            egui::pos2(rect.left() + 8.0, rect.bottom() - 4.0),
-            vec2((rect.width() - 16.0) * left.clamp(0.0, 1.0), 2.0),
-        );
-        painter.rect_filled(line, 1.0, alpha(LIME.gamma_multiply(0.5)));
-        bottom = rect.top() - 8.0;
+        painter
+            .with_clip_rect(line)
+            .rect_filled(rect, ROUND, alpha(LIME.gamma_multiply(0.6)));
+        bottom = rect.top() - 10.0;
     }
 }
 
@@ -376,6 +386,19 @@ mod tests {
         assert_eq!(
             strip_prefix("SixM: your car is ready."),
             "your car is ready."
+        );
+    }
+
+    #[test]
+    fn a_short_notification_is_a_short_card() {
+        let widest = 420.0;
+        assert_eq!(toast_width(250.0, widest), 250.0 + INSET + CARD_PAD);
+        assert!(toast_width(250.0, widest) < toast_width(350.0, widest));
+        assert_eq!(toast_width(10.0, widest), 220.0, "never narrower than 220");
+        assert_eq!(
+            toast_width(900.0, widest),
+            widest,
+            "a long one wraps at the widest"
         );
     }
 }
