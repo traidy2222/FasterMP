@@ -1344,7 +1344,7 @@ fn serve(
             println!("{} games in your home won't see it by themselves (too many servers on this PC)", stamp());
         }
         let mut near_beat = tokio::time::interval(Duration::from_secs(3));
-        // On the list: a heartbeat now and every 30 s (a request of its own,
+        // On the list: a heartbeat now and every 90 s (a request of its own,
         // off the server's threads).
         let mut beats = tokio::time::interval(larp_net::list::HEARTBEAT_EVERY);
         let mut last_beat: Option<tokio::time::Instant> = None;

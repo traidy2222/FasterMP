@@ -3,7 +3,7 @@
 //!
 //! A server sends a [`heartbeat`] every [`HEARTBEAT_EVERY`]: its
 //! [`Listing`] with its key and the time, as a JSON string, signed with the
-//! server's key. The list keeps a server for two minutes past its last
+//! server's key. The list keeps a server for five minutes past its last
 //! heartbeat, and only a heartbeat signed by the same key updates it, so no
 //! one else can change or take over a listing. [`fetch`] reads the list.
 //!
@@ -22,8 +22,10 @@ use crate::{Error, Identity};
 
 pub mod icon;
 
-/// How often a server tells the list it is still up.
-pub const HEARTBEAT_EVERY: Duration = Duration::from_secs(30);
+/// How often a server tells the list it is still up. Every heartbeat is a
+/// paid function call on the list's host, so not more often than needed:
+/// player counts on the list lag by up to this much.
+pub const HEARTBEAT_EVERY: Duration = Duration::from_secs(90);
 /// The least time between two heartbeats of one server: the list refuses
 /// one sooner than 10 s after the last (429), and this leaves room for the
 /// time a request takes.
@@ -174,7 +176,7 @@ pub fn heartbeat(list: &str, identity: &Identity, listing: &Listing) -> Result<S
     Ok(text)
 }
 
-/// Tells the list this server is going (it would drop off in two minutes
+/// Tells the list this server is going (it would drop off in five minutes
 /// anyway).
 pub fn goodbye(list: &str, identity: &Identity) -> Result<(), Error> {
     let payload = serde_json::to_string(&serde_json::json!({ "key": identity.public_hex(), "time": now(), "gone": true }))?;

@@ -8,7 +8,7 @@ import { clientAddress, readLimits } from "./limits.js";
 import { HASH as ICON_HASH } from "./icons.js";
 
 /** How long a server stays listed after its last heartbeat (s). */
-export const KEEP_FOR = 180;
+export const KEEP_FOR = 300;
 /** Heartbeats closer together than this are refused (s). */
 export const BEAT_AT_MOST_EVERY = 10;
 /** How far a heartbeat's clock may be from ours (s). */
