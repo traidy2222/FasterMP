@@ -3502,7 +3502,7 @@ fn the_door_holds_so_many_from_one_address() {
     let mapped = wait(there("[::ffff:192.0.2.1]:9"));
     assert!(!in_line(&held[0]) && in_line(&mapped), "the next oldest from there");
     // One IPv6 network is one address; another is not.
-    let network = |i: usize| wait(there(&format!("[2001:db8:1:2::{:x}]:5", i + 1)));
+    let mut network = |i: usize| wait(there(&format!("[2001:db8:1:2::{:x}]:5", i + 1)));
     let first_net = network(0);
     let _rest: Vec<Waiting> = (1..JOINING_PER_ADDRESS).map(network).collect();
     let latest_net = wait(there("[2001:db8:1:2:ffff::]:5"));
