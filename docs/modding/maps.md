@@ -1,4 +1,4 @@
-# Map data (preview, no world changes)
+# Map files: objects placed for every player
 
 Declare `maps = ["maps/yard.map.json"]` in resource.toml. This is **public data**
 sent with the resource even without a client script. Use only paths below
@@ -17,8 +17,30 @@ Example format (illustrative hashes, not verified game models):
 
 The resource's server scripts can read the validated text with
 `maps.read("maps/yard.map.json")`; client scripts use `files.read("maps/yard.map.json")`.
-Reload by restarting the resource. No map data is executed or automatically
-mounted as a UI asset. These records do **not** spawn or hide anything.
+No map data is executed or automatically mounted as a UI asset.
+
+## In the game
+
+Every player's game places the `objects` itself, with no script needed:
+
+- An object is made when the player comes within its `distance` (metres, from
+  the player to `pos`) and removed when they are 25 m beyond it. Keep
+  `distance` to what can be seen: the nearest 400 objects of all map files are
+  in a game at once, and up to 4 are made per fifth of a second.
+- `pos` is where the object's own origin goes, exactly (no offset to the
+  ground). `rotation` is in degrees about X, Y and Z. `frozen` keeps it from
+  moving; `solid` false lets people and cars pass through it.
+- One the game removes by itself (or that something breaks) is made again.
+- A model the game does not have is skipped and named in the game's log;
+  `mod sixm maps` in the console shows, per resource, how many entries there
+  are, how many are in the game, and how many were skipped.
+- Restarting the resource replaces its objects; stopping it or leaving the
+  server removes them.
+
+`hide` entries are checked but **not applied yet**.
+
+Only the game's own models can be placed. A model that is not in the game
+(new shapes, buildings of your own) is the next step.
 
 Up to 16 maps, 512 KiB total, 2048 entries total per resource. Each map needs
 at least one entry; unused arrays can be omitted. Hashes are nonzero strings

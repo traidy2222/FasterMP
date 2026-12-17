@@ -19,7 +19,7 @@ Make a folder with 1–48 ASCII letters, digits, hyphens or underscores. Its `re
 | `autostart` | Boolean, true by default. If false, use the server console to start. | `autostart = false` |
 | `stream` | Boolean, false by default. Offer the texture files (`.ztd`) under `stream/` to players, who use them in place of the game's own until they restart the game (also after leaving). [Rules](stream-files.md). | `stream = true` |
 | `stream_required` | Boolean, false by default. The player needs these files before joining; refusing them ends the join. Needs `stream = true`. | `stream_required = true` |
-| `maps` | Public [map files](maps.md) under `maps/`. Checked and sent; nothing is placed in the game yet. | `maps = ["maps/yard.map.json"]` |
+| `maps` | Public [map files](maps.md) under `maps/`. Checked, sent, and their objects placed in every player's game near them (`hide` not applied yet). | `maps = ["maps/yard.map.json"]` |
 | `voice` | Required table only for the folder named `voice`, which also needs a client script. All three distances required, nondecreasing, 1–120 metres. | `[voice]` |
 | `voice.whisper_m` | First distance, under that table. | `whisper_m = 3.0` |
 | `voice.normal_m` | Middle distance. | `normal_m = 12.0` |

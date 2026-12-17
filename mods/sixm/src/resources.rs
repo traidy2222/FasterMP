@@ -1566,6 +1566,7 @@ fn drop_claims(shared: &RefCell<Shared>, name: &str) {
     crate::script_cam::release(name);
     crate::ped_hide::release(name);
     crate::car_tune::release(name);
+    crate::map_objects::release(name);
 }
 
 /// Whether `players.me()`'s copy of the saved name must be read again: a
@@ -2028,6 +2029,7 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<View>, local_server: 
         rt.god.also(asked.invincible);
         rt.god.tick(m);
         crate::car_tune::tick(m, rt.shared.borrow().view.as_ref(), std::time::Instant::now());
+        crate::map_objects::tick(m, std::time::Instant::now());
         rt.ped_flags.tick(m, &asked);
         // The keys changed hands: the left shows the panel of the one on top.
         apply_all(m, &mut rt.shared.borrow_mut());
@@ -2203,6 +2205,7 @@ pub fn stop_all(m: &Mod) {
         rt.ped_flags.clear(m);
         rt.god.clear_all(m);
         crate::car_tune::clear(m);
+        crate::map_objects::clear(m);
         crate::list_menu::close(m);
         if let Some((h, _)) = rt.race_prompt.take() {
             crate::game_prompt::delete(m, h);
@@ -2786,6 +2789,7 @@ impl Runtime {
                     say(m, &format!("[{name}] {e}"), Tone::Warn);
                 }
                 say(m, &format!("resource {name} running ({} scripts)", b.scripts.len()), Tone::Dim);
+                crate::map_objects::load(m, &name, &b.files);
                 let voice = name == larp_net::server::VOICE_RESOURCE;
                 self.running.insert(name, Running { vm, hash: b.hash });
                 if voice { VOICE_RUNNING.store(true, std::sync::atomic::Ordering::Release); }
