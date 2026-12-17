@@ -130,12 +130,21 @@ fn fit_sphere(at: usize) -> Option<()> {
 }
 
 /// The grown shape in the part whose corner buffer is `v`, if any.
+/// Every shape of the buffer's length is tried: two parts may grow to the same length.
 fn shape_at(v: usize, shapes: &[Shape]) -> Option<&Shape> {
     let len = get::<u32>(v + 8)? as usize * usize::from(get::<u16>(v + 12)? & 0xFFF);
-    let s = shapes.iter().find(|s| s.len == len)?;
     let memory = ptr(v + 0x18)?;
-    let mut head = vec![0; s.head.len()];
-    (crate::pool::copy(memory, &mut head) && head == s.head).then_some(s)
+    let mut read: Option<Vec<u8>> = None;
+    shapes.iter().filter(|s| s.len == len).find(|s| {
+        let head = read.get_or_insert_with(|| {
+            let mut b = vec![0; shapes.iter().filter(|s| s.len == len).map(|s| s.head.len()).max().unwrap_or(0)];
+            if !crate::pool::copy(memory, &mut b) {
+                b.clear();
+            }
+            b
+        });
+        head.len() >= s.head.len() && head[..s.head.len()] == s.head[..]
+    })
 }
 
 /// What [`fit`] did for one model.
@@ -240,5 +249,11 @@ mod tests {
         let other: Vec<u8> = (1..201u8).collect();
         buffer[0x18..0x20].copy_from_slice(&(other.as_ptr() as usize).to_le_bytes());
         assert!(shape_at(buffer.as_ptr() as usize, &shapes).is_none());
+        // Two parts grown to the same length: each buffer is known as its own, whichever is first.
+        let second = Shape { len: 200, head: other[..128].to_vec(), low: [2.; 3], high: [3.; 3] };
+        let both = [shapes[0].clone(), second];
+        assert_eq!(shape_at(buffer.as_ptr() as usize, &both).map(|s| s.low), Some([2.; 3]));
+        buffer[0x18..0x20].copy_from_slice(&(block.as_ptr() as usize).to_le_bytes());
+        assert_eq!(shape_at(buffer.as_ptr() as usize, &both).map(|s| s.low), Some([0.; 3]));
     }
 }

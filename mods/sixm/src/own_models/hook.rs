@@ -94,6 +94,9 @@ pub(super) struct Grown {
     /// A corner half's shape box, part space: written into the corner buffer's own box before
     /// the title makes it, as the title takes it then ([`super::bounds`]).
     shape: Option<([f32; 3], [f32; 3])>,
+    /// A triangle half's stock block with every face a point, and its `init`: what goes in when
+    /// our corners went in and these triangles then can't, so no stock face lies over our corners.
+    blank: Option<(Vec<u8>, [u64; 6])>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -109,7 +112,13 @@ impl Grown {
     pub(super) fn new(block: Vec<u8>, half: Half) -> Grown {
         let init = [block.as_ptr() as u64, block.len() as u64, 0, 0, 0, 0];
         let shape = matches!(half, Half::Corners { .. }).then(|| super::bounds::Shape::of(&block)).flatten().map(|s| (s.low, s.high));
-        Grown { block, init, half, shape }
+        Grown { block, init, half, shape, blank: None }
+    }
+    /// With the stock layout's faces blanked (`blank`, the stock block's length) for a refusal.
+    pub(super) fn with_blank(mut self, blank: Vec<u8>) -> Grown {
+        let init = [blank.as_ptr() as u64, blank.len() as u64, 0, 0, 0, 0];
+        self.blank = Some((blank, init));
+        self
     }
     pub(super) fn len(&self) -> usize {
         self.block.len()
@@ -674,6 +683,37 @@ impl Site for At {
 /// A grown half goes in: checks the table again and, with the triangle half, writes the part's
 /// counts; then the buffer's count. The `init` to hand the title, or 0 for the stock block.
 fn grow(buffer: usize, stride: usize, g: &Grown) -> usize {
+    // A triangle half over corners of ours that went in on this thread: if it can't go in grown
+    // now, every face a point, never stock faces over our corners.
+    if let Half::Triangles { corners, corner_len, .. } = g.half {
+        let [id, v, _, _] = LAST.with(std::cell::Cell::get);
+        // SAFETY: read only when readable.
+        let ours = id == corners
+            && crate::pool::readable(v, 16)
+            && unsafe {
+                ((v + 8) as *const u32).read_unaligned() as usize * usize::from(((v + 12) as *const u16).read_unaligned() & 0xFFF)
+            } == corner_len;
+        if ours {
+            let init = grow_inner(buffer, stride, g);
+            if init != 0 {
+                return init;
+            }
+            LAST.with(|c| c.set([0; 4]));
+            return g.blank.as_ref().filter(|(b, _)| stride != 0 && b.len().is_multiple_of(stride)).map_or(0, |(b, init)| {
+                BLANKED.fetch_add(1, Ordering::Relaxed);
+                // SAFETY: the title's buffer, as below; the stock count, as the table still says.
+                unsafe { ((buffer + 8) as *mut u32).write_unaligned((b.len() / stride) as u32) };
+                init.as_ptr() as usize
+            });
+        }
+    }
+    grow_inner(buffer, stride, g)
+}
+
+/// Triangle halves refused over our corners that went in blanked ([`grow`]).
+pub(super) static BLANKED: AtomicUsize = AtomicUsize::new(0);
+
+fn grow_inner(buffer: usize, stride: usize, g: &Grown) -> usize {
     if !growing() || stride == 0 || !g.len().is_multiple_of(stride) || g.len() / stride > u32::MAX as usize {
         return 0;
     }
@@ -1074,5 +1114,35 @@ mod bounded_join {
     fn a_thread_that_ends_in_time_is_joined() {
         let h = std::thread::spawn(|| std::thread::sleep(Duration::from_millis(20)));
         assert!(join_within(h, Duration::from_secs(2)).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod late_refusal {
+    use super::{Grown, Half, LAST, grow};
+
+    #[test]
+    fn triangles_refused_over_our_corners_go_in_as_nothing() {
+        // Our corners, as the title's buffer holds them after they went in: 4 corners of 16 bytes.
+        let corners = Grown::new(vec![0u8; 64], Half::Corners { stock: 4 });
+        let mut v = [0u8; 0x20];
+        v[8..12].copy_from_slice(&4u32.to_le_bytes());
+        v[12..14].copy_from_slice(&16u16.to_le_bytes());
+        // A table that is neither the stock one nor ours: the grown triangles can't go in.
+        let (table, planes) = (vec![0u8; 0x20], vec![0u8; 0x80]);
+        let tri = Grown::new(vec![1u8; 48], Half::Triangles { stock: [1, 1, 4], new: [2, 2, 4], corners: corners.id(), corner_len: 64 })
+            .with_blank(vec![2u8; 24]);
+        let mut buffer = [0u8; 0x20];
+        let set = |id: usize| LAST.with(|c| c.set([id, v.as_ptr() as usize, table.as_ptr() as usize, planes.as_ptr() as usize]));
+        set(corners.id());
+        let init = grow(buffer.as_mut_ptr() as usize, 4, &tri);
+        let blank = tri.blank.as_ref().unwrap();
+        assert_eq!(init, blank.1.as_ptr() as usize, "the blanked stock layout");
+        assert_eq!(u32::from_le_bytes(buffer[8..12].try_into().unwrap()), 6, "its own count");
+        assert_eq!(LAST.with(std::cell::Cell::get), [0; 4]);
+        // Corners that weren't ours: the stock block, as before.
+        set(corners.id() + 1);
+        assert_eq!(grow(buffer.as_mut_ptr() as usize, 4, &tri), 0);
+        LAST.with(|c| c.set([0; 4]));
     }
 }

@@ -438,6 +438,10 @@ impl Lazy {
                 )
             })
             .chain((self.unmatched.load(Relaxed) > 0).then(|| format!("{} grown corners without their triangles", self.unmatched.load(Relaxed))))
+            .chain({
+                let blanked = super::hook::BLANKED.load(Relaxed);
+                (blanked > 0).then(|| format!("{blanked} triangle halves refused over grown corners, drawn as nothing"))
+            })
             .collect::<Vec<_>>()
             .join("; ")
     }
@@ -482,7 +486,11 @@ impl Lazy {
         }
         big.triangles
             .get_or_init(|| {
-                Some(Grown::new(block.clone(), GrownHalf::Triangles { stock, new: plan.counts(), corners: corners.id(), corner_len: corners.len() }))
+                let grown = Grown::new(block.clone(), GrownHalf::Triangles { stock, new: plan.counts(), corners: corners.id(), corner_len: corners.len() });
+                Some(match points_only(b) {
+                    Some(blank) => grown.with_blank(blank),
+                    None => grown,
+                })
             })
             .as_ref()
     }
