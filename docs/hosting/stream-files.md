@@ -64,8 +64,9 @@ answered or expires. The browser opens once for each offer, in front of the
 console if that is open, and again on every new connection that asks: after a
 server restart or a reconnect the player sees the question again.
 
-The console and a notification ask too, saying the server sends game files,
-not scripts, which replace the game's own while the player is on it.
+The console and a notification ask too, saying the server sends files for its
+resources, not scripts: textures that replace the game's own and sounds its
+scripts play, while the player is on it.
 `streams download CODE`
 accepts, `streams without CODE` joins without (optional files only), `streams
 cancel` stops. A prompt expires after three minutes. Approval covers only the
