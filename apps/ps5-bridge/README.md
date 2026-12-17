@@ -31,7 +31,7 @@ Needs a jailbroken PS5 with an ELF loader on port 9021, and the game at PPSA3850
 4. Send `sixm-bridge-ps5.elf` (check it against `sixm-bridge-ps5.elf.sha256`) to port 9021. A few seconds later it joins.
 
 - **Chat:** L1 + Right opens the chat box and the PS5 keyboard. Circle closes a box. L1 + Left opens the ped menu.
-- **Voice:** with Leonida Duo M15b5 or newer, through the DualSense's mic and the TV: hold the touchpad to talk, or R1 + Left for an open mic. The server decides who hears you, as on PC.
+- **Voice:** with Leonida Duo M15b5 or newer, through the DualSense's mic and the TV. **Off unless `--ps5-voice` is in `args.txt`**, until the game side stops its mic by itself when the bridge goes quiet. Hold the touchpad to talk, or press R1 + Left for an open mic, which ends when you leave or change servers or the link drops. The server decides who hears you, as on PC.
 - **Logs:** `/data/sixm-bridge/bridge.log`, over FTP.
 - **Companion page:** `http://<PS5-IP>:30182/?t=<token>` from a phone on the same network, for the server browser and the scripts' log. The token is in `bridge.log`, and every request needs it. `--no-companion` turns it off.
 - **Stopping:** nothing can stop a payload from outside. The bridge leaves cleanly at `--exit-after`, or when its main loop hangs for 60 s.
