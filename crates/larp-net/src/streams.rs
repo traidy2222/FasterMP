@@ -10,7 +10,7 @@ use ring::digest::{Context, SHA256};
 use tokio::time::timeout;
 use crate::{Error, tls};
 mod cache;
-pub use cache::Downloads;
+pub use cache::{Downloads, Prompt};
 
 /// A file that came whole, matched its hash and passed the header check; ready for the game.
 pub struct Staged {

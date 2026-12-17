@@ -79,6 +79,46 @@ fn is_current(at: &Option<(String, Option<String>)>, server: &Listed) -> bool {
     connected(at).is_some_and(|c| c.is(&server.listing.fingerprint, &server.join))
 }
 
+/// A size in words: "320 KB", "4.2 MB".
+pub(crate) fn size_text(bytes: u64) -> String {
+    const MB: f64 = 1_000_000.0;
+    match bytes {
+        0..1_000 => format!("{bytes} bytes"),
+        1_000..1_000_000 => format!("{} KB", bytes.div_ceil(1_000)),
+        _ if bytes < 100_000_000 => format!("{:.1} MB", bytes as f64 / MB),
+        _ => format!("{:.0} MB", bytes as f64 / MB),
+    }
+}
+
+/// The player's answer to a server's files, from the browser: `download`, `without` (optional
+/// files only) or `leave`, for the offer named by `code`.
+fn answer_files(m: &Mod, choice: &str, code: &str) -> Result<(), String> {
+    match choice {
+        "leave" => {
+            leave(m);
+            Ok(())
+        }
+        "download" | "without" => {
+            net::streams(Some(choice), Some(code))?;
+            // In already (optional files): back to the game. Still joining: the browser follows
+            // the join, and closes when it is in.
+            if net::joined() {
+                set_open(m, false);
+            }
+            Ok(())
+        }
+        _ => Err("Choose Download, Join without or Leave.".into()),
+    }
+}
+
+/// The server's files the player is asked about, for the page.
+fn files_model() -> serde_json::Value {
+    match net::download_prompt() {
+        Some(p) => serde_json::json!({"code": p.code, "required": p.required, "files": p.files, "size": size_text(p.bytes)}),
+        None => serde_json::Value::Null,
+    }
+}
+
 /// Leaves the server from the browser, as the console's `disconnect` does.
 fn leave(m: &Mod) {
     // A join under way ends here, not later as one that got no answer.
@@ -165,6 +205,8 @@ const MENU_KEY_ECHO: Duration = Duration::from_millis(250);
 #[derive(Default)]
 struct State {
     launch: Option<crate::launch::Choice>,
+    /// The code of the server's files the browser last opened to ask about: it opens once for each.
+    files_asked: Option<String>,
     open: bool,
     rebinds: bool,
     settings_controls: bool,
@@ -634,7 +676,8 @@ fn directory_model(m: &Mod, servers: &[Listed], reading: bool, error: bool) -> s
          "setup":setup, "joining":joining, "confirm":confirm, "total":servers.len(),
          "closeKey":keys::name(m, keys::Action::Menu), "talkKey":keys::talk_name(m),
          "community":crate::fluxer::COMMUNITY,
-         "player":player, "history":history, "news":news, "fluxer":fluxer_model(m)})
+         "player":player, "history":history, "news":news, "fluxer":fluxer_model(m),
+         "files":files_model(), "progress":net::download_progress()})
 }
 
 /// Signing in with Fluxer, for the page.
@@ -1004,6 +1047,12 @@ fn browser_calls(m: &Mod, servers: &[Listed]) {
             crate::nui::reply(crate::directory::OWNER, token, result);
             continue;
         }
+        if route == "files" {
+            let text = |key: &str| data[key].as_str().filter(|v| v.len() <= 32).unwrap_or_default();
+            let result = answer_files(m, text("choice"), text("code"));
+            crate::nui::reply(crate::directory::OWNER, token, result.map(|()| json!({"ok":true})));
+            continue;
+        }
         let result = match route.as_str() {
             "close" => {
                 set_open(m, false);
@@ -1346,6 +1395,17 @@ pub fn tick(m: &Mod) {
     // console.
     if follow_join(m) {
         return;
+    }
+    // A server's files waiting for the player's yes: the browser opens to ask, once for each
+    // offer. Closed without an answer, it stays closed: F8 or the console's `streams` still answer.
+    if let Some(p) = net::download_prompt()
+        && with(|s| s.files_asked.as_deref() != Some(p.code.as_str()))
+    {
+        with(|s| s.files_asked = Some(p.code.clone()));
+        if !is_open() {
+            set_open(m, true);
+        }
+        with(|s| s.rebinds = false);
     }
     if !is_open() {
         if crate::directory::idle() && !with(|s| std::mem::replace(&mut s.prewarmed, true)) {
@@ -1785,6 +1845,8 @@ fn egui_tick(m: &Mod, servers: &[Listed], reading: bool, error: Option<String>) 
     });
     let saved = if valid_name(&name) { name.clone() } else { String::new() };
     let rules = basic_rules();
+    let files = net::download_prompt();
+    let files_size = files.as_ref().map(|p| size_text(p.bytes)).unwrap_or_default();
     let fluxer = crate::fluxer::view();
     let (menu_key, console_key) = (keys::name(m, keys::Action::Menu), keys::name(m, keys::Action::Console));
     let chord = keys::pad_pressed(m, keys::Action::Menu);
@@ -1808,6 +1870,7 @@ fn egui_tick(m: &Mod, servers: &[Listed], reading: bool, error: Option<String>) 
         confirm: confirm.as_deref(),
         joining: joining.as_deref(),
         naming: setup.as_ref().map(|(server, note)| Naming { server: server.as_deref(), note: *note, saved: &saved, required: unset_name(&name), hint: NAME_HINT, rules: &rules, valid: valid_name }),
+        files: files.as_ref().map(|p| crate::ui::browser::Files { code: &p.code, required: p.required, files: p.files, size: &files_size }),
         name: &name,
         version: larp_net::proto::VERSION,
         now: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()),
@@ -1868,6 +1931,11 @@ fn egui_tick(m: &Mod, servers: &[Listed], reading: bool, error: Option<String>) 
                 });
                 crate::ui::hide();
                 return;
+            }
+            Action::Files { choice, code } => {
+                if let Err(e) = answer_files(m, choice, &code) {
+                    with(|s| s.note = Some((e, Tone::RED)));
+                }
             }
             Action::Name(name) => submit_name(m, &name),
             Action::Back => with(|s| s.setup = None),
@@ -2262,6 +2330,21 @@ fn draw(m: &Mod, servers: &[Listed], reading: bool, error: Option<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_download_size_reads_in_words() {
+        assert_eq!(size_text(0), "0 bytes");
+        assert_eq!(size_text(999), "999 bytes");
+        assert_eq!(size_text(1_000), "1 KB");
+        assert_eq!(size_text(320_001), "321 KB");
+        assert_eq!(size_text(4_200_000), "4.2 MB");
+        assert_eq!(size_text(250_000_000), "250 MB");
+    }
+
+    #[test]
+    fn with_no_download_asked_the_page_has_no_question() {
+        assert_eq!(files_model(), serde_json::Value::Null);
+    }
 
     #[test]
     fn the_page_closes_on_the_key_only_when_the_game_did_not_see_that_press() {

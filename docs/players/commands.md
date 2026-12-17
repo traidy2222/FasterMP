@@ -103,7 +103,7 @@ apply, including permissions on commands sent through `execute`.
 | `name` | `[new name]` | Show or save the name for next connection. `name unnamed` reopens setup; close F9. |
 | `menu` | `[open/close/classic/enter/switch]` | Toggle browser, open or close it, open classic view, choose the highlighted entry or confirm its mode switch. |
 | `site` | `[url]` | Show or set the server list source. Use a trusted HTTPS list. |
-| `streams` | `[download CODE/without CODE/cancel]` | Show what the server offers to download, with size, speed and time left; allow it, refuse it or stop it. Use the code shown. |
+| `streams` | `[download CODE/without CODE/cancel]` | Show what the server offers to download, with size, speed and time left; allow it, refuse it or stop it. Use the code shown. The server browser (F8) asks the same with buttons when a server offers files. |
 | `servers` | none | Fetch or show the numbered list. |
 | `join` | `number` or `host:port fingerprint` | Join by list number or with a trusted 64-hex-digit server fingerprint. |
 | `connect` | `invite` or `host[:port]` | Connect directly. |
