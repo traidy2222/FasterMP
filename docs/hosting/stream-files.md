@@ -38,8 +38,8 @@ file, on the server when the resource starts and in each player's game before
 it is used (see [Stream data for script authors](../modding/stream-files.md)).
 A resource with one that fails a check does not start, and the console says why.
 They go only to a game that says it uses them; an older game gets the textures
-alone and joins as before. **No game uses them yet**: the server checks and
-lists them, and a later build of the game puts them to use.
+alone and joins as before. Games play sounds when the resource's client scripts
+ask (`sound.play`), unless the player turned servers' sounds off.
 
 A model file (`.s6mo`) in `stream/` stays on the server like any other file. A
 server's models go in the resource's `models` list instead

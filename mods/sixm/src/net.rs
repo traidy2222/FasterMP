@@ -1690,6 +1690,7 @@ pub fn tick(m: &Mod) {
         crate::timed(m, "net/objects", || objects::tick(m, client, &view));
         crate::timed(m, "net/radio", || crate::radio::tick(m, client, &view));
         crate::timed(m, "net/server_radio", || crate::server_radio::tick(m, client, &view));
+        crate::timed(m, "net/sounds", || crate::stream_sounds::tick(m));
         n.wanted.tick(m, client, &view);
         crate::timed(m, "net/doubles", || crate::parked::sweep_doubles(m));
         crate::timed(m, "net/npcs", || npcs::tick(m, client, &view));
