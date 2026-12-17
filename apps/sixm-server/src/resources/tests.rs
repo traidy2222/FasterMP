@@ -1274,6 +1274,44 @@ fn a_script_limits_how_often_each_player_sends_an_event() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// A limit set in a resource's last callback (`resource_stopping`) goes
+/// with it, on a stop and on a restart: nothing is left throttling the
+/// resources that are still running.
+#[test]
+fn a_limit_set_while_stopping_goes_with_the_resource() {
+    let root = std::env::temp_dir().join(format!("sixm-limits-stop-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    for (name, script) in [
+        ("listener", r#"net.on("shop:buy", function(src) net.emit(src, "shop:done", 1) end)"#),
+        ("parting", r#"on("resource_stopping", function() print("parting", net.limit("shop:buy", 1, 3600000)) end)"#),
+    ] {
+        let dir = root.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("resource.toml"), "server_scripts = [\"server.luau\"]\n").unwrap();
+        std::fs::write(dir.join("server.luau"), script).unwrap();
+    }
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let options = ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), max_players: 8, ..Default::default() };
+    let server = rt.block_on(start(options, |_| {})).unwrap();
+    let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let l = lines.clone();
+    let r = Resources::start(&server, root.clone(), Admins::default(), move |line| l.lock().unwrap().push(line));
+    let a = Client::connect(&server.addr.to_string(), "alice", Identity::generate().unwrap()).unwrap();
+    wait(&a, 400);
+    for console in ["restart parting", "stop parting"] {
+        assert!(!r.console(console).contains("not"), "{console}");
+        assert!(lines.lock().unwrap().iter().any(|l| l.contains("parting true")), "the callback set its limit");
+        lines.lock().unwrap().clear();
+        for _ in 0..3 {
+            a.emit("shop:buy", vec![]);
+        }
+        assert_eq!(heard(&wait(&a, 500), "shop:done").len(), 3, "after {console}: no limit left");
+    }
+    a.close();
+    drop(r);
+    let _ = std::fs::remove_dir_all(root);
+}
+
 /// What a script stores when a player leaves is on the disk before a server
 /// that stops has ended.
 #[test]

@@ -1135,13 +1135,14 @@ impl Host {
     fn stop(&mut self, name: &str) -> String {
         match self.running.remove(name) {
             Some(r) => {
-                self.limits.borrow_mut().stopped(r.owner);
                 self.handle.streams().remove(name);
                 if name == VOICE_RESOURCE { self.handle.set_voice_policy(None); }
                 // Not called from here on, not even by its own stopping.
                 self.calls.withdraw(name);
                 r.lease.seal();
                 r.vm.fire("resource_stopping", &[]);
+                // After its last callback, which may still set a limit.
+                self.limits.borrow_mut().stopped(r.owner);
                 r.db.stop();
                 if r.has_client {
                     self.handle.stop_resource(name);
@@ -1239,10 +1240,11 @@ impl Host {
                 let again = self.running.contains_key(name);
                 let had_client = self.running.get(name).is_some_and(|o| o.has_client);
                 if let Some(old) = self.running.remove(name) {
-                    self.limits.borrow_mut().stopped(old.owner);
                     self.calls.withdraw(name);
                     old.lease.seal();
                     old.vm.fire("resource_stopping", &[]);
+                    // After its last callback, which may still set a limit.
+                    self.limits.borrow_mut().stopped(old.owner);
                     old.db.stop();
                 }
                 if had_client && !r.has_client {
