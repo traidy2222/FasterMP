@@ -16,4 +16,14 @@ IPLConfig = {
         { hash = "DCF8F998364AC4B7", remove = true }, -- San 4 San Sound Studio boards
         { hash = "E14326E1B2167458", remove = true },
     },
+
+    -- Door IDs come from doorprobe. true locks; false forces unlocked.
+    doors = {
+        -- ["6812AB5A722AB8AD"] = true,
+    },
+
+    -- Up to 100 map pins. Copy coordinates from the place to mark.
+    map_marks = {
+        -- { x = 100, y = 200, z = 30, kind = "place", label = "Workshop" },
+    },
 }

@@ -291,6 +291,33 @@ fn leads_to(at: usize, stub: &[u8]) -> bool {
     crate::pool::copy(to, &mut there) && there == stub
 }
 
+/// Recover process-lifetime state after a DLL reload, once the whole guard matches.
+pub(crate) fn previous_state<T>(
+    at: usize,
+    state_offset: usize,
+    build: impl FnOnce(usize) -> Vec<u8>,
+) -> Option<&'static T> {
+    let mut head = [0; 14];
+    if !crate::pool::copy(at, &mut head) || head[..6] != jump(0)[..6] {
+        return None;
+    }
+    let entry = usize::from_le_bytes(head[6..].try_into().ok()?);
+    let mut pointer = [0; size_of::<usize>()];
+    if !crate::pool::copy(entry.checked_add(state_offset)?, &mut pointer) {
+        return None;
+    }
+    let state = usize::from_le_bytes(pointer);
+    if state <= 0x10000
+        || !state.is_multiple_of(std::mem::align_of::<T>())
+        || !leads_to(at, &build(state))
+        || !crate::pool::readable(state, size_of::<T>())
+    {
+        return None;
+    }
+    // SAFETY: the verified guard references the same state type leaked by its installer.
+    Some(unsafe { &*(state as *const T) })
+}
+
 /// Whether the lookup of a vehicle's control (`guards::CONTROL_AT`) is the
 /// title's own, behind the guard [`apply`] puts in front of it.
 pub(crate) fn control_guarded(base: usize) -> bool {

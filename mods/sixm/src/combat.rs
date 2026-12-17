@@ -772,9 +772,16 @@ pub fn tick(m: &Mod, client: &Client, view: &View, wanted: &mut crate::wanted::S
     // The title uses the same mapped controls for keyboard and gamepad.
     const OPEN_WHEEL: u32 = 0xAC4B_D4F1;
     const PHONE: u32 = 0x4CF8_71D0;
-    for (action, blocked) in [(OPEN_WHEEL, part(P::BLOCK_WEAPON_WHEEL)), (PHONE, part(P::BLOCK_PHONE))] {
+    const CHARACTER_WHEEL: u32 = 0x972F_8D1E;
+    const SWITCH_CHARACTER: u32 = 0x970E_ED9E;
+    for (action, blocked) in [
+        (OPEN_WHEEL, part(P::BLOCK_WEAPON_WHEEL)),
+        (PHONE, part(P::BLOCK_PHONE)),
+        (CHARACTER_WHEEL, empty),
+        (SWITCH_CHARACTER, empty),
+    ] {
         if blocked {
-            m.call(n::DISABLE_CONTROL_ACTION, &Args::new().int(0).hash(action).bool(false));
+            m.call(n::DISABLE_CONTROL_ACTION, &Args::new().int(crate::control_actions::PLAYER).hash(action).bool(false));
         }
     }
     if !(stamina || no_focus) {

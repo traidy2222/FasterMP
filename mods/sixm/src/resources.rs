@@ -1300,6 +1300,9 @@ fn a_weapon_to_remove_is_a_hash_and_not_bare_hands() {
     }
 }
 
+// GameInput's D-pad Right button bit (v0).
+const PAD_RIGHT: u32 = 0x0200;
+
 /// `input.hide_pad`'s button names: GameInput's gamepad bits (v0). Menu and
 /// view are left out: the game's own pause menu stays reachable.
 fn pad_button(name: &str) -> Option<u32> {
@@ -1311,13 +1314,18 @@ fn pad_button(name: &str) -> Option<u32> {
         "up" => 0x0040,
         "down" => 0x0080,
         "left" => 0x0100,
-        "right" => 0x0200,
+        "right" => PAD_RIGHT,
         "lb" => 0x0400,
         "rb" => 0x0800,
         "ls" => 0x1000,
         "rs" => 0x2000,
         _ => return None,
     })
+}
+
+fn hidden_pad_mask(shared: &Shared, block_character_switch: bool) -> u32 {
+    let stock = if block_character_switch { PAD_RIGHT } else { 0 };
+    shared.pad_hidden.values().fold(stock, |all, buttons| all | buttons)
 }
 
 /// Why our own player is not asked out of a car now, if anything holds them.
@@ -1871,6 +1879,7 @@ fn register_stamina(vm: &Vm) -> Result<(), String> {
 pub fn tick(m: &Mod, client: Option<&Client>, view: Option<View>, local_server: bool) {
     // Clothes a script put on go on, or back, with or without a connection.
     crate::outfit::script_tick(m, client.is_some());
+    let empty_world = view.as_ref().is_some_and(crate::net::empty_world);
     with_rt(|rt| {
         rt.finish_change(|rt, name| rt.stop(m, name));
         {
@@ -1980,7 +1989,7 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<View>, local_server: 
         if let Some(state) = crate::phone_held::take_change() {
             rt.fire_all(m, "phone_state", &[Json::from(state), Json::from(crate::phone_held::name(state))]);
         }
-        rt.input(m);
+        rt.input(m, empty_world);
         crate::nui::controller_tick(m);
         let names: Vec<String> = rt.running.keys().cloned().collect();
         for name in names {
@@ -2205,7 +2214,7 @@ pub fn stop_all(m: &Mod) {
         rt.wanted.clear();
         rt.queue.clear();
         crate::fivem::new_frame();
-        rt.input(m);
+        rt.input(m, false);
         crate::nui::controller_tick(m);
         // Nothing is left to hand the keys back later: now, held or not.
         if rt.capturing {
@@ -2848,7 +2857,7 @@ impl Runtime {
 
     /// Sets sixm's hold on the keys and typed text from the console and the
     /// resources; hands the typed text out.
-    fn input(&mut self, m: &Mod) {
+    fn input(&mut self, m: &Mod, empty_world: bool) {
         let console_open = console::is_open();
         let menu_open = crate::menu::is_open();
         // Drawn with egui, the menu takes the typed text itself.
@@ -2878,7 +2887,11 @@ impl Runtime {
             self.releasing.hold(std::time::Instant::now(), held_controls(m))
         };
         self.capture(m, keep);
-        let hidden = self.shared.borrow().pad_hidden.values().fold(0, |all, b| all | b);
+        // On Jaxe the stock switcher sees D-pad Right even when its named
+        // actions are disabled. Only take the button from native gameplay.
+        let block_character_switch = empty_world && !keep && crate::story::free(m)
+            && crate::map_visibility::driving_clear();
+        let hidden = hidden_pad_mask(&self.shared.borrow(), block_character_switch);
         if hidden != self.pad_hidden {
             self.pad_hidden = hidden;
             match crate::rig::title_hook::hide(hidden) {
@@ -6753,6 +6766,17 @@ mod input_tests {
         assert!(vm.load("bad", "input.hide_pad('menu', true)").is_err());
         shared.borrow_mut().release_input("editor");
         assert!(shared.borrow().pad_hidden.is_empty());
+    }
+
+    #[test]
+    fn the_gameplay_switch_filter_keeps_resource_masks_on_release() {
+        use super::{PAD_RIGHT, hidden_pad_mask};
+        let mut shared = Shared::default();
+        shared.pad_hidden.insert("editor".into(), 0x0040);
+        assert_eq!(hidden_pad_mask(&shared, true), 0x0040 | PAD_RIGHT);
+        assert_eq!(hidden_pad_mask(&shared, false), 0x0040);
+        shared.release_input("editor");
+        assert_eq!(hidden_pad_mask(&shared, false), 0);
     }
 
     /// `input.block` keeps actions per resource until given back or the

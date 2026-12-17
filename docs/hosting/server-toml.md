@@ -66,15 +66,19 @@ story's scripts after startup. On the supported title build SixM also hides
 the game's map icon records and their blips while connected. This mode also
 blocks the stock shop interaction script. The map keeps
 its Map tab and hides Jason & Lucia, Brief and Progress. BuckMe and cash are
-hidden on the map and gameplay HUD. The stock phone and weapon wheel controls
-are blocked, and selected story notification feeds are hidden. Focus is disabled
-and stamina is unlimited by default. Resources can set their own stamina drain.
+hidden on the map and gameplay HUD. The stock phone, its camera and WAiNK
+are disabled by default on the supported title. The stock weapon wheel
+control is blocked, and selected story notification feeds are hidden.
+The stock character switcher is disabled in empty worlds. D-pad Right still
+works in the map, pause menu and SixM's own input.
+Focus is disabled and stamina is unlimited by default. Resources can set their
+own stamina drain.
 
 Loaded registered doors default to unlocked where the title exposes its door
 physics. An empty-world server resource can set a per-door lock with
 `SixM.SetDoorLocked`. Higher game script overrides still take priority.
 Place [sixm-ipl](../../resources/sixm-ipl/README.md) in your server's resources
-to choose which IPLs to remove.
+to configure IPL removal, door lock overrides and custom map pins in one place.
 
 Older clients
 can still join under the server's build policy and use their usual map.
@@ -100,10 +104,10 @@ hide_map_tabs = false
 | --- | --- |
 | `hide_cash` | Hides the game's cash and bank (BuckMe) on the HUD and the map. |
 | `hide_map_icons` | Hides the game's map icon records and their blips. Resources' map marks show either way. |
-| `hide_map_tabs` | Hides the map's Jason & Lucia, Brief and Progress tabs. |
+| `hide_map_tabs` | Opens the pause map on the Map tab and hides Jason & Lucia, Brief and Progress. |
 | `hide_story_feeds` | Hides selected story notification feeds. |
 | `block_weapon_wheel` | Blocks the weapon wheel control. Off, the wheel shows the weapons the player has. |
-| `block_phone` | Blocks the stock phone control. |
+| `block_phone` | Blocks the stock phone control and disables the stock phone camera and WAiNK on the supported title. |
 | `block_shops` | Blocks the stock shop interaction script. |
 | `unlimited_stamina` | Stamina never runs out and its HUD bar is hidden. Resources can set a drain with `SetStaminaDrainMultiplier`. Off, stamina is the game's own and that setting does nothing. |
 | `disable_focus` | Turns off focus (the player's special ability) and hides its HUD bar. |

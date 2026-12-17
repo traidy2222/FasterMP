@@ -37,7 +37,6 @@ const _: () = assert!(size_of::<Pad>() == 28);
 /// Runs in the title's input update: no waiting, no natives, no panic.
 pub type Merge = extern "system" fn(receiver: usize, pad: *mut Pad, again: bool);
 
-const IMAGE: &[u8] = b"larp-image-b99f876b74d4a77f.dll\0";
 const SITE_AT: usize = 0x7A_4249;
 /// `mov rcx, r12; lea rdx, [rsp+30h]; mov rax, [r12]; call [rax+0B0h]`.
 /// No jump in the title lands inside it.
@@ -57,7 +56,6 @@ static PAGE: AtomicUsize = AtomicUsize::new(0);
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
-    fn GetModuleHandleA(name: *const u8) -> usize;
     fn VirtualAlloc(at: *const core::ffi::c_void, len: usize, kind: u32, protect: u32) -> *mut u8;
     fn RtlAddFunctionTable(table: usize, count: u32, base: usize) -> u8;
 }
@@ -184,11 +182,7 @@ pub fn start() -> Result<(), String> {
     if PAGE.load(Ordering::Acquire) != 0 {
         return Ok(());
     }
-    // SAFETY: a lookup of a loaded module by a NUL-terminated name.
-    let base = unsafe { GetModuleHandleA(IMAGE.as_ptr()) };
-    if base == 0 {
-        return Err("another build of the game".into());
-    }
+    let base = crate::pool::title_if_there().ok_or("another build of the game")?;
     let page = hook(base + SITE_AT)?;
     // A copy before this one cleared its own on unload; never call an old one.
     give(page, None);
@@ -437,16 +431,18 @@ mod tests {
 
     /// Hidden buttons leave every reading, after the wheel's, and only those.
     #[test]
-    fn hidden_buttons_leave_the_reading() {
-        let mut pad = Pad { buttons: 0x0040 | 0x0004, left_x: 0.5, ..Pad::default() };
-        HIDDEN.store(0x0040, Ordering::SeqCst);
+    fn hiding_dpad_right_leaves_other_inputs_and_can_be_released() {
+        let right = 0x0200;
+        let up_and_a = 0x0040 | 0x0004;
+        let mut pad = Pad { buttons: right | up_and_a, left_x: 0.5, ..Pad::default() };
+        HIDDEN.store(right, Ordering::SeqCst);
         merged(0, &mut pad, false);
-        assert_eq!(pad.buttons, 0x0004, "D-pad up gone, A kept");
+        assert_eq!(pad.buttons, up_and_a, "D-pad Right gone, Up and A kept");
         assert_eq!(pad.left_x, 0.5, "the sticks untouched");
         HIDDEN.store(0, Ordering::SeqCst);
-        pad.buttons = 0x0040;
+        pad.buttons = right;
         merged(0, &mut pad, false);
-        assert_eq!(pad.buttons, 0x0040, "given back");
+        assert_eq!(pad.buttons, right, "given back");
     }
 
     #[test]

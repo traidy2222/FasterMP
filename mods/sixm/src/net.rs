@@ -754,6 +754,7 @@ pub fn disconnect_and_clear(m: &Mod) -> bool {
 /// again (2026-12-12).
 fn clear_replicas(m: &Mod) {
     crate::story::suppress_shops(m, false);
+    crate::game_phone::stock::clear();
     net().wanted.stop(m);
     crate::tp::disconnected(m);
     puppets::forget_connection();
@@ -1215,6 +1216,8 @@ pub fn tick(m: &Mod) {
             return;
         }
         crate::story::suppress_shops(m, empty_part(&view_now, larp_net::proto::EmptyParts::BLOCK_SHOPS));
+        crate::game_phone::stock::update(m,
+            empty_part(&view_now, larp_net::proto::EmptyParts::BLOCK_PHONE) && crate::story::free(m));
         // Even a teleport or a missing body can skip the later NPC tick.
         if view_now.id.is_none() || !crate::story::free(m) { npcs::stock_tick(m); }
         crate::scene::tick(m, client);

@@ -28,6 +28,8 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
+pub(crate) mod stock;
+
 /// The queue's peek, and its first bytes (compared before anything).
 const PEEK: usize = 0x44D_1130;
 const PEEK_ENTRY: [u8; 11] = [0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x85, 0xD2, 0x74, 0x1D];
@@ -421,6 +423,7 @@ fn hook() -> Result<(), String> {
 
 /// Puts the native's call back (before the mod unloads).
 pub fn unhook() {
+    stock::clear();
     if !HOOKED.swap(false, Ordering::AcqRel) {
         return;
     }

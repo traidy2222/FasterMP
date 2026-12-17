@@ -2,6 +2,7 @@
 //! The cash, bank, stamina and focus layouts follow neocromicon's
 //! KeepMyHUD v1.0.1 (https://github.com/neocromicon/KeepMyHUD), MIT.
 //! See KEEPMYHUD-LICENSE for its notice.
+use crate::crashfix::previous_state;
 use larp_mod_api::Mod;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -87,31 +88,6 @@ fn stub(base: usize, slots: usize) -> Vec<u8> {
     code
 }
 
-/// Reuse an earlier DLL's live state only when the whole guard is ours.
-fn previous_state<T>(
-    at: usize,
-    state_offset: usize,
-    build: impl FnOnce(usize) -> Vec<u8>,
-) -> Option<&'static T> {
-    let jump = read::<14>(at)?;
-    if jump[..6] != crate::crashfix::jump(0)[..6] {
-        return None;
-    }
-    let entry = usize::from_le_bytes(jump[6..].try_into().ok()?);
-    let state = ptr(entry.checked_add(state_offset)?)?;
-    let code = build(state);
-    let mut installed = vec![0; code.len()];
-    if !state.is_multiple_of(std::mem::align_of::<T>())
-        || !crate::pool::copy(entry, &mut installed)
-        || installed != code
-        || !crate::pool::readable(state, std::mem::size_of::<T>())
-    {
-        return None;
-    }
-    // SAFETY: our exact guard points to AtomicUsize storage leaked at installation.
-    Some(unsafe { &*(state as *const T) })
-}
-
 fn install(m: &Mod) -> Option<(usize, &'static [AtomicUsize; 6])> {
     let base = crate::pool::title()?;
     let at = base + DISPATCH;
@@ -156,7 +132,9 @@ pub(crate) fn update(m: &Mod, parts: Parts) {
     story_widgets::update(m, parts.tabs, parts.feeds);
     if !(parts.cash || parts.focus || parts.unlimited) {
         if let Some(Some((_, slots))) = HOOK.get() {
-            slots.iter().for_each(|slot| slot.store(0, Ordering::Release));
+            slots
+                .iter()
+                .for_each(|slot| slot.store(0, Ordering::Release));
         }
         return;
     }
@@ -240,6 +218,8 @@ mod story_widgets {
     ];
     const TAB_VTABLE: usize = 0x6314590;
     const MAP: u32 = 0x8646b488;
+    const MAP_TAB: u32 = 0xd156a1b4;
+    const MAP_INDEX: u8 = 1;
     // PRE_Tab_Characters, PRE_Tab_Brief, PRE_Tab_Progress
     const STORY: [u32; 3] = [0xd2a7c3ca, 0xa31aca91, 0xe3d2ac98];
     // Case-sensitive widget names from the title's HUD layouts.
@@ -269,8 +249,99 @@ mod story_widgets {
     /// feeds hidden, bits 1-4 what was suppressed; the last widget named
     /// `HUD` that the game showed].
     static STATE: OnceLock<Option<&'static [AtomicUsize; 2]>> = OnceLock::new();
+    static SELECTION: OnceLock<bool> = OnceLock::new();
     const TABS_ON: usize = 1;
     const FEEDS_ON: usize = 32;
+
+    // Tab registration can select the layout's default even when it is hidden.
+    // The shoulder buttons instead look for an enabled, visible tab.
+    const REGISTER: usize = 0x2a2f968;
+    const REGISTER_HEAD: [u8; 17] = [
+        0x8b, 0x96, 0x3c, 3, 0, 0, // mov edx,[rsi+33Ch] (selected index)
+        0x83, 0xfa, 0xff, 0x74, 0x24, // cmp edx,-1; je first
+        0x8b, 0x8e, 0x38, 3, 0, 0, // mov ecx,[rsi+338h] (default index)
+    ];
+    const FIRST: usize = 0x2a2f997;
+    const SELECT: usize = 0x2a2f9c1;
+    const INACTIVE: usize = 0x2a2f9f9;
+
+    struct Registration {
+        first: usize,
+        next: usize,
+        select: usize,
+        inactive: usize,
+    }
+
+    impl Registration {
+        fn at(base: usize) -> Self {
+            Self {
+                first: base + FIRST,
+                next: base + REGISTER + REGISTER_HEAD.len(),
+                select: base + SELECT,
+                inactive: base + INACTIVE,
+            }
+        }
+
+        fn stub(&self, state: usize, vtable: usize) -> Vec<u8> {
+            fn branch(code: &mut Vec<u8>, op: u8) -> usize {
+                code.extend([0x0f, op, 0, 0, 0, 0]);
+                code.len() - 4
+            }
+            fn land(code: &mut [u8], branch: usize, target: usize) {
+                code[branch..branch + 4]
+                    .copy_from_slice(&i32::try_from(target - branch - 4).unwrap().to_le_bytes());
+            }
+
+            // RSI is the tab bar, RDI the registering item, and EAX its index.
+            let mut code = vec![0x49, 0xba]; // mov r10, state
+            code.extend(state.to_le_bytes());
+            code.extend(&REGISTER_HEAD[..6]);
+            code.extend([0x41, 0xf6, 0x02, TABS_ON as u8]); // test byte [r10], TABS_ON
+            let disabled = branch(&mut code, 0x84);
+            code.extend([0x49, 0xba]); // mov r10, vtable
+            code.extend(vtable.to_le_bytes());
+            code.extend([0x4c, 0x39, 0x17]); // cmp [rdi],r10
+            let other_class = branch(&mut code, 0x85);
+            code.extend([0x81, 0xbf, 0x80, 0, 0, 0]); // cmp dword [rdi+80h], map app
+            code.extend(MAP.to_le_bytes());
+            let other_app = branch(&mut code, 0x85);
+            code.extend([0x44, 0x8b, 0x97, 0x34, 1, 0, 0]); // mov r10d,[rdi+134h]
+            code.extend([0x41, 0x81, 0xfa]); // cmp r10d, Map widget name
+            code.extend(MAP_TAB.to_le_bytes());
+            let other_tab = branch(&mut code, 0x85);
+            code.extend([0x83, 0xf8, MAP_INDEX]); // cmp eax,1
+            let other_index = branch(&mut code, 0x85);
+            code.extend([0x39, 0xc2]); // cmp edx,eax
+            let already_selected = branch(&mut code, 0x84);
+            code.extend(crate::crashfix::jump(self.select));
+
+            let check_story = code.len();
+            land(&mut code, other_tab, check_story);
+            for name in STORY {
+                code.extend([0x41, 0x81, 0xfa]); // cmp r10d, story widget name
+                code.extend(name.to_le_bytes());
+                code.extend([0x75, 14]); // continue on mismatch
+                code.extend(crate::crashfix::jump(self.inactive));
+            }
+
+            let original = code.len();
+            for entry in [
+                disabled,
+                other_class,
+                other_app,
+                other_index,
+                already_selected,
+            ] {
+                land(&mut code, entry, original);
+            }
+            code.extend(&REGISTER_HEAD[6..9]); // cmp edx,-1
+            code.extend([0x75, 14]);
+            code.extend(crate::crashfix::jump(self.first));
+            code.extend(&REGISTER_HEAD[11..]); // load the configured default
+            code.extend(crate::crashfix::jump(self.next));
+            code
+        }
+    }
 
     fn stub(base: usize, state: usize) -> Vec<u8> {
         // RAX and RDX are overwritten by the original function.
@@ -327,7 +398,6 @@ mod story_widgets {
 
     fn install(m: &Mod) -> Option<&'static [AtomicUsize; 2]> {
         let base = crate::pool::title()?;
-        // The stub begins with mov rdx, state.
         if let Some(state) = previous_state(base + SHOW, 2, |state| stub(base, state)) {
             return Some(state);
         }
@@ -341,6 +411,53 @@ mod story_widgets {
             crate::crashfix::install("map tabs", base + SHOW, &PROLOGUE, PROLOGUE.len(), &code);
         m.log(&format!("empty world: map tabs: {status}"));
         (status == "the guard is in").then_some(state)
+    }
+
+    fn install_selection(m: &Mod, state: &AtomicUsize) -> bool {
+        let Some(base) = crate::pool::title() else {
+            return false;
+        };
+        let registration = Registration::at(base);
+        let focus_stub = |state| registration.stub(state, base + TAB_VTABLE);
+        // Selection and visibility both read the same TABS_ON bit.
+        if let Some(previous) = previous_state(base + REGISTER, 2, focus_stub) {
+            return std::ptr::eq(state, previous);
+        }
+        if ![
+            (REGISTER, REGISTER_HEAD.as_slice()),
+            (
+                REGISTER + REGISTER_HEAD.len(),
+                &[0x85, 0xd2, 0x41, 0x0f, 0x9f, 0xc0],
+            ),
+            (FIRST, &[0x80, 0xbf, 0x53, 1, 0, 0, 1]),
+            (
+                SELECT,
+                &[
+                    0x48, 0x89, 0xf1, 0x89, 0xc2, 0x89, 0xc5, 0xe8, 0x73, 0xf6, 0xff, 0xff,
+                ],
+            ),
+            (
+                INACTIVE,
+                &[
+                    0x48, 0x8d, 0x54, 0x24, 0x28, 0x48, 0x8d, 0x0d, 0x6b, 0x7e, 0x8e, 3,
+                ],
+            ),
+        ]
+        .iter()
+        .all(|&(at, code)| crate::pool::matches_code(at, code))
+        {
+            m.log("empty world: map tab selection layout mismatch");
+            return false;
+        }
+        let status = crate::crashfix::install(
+            "map tab selection",
+            base + REGISTER,
+            &REGISTER_HEAD,
+            REGISTER_HEAD.len(),
+            &focus_stub(std::ptr::from_ref(state) as usize),
+        );
+        m.log(&format!("empty world: map tab selection: {status}"));
+        status == "the guard is in"
     }
 
     /// The hook in, on every server, as soon as the title is there.
@@ -386,15 +503,19 @@ mod story_widgets {
     }
 
     pub(super) fn update(m: &Mod, tabs: bool, feeds: bool) {
-        let on = if tabs { TABS_ON } else { 0 } | if feeds { FEEDS_ON } else { 0 };
-        if on == 0 {
+        if !(tabs || feeds) {
             clear();
             return;
         }
         if let Some(state) = STATE.get_or_init(|| install(m)) {
             let state = &state[0];
+            // Leave the stock tabs usable if registration cannot be corrected.
+            let hide_tabs = tabs && *SELECTION.get_or_init(|| install_selection(m, state));
+            let on = if hide_tabs { TABS_ON } else { 0 } | if feeds { FEEDS_ON } else { 0 };
             let previous = state
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| Some(v & !(TABS_ON | FEEDS_ON) | on))
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+                    Some(v & !(TABS_ON | FEEDS_ON) | on)
+                })
                 .unwrap_or_default();
             static REPORTED: AtomicUsize = AtomicUsize::new(0);
             if previous == 0 {
@@ -413,6 +534,85 @@ mod story_widgets {
     pub(super) fn clear() {
         if let Some(Some(state)) = STATE.get() {
             state[0].store(0, Ordering::Release);
+        }
+    }
+
+    #[test]
+    fn map_registration_skips_the_hidden_default_and_selects_map() {
+        use windows_sys::Win32::System::Memory::*;
+
+        let state = AtomicUsize::new(0);
+        let mut bar = [0u8; 0x340];
+        let mut widget = [0u8; 0x140];
+        widget[..8].copy_from_slice(&TAB_VTABLE.to_le_bytes());
+        widget[0x80..0x84].copy_from_slice(&MAP.to_le_bytes());
+        bar[0x33c..0x340].copy_from_slice(&(-1i32).to_le_bytes());
+
+        // SAFETY: the wrapper provides the original registers. All jump targets
+        // are in this allocation and the mock objects cover the reads.
+        unsafe {
+            let page = VirtualAlloc(
+                std::ptr::null(),
+                4096,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_EXECUTE_READWRITE,
+            );
+            assert!(!page.is_null());
+            let base = page as usize;
+            let paths = Registration {
+                first: base + 0x300,
+                next: base + 0x310,
+                select: base + 0x320,
+                inactive: base + 0x330,
+            };
+            // Save RSI/RDI, then copy arguments into the title's live registers.
+            let mut code = vec![
+                0x56, 0x57, 0x48, 0x89, 0xce, 0x48, 0x89, 0xd7, 0x44, 0x89, 0xc0,
+            ];
+            code.extend(paths.stub(std::ptr::from_ref(&state) as usize, TAB_VTABLE));
+            assert!(code.len() < 0x300);
+            std::ptr::copy_nonoverlapping(code.as_ptr(), page.cast(), code.len());
+            let returns: &[(usize, &[u8])] = &[
+                (0x300, &[0xb8, 10, 0, 0, 0]), // first registration
+                (0x310, &[0x89, 0xc8]),        // original active path returns default index
+                (0x320, &[0x8d, 0x40, 20]),    // select the registered index
+                (0x330, &[0x8d, 0x40, 30]),    // keep the registered index inactive
+            ];
+            for &(offset, result) in returns {
+                let mut tail = result.to_vec();
+                tail.extend([0x5f, 0x5e, 0xc3]);
+                std::ptr::copy_nonoverlapping(
+                    tail.as_ptr(),
+                    (base + offset) as *mut u8,
+                    tail.len(),
+                );
+            }
+            let run: extern "system" fn(*const u8, *const u8, u32) -> u32 =
+                std::mem::transmute(page);
+            widget[0x134..0x138].copy_from_slice(&STORY[0].to_le_bytes());
+            assert_eq!(run(bar.as_ptr(), widget.as_ptr(), 0), 10);
+
+            state.store(1, Ordering::Relaxed);
+            for (name, index) in STORY.into_iter().zip([0, 2, 3]) {
+                widget[0x134..0x138].copy_from_slice(&name.to_le_bytes());
+                assert_eq!(run(bar.as_ptr(), widget.as_ptr(), index), 30 + index);
+            }
+            widget[0x134..0x138].copy_from_slice(&MAP_TAB.to_le_bytes());
+            assert_eq!(run(bar.as_ptr(), widget.as_ptr(), 1), 21);
+            assert_eq!(run(bar.as_ptr(), widget.as_ptr(), 0), 10);
+            widget[0x80] ^= 1;
+            assert_eq!(run(bar.as_ptr(), widget.as_ptr(), 1), 10);
+            widget[0x80] ^= 1;
+            widget[0] ^= 1;
+            assert_eq!(run(bar.as_ptr(), widget.as_ptr(), 1), 10);
+            widget[0] ^= 1;
+            bar[0x33c..0x340].copy_from_slice(&0i32.to_le_bytes());
+            assert_eq!(run(bar.as_ptr(), widget.as_ptr(), 1), 21);
+            bar[0x33c..0x340].copy_from_slice(&1i32.to_le_bytes());
+            assert_eq!(run(bar.as_ptr(), widget.as_ptr(), 1), 0);
+            state.store(0, Ordering::Relaxed);
+            assert_eq!(run(bar.as_ptr(), widget.as_ptr(), 1), 0);
+            assert_eq!(VirtualFree(page, 0, MEM_RELEASE), 1);
         }
     }
 
@@ -455,7 +655,7 @@ mod story_widgets {
                 assert_eq!(run(widget.as_ptr()), 1);
                 widget[0] ^= 1;
             }
-            widget[0x134..0x138].copy_from_slice(&0xd156a1b4u32.to_le_bytes());
+            widget[0x134..0x138].copy_from_slice(&MAP_TAB.to_le_bytes());
             assert_eq!(run(widget.as_ptr()), 1);
             widget[0] ^= 1;
             for name in FEEDS {
@@ -532,7 +732,11 @@ mod story_widgets {
         assert_eq!(read_widget(at), Some((true, 40)));
         hud[NAME] ^= 1;
         std::hint::black_box(&hud);
-        assert_eq!(read_widget(at), None, "made again elsewhere: not this one any more");
+        assert_eq!(
+            read_widget(at),
+            None,
+            "made again elsewhere: not this one any more"
+        );
         assert_eq!(read_widget(0), None);
     }
 
@@ -541,20 +745,20 @@ mod story_widgets {
         // Frame by frame, as the game did it: (on byte, opacity) -> shown.
         let frames = [
             ((false, 0), false),
-            ((true, 3), true),    // a press: fading in
+            ((true, 3), true), // a press: fading in
             ((true, 60), true),
             ((true, 100), true),
-            ((true, 100), true),  // steady
-            ((true, 96), false),  // the fade out starts: gone already
+            ((true, 100), true), // steady
+            ((true, 96), false), // the fade out starts: gone already
             ((true, 40), false),
-            ((true, 0), false),   // faded, the byte not yet 0
+            ((true, 0), false), // faded, the byte not yet 0
             ((true, 0), false),
             ((false, 0), false),
-            ((true, 5), true),    // pressed again
+            ((true, 5), true), // pressed again
             ((true, 100), true),
-            ((true, 94), false),  // a fast second press: out...
+            ((true, 94), false), // a fast second press: out...
             ((true, 0), false),
-            ((true, 5), true),    // ...and in again, the byte left at 1
+            ((true, 5), true), // ...and in again, the byte left at 1
         ];
         let mut before = None;
         for (i, ((on, opacity), shown)) in frames.into_iter().enumerate() {

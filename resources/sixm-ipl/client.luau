@@ -88,8 +88,23 @@ end
 
 register_command("iplprobe", probe)
 register_command("ipl", command)
+local mapPending = IPLConfig.map_marks and #IPLConfig.map_marks > 0
+
 local function apply_config()
     if not ipl or not ipl.remove_configured or not ipl.ready() then return end
+    if mapPending then
+        mapPending = false
+        if map and map.marks then
+            local ok, result = pcall(map.marks, IPLConfig.map_marks)
+            if not ok then
+                print("[sixm-ipl] Invalid map pins: " .. tostring(result))
+            elseif not result then
+                print("[sixm-ipl] Map pins are unavailable on this client.")
+            end
+        else
+            print("[sixm-ipl] Map pins are unavailable on this client.")
+        end
+    end
     for index, placement in IPLConfig.placements do
         local hash = ids[index]
         if placement.remove and (not trial or trial.hash ~= hash)

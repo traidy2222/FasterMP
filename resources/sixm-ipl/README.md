@@ -1,8 +1,23 @@
-# SixM IPL configuration
+# SixM empty-world configuration resource
 
-Copy this resource into your server's resources/sixm-ipl folder and use an
-updated SixM client in Free Roam with empty_world enabled. The server sends
-the same config to each player, including late joiners.
+Copy this resource to `resources/sixm-ipl/` and set `empty_world = true` in
+`server.toml`. Keep the folder name `sixm-ipl` because the client exposes the
+IPL API to that resource. Edit `config.luau` and run `restart sixm-ipl` in the
+server console. Existing configs with only a `placements` list still work.
+The server sends the client config to each player, including late joiners.
+
+## Doors and map pins
+
+- Fill `doors` with door IDs from `doorprobe`. A value of `true` locks the
+  door and `false` forces it unlocked. Leave a door out of the table so it
+  follows the empty-world default or a different resource's policy.
+- Fill `map_marks` with `{ x, y, z, kind = "place", label }` entries to mark
+  your own locations. SixM shares up to 100 map marks across resources on
+  each client. A mark can also have an `icon` name or hash.
+
+Both lists start empty. Door rules and map pins go away when the resource stops.
+
+## IPLs
 
 Every entry in config.luau defaults to `remove = true`. Set `remove = false`
 to let the game manage that IPL. The San 4 San studio boards are entry 12.
