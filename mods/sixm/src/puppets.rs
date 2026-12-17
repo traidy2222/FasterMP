@@ -2034,9 +2034,13 @@ pub fn set_on(m: &Mod, on: bool) {
 }
 
 /// Network ids become meaningless on disconnect. A visual purge alone
-/// (teleport, toggle or replacement) must not clear the per-player cooldown.
-pub(crate) fn forget_far_bodies() {
-    puppets().far_bodies.clear();
+/// (teleport, toggle or replacement) must not clear the per-player cooldown
+/// or playback delay; a new session must, as a quick rejoin can reuse an id.
+pub(crate) fn forget_connection() {
+    let mut p = puppets();
+    p.far_bodies.clear();
+    p.delays.clear();
+    p.last_tick = None;
 }
 
 /// Forget streamed puppets now; never bypass the retirement grace on a teleport, toggle or disconnect.
@@ -7109,6 +7113,20 @@ mod tests {
             let shot = if fired.contains(&seq) { flags::SHOOTING } else { 0 };
             (PlayerState { seq, time: 1000 + (seq - 10) * 50, flags: flags::AIMING | shot, aim: [2.0, 3.0, 4.0], weapon: 7, ..Default::default() }, now)
         }).collect()
+    }
+
+    #[test]
+    fn a_new_session_starts_every_playback_delay_afresh() {
+        let id = 0xF0F0_0507;
+        {
+            let mut p = puppets();
+            p.delays.insert(id, peer_delay::PeerDelay::default());
+            p.last_tick = Some(Instant::now());
+        }
+        forget_connection();
+        let p = puppets();
+        assert!(!p.delays.contains_key(&id), "a quick rejoin reusing the id must not inherit the old delay");
+        assert!(p.last_tick.is_none());
     }
 
     #[test]
