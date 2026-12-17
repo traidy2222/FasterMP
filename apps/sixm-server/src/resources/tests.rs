@@ -1182,6 +1182,98 @@ fn a_fivem_resource_runs_on_the_server() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// How many `name` events are among `events`, and the first argument of each.
+fn heard(events: &[Event], name: &str) -> Vec<Json> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Script { name: n, args } if n == name => Some(args.first().cloned().unwrap_or(Json::Null)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_script_limits_how_often_each_player_sends_an_event() {
+    let root = std::env::temp_dir().join(format!("sixm-limits-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let dir = root.join("shop");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("resource.toml"), "server_scripts = [\"server.luau\"]\n").unwrap();
+    std::fs::write(dir.join("server.luau"), r#"
+        net.limit("shop:buy", 3, 3000)
+        net.limit("shop:ping", 1, 300)
+        net.on("shop:buy", function(src) net.emit(src, "shop:done", 1) end)
+        net.on("shop:ping", function(src) net.emit(src, "shop:pong", 1) end)
+        on("net_limited", function(src, name) net.emit(src, "shop:limited", name) end)
+        register_command("unlimit", function() print("cleared", net.limit("shop:buy", nil)) end, {restricted = true})
+        for _, bad in {{"shop:buy", 0, 10}, {"shop:buy", 1.5, 10}, {"shop:buy", 1, 3600001}, {"", 1, 10}, {5, 1, 10}} do
+            local ok, why = pcall(net.limit, bad[1], bad[2], bad[3])
+            print("bad", ok, why)
+        end
+    "#).unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let options = ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), max_players: 8, ..Default::default() };
+    let server = rt.block_on(start(options, |_| {})).unwrap();
+    let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let l = lines.clone();
+    let r = Resources::start(&server, root.clone(), Admins::default(), move |line| l.lock().unwrap().push(line));
+    let addr = server.addr.to_string();
+    let a = Client::connect(&addr, "alice", Identity::generate().unwrap()).unwrap();
+    let b = Client::connect(&addr, "bob", Identity::generate().unwrap()).unwrap();
+    wait(&a, 400);
+    wait(&b, 10);
+    {
+        let said = lines.lock().unwrap().join("\n");
+        assert_eq!(said.matches("bad false").count(), 5, "{said}");
+        assert_eq!(said.matches("net.limit: ").count(), 5, "every refusal says where it is from: {said}");
+    }
+
+    // Eight in a burst: three pass, the rest are dropped, and the resource is told once.
+    for _ in 0..8 {
+        a.emit("shop:buy", vec![]);
+    }
+    let e = wait(&a, 600);
+    assert_eq!(heard(&e, "shop:done").len(), 3, "{e:?}");
+    assert_eq!(heard(&e, "shop:limited"), [json!("shop:buy")]);
+    assert!(!e.iter().any(|e| matches!(e, Event::Disconnected(_))), "nobody is kicked");
+    // Another player has counts of their own.
+    for _ in 0..2 {
+        b.emit("shop:buy", vec![]);
+    }
+    let e = wait(&b, 400);
+    assert_eq!((heard(&e, "shop:done").len(), heard(&e, "shop:limited").len()), (2, 0));
+
+    // A short window frees up again.
+    a.emit("shop:ping", vec![]);
+    a.emit("shop:ping", vec![]);
+    assert_eq!(heard(&wait(&a, 400), "shop:pong").len(), 1);
+    a.emit("shop:ping", vec![]);
+    assert_eq!(heard(&wait(&a, 400), "shop:pong").len(), 1, "the window has moved on");
+
+    // A restart starts its limits, and everyone's counts, over.
+    assert!(r.console("restart shop").contains("restarted"));
+    for _ in 0..4 {
+        a.emit("shop:buy", vec![]);
+    }
+    let e = wait(&a, 500);
+    assert_eq!((heard(&e, "shop:done").len(), heard(&e, "shop:limited").len()), (3, 1));
+
+    // Taken away, the event is not limited.
+    r.console("unlimit");
+    assert!(lines.lock().unwrap().iter().any(|l| l.contains("cleared true")));
+    for _ in 0..6 {
+        a.emit("shop:buy", vec![]);
+    }
+    let e = wait(&a, 500);
+    assert_eq!((heard(&e, "shop:done").len(), heard(&e, "shop:limited").len()), (6, 0));
+
+    a.close();
+    b.close();
+    drop(r);
+    let _ = std::fs::remove_dir_all(root);
+}
+
 /// What a script stores when a player leaves is on the disk before a server
 /// that stops has ended.
 #[test]

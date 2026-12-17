@@ -21,6 +21,9 @@
 //! common ones (`docs/resources.md` has them all):
 //! - `net.emit(target, name, ...)`: an event to player `target`'s client
 //!   scripts (-1: everyone's);
+//! - `net.limit(name, count, ms)`: each player may send event `name` at
+//!   most `count` times in any `ms`; more are dropped and the resources
+//!   hear `net_limited(player, name)` ([`event_limits`]);
 //! - `players()`, `player(id)` (`{id, name, key, pos}`), `notice(id, text)`,
 //!   `kick(id, reason)`, `is_admin(id)` (the console, id 0, is);
 //! - `store.get(key)`, `store.set(key, value)`: kept between runs.
@@ -76,6 +79,7 @@ mod places;
 mod areas;
 mod projection;
 mod doors;
+mod event_limits;
 
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
@@ -461,6 +465,8 @@ struct Running {
     vm: std::rc::Rc<Vm>,
     manifest: Manifest,
     has_client: bool,
+    /// This running copy's number, for what it holds in [`Host::limits`].
+    owner: u64,
 }
 
 struct Host {
@@ -486,6 +492,10 @@ struct Host {
     /// each is from.
     commands: std::rc::Rc<std::cell::RefCell<Vec<(sixm_script::CommandInfo, String)>>>,
     refusal_log: std::cell::RefCell<RefusalLog>,
+    /// The scripts' limits on players' events (`net.limit`).
+    limits: std::rc::Rc<std::cell::RefCell<event_limits::EventLimits>>,
+    /// The last number given to a running copy of a resource.
+    last_owner: u64,
 }
 
 /// A path in a manifest: relative, inside the resource.
@@ -773,6 +783,8 @@ impl Host {
             later: Default::default(),
             commands: Default::default(),
             refusal_log: Default::default(),
+            limits: Default::default(),
+            last_owner: 0,
         }
     }
 
@@ -870,6 +882,7 @@ impl Host {
                 let player = player_json(&p, None, self.handle.zone(p.id), None, None);
                 self.fire_all("player_left", &[player]);
                 let _ = self.unknown_events.remove(&p.id);
+                self.limits.borrow_mut().left(p.id);
             }
             In::Died { player, killer, weapon } => {
                 let p = player_json(&player, None, self.handle.zone(player.id), None, None);
@@ -884,6 +897,16 @@ impl Host {
                 self.fire_all("player_respawned", &[p]);
             }
             In::Event { from, name, args, .. } => {
+                // Dropped before any resource hears it; not a kick.
+                let over = self.limits.borrow_mut().check(from, &name, Instant::now());
+                if let Some(over) = over {
+                    if over.report {
+                        (self.log)(format!("#{from} sent event {} faster than a resource's limit: dropping", log_event_name(&name)));
+                        self.fire_all("net_limited", &[Json::from(from), Json::from(name)]);
+                    }
+                    self.do_later();
+                    return;
+                }
                 let mut heard = false;
                 for (rname, r) in &self.running {
                     if r.vm.listens(&name) {
@@ -1112,6 +1135,7 @@ impl Host {
     fn stop(&mut self, name: &str) -> String {
         match self.running.remove(name) {
             Some(r) => {
+                self.limits.borrow_mut().stopped(r.owner);
                 self.handle.streams().remove(name);
                 if name == VOICE_RESOURCE { self.handle.set_voice_policy(None); }
                 // Not called from here on, not even by its own stopping.
@@ -1138,6 +1162,8 @@ impl Host {
             return format!("`{name}` is no resource name (letters, digits, - and _)");
         }
         let dir = self.dir.join(name);
+        self.last_owner += 1;
+        let owner = self.last_owner;
         let loaded = (|| -> Result<Running, String> {
             let (manifest, fx) = match fivem::file(&dir) {
                 Some(file) => fivem::load(&dir, file).map(|(m, fx)| (m, Some(fx)))?,
@@ -1157,7 +1183,7 @@ impl Host {
             vm.join(&self.calls);
             let lease = self.world.load(name)?;
             let cars = Cars(self.handle.clone(), Arc::new(()));
-            self.api(&vm, cars.1.clone())?;
+            self.api(&vm, cars.1.clone(), owner)?;
             if fx.is_none(){ areas::bind(&vm, lease.0.clone(), self.handle.clone())?; }
             let db = self.db.bind(&vm)?;
             store_api(&vm, dir.join("store.json"))?;
@@ -1205,6 +1231,7 @@ impl Host {
                 manifest,
                 has_client,
                 _cars: cars,
+                owner,
             })
         })();
         match loaded {
@@ -1212,6 +1239,7 @@ impl Host {
                 let again = self.running.contains_key(name);
                 let had_client = self.running.get(name).is_some_and(|o| o.has_client);
                 if let Some(old) = self.running.remove(name) {
+                    self.limits.borrow_mut().stopped(old.owner);
                     self.calls.withdraw(name);
                     old.lease.seal();
                     old.vm.fire("resource_stopping", &[]);
@@ -1239,7 +1267,11 @@ impl Host {
                 }
                 what
             }
-            Err(e) => format!("{name} not started: {e}"),
+            Err(e) => {
+                // What its scripts set before they failed goes with them.
+                self.limits.borrow_mut().stopped(owner);
+                format!("{name} not started: {e}")
+            }
         }
     }
 
@@ -1254,7 +1286,7 @@ impl Host {
     }
 
     /// The server's functions for a resource's scripts.
-    fn api(&self, vm: &Vm, instance: Arc<()>) -> Result<(), String> {
+    fn api(&self, vm: &Vm, instance: Arc<()>, owner: u64) -> Result<(), String> {
         doors::bind(vm, self.doors.clone(), self.handle.world().empty_world)?;
         if vm.name() == VOICE_RESOURCE {
             let h = self.handle.clone();
@@ -1282,6 +1314,19 @@ impl Host {
             let to = if target < 0 { Target::All } else { Target::Player(target as u32) };
             h.emit(to, &name, to_json(lua, args)?);
             Ok(())
+        })?;
+        let limits = self.limits.clone();
+        vm.function("net", "limit", move |_, (name, count, ms): (Value, Value, Value)| {
+            let fail = |why: &str| mlua::Error::runtime(format!("net.limit: {why}"));
+            let Value::String(name) = name else { return Err(fail("the event's name is a string")) };
+            let name = name.to_str().map_err(|_| fail("the event's name is UTF-8 text"))?.to_owned();
+            if count.is_nil() {
+                return Ok(limits.borrow_mut().clear(owner, &name));
+            }
+            let count = whole(&count).and_then(|n| u32::try_from(n).ok()).ok_or_else(|| fail("count is a whole number, or nil to take the limit away"))?;
+            let ms = whole(&ms).ok_or_else(|| fail("ms is a whole number of milliseconds"))?;
+            limits.borrow_mut().set(owner, &name, count, ms).map_err(|why| fail(&why))?;
+            Ok(true)
         })?;
         let h = self.handle.clone();
         vm.function("", "players", move |lua, ()| {
@@ -1546,6 +1591,15 @@ impl CarLooks {
 }
 
 /// The looks `car_looks` hands a script, in the shape `set_car_looks` takes.
+/// A Lua number that is a whole number from 0.
+fn whole(v: &Value) -> Option<u64> {
+    match *v {
+        Value::Integer(n) => u64::try_from(n).ok(),
+        Value::Number(n) if n.fract() == 0.0 && (0.0..=u64::MAX as f64).contains(&n) => Some(n as u64),
+        _ => None,
+    }
+}
+
 fn car_looks_json(looks: &larp_net::proto::VehicleLooks) -> Json {
     let hex = |v: u32| Json::from(format!("{v:x}"));
     let mut out = serde_json::json!({
