@@ -105,9 +105,9 @@ story = true      # listed twice: "(free roam)" and "(story mode)"
 icon = "icon.png" # optional: a square PNG, 128x128, at most 16 KiB
 ```
 
-Without an icon the list shows the server's initials. For now it shows them
-with one too: the list keeps the icon, but the site and the F8 browser don't
-draw it yet. The icon's rules are in
+The F8 browser shows the icon on the server's tile; without one it shows
+the server's initials. The list site doesn't draw icons yet. The icon's rules
+are in
 [server.toml](../../docs/hosting/server-toml.md#server-icon).
 
 ### Fluxer sign-in

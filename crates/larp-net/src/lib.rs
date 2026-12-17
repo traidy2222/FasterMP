@@ -2912,6 +2912,42 @@ mod tests {
     }
 
     #[test]
+    fn resources_see_traffic_drivers_and_parked_cars_apart() {
+        let (_rt, server, addr) = serve();
+        let a = Client::connect(&addr, "owner", Identity::generate().unwrap()).unwrap();
+        let b = Client::connect(&addr, "observer", Identity::generate().unwrap()).unwrap();
+        let aid = wait_for(&a, |v| v.id.is_some()).id.unwrap();
+        a.share(ObjectKind::Vehicle, 99, [1.0, 2.0, 3.0], 0.0, crate::proto::PARKED_TAG | 1);
+        a.share(ObjectKind::Ped, 0x1111, [10.0, 0.0, 0.0], 0.0, 2);
+        let v = wait_for(&b, |v| v.objects.len() == 2);
+        let npc = v.objects.values().find(|o| o.kind == ObjectKind::Ped).unwrap().id;
+        let view = |id| server.handle().objects().into_iter().find(|o| o.id == id).unwrap();
+        // Nothing said yet: not known to drive.
+        let before = view(npc);
+        assert!(before.ambient && !before.parked && !before.driving && before.quiet.is_none());
+        assert_eq!((before.owner, before.riders), (aid, 0));
+        let parked = v.objects.values().find(|o| o.kind == ObjectKind::Vehicle).unwrap().id;
+        let car = view(parked);
+        assert!(car.ambient && car.parked && !car.driving);
+        // At the wheel of a car: moving traffic, where it says it is.
+        let at_wheel = PlayerState { seq: 1, vehicle: 0x5555, seat: -1, flags: flags::DRIVER | flags::IN_VEHICLE, pos: [40.0, 0.0, 0.0], ..Default::default() };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !view(npc).driving {
+            assert!(Instant::now() < deadline, "the driver's state never arrived");
+            a.send_object_state(npc, at_wheel.clone());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let after = view(npc);
+        assert_eq!(after.pos, [40.0, 0.0, 0.0]);
+        assert!(after.quiet.is_some_and(|s| s < 5.0));
+        // A car a player made is nobody's traffic.
+        let mine = server.handle().spawn_car(aid, 0x77, 5.0);
+        if let Some(mine) = mine {
+            assert!(!view(mine).ambient && !view(mine).parked);
+        }
+    }
+
+    #[test]
     fn inherited_parked_grant_never_redeems_the_new_owners_local_tag() {
         for modern_origin in [true,false] {
             let (_rt,_server,addr)=serve();

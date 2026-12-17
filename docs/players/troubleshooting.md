@@ -72,7 +72,7 @@ The server you are in shows Disconnect in the browser instead of Join: it does t
 | `this server runs an older sixm (protocol …, yours …): it needs updating` | The host needs to update. |
 | `Runs protocol … (yours is …)` or `… speaks protocol …, this game …` | The lower protocol needs updating. Refresh the list after that. |
 | `Your SixM (build …) is older than build …`, sometimes without your build | This can be a warning **or** a refusal. Leave to allow an automatic update or type `update now` in F9, then restart. Verify the loaded build with `update`. |
-| `This server runs FasterMP build …, yours is …` | The server lets in only its own build. FasterMP gets that build by itself, shows the download, reloads and joins again: wait about a minute. If it says updates are turned off, turn them on in FasterMP's settings. If it says to restart the game, restart and join again. See [updates](../UPDATES.md#when-a-server-runs-another-build). |
+| `This server runs SixM build …, yours is …` | The server lets in only its own build. FasterMP gets that build by itself, shows the download, reloads and joins again: wait about a minute. If it says updates are turned off, turn them on in FasterMP's settings. If it says to restart the game, restart and join again. See [updates](../UPDATES.md#when-a-server-runs-another-build). |
 | `Protocol matches` | This checks only the network version, not build policy, invitations or available places. |
 | `That server runs another version of sixm` | Compare the two protocol numbers in the listing or console; the lower one needs updating. |
 | `Select Join first to review the mode switch.`, `no switch to confirm (menu enter first)` | Select the server again and review the reload prompt before confirming. |

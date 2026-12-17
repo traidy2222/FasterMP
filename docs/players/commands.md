@@ -36,6 +36,7 @@ scripts; running client scripts get the next chance, then the server.
 | `/say` | `text` | **Admin:** broadcast as the server. |
 | `/time` | `21:30`, `freeze`, `run`, or nothing | **Admin:** set, stop or restart the clock for everyone, or show it. |
 | `/weather` | a name and optionally `now`, `cycle`, `none`, or nothing | **Admin:** change the weather for everyone, or show it. `cycle` lets it change by itself. |
+| `/trafficclean` | `on`, `off`, `set <name> <number>`, `reset`, or nothing | **Admin:** keep busy streets moving: clear stuck traffic and abandoned cars where no player is, and thin traffic when the server is busy. Off until turned on. See [busy streets](../hosting/admin.md#busy-streets). |
 | `/tag` | optional `#id` first, then `on`, `off`, `text word`, `colour name` or `#rrggbb`, `bold on`/`off`, `reset`, `brackets on`/`off`/`default`, or nothing | **Admin:** your own tag before your name in chat and on your nameplate, as `[Admin] Ann`: show or hide it, change its word, colour or bold, or go back to the server's tag (`[admin_tag]` in server.toml). With `#id` first, another admin's (`/tag #5 colour green`); they are told. `brackets` is for every admin's tag at once; `default` goes back to server.toml's. Kept for next time. |
 | `/ban` | `#id [reason]` | **Admin:** remove a non-admin and refuse their current key, and their Fluxer account where the server requires Fluxer. |
 | `/whitelist` | `[on/off/add/remove/refused/after number]` | **Admin:** manage invitations privately. |

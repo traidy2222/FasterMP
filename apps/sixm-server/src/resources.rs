@@ -1581,6 +1581,11 @@ impl Host {
         let h = self.handle.clone();
         vm.function("", "car_model", move |_, object: u32| Ok(h.car_model(object).map(|m| format!("{m:016x}"))))?;
         let h = self.handle.clone();
+        vm.function("", "objects", move |lua, ()| {
+            let list: Vec<Json> = h.objects().iter().map(object_json).collect();
+            sixm_script::to_lua(lua, &Json::Array(list))
+        })?;
+        let h = self.handle.clone();
         vm.function("", "set_zone", move |_, (id, zone): (u32, u32)| Ok(h.set_zone(id, zone)))?;
         let h = self.handle.clone();
         vm.function("", "set_join_zone", move |_, (zone, own): (u32, Option<bool>)| Ok(h.set_join_zone(&holder, zone, own.unwrap_or(false))))?;
@@ -1816,6 +1821,23 @@ fn store_api(vm: &Vm, file: std::path::PathBuf) -> Result<(), String> {
         crate::store::write(&file, text).map_err(|e| mlua::Error::runtime(format!("store.json: {e}")))
     })?;
     Ok(())
+}
+
+/// A shared object for `objects()`. The model is text: a Lua number can't
+/// hold 64 bits.
+fn object_json(o: &larp_net::server::ObjectView) -> Json {
+    let [x, y, z] = o.pos;
+    let mut j = serde_json::json!({
+        "id": o.id, "owner": o.owner, "zone": o.zone,
+        "kind": if o.kind == larp_net::ObjectKind::Ped { "ped" } else { "vehicle" },
+        "model": format!("{:016x}", o.model),
+        "pos": {"x": x, "y": y, "z": z},
+        "ambient": o.ambient, "parked": o.parked, "driving": o.driving, "riders": o.riders,
+    });
+    if let Some(quiet) = o.quiet {
+        j["quiet"] = serde_json::json!(quiet);
+    }
+    j
 }
 
 /// A player as scripts see them. `car`, when known: the shared car they are

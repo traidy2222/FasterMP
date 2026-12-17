@@ -1307,6 +1307,16 @@ pub fn tick(m: &Mod) {
                 crate::npcs::set_traffic(on);
                 m.log(&format!("npcs: traffic sharing {}", if on { "on" } else { "off" }));
             }
+            // The traffic-cleanup resource: drivers of ours stuck where no
+            // player is. Only our own, a few at a time (npcs::clear_stuck).
+            if let Event::Script { name, args } = &e
+                && name == "sixm:traffic_clear"
+            {
+                let ids: Vec<u32> = args.first().and_then(|v| v.as_array()).into_iter().flatten()
+                    .filter_map(|v| v.as_u64().and_then(|n| u32::try_from(n).ok())).take(32).collect();
+                let gone = crate::npcs::clear_stuck(m, client, &ids);
+                m.log(&format!("npcs: traffic cleanup asked for {} stuck, {gone} taken away", ids.len()));
+            }
             // The server says whether the player is on a radio channel: only then does the Radio key do anything.
             if let Event::Script { name, args } = &e
                 && name == "sixm:voice:radio"

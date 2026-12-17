@@ -1,8 +1,6 @@
 # FasterMP
 
-*Previously SixM. Same project, new name: the files and commands still say `sixm` (`sixm.dll`, `sixm-server`, `mod sixm ...`).*
-
-A multiplayer mod for PC runners: Larp, VODKA and most others. Join a server, see each other, drive, fight and talk together. Each server's game is made of **resources**: Luau scripts the server sends its players. So anyone can host a server and make their own game mode.
+FasterMP (previously SixM) is a multiplayer mod for PC runners: Larp, VODKA and most others. Join a server, see each other, drive, fight and talk together. Each server's game is made of **resources**: Luau scripts the server sends its players. So anyone can host a server and make their own game mode.
 
 **Community:** join us on Fluxer at **https://fluxer.gg/5G405E0X** for help, bug reports, servers to play on and news of new builds.
 

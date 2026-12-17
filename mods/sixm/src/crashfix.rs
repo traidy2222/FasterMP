@@ -402,16 +402,17 @@ pub(crate) fn install_with(
             "own models" => "guard_models",
             _ => "guard",
         };
-        if let Err(reason)=crate::code_patch::replace(at,&original,&over) {
-            // It may have installed before a final protection/cache failure: then the stub
-            // stays for the process. If the jump isn't there, nothing can reach the stub.
-            if code(at as usize, 14) != jump(mem as usize) {
+        if let Err(fault)=crate::code_patch::replace(at,&original,&over) {
+            // The patcher says whether it wrote, never a read back: an unreadable site would read
+            // as "not ours" and free a stub that the jump still reaches.
+            if !fault.written {
                 ready(mem as usize, false);
                 VirtualFree(mem,0,0x8000);
-                return format!("{reason}; nothing published");
+                return format!("{}; nothing published", fault.reason);
             }
+            // Written before a final protection/cache failure: the stub stays for the process.
             crate::crash_place::register_code(tag, mem as usize, stub.len());
-            return reason.into();
+            return fault.reason.into();
         }
         crate::crash_place::register_code(tag, mem as usize, stub.len());
     }

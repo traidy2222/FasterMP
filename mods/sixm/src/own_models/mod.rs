@@ -166,6 +166,9 @@ struct State {
     served: Vec<(String, Vec<(format::Part, Stock)>)>,
     /// The player's switch for the server's models (`models server off`).
     server_off: bool,
+    /// The loader wouldn't take the server's models (the hook isn't in): not tried again every
+    /// tick, only once something changes (a resource starts or stops, `models server on`).
+    stuck: bool,
 }
 static STATE: Mutex<State> = Mutex::new(State {
     capture: None,
@@ -174,6 +177,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     from_server: false,
     served: Vec::new(),
     server_off: false,
+    stuck: false,
 });
 static UNLOADING: AtomicBool = AtomicBool::new(false);
 static BUSY: AtomicBool = AtomicBool::new(false);
@@ -217,12 +221,20 @@ pub(super) fn command(m: &larp_mod_api::Mod, line: &str) -> Result<String, Strin
             ));
         }
         Command::Enable(false) => {
+            // The server's models in use: off means the server's too, or the tick would bring them
+            // straight back.
+            let server = s.from_server;
             off(&mut s)?;
+            if server {
+                s.server_off = true;
+                return Ok("off for future loads, the server's too (models server on brings those back)".into());
+            }
             return Ok("off for future loads".into());
         }
         Command::Find(_) => return Err("no proven name mapping; use models watch".into()),
         Command::Server(on) => {
             s.server_off = !on;
+            s.stuck = false;
             if !on && s.from_server {
                 off(&mut s)?;
             }
@@ -290,7 +302,7 @@ pub(super) fn tick(m: &larp_mod_api::Mod) {
     }
     let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let dirty = DIRTY.swap(false, AcqRel);
-    if (dirty || (allowed(m) && s.active.is_none() && !s.observing && !s.served.is_empty() && !s.server_off))
+    if (dirty || (allowed(m) && s.active.is_none() && !s.observing && !s.served.is_empty() && !s.server_off && !s.stuck))
         && !refresh(m, &mut s)
     {
         // The old models are still in: take them out on a later tick.
@@ -496,10 +508,19 @@ fn refresh(m: &larp_mod_api::Mod, s: &mut State) -> bool {
         }
     }
     let a: Arc<dyn Live> = Arc::new(lazy);
-    if hook::set(Some(a.clone() as Arc<dyn hook::Find>)).is_ok() {
-        s.active = Some(a);
-        s.from_server = true;
-        BUSY.store(true, Release);
+    match hook::set(Some(a.clone() as Arc<dyn hook::Find>)) {
+        Ok(()) => {
+            s.active = Some(a);
+            s.from_server = true;
+            s.stuck = false;
+            BUSY.store(true, Release);
+        }
+        Err(e) => {
+            if !s.stuck {
+                m.log(&format!("models: the server's models can't be used here ({e}); tried again when something changes"));
+            }
+            s.stuck = true;
+        }
     }
     true
 }
@@ -529,6 +550,7 @@ pub(crate) fn serve(m: &larp_mod_api::Mod, owner: &str, files: &[(&String, &Stri
         s.served.push((owner.to_owned(), parts));
     }
     // Even when it can't be used now (mid mode switch, say): the tick takes it up later.
+    s.stuck = false;
     BUSY.store(true, Release);
     if !refresh(m, &mut s) {
         DIRTY.store(true, Release);
@@ -542,6 +564,7 @@ pub(crate) fn release(owner: Option<&str>) {
     s.served.retain(|(o, _)| owner.is_some_and(|w| w != o));
     if s.served.len() != before {
         // The next tick takes them out of the loader.
+        s.stuck = false;
         DIRTY.store(true, Release);
         BUSY.store(true, Release);
     }

@@ -355,6 +355,8 @@ fn main(m: Mod, provider: *const ()) {
     crashfix::apply(&m);
     live_pause::start(&m);
     m.on_unload(live_pause::stop);
+    // The F8 icon fetch runs in sixm code: it ends before the DLL goes.
+    m.on_unload(directory::stop_icons);
     crash_cam::start(&m);
     m.on_unload(crash_cam::stop);
     slow_time::start(&m);

@@ -232,6 +232,30 @@ Admins can do the same from inside the game with `/time 21:30`,
 resource adds them. It comes with every new server; on an older one, copy its
 folder from a fresh `init`. The change is for everyone on the server.
 
+### Busy streets
+
+On a busy server, traffic can pile up into jams that never clear: a car
+stuck behind a crash or an abandoned car, and the queue behind it. The
+[traffic-cleanup](../../apps/sixm-server/resources/traffic-cleanup/server.luau)
+resource clears them where no one is looking. It comes with every server but
+does nothing until an admin types `/trafficclean on` (or `trafficclean on` at
+the console). That choice is kept between restarts. When it is on:
+
+- **Stuck traffic** goes after 90 s standing, or 45 s in a jam of 4 or more,
+  when no player is within 120 m. The game that runs the car takes it away,
+  and only if the car is not on that player's screen, not within 60 m of them
+  and has no player in it. Games from before this resource ignore the request.
+- **Abandoned cars** that players or scripts made go after 10 minutes empty and
+  still, with no player within 120 m.
+- **Busy servers** get less traffic: with 24 or more players in, the traffic
+  amount is lowered to 0.6 of the server's own, and put back when it drops
+  below 21.
+
+`/trafficclean` shows what it does and how much it has cleared.
+`/trafficclean set <name> <number>` changes one number, for example
+`/trafficclean set keep_near 150` or `/trafficclean set abandoned 0` (never).
+`/trafficclean reset` puts every number back.
+
 ## Radio station
 
 The `radio` resource gives the server its own 24/7 radio station, heard in
