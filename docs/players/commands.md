@@ -124,7 +124,7 @@ apply, including permissions on commands sent through `execute`.
 | `rebinds` | none | Open bindings. |
 | `bind` | `[action key]` | List bindings or save a keyboard change. See [action IDs](playing.md). |
 | `ui` | `size [percent]` | Check or change the egui scale (50–250%). |
-| `nameplates` | `[perf]` | Say whether other players' names are shown and how far. `perf` says what they cost over the last 5 seconds: milliseconds a frame, and calls into the game. |
+| `nameplates` | `[perf]` | Say whether other players' names are shown (or hidden by the server) and how far. `perf` says what they cost over the last 5 seconds: milliseconds a frame, and calls into the game. |
 | `voice` | `[status/on/off/diag]`, `hotmic [on/off]`, or `mute id`, `unmute id` | Needs voice resource. Check devices, enable/disable, run a 30-second server diagnostic or mute/unmute a player locally. `hotmic` lets you talk without holding a key (without `on` or `off` it switches over): off by default and saved. Nearby players hear you when you speak, also while a menu is open; it pauses while the game isn't in front. The HOT MIC mark on screen changes to SENDING while your voice goes out. |
 | `serverradio` | `[on/off/status]` | Whether servers' own radio stations play for you (on by default). `off` is kept (as `server-radio-off.txt` in the mod's data folder) and stops the sound at once; your game then doesn't ask servers for it from the next join, and `/radio` can't tune. `SIXM_SERVER_RADIO=0` in the environment keeps it off too. |
 | `console` | `[open/close]` | Show status and recent lines, open or close F9. |
@@ -185,6 +185,8 @@ commands you don't understand.
 | `poses` | `[on/off]` | Report or switch pose handling. |
 | `npctasks` | `[on/off]` | Switch NPC copy walking tasks; no argument enables. |
 | `npcbare` | `[on/off]` | Switch NPC creation-only mode; no argument enables. |
+| `maps` | none | The objects of the servers' map files: entries, how many are in the game, how many the game has no model for, by resource. |
+| `parts` | `[radius]` / `hide <key> [radius]` / `show` | The game's own parts within `radius` m of you (default 5, at most 50): model key, kind, how many, the nearest one's place, and a ready `hide` entry for the nearest map part. `parts hide` takes one model out near you to see which part it is; `parts show` brings it back. |
 | `clearing` | `[on/off]` | Switch clearing of local people and cars; no argument enables. |
 | `directcars` | `[on/off/test]` | Inspect or switch queued vehicle creation; test requests a car. |
 | `loopback` | `off` or `on [rtt-ms [offset-m [auto]]]` | Simulate a local copy as player 99. Bare command enables (300 ms, 25 m). |
@@ -203,6 +205,7 @@ for the current character model. A queued request doesn't guarantee a spawn.
 | Console command | Arguments | Effect |
 |---|---|---|
 | `model` | none | Show your character model hash or fallback. |
+| `models` | `[status/on/off/server on-off/find <model>/watch <1..300>]` | Own models: `watch` lists the stock blocks the game loads, `on`/`off` uses your own `.s6mo` files, `server off` stops using the server's model files. |
 | `spawn` | `[model [metres]]` | Queue a pedestrian (default your model, 3 m ahead). |
 | `clone` | none | Request a copy of your character. |
 | `walker` | `[metres]` | Queue a pedestrian ahead (default 3 m) to walk 15 m farther. |

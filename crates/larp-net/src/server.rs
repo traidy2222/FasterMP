@@ -34,6 +34,8 @@ use crate::{Error, tls};
 
 #[path = "character_names.rs"]
 mod character_names;
+#[path = "grapple_relay.rs"]
+mod grapple_relay;
 #[path = "handoff.rs"]
 mod handoff;
 use character_names::Claims;
@@ -236,9 +238,8 @@ pub const MAX_SAME_RESOURCE: u8 = 4;
 fn ambient(o: &NetObject) -> bool {
     o.kind == ObjectKind::Ped || o.tag & PARKED_TAG != 0
 }
-/// Players this close (m) share one population: the earliest of them (the
-/// lowest id) runs it, the others show clones of its people. One farther
-/// than [`POPULATION_LEAVE`] from its leader runs its own again.
+/// Players this close (m) share a population group. Games that support
+/// local sources can run different streets within the same group.
 pub const POPULATION_JOIN: f32 = 400.0;
 pub const POPULATION_LEAVE: f32 = 500.0;
 /// An NPC or parked car this far (m) from its owner leaves that owner.
@@ -316,6 +317,7 @@ pub const AWAY_HOLD: Duration = Duration::from_secs(15);
 
 #[path = "admin_moves.rs"]
 mod admin_moves;
+mod population;
 mod wanted;
 pub use admin_moves::Moves;
 
@@ -362,6 +364,9 @@ struct Peer {
     heading: f32,
     /// The population they were last told of: leader, followers.
     population: Option<(Option<u32>, u32)>,
+    /// Nearby source, including this player. None keeps the group policy.
+    population_source: Option<u32>,
+    population_adjacent: Vec<u32>,
     /// What they wear; `None` until they say (a game too old to).
     look: Option<(Vec<u32>, Option<crate::proto::LookVariants>)>,
     receives_looks: bool,
@@ -931,6 +936,8 @@ impl Hub {
             p.passenger_at=None;
             p.driver_at=None;
             p.population = None;
+            p.population_source = None;
+            p.population_adjacent.clear();
         }
         for (other, p) in self.peers.iter().filter(|(other, p)| **other != id && p.zone == zone) {
             let _ = p.tx.send(ServerMsg::Joined { player: info.clone() });
@@ -1201,8 +1208,8 @@ impl Hub {
     /// Who keeps NPC `object` when its owner `culler`'s game culled it: a
     /// player in the same zone within [`PED_HANDOVER`], not one that culled it
     /// in the last [`CULL_BLOCK`] (two games would pass it back and forth).
-    /// First the one whose game fills that spot (the lowest id within
-    /// [`CULL_FILL`], as the games pick), then the nearest.
+    /// Honor the current street assignment. Outside its coverage or before
+    /// an election, prefer the lowest id within [`CULL_FILL`], then the nearest.
     fn heir_for_cull(&mut self, object: u32, culler: u32) -> Option<u32> {
         let o = self.objects.get(&object)?;
         if o.kind != ObjectKind::Ped || o.street.is_some() || o.auto_place { return None; }
@@ -1210,6 +1217,15 @@ impl Hub {
         let blocked = self.cull_blocks.entry(object).or_default();
         blocked.retain(|(_, until)| *until > now);
         let blocked: Vec<u32> = blocked.iter().map(|(p, _)| *p).collect();
+        // A follower would keep the old copy while the source fills the same
+        // spot again. Only another street's active source can keep this ID.
+        if let Some(source) = self.peers.get(&culler).filter(|p| p.population_source.is_some())
+            .and_then(|p| population::source_at(&self.peers, p, at))
+        {
+            return (source != culler && !blocked.contains(&source)
+                && self.objects.values().filter(|o| o.owner == source && o.kind == ObjectKind::Ped).count() < MAX_PEDS_EACH)
+                .then_some(source);
+        }
         let near: Vec<(u32, f32)> = self.peers.iter()
             .filter(|(id, p)| **id != culler && p.zone == zone && p.announced && !blocked.contains(id))
             .filter_map(|(id, p)| p.pos.map(|q| (*id, dist(q, at))))
@@ -1829,6 +1845,14 @@ impl Handle {
         hub(&self.hub).peers.get(&id).map(|p| p.weapon).filter(|w| *w != 0)
     }
 
+    /// The round trip to player `id`, in whole milliseconds, as the
+    /// connection last measured it (the same figure as the `lines:` log).
+    /// None when there is no such player. It is read, not measured: nothing
+    /// is sent and nothing kept, so asking every frame costs a lookup.
+    pub fn ping(&self, id: u32) -> Option<u32> {
+        hub(&self.hub).peers.get(&id).map(|p| p.conn.rtt().as_secs_f64().mul_add(1000.0, 0.5) as u32)
+    }
+
     /// Player `id`'s key and checked Fluxer account, both of the one
     /// connection: `session`'s if given, and only while it is the one in.
     pub fn who(&self, id: u32, session: Option<u64>) -> Option<(String, Option<crate::fluxer::Account>)> {
@@ -2207,7 +2231,7 @@ async fn keep(shared: Shared, log: Log) {
     loop {
         tick.tick().await;
         // Populations.
-        let told: Vec<(u32, Option<u32>, u32)> = {
+        let told = {
             let mut h = hub(&shared);
             // One bounded zone-wide batch per second, even after a late
             // keeper tick. An object appears once and carries its latest set.
@@ -2231,32 +2255,56 @@ async fn keep(shared: Shared, log: Log) {
                 let (model, driving, seat, at) = p.car?;
                 (at.elapsed() < Duration::from_secs(2)).then_some((*id, p.pos?, model, driving, seat, p.seat_parent))
             }).collect();
-            let riding = rides(&cars);
-            let mut now = BTreeMap::new();
+            let mut groups = BTreeMap::new();
+            let mut sources = BTreeMap::new();
             let zones: std::collections::BTreeSet<u32> = h.peers.values().map(|p| p.zone).collect();
             // No groups: every leader None, no followers.
             let zones = if h.own_peds { Default::default() } else { zones };
             // A quiet zone has no shared population: no leader there either.
             for zone in zones.into_iter().filter(|z| !h.quiet_zones.contains(z)) {
                 let there: Vec<(u32, [f32; 3])> = at.iter().copied().filter(|(id, _)| h.zone_of(*id) == zone).collect();
-                now.extend(populations_riding(&there, &before, &riding));
+                let local_cars: Vec<_> = cars.iter().copied().filter(|c| h.zone_of(c.0) == zone).collect();
+                let riding = rides(&local_cars);
+                let group = populations_riding(&there, &before, &riding);
+                if h.world.ambient {
+                    sources.extend(population::sources(&h.peers, &group, &riding, now));
+                }
+                groups.extend(group);
             }
+            // Only source IDs change the assignment. Positions are already
+            // streamed. Include nearby sources whose 200 m scans overlap.
+            let streets: Vec<_> = sources.iter().filter_map(|(&id, &source)| {
+                let p = h.peers.get(&id)?;
+                (id == source).then_some((id, p.zone, p.pos?))
+            }).collect();
             let mut told = Vec::new();
             for (id, p) in h.peers.iter_mut() {
-                let leader = now.get(id).copied().flatten();
-                let followers = now.values().filter(|l| **l == Some(*id)).count() as u32;
-                if p.population != Some((leader, followers)) {
+                let leader = groups.get(id).copied().flatten();
+                let followers = groups.values().filter(|l| **l == Some(*id)).count() as u32;
+                let source = sources.get(id).copied();
+                let adjacent: Vec<_> = source.zip(p.pos).into_iter().flat_map(|(own, here)| {
+                    let zone = p.zone;
+                    streets.iter().filter_map(move |&(other, z, at)| {
+                        (other != own && zone == z && dist(here, at) <= RELEVANT).then_some(other)
+                    })
+                }).collect();
+                if p.population != Some((leader, followers)) || p.population_source != source
+                    || p.population_adjacent != adjacent {
                     p.population = Some((leader, followers));
-                    told.push((*id, leader, followers));
+                    p.population_source = source;
+                    // This connection negotiated the assignment. Its replacement
+                    // may have the same player ID but a different feature set.
+                    p.population_adjacent.clone_from(&adjacent);
+                    let _ = p.tx.send(ServerMsg::Population { leader, followers, source, adjacent });
+                    if let Some(other) = source.or(leader).filter(|other| other != id) {
+                        told.push((*id, other));
+                    }
                 }
             }
             told
         };
-        for (id, leader, followers) in told {
-            if let Some(l) = leader {
-                log(format!("#{id} shows #{l}'s population"));
-            }
-            send_to(&shared, id, ServerMsg::Population { leader, followers });
+        for (id, other) in told {
+            log(format!("#{id} shows #{other}'s population"));
         }
         odd = !odd;
         if odd {
@@ -2801,6 +2849,9 @@ fn follower_ambient_overlap(follower: [f32; 3], leader: [f32; 3], at: [f32; 3]) 
 fn follows_ambient_at(h: &Hub, id: u32, at: [f32; 3]) -> bool {
     if h.own_peds { return false; }
     let Some(follower) = h.peers.get(&id) else { return false; };
+    if let Some(source) = population::source_at(&h.peers, follower, at) {
+        return source != id;
+    }
     let Some((Some(leader_id), _)) = follower.population else { return false; };
     let Some(leader) = h.peers.get(&leader_id) else { return false; };
     let fresh = |p: &Peer| p.raw_pose.is_some_and(|(_, t)| t.elapsed() <= Duration::from_secs(2));
@@ -2923,8 +2974,7 @@ fn object_msg(shared: &Shared, id: u32, msg: ClientMsg) -> (String, Option<Serve
         }
         ClientMsg::Remove { object, culled } => {
             if h.objects.get(&object).is_some_and(|o| o.owner == id && !occupied_parked(&h, o)) {
-                // The owner's game culled an NPC: another game that sees it
-                // keeps it, and its copy there becomes the real one.
+                // A game taking over an NPC promotes its existing copy.
                 if culled == Some(true) && let Some(heir) = h.heir_for_cull(object, id) {
                     h.cull_blocks.entry(object).or_default().push((id, Instant::now() + CULL_BLOCK));
                     let o = h.objects.get_mut(&object).expect("object");
@@ -3510,6 +3560,8 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
             car: None,
             heading: 0.0,
             population: None,
+            population_source: None,
+            population_adjacent: Vec::new(),
             look: None,
             receives_looks,
             zone,
@@ -3632,6 +3684,8 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
     let mut incoming = crate::proto::bounded_client_reader(recv, negotiated, CLIENT_MESSAGE_READ_AHEAD);
     let mut allowance = Allowance::new(hub(&shared).event_limit);
     let mut last_shove: Option<std::time::Instant> = None;
+    let mut grab = grapple_relay::Relay::default();
+    let mut grab_frames = Allowance::new(Some(Limit { burst: 3., every: Duration::from_millis(40) }));
     let mut impacts = Allowance::new(Some(IMPACT_LIMIT));
     let mut pings = Allowance::new(Some(PING_LIMIT));
     // Their big resources go one after another, each read when its turn comes.
@@ -3844,6 +3898,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                     ClientMsg::Melee { target } => {
                         let target = target.filter(|t| *t != id && hub(&shared).peers.contains_key(t));
                         let h = hub(&shared);
+                        grab.aim(&h, id, session, target);
                         h.tell_zone(h.zone_of(id), id, &ServerMsg::Melee { from: id, target });
                     }
                     ClientMsg::Look { mut items, variants } => {
@@ -3999,6 +4054,13 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                             crowd_meter::note(None,packet);
                             outbox.direct(&c, Lane::Voice, packet.clone());
                         }
+                    }
+                }
+                Ok(bytes) if bytes.first() == Some(&crate::grapple::TAG) => {
+                    if grab_frames.take() && let Some(f) = crate::grapple::Frame::decode(&bytes)
+                        && let Some((conn, out)) = grab.recipient(&hub(&shared), id, session, &f)
+                    {
+                        out.direct(&conn, Lane::Pose, bytes);
                     }
                 }
                 Ok(bytes) if crate::proto::decode_pose(&bytes).is_some() => {
@@ -4299,6 +4361,10 @@ fn project_looks(msg: &mut ServerMsg, bits: u32) {
 
 fn world_for_peer(mut world: World, bits: u32) -> World {
     world.empty_world &= bits & crate::world::EMPTY_WORLD != 0;
+    // Every part on is said by sending none, as before parts existed.
+    if !world.empty_world || world.empty_parts == Some(crate::proto::EmptyParts::ALL) {
+        world.empty_parts = None;
+    }
     world
 }
 
@@ -4319,6 +4385,32 @@ fn empty_world_requires_a_mutual_offer() {
     let wire = serde_json::to_value(world_for_peer(world, new)).unwrap();
     assert_eq!(wire.get("empty_world"), Some(&serde_json::Value::Bool(true)));
     assert!(serde_json::from_value::<World>(wire).unwrap().empty_world);
+}
+
+#[test]
+fn empty_world_parts_go_only_with_an_empty_world() {
+    use crate::proto::EmptyParts;
+    let new = welcome_bits(crate::world::offer(), true, true).unwrap_or(0);
+    // All parts on: the wire is the same as before parts existed.
+    for parts in [None, Some(EmptyParts::ALL)] {
+        let world = World { empty_world: true, empty_parts: parts, ..World::default() };
+        let wire = serde_json::to_value(world_for_peer(world, new)).unwrap();
+        assert!(wire.get("empty_parts").is_none());
+        let back = serde_json::from_value::<World>(wire).unwrap();
+        assert!(back.empty_part(EmptyParts::BLOCK_WEAPON_WHEEL) && back.empty_part(EmptyParts::HIDE_CASH));
+    }
+    let some = EmptyParts(EmptyParts::ALL.0 & !EmptyParts::BLOCK_WEAPON_WHEEL & !EmptyParts::HIDE_MAP_ICONS);
+    let world = World { empty_world: true, empty_parts: Some(some), ..World::default() };
+    let wire = serde_json::to_value(world_for_peer(world, new)).unwrap();
+    assert_eq!(wire.get("empty_parts"), Some(&serde_json::json!(some.0)));
+    let back = serde_json::from_value::<World>(wire).unwrap();
+    assert!(!back.empty_part(EmptyParts::BLOCK_WEAPON_WHEEL) && !back.empty_part(EmptyParts::HIDE_MAP_ICONS));
+    assert!(back.empty_part(EmptyParts::HIDE_CASH) && back.empty_part(EmptyParts::UNLIMITED_STAMINA));
+    // A peer without an empty world gets no parts, and no part is on.
+    let old = welcome_bits(None, true, true).unwrap_or(0);
+    let wire = serde_json::to_value(world_for_peer(world, old)).unwrap();
+    assert!(wire.get("empty_parts").is_none());
+    assert!(!serde_json::from_value::<World>(wire).unwrap().empty_part(EmptyParts::HIDE_CASH));
 }
 
 /// The optional features this server takes up with a game that offered
@@ -4387,7 +4479,7 @@ fn a_server_without_wanted_levels_leaves_shared_wanted_out() {
     let all = offer();
     assert_eq!(welcome_bits(all, true, true), all);
     assert_ne!(welcome_bits(all, true, true).unwrap() & SHARED_WANTED, 0);
-    assert_eq!(welcome_bits(all, false, true), Some(SHOVE | COMPACT_POSE | COMPACT_STATE | CAR_LOOKS | crate::world::LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | crate::world::EMPTY_WORLD | crate::world::STREAM_FILES | crate::world::STATION_AUDIO | crate::world::PHONE_HELD));
+    assert_eq!(welcome_bits(all, false, true), Some(SHOVE | COMPACT_POSE | COMPACT_STATE | CAR_LOOKS | crate::world::LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | crate::world::EMPTY_WORLD | crate::world::STREAM_FILES | crate::world::STATION_AUDIO | crate::world::PHONE_HELD | crate::world::LOCAL_POPULATION | crate::world::GRAPPLE));
     assert_eq!(welcome_bits(Some(SHARED_WANTED), true, true), Some(SHARED_WANTED));
     assert_eq!(welcome_bits(Some(SHARED_WANTED), false, true), None, "nothing left: as an old server");
     assert_eq!(welcome_bits(None, true, true), None);

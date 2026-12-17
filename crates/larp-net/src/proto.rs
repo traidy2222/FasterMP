@@ -208,19 +208,64 @@ pub struct World {
     /// Free Roam with built-in map icons hidden, for peers that agreed to it.
     #[serde(default, skip_serializing_if = "is_false")]
     pub empty_world: bool,
+    /// Which parts of an empty world are on; `None` (and every older server)
+    /// means all of them. Sent only with `empty_world`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub empty_parts: Option<EmptyParts>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weather_segment: Option<WeatherSegment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub traffic: Option<Density>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub people: Option<Density>,
+    /// Other players' names, health and armour over their heads: `Some(false)` hides them in every game that reads this (older games still show them). `None` leaves each player's own setting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nameplates: Option<bool>,
 }
 
 fn is_false(value: &bool) -> bool { !value }
 
+/// The parts of an empty world a server keeps on, one bit each. A part whose
+/// bit is clear is left as the game has it. A game that does not know a bit
+/// ignores it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct EmptyParts(pub u32);
+
+impl EmptyParts {
+    /// The game's cash, bank and BuckMe on the HUD and the map.
+    pub const HIDE_CASH: u32 = 1;
+    /// The game's map icon records and their blips.
+    pub const HIDE_MAP_ICONS: u32 = 2;
+    /// The map's Jason & Lucia, Brief and Progress tabs.
+    pub const HIDE_MAP_TABS: u32 = 4;
+    /// Selected story notification feeds.
+    pub const HIDE_STORY_FEEDS: u32 = 8;
+    pub const BLOCK_WEAPON_WHEEL: u32 = 16;
+    pub const BLOCK_PHONE: u32 = 32;
+    /// The game's stock shop scripts.
+    pub const BLOCK_SHOPS: u32 = 64;
+    /// Unlimited stamina (and its HUD bar hidden); resources set a drain.
+    pub const UNLIMITED_STAMINA: u32 = 128;
+    /// Registered doors default to unlocked.
+    pub const UNLOCK_DOORS: u32 = 256;
+    /// Focus (the player's special ability) off, and its HUD bar hidden.
+    pub const DISABLE_FOCUS: u32 = 512;
+    pub const ALL: EmptyParts = EmptyParts(1023);
+
+    pub fn has(self, part: u32) -> bool { self.0 & part != 0 }
+}
+
+impl World {
+    /// Whether an empty world has `part` (an [`EmptyParts`] bit) on.
+    pub fn empty_part(&self, part: u32) -> bool {
+        self.empty_world && self.empty_parts.unwrap_or(EmptyParts::ALL).has(part)
+    }
+}
+
 impl Default for World {
     fn default() -> Self {
-        World { hour: 12, minute: 0, second: 0, ms_per_minute: 2000, weather: 0, ambient: true, empty_world: false, weather_segment: None, traffic: None, people: None }
+        World { hour: 12, minute: 0, second: 0, ms_per_minute: 2000, weather: 0, ambient: true, empty_world: false, empty_parts: None, weather_segment: None, traffic: None, people: None, nameplates: None }
     }
 }
 
@@ -904,6 +949,10 @@ pub enum ClientMsg {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum ServerMsg {
+    /// Sent to the new driver owner between the vehicle and officer grants.
+    PatrolReturn { officer: u32, car: u32 },
+    /// A visual link for observers after both original grants. Neither owner changes.
+    PatrolParked { officer: u32, car: u32 },
     /// SHARED_WANTED only. A higher level from another confirmed occupant.
     Wanted { object: u32, from: u32, level: u8 },
     Thing { item: SmallThing },
@@ -983,7 +1032,17 @@ pub enum ServerMsg {
     /// Whose game runs the people around you: `leader` (you hide your own
     /// and show clones of theirs), or yours when `None`, with `followers`
     /// players near you showing clones of yours. Sent when it changes.
-    Population { leader: Option<u32>, followers: u32 },
+    Population {
+        leader: Option<u32>,
+        followers: u32,
+        /// LOCAL_POPULATION only. The server may choose a nearer
+        /// source than the group leader, including the receiver itself.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<u32>,
+        /// Other sources with overlapping streets. Positions already arrive in player states.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        adjacent: Vec<u32>,
+    },
 }
 
 /// Real driver control inputs read from a road/bike vehicle's control
@@ -1816,6 +1875,28 @@ async fn read_sized<T: for<'de> Deserialize<'de>>(recv: &mut quinn::RecvStream, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_population_preserves_the_original_message_without_an_assignment() {
+        let wire = br#"{"t":"population","leader":3,"followers":0}"#;
+        let old = ServerMsg::Population { leader: Some(3), followers: 0, source: None, adjacent: vec![] };
+        assert_eq!(serde_json::from_slice::<ServerMsg>(wire).unwrap(), old);
+        assert_eq!(serde_json::to_vec(&old).unwrap(), wire);
+        let shared = ServerMsg::Population { leader: Some(3), followers: 0, source: Some(8), adjacent: vec![11] };
+        let bytes = serde_json::to_vec(&shared).unwrap();
+        assert_eq!(serde_json::from_slice::<ServerMsg>(&bytes).unwrap(), shared);
+    }
+
+    #[test]
+    fn parked_and_returned_vehicles_have_distinct_messages() {
+        for (msg, json) in [
+            (ServerMsg::PatrolParked { officer: 7, car: 8 }, r#"{"t":"patrol_parked","officer":7,"car":8}"#),
+            (ServerMsg::PatrolReturn { officer: 7, car: 8 }, r#"{"t":"patrol_return","officer":7,"car":8}"#),
+        ] {
+            assert_eq!(serde_json::to_string(&msg).unwrap(), json);
+            assert_eq!(serde_json::from_str::<ServerMsg>(json).unwrap(), msg);
+        }
+    }
 
     #[test]
     fn writer_counts_escaped_bytes_and_respects_each_reader_limit() {
@@ -3048,6 +3129,30 @@ mod weather_compat {
         assert_eq!(mid.hour,9);
         assert_eq!(mid.weather_segment.unwrap().fraction(),0.5);
         assert_eq!(mid.advanced(std::time::Duration::from_secs(8)).weather_segment.unwrap().fraction(),1.0);
+    }
+
+    #[test]
+    fn names_over_heads_are_one_optional_field_both_ways() {
+        // A world from before the field reads as "not said".
+        let old = r#"{"hour":9,"minute":1,"second":2,"ms_per_minute":0,"weather":2,"ambient":false}"#;
+        let mut w: World = serde_json::from_str(old).unwrap();
+        assert_eq!(w.nameplates, None);
+        // Not said: not sent, so a server that never sets it changes no bytes.
+        assert!(serde_json::to_value(w).unwrap().get("nameplates").is_none());
+        // Said, it round-trips.
+        w.nameplates = Some(false);
+        let v = serde_json::to_value(w).unwrap();
+        assert_eq!(v["nameplates"], false);
+        assert_eq!(serde_json::from_value::<World>(v.clone()).unwrap(), w);
+        // An older game's `World` has no such field and skips it.
+        #[derive(Deserialize)]
+        struct Legacy { hour: u8, ambient: bool }
+        let l: Legacy = serde_json::from_value(v).unwrap();
+        assert_eq!((l.hour, l.ambient), (9, false));
+        // And through a whole Welcome, as a game that knows the field reads it.
+        let welcome = r#"{"t":"welcome","id":1,"players":[],"world":{"hour":12,"minute":0,"second":0,"ms_per_minute":2000,"weather":0,"ambient":true,"nameplates":false},"objects":[]}"#;
+        let ServerMsg::Welcome { world, .. } = serde_json::from_str(welcome).unwrap() else { panic!("not a welcome") };
+        assert_eq!(world.nameplates, Some(false));
     }
 }
 
