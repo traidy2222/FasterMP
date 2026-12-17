@@ -64,6 +64,8 @@ pub struct General<'a> {
     pub nameplates: bool,
     /// How far away, in metres.
     pub nameplate_range: u32,
+    /// Nude characters show clothed, or not at all.
+    pub hide_nudity: bool,
     /// The game is in story mode; a switch is under way.
     pub story: bool,
     pub switching: bool,
@@ -185,6 +187,8 @@ pub enum Action {
     NameplateRange(u32),
     /// Players' IDs shown by their names in text chat, or not.
     ChatIds(bool),
+    /// Nude characters shown clothed (or not at all), or as they are.
+    HideNudity(bool),
     /// Swearing starred out of text chat, or not.
     ChatFilter(bool),
     /// Switch to story mode (`true`) or online: the last save loads.
@@ -421,6 +425,14 @@ impl State {
                 "The names over other players' heads, and how far away they show (default {} m).",
                 crate::nameplates::DEFAULT_RANGE
             ),
+        );
+        let mut hidden = g.hide_nudity;
+        if ui.checkbox(&mut hidden, "Hide nudity").changed() {
+            actions.push(Action::HideNudity(hidden));
+        }
+        hint(
+            ui,
+            "Players and characters on a nude model show on a clothed one, and nudists in the street are hidden. Only on your screen.",
         );
 
         group(ui, "Online", false);
@@ -1120,7 +1132,7 @@ mod tests {
             let pads = crate::keys::pad_choices();
             let on = Preferences { enabled: true, hot_mic: false, noise_suppression: true, mic: 100, output: 100 };
             let voice = Voice { now: self.voice.unwrap_or(on), defaults: on, running: true, microphone: self.microphone.clone(), microphones: Some(self.microphones.clone()) };
-            let general = General { discord: None, name: "Player", autojoin: true, updates: self.updates, build: 184, update_note: "", nameplates: true, nameplate_range: crate::nameplates::DEFAULT_RANGE, story: self.story, switching: false };
+            let general = General { discord: None, name: "Player", autojoin: true, updates: self.updates, build: 184, update_note: "", nameplates: true, nameplate_range: crate::nameplates::DEFAULT_RANGE, hide_nudity: false, story: self.story, switching: false };
             let view = View { rows: &rows, pads: &pads, note: None, wheel_waiting: None, back: false, tab: std::mem::take(&mut self.tab), tab_buttons: "LB / RB", first: self.keys_first.then_some(Category::Keybinds), voice, general, step: std::mem::take(&mut self.step), accept: std::mem::take(&mut self.accept), accept_held: self.accept_held, players: self.players.as_deref(), chat_ids: self.chat_ids, chat_filter: self.chat_filter };
             let mut actions = Vec::new();
             let raw = egui::RawInput {
@@ -1288,6 +1300,7 @@ mod tests {
             page.click("Show other players' names"),
             [Action::Nameplates(false)]
         );
+        assert_eq!(page.click("Hide nudity"), [Action::HideNudity(true)]);
         assert_eq!(
             page.click("Join the last server when the game starts"),
             [Action::Autojoin(false)]

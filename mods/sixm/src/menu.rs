@@ -661,6 +661,7 @@ fn general_model(m: &Mod) -> serde_json::Value {
         "updateNote": crate::update::said(),
         "nameplates": crate::nameplates::shown(),
         "chatFilter": crate::chat_filter::on(),
+        "hideNudity": crate::hide_nudity::on(),
         "range": crate::nameplates::range(),
         "ranges": [*crate::nameplates::RANGES.start(), *crate::nameplates::RANGES.end(),
                    crate::nameplates::RANGE_STEP, crate::nameplates::DEFAULT_RANGE],
@@ -690,6 +691,7 @@ fn general_setting(m: &Mod, action: crate::ui::settings::Action) -> Result<Strin
         Action::Nameplates(on) => crate::nameplates::set_shown(m, on),
         Action::NameplateRange(metres) => crate::nameplates::set_range(m, metres),
         Action::ChatFilter(on) => crate::chat_filter::set_on(m, on),
+        Action::HideNudity(on) => crate::hide_nudity::set_on(m, on),
         _ => Err("That is not one of General's settings.".into()),
     }
 }
@@ -975,6 +977,7 @@ fn browser_calls(m: &Mod, servers: &[Listed]) {
                 "updates"=>flag("on").and_then(|on| saved(general_setting(m, Action::Updates(on)))),
                 "nameplates"=>flag("on").and_then(|on| saved(general_setting(m, Action::Nameplates(on)))),
                 "chat-filter"=>flag("on").and_then(|on| saved(general_setting(m, Action::ChatFilter(on)))),
+                "hide-nudity"=>flag("on").and_then(|on| saved(general_setting(m, Action::HideNudity(on)))),
                 "pings"=>flag("on").and_then(|on| saved(browse::set_pings(m, on))),
                 "check-updates"=>saved(general_setting(m, Action::CheckUpdates)),
                 "nameplate-range"=>match data["metres"].as_u64().and_then(|v| u32::try_from(v).ok()) {
@@ -1672,6 +1675,7 @@ fn settings_tick(m: &Mod) {
             update_note: &update_note,
             nameplates: crate::nameplates::shown(),
             nameplate_range: crate::nameplates::range(),
+            hide_nudity: crate::hide_nudity::on(),
             story: story::active(m),
             switching: crate::modeswitch::busy(),
         },
@@ -1698,7 +1702,8 @@ fn settings_tick(m: &Mod) {
                 .map(|()| "Microphone saved: it's used the next time you talk.".to_owned()),
             // What is said is what was saved, read back.
             a @ (Action::Autojoin(_) | Action::Discord(_) | Action::Updates(_) | Action::CheckUpdates
-                | Action::Nameplates(_) | Action::NameplateRange(_) | Action::ChatFilter(_)) => general_setting(m, a),
+                | Action::Nameplates(_) | Action::NameplateRange(_) | Action::ChatFilter(_)
+                | Action::HideNudity(_)) => general_setting(m, a),
             Action::ChatIds(on) => crate::chat_ids::set_shown(m, on),
             // The mode chosen here is the one the game starts in, too.
             Action::Mode { story: wants } => match choose_mode(m, wants) {

@@ -16,6 +16,12 @@ To star swearing out of chat (`what the f***`, slurs as stars), turn on
 **Settings > General > Filter swear words** (also under **Players**). Only
 your screen changes: others see what was typed.
 
+**Settings > General > Hide nudity** keeps nude characters off your screen.
+A player or server character on one of the game's nude models shows on a
+clothed model of the same sex and age instead, in its own clothes, and
+nudists in the street are hidden. Only your screen changes, and it's off at
+first. A player who takes clothes off a clothed model is not covered yet.
+
 Press **Backtick** to toggle the player list or use `/roster`. Find your
 friend's number. On a server with levels (the `online` game mode), each
 name has its level next to it. If `/players` shows them but the roster doesn't, compare

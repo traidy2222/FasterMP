@@ -3030,22 +3030,26 @@ pub fn fighting_tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Gu
             && grounded_owner(newest);
         p.last_rtt_ms = rtt.map_or(-1.0, |r| r.as_secs_f32() * 1000.0);
         p.window.frame(*id, history, now, (DELAY + later).saturating_sub(compensation), rtt);
-        let Some((model, invalid_advertised)) = model_swap::resolve_remote_model(m, &mut p, *id, s.model) else {
+        // A nude model is drawn clothed here when this player asked for that.
+        let advertised = crate::hide_nudity::shown(s.model);
+        let stood_in = advertised != s.model;
+        let Some((model, invalid_advertised)) = model_swap::resolve_remote_model(m, &mut p, *id, advertised) else {
             p.doing = "waiting for remote ped model";
             puppets().by_player.insert(*id, p);
             continue;
         };
-        let epoch_model = if invalid_advertised { s.model } else { model };
+        let epoch_model = if invalid_advertised || stood_in { s.model } else { model };
         let arriving = history.iter().rev().take_while(|(st, _)| st.model == epoch_model)
             .last().map_or(now, |(_, at)| *at);
         model_swap::update_look_for_model(
             &mut p.look_epoch,
-            s.model,
+            advertised,
             model,
             invalid_advertised,
             arriving,
             view.look_received.get(id).copied(),
-            view.looks.get(id),
+            // Their outfit is the nude model's: a stand-in wears its own.
+            view.looks.get(id).filter(|_| !stood_in),
             view.look_variants.get(id),
             &mut p.look,
             &mut p.look_variants,
@@ -3557,7 +3561,8 @@ pub fn tick_npcs(m: &Mod, view: &View) -> Vec<Impact> {
         let rtt = view.player_rtt.get(&o.owner).copied();
         let ahead = lead(rtt, history.back().is_some_and(|(s, _)| s.vehicle != 0));
         let Some(s) = sample_body(view, true, *id, history, now, ahead, 0.0) else { continue };
-        let model = if world::model_valid(m, o.model) { o.model } else { continue };
+        let shown = crate::hide_nudity::shown(o.model);
+        let model = if world::model_valid(m, shown) { shown } else { continue };
         let mut p = puppets().by_object.remove(id).unwrap_or_else(Puppet::new);
         let _damage = crate::damage::observe(p.vehicle.guid(), view, EntityRef::Object(*id), history);
         // Observe the previous body before step can replace it. No seating or motion calls.

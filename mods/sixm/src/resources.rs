@@ -2334,6 +2334,7 @@ pub fn unload(m: &Mod) {
         rt.placed_peds.unload(m);
         crate::ped_hide::unload(m);
     });
+    crate::hide_nudity::unload(m);
 }
 
 /// What runs, for `mod sixm resources`.
