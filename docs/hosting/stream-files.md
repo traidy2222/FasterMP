@@ -44,7 +44,8 @@ lists them, and a later build of the game puts them to use.
 A model file (`.s6mo`) in `stream/` stays on the server like any other file. A
 server's models go in the resource's `models` list instead
 ([own models from a server](../modding/own-models.md#from-a-server)).
- A `.ztd` only
+
+A `.ztd` only
 replaces a texture the game already has, it does not add a new name. The file
 names are
 [limited](../modding/stream-files.md), and the server checks each file's
