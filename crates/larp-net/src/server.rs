@@ -129,6 +129,9 @@ pub struct ServerOptions {
     pub console: crate::proto::ConsoleAccess,
     /// Server-side god mode detection mode (default: off; opt-in `log` or `kick`).
     pub anticheat: AnticheatMode,
+    /// `[discord] app`: the server's own Discord application, sent in the
+    /// welcome. None: players' Discord shows SixM's stock words.
+    pub discord: Option<u64>,
 }
 
 /// How a server takes Fluxer passes. The server list's are always taken.
@@ -221,7 +224,7 @@ pub fn reach(kind: ImpactKind) -> f32 {
 
 impl Default for ServerOptions {
     fn default() -> Self {
-        ServerOptions { console: Default::default(), bind: SocketAddr::from(([0, 0, 0, 0], crate::proto::DEFAULT_PORT)), max_players: 64, builds: BuildPolicy::default(), world: World::default(), cert: None, event_limit: Some(Limit::default()), character_names: None, introduce: None, behind_router: false, held: false, wanted: true, compact_voice: true, idle: true, fluxer: None, anticheat: AnticheatMode::Off }
+        ServerOptions { console: Default::default(), bind: SocketAddr::from(([0, 0, 0, 0], crate::proto::DEFAULT_PORT)), max_players: 64, builds: BuildPolicy::default(), world: World::default(), cert: None, event_limit: Some(Limit::default()), character_names: None, introduce: None, behind_router: false, held: false, wanted: true, compact_voice: true, idle: true, fluxer: None, anticheat: AnticheatMode::Off, discord: None }
     }
 }
 
@@ -718,6 +721,8 @@ impl ObjectRelay {
 struct Hub {
     /// [`ServerOptions::console`].
     console: crate::proto::ConsoleAccess,
+    /// [`ServerOptions::discord`].
+    discord: Option<u64>,
     /// Cars a server script made (`spawn_car`): no player may drop one,
     /// whoever drives it now.
     script_cars: std::collections::HashSet<u32>,
@@ -2217,6 +2222,7 @@ pub async fn start_with_rules(options: ServerOptions, file: Option<std::path::Pa
         resources: BTreeMap::new(),
         held: options.held,
         console: options.console,
+        discord: options.discord,
         script_cars: Default::default(),
         wanted: options.wanted,
         idle: options.idle,
@@ -3699,8 +3705,10 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
     let required = hub(&shared).fluxer.clone().filter(|o| o.required);
     // Files are offered only to a game that offered to take them.
     let streams = crate::world::accepted(mod_v1).is_some_and(|b| b & crate::world::STREAM_FILES != 0);
+    // FasterMP's own sounds only to a game that said it uses them.
+    let takes = crate::streams::Takes::of(crate::world::accepted(mod_v1).unwrap_or(0));
     let store = hub(&shared).streams.clone();
-    let offer = store.offer(streams);
+    let offer = store.offer(streams, takes);
     let catalogue = offer.as_ref().map(|o| o.json.clone());
     waiting.until(write_msg(&mut send, &ServerMsg::Challenge {
         nonce: tls::hex(&nonce),
@@ -3777,7 +3785,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
         // Serialize the snapshot comparison and ID allocation with stream publication.
         // No network or disk waits while either lock is held.
         let _catalogue = if streams {
-            Some(store.admission(&offer)?)
+            Some(store.admission(&offer, takes)?)
         } else { None };
         // The pre-proof check is only a fast rejection. Reserve under this
         // lock together with admission, after proving the player's identity.
@@ -3811,6 +3819,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
             id: next_id, players: others, world: world_for_peer(h.world_now(), bits.unwrap_or(0)),
             objects: Vec::new(), resources, street_session, things, mod_v1: bits, vehicle_looks: Some(true),
             same_build: builds.same.then_some(crate::BUILD),
+            discord: h.discord,
         };
         let base = crate::proto::checked_body(&welcome, crate::proto::MAX_MESSAGE).map_err(|e| e.to_string())?.len();
         // A Fluxer name is the account's, not a character name to claim.
@@ -4798,7 +4807,7 @@ fn a_server_without_wanted_levels_leaves_shared_wanted_out() {
     let all = offer();
     assert_eq!(welcome_bits(all, true, true), all);
     assert_ne!(welcome_bits(all, true, true).unwrap() & SHARED_WANTED, 0);
-    assert_eq!(welcome_bits(all, false, true), Some(SHOVE | COMPACT_POSE | COMPACT_STATE | CAR_LOOKS | crate::world::LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | crate::world::EMPTY_WORLD | crate::world::STREAM_FILES | crate::world::STATION_AUDIO | crate::world::PHONE_HELD | crate::world::LOCAL_POPULATION | crate::world::GRAPPLE));
+    assert_eq!(welcome_bits(all, false, true), Some(SHOVE | COMPACT_POSE | COMPACT_STATE | CAR_LOOKS | crate::world::LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | crate::world::EMPTY_WORLD | crate::world::STREAM_FILES | crate::world::STATION_AUDIO | crate::world::PHONE_HELD | crate::world::LOCAL_POPULATION | crate::world::GRAPPLE | crate::world::STREAM_SOUNDS));
     assert_eq!(welcome_bits(Some(SHARED_WANTED), true, true), Some(SHARED_WANTED));
     assert_eq!(welcome_bits(Some(SHARED_WANTED), false, true), None, "nothing left: as an old server");
     assert_eq!(welcome_bits(None, true, true), None);
@@ -4855,7 +4864,7 @@ fn welcome_keeps_small_bytes_and_spills_a_busy_zone_once_before_changes() {
         console: Some(crate::proto::console::ALL),
         id: 25, players: vec![PlayerInfo { id: 1, name: "quoted \"text\"".into(), key: "a".repeat(64), fluxer: Some("1".repeat(20)) }],
         world: World::default(), objects, things: None, street_session: Some(123), mod_v1: Some(1), vehicle_looks: Some(true),
-        same_build: None,
+        same_build: None, discord: None,
         resources: vec![ResourceRef { name: "chat".into(), hash: "b".repeat(64) }],
     };
     let all: Vec<_> = (0..4992u32).map(|i| NetObject { auto_place: false,
@@ -5098,7 +5107,7 @@ mod car_looks_tests {
         assert!(!upload.parts_complete);
         let mut hello = ServerMsg::Welcome { console: None, id: 3, players: vec![], world: World::default(),
             objects: vec![object.clone()], resources: vec![], things: None, street_session: None,
-            mod_v1: None, vehicle_looks: Some(true), same_build: None };
+            mod_v1: None, vehicle_looks: Some(true), same_build: None, discord: None };
         project_looks(&mut hello, old);
         let ServerMsg::Welcome { objects, .. } = hello else { panic!() };
         assert_eq!(objects[0].looks.as_ref(), Some(&upload));
