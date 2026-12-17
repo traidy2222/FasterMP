@@ -26,13 +26,18 @@ pub const EMPTY_WORLD: u32 = 1024;
 /// only to a connection that offered this bit, and the bit is offered only by a game that has
 /// somewhere to keep them.
 pub const STREAM_FILES: u32 = 2048;
+/// A game that plays the server's own radio station: the server sends it the
+/// station's audio ([`crate::proto::encode_station_audio`]) while it is in or
+/// near a car tuned to it, and tells it the station's name (`sixm:station`). A
+/// player who turned server radio off withholds it, and gets neither.
+pub const STATION_AUDIO: u32 = 4096;
 /// The state of the phone in a player's hand, in their states
 /// ([`crate::proto::PlayerState::phone`], the `"PH01"` extension): a game
 /// that sends it and shows it on the copies of others.
-pub const PHONE_HELD: u32 = 4096;
-const ENABLED: u32 = SHOVE | COMPACT_POSE | COMPACT_STATE | SHARED_WANTED | CAR_LOOKS | LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | EMPTY_WORLD | STREAM_FILES | PHONE_HELD; // MAP stays off
+pub const PHONE_HELD: u32 = 8192;
+const ENABLED: u32 = SHOVE | COMPACT_POSE | COMPACT_STATE | SHARED_WANTED | CAR_LOOKS | LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | EMPTY_WORLD | STREAM_FILES | STATION_AUDIO | PHONE_HELD; // MAP stays off
 /// Every feature, MAP too. A new one goes here as well.
-const FEATURES: [u32; 12] = [MAP, SHOVE, COMPACT_POSE, COMPACT_STATE, SHARED_WANTED, CAR_LOOKS, LARGE_LOOKS, COMPACT_VOICE, RADIO_VOICE, EMPTY_WORLD, STREAM_FILES, PHONE_HELD];
+const FEATURES: [u32; 13] = [MAP, SHOVE, COMPACT_POSE, COMPACT_STATE, SHARED_WANTED, CAR_LOOKS, LARGE_LOOKS, COMPACT_VOICE, RADIO_VOICE, EMPTY_WORLD, STREAM_FILES, STATION_AUDIO, PHONE_HELD];
 // Each feature is a bit of its own: none is two bits, two never share one, and none is left out.
 const _: () = {
     let (mut i, mut all) = (0, 0);
@@ -116,7 +121,7 @@ mod tests {
         assert_eq!(negotiate(0, Some(MAP)), None);
         assert_eq!(negotiate(MAP, Some(2)), None);
         assert_eq!(negotiate(MAP, Some(u32::MAX)), Some(MAP));
-        assert_eq!(offer(), Some(SHOVE | COMPACT_POSE | COMPACT_STATE | SHARED_WANTED | CAR_LOOKS | LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | EMPTY_WORLD | STREAM_FILES | PHONE_HELD));
+        assert_eq!(offer(), Some(SHOVE | COMPACT_POSE | COMPACT_STATE | SHARED_WANTED | CAR_LOOKS | LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | EMPTY_WORLD | STREAM_FILES | STATION_AUDIO | PHONE_HELD));
         let old = COMPACT_POSE | COMPACT_STATE;
         assert_eq!(accepted(Some(old)), Some(old));
         assert_eq!(negotiate(old, offer()), Some(old));
@@ -147,7 +152,7 @@ mod tests {
         // answer has no car looks, so the new client sees it was not agreed.
         assert_eq!(offer().unwrap() & before, before);
         assert_eq!(offer_without(0), offer());
-        assert_eq!(offer_without(CAR_LOOKS), Some(before | SHARED_WANTED | SHOVE | LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | EMPTY_WORLD | STREAM_FILES | PHONE_HELD));
+        assert_eq!(offer_without(CAR_LOOKS), Some(before | SHARED_WANTED | SHOVE | LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | EMPTY_WORLD | STREAM_FILES | STATION_AUDIO | PHONE_HELD));
     }
     #[test]
     fn compact_voice_needs_both_sides() {
@@ -199,6 +204,18 @@ mod tests {
         assert_eq!(accepted(Some(with)).unwrap() & STREAM_FILES, STREAM_FILES);
         assert_eq!(accepted(Some(STREAM_FILES)), Some(STREAM_FILES), "a bit of its own: it does not ride on another");
         assert_eq!(STREAM_FILES.count_ones(), 1);
+    }
+    #[test]
+    fn station_audio_needs_both_sides() {
+        // A player who turned server radio off withholds it; the server then never answers with it.
+        let without = offer_without(STATION_AUDIO).unwrap();
+        assert_eq!(without & STATION_AUDIO, 0);
+        assert_eq!(accepted(Some(without)).unwrap() & STATION_AUDIO, 0);
+        // An old game offers no such bit; an old server answers without it.
+        assert_eq!(accepted(Some(COMPACT_POSE)).unwrap() & STATION_AUDIO, 0);
+        assert_eq!(negotiate(COMPACT_POSE | COMPACT_STATE, offer()).unwrap() & STATION_AUDIO, 0);
+        assert_eq!(accepted(offer()).unwrap() & STATION_AUDIO, STATION_AUDIO);
+        assert_eq!(accepted(Some(STATION_AUDIO)), Some(STATION_AUDIO), "a bit of its own: it does not ride on another");
     }
     #[test]
     fn snapshot_checks() {
