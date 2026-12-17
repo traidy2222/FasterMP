@@ -3391,7 +3391,11 @@ impl Starts {
                 self.swept = Some(now);
             }
             if self.kept.len() >= STARTS_KEPT {
-                return false;
+                // Full of addresses still in their turn (thousands at once,
+                // most likely made up): a new one goes on uncounted, as before
+                // this limit, rather than every new player being shut out.
+                // The waiting line's own limits still hold.
+                return true;
             }
         }
         let fresh = Bucket {
@@ -3608,13 +3612,15 @@ fn too_many_addresses_are_kept_down_to_so_many() {
     for i in 0..STARTS_KEPT as u32 {
         assert!(starts.start(at(i), now));
     }
+    // Full: a new address isn't shut out (a flood of made-up addresses must
+    // not keep real players away), and isn't kept either.
     assert!(
-        !starts.start(at(u32::MAX), now),
-        "full, and none has a handshake back"
+        starts.start(at(u32::MAX), now),
+        "full, and none has a handshake back: let in uncounted"
     );
     assert!(
-        !starts.start(at(u32::MAX - 1), now + Duration::from_millis(1)),
-        "not swept again so soon"
+        starts.start(at(u32::MAX - 1), now + Duration::from_millis(1)),
+        "not swept again so soon, still let in"
     );
     assert_eq!(starts.kept.len(), STARTS_KEPT);
     // What is kept keeps its count: a turn is the most.
