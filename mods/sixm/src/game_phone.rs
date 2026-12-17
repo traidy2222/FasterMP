@@ -52,10 +52,9 @@ pub const GALLERY: u32 = 0x1A7E_17BC;
 const MOST_TAKEN: usize = 16;
 
 /// The 14 tiles of the home grid in free roam, in the grid's order
-/// (build 194, 2026-12-17): WhatUp, two apps not yet named, Contacts,
-/// Camera, one not yet named, Fitness, Gallery, Snapmatic, News, Weather,
-/// two not yet named (`c55f9698` puts the phone in state 0, a call, as it
-/// opens), Settings.
+/// (build 194, 2026-12-17): WhatUp, Scooter Bros, RydeMe, Contacts, Camera,
+/// BuckMe, Fitness, Gallery, Snapmatic, News, Weather, Vice City Real Estate,
+/// WAiNK (it puts the phone in state 0, a call, as it opens), Settings.
 pub const STOCK_APPS: [u32; 14] = [
     0xDE4C_1007,
     0xBB08_193C,
