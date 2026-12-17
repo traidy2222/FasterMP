@@ -71,6 +71,7 @@ mod resources;
 mod scaffold;
 mod restart;
 mod store;
+mod station;
 mod database;
 mod weather;
 

@@ -37,6 +37,7 @@ pub mod proto;
 pub mod same_build;
 pub mod world;
 pub mod server;
+pub mod station;
 pub mod streams;
 pub mod update;
 pub mod tls;
@@ -2293,7 +2294,7 @@ mod tests {
         let c = Client::connect(&server.addr.to_string(), "off", Identity::generate().unwrap()).unwrap();
         let v = wait_for(&c, |v| v.id.is_some());
         assert_eq!(v.mod_bits & world::SHARED_WANTED, 0, "the game keeps the police away");
-        assert_eq!(v.mod_bits, world::SHOVE | world::COMPACT_POSE | world::COMPACT_STATE | world::CAR_LOOKS | world::LARGE_LOOKS | world::COMPACT_VOICE | world::RADIO_VOICE | world::EMPTY_WORLD, "the other features stay");
+        assert_eq!(v.mod_bits, world::SHOVE | world::COMPACT_POSE | world::COMPACT_STATE | world::CAR_LOOKS | world::LARGE_LOOKS | world::COMPACT_VOICE | world::RADIO_VOICE | world::EMPTY_WORLD | world::STATION_AUDIO, "the other features stay");
         // The default server takes it up.
         let (_rt, _on, addr) = serve();
         let c = Client::connect(&addr, "on", Identity::generate().unwrap()).unwrap();
@@ -3013,6 +3014,94 @@ mod tests {
         assert!(!near.view().player_radios.contains_key(&ia), "passenger cannot publish player radio");
 
         drop((a, near, far, server));
+    }
+
+    /// The server's own station: its name reaches the games that take it, and
+    /// its audio goes only to those in or near a car whose radio names it.
+    #[test]
+    fn station_audio_goes_to_those_near_a_tuned_car() {
+        use crate::proto::SERVER_STATION_HASH;
+        let (_rt, server, addr) = serve();
+        let h = server.handle();
+        let join = |n| Client::connect(&addr, n, Identity::generate().unwrap()).unwrap();
+        let (a, near, far) = (join("driver"), join("near"), join("far"));
+        // A bot takes no station; nor does a player who turned server radio off.
+        let bot = Client::connect_bot(&addr, "bot", Identity::generate().unwrap()).unwrap();
+        let ia = wait_for(&a, |v| v.players.len() == 3).id.unwrap();
+        for c in [&near, &far, &bot] {
+            wait_for(c, |v| v.players.len() == 3);
+        }
+        assert_ne!(a.view().mod_bits & world::STATION_AUDIO, 0);
+        assert_eq!(bot.view().mod_bits & world::STATION_AUDIO, 0);
+        let told = |c: &Client, want: serde_json::Value| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if c.events().iter().any(|e| matches!(e, Event::Script { name, args } if name == crate::station::STATION_EVENT && args == &vec![want.clone()])) {
+                    return true;
+                }
+                if Instant::now() > deadline { return false; }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+
+        a.send_state(PlayerState { seq: 1, pos: [0.0; 3], vehicle: 0xABC, seat: -1, flags: flags::IN_VEHICLE | flags::DRIVER, ..PlayerState::default() });
+        near.send_state(PlayerState { seq: 1, pos: [12.0, 0.0, 0.0], ..PlayerState::default() });
+        far.send_state(PlayerState { seq: 1, pos: [crate::station::STATION_RANGE + 40.0, 0.0, 0.0], ..PlayerState::default() });
+        bot.send_state(PlayerState { seq: 1, pos: [3.0, 0.0, 0.0], ..PlayerState::default() });
+        wait_for(&near, |v| v.states.contains_key(&ia));
+        wait_for(&far, |v| v.states.len() == 3);
+
+        // No station on the air: nothing is heard, whatever a car says.
+        let tuned = VehicleRadio { flags: RADIO_ENABLED, station_hash: SERVER_STATION_HASH, ..Default::default() };
+        a.send_radio(EntityRef::Player(0), 1, tuned);
+        wait_for(&near, |v| v.player_radios.contains_key(&ia));
+        assert!(!h.station_heard());
+        assert_eq!(h.send_station_audio(1, &[0x78, 1, 2]), 0);
+
+        h.set_station(Some("Test FM".into()));
+        assert!(told(&near, serde_json::json!("Test FM")));
+        assert!(told(&far, serde_json::json!("Test FM")), "everyone who takes it is told, near a car or not");
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!bot.events().iter().any(|e| matches!(e, Event::Script { name, .. } if name == crate::station::STATION_EVENT)));
+
+        // The driver and the one near hear it; the far one and the bot don't.
+        // (A player's own car plays only while their state says they drive it.)
+        a.send_state(PlayerState { seq: 2, pos: [0.0; 3], vehicle: 0xABC, seat: -1, flags: flags::IN_VEHICLE | flags::DRIVER, ..PlayerState::default() });
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(h.station_heard());
+        let mut sent = 0;
+        for seq in 0..5 {
+            sent = h.send_station_audio(seq, &[0x78, seq as u8, 9]);
+        }
+        assert_eq!(sent, 2);
+        let heard = |c: &Client| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut got = Vec::new();
+            while got.len() < 5 && Instant::now() < deadline {
+                got.extend(c.take_station_audio().into_iter().map(|(seq, opus, _)| (seq, opus.to_vec())));
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            got
+        };
+        let got = heard(&near);
+        assert_eq!(got.len(), 5, "datagrams on loopback");
+        assert!(got.contains(&(4, vec![0x78, 4, 9])));
+        assert_eq!(heard(&a).len(), 5);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(far.take_station_audio().is_empty());
+        assert!(bot.take_station_audio().is_empty());
+
+        // Another station on the car: no one hears the server's any more
+        // (once the audience is worked out again).
+        a.send_radio(EntityRef::Player(0), 2, VehicleRadio { station_hash: 0x1111_2222, ..tuned });
+        wait_for(&near, |v| v.player_radios.get(&ia).is_some_and(|r| r.0 == 2));
+        std::thread::sleep(crate::station::AUDIENCE_EVERY + Duration::from_millis(50));
+        assert!(!h.station_heard());
+
+        // Off the air: games are told so.
+        h.set_station(None);
+        assert!(told(&near, serde_json::Value::Null));
+        drop((a, near, far, bot, server));
     }
 
     #[test]

@@ -372,6 +372,9 @@ struct Peer {
     voice_channels: Vec<(u32, VoiceHow)>,
     /// What they were told of their radio.
     radio_tell: RadioTell,
+    /// What they were told of the server's own radio station
+    /// ([`crate::station::tell`]).
+    station_told: Option<Option<String>>,
     /// Whom they hear talking: who, when last, how far.
     voice_heard: Vec<(u32, Instant, f32)>,
     /// What goes to them of what is near, and how often.
@@ -722,6 +725,10 @@ struct Hub {
     quiet_zones: std::collections::BTreeSet<u32>,
     /// Where a new player starts, as the last script to set it asked.
     start_zone: Option<StartZone>,
+    /// The server's own radio station: its name and the cars that play it.
+    station: crate::station::Station,
+    /// Who hears the station, and since when ([`crate::station::AUDIENCE_EVERY`]).
+    station_audience: Option<(Instant, Vec<(quinn::Connection, Outbox)>)>,
 }
 
 /// A server script's choice of the zone new players start in. `holder` is
@@ -1090,6 +1097,59 @@ impl Hub {
             .map(|(_, p)| (p.conn.clone(), p.out.clone()))
             .collect();
         Some((stamped, epoch, out))
+    }
+
+    /// Tells each welcomed game that takes the server's station
+    /// ([`crate::world::STATION_AUDIO`]) its name, or that there is none, when
+    /// that is not what it was told last.
+    fn tell_station(&mut self) {
+        let name = self.station.name.clone();
+        for p in self.peers.values_mut() {
+            if !p.announced || p.mod_bits & crate::world::STATION_AUDIO == 0 {
+                continue;
+            }
+            if let Some(arg) = crate::station::tell(&mut p.station_told, &name) {
+                let _ = p.tx.send(ServerMsg::Event { name: crate::station::STATION_EVENT.to_owned(), args: vec![arg] });
+            }
+        }
+    }
+
+    /// Who hears the server's station now ([`crate::station::audience`]),
+    /// worked out again once in [`crate::station::AUDIENCE_EVERY`].
+    fn station_audience(&mut self, now: Instant) -> Vec<(quinn::Connection, Outbox)> {
+        if self.station.name.is_none() {
+            self.station_audience = None;
+            return Vec::new();
+        }
+        if let Some((at, list)) = &self.station_audience
+            && now.saturating_duration_since(*at) < crate::station::AUDIENCE_EVERY
+        {
+            return list.clone();
+        }
+        let cars: Vec<crate::station::Playing> = self.station.cars(now).into_iter().filter_map(|car| match car {
+            EntityRef::Player(driver) => {
+                let p = self.peers.get(&driver)?;
+                let pos = crate::station::own_car_at(p.pos, p.car, now)?;
+                Some(crate::station::Playing { zone: p.zone, pos, object: None })
+            }
+            EntityRef::Object(oid) => {
+                let o = self.objects.get(&oid).filter(|o| o.kind == ObjectKind::Vehicle)?;
+                Some(crate::station::Playing { zone: self.zone_of(o.owner), pos: o.pos, object: Some(oid) })
+            }
+        }).collect();
+        let ears: Vec<crate::station::Ear> = self.peers.iter().map(|(&id, p)| crate::station::Ear {
+            id,
+            zone: p.zone,
+            pos: p.pos,
+            riding: p.seat_parent,
+            takes: p.announced && p.mod_bits & crate::world::STATION_AUDIO != 0,
+        }).collect();
+        let list: Vec<(quinn::Connection, Outbox)> = crate::station::audience(&cars, &ears)
+            .into_iter()
+            .filter_map(|id| self.peers.get(&id).map(|p| (p.conn.clone(), p.out.clone())))
+            .collect();
+        self.station_audience = Some((now, list.clone()));
+        list
     }
 
     /// Who gets player `id`'s state: the [`Self::state_audience`], and once in
@@ -1586,6 +1646,43 @@ impl Handle {
         result
     }
 
+    /// A line in the server's log.
+    pub fn say(&self, line: &str) {
+        (self.log)(line.to_owned());
+    }
+
+    /// Puts the server's own radio station on the air under `name`, or takes
+    /// it off (`None`). Every game that takes it is told within a second.
+    pub fn set_station(&self, name: Option<String>) {
+        let mut h = hub(&self.hub);
+        h.station.name = name;
+        h.station_audience = None;
+        h.tell_station();
+    }
+
+    /// Whether anyone hears the server's station now: someone whose game
+    /// takes it is in or near a car tuned to it.
+    pub fn station_heard(&self) -> bool {
+        !hub(&self.hub).station_audience(Instant::now()).is_empty()
+    }
+
+    /// Sends one frame of the station (one Opus packet, 48 kHz mono, 20 ms) to
+    /// everyone who hears it; to how many.
+    pub fn send_station_audio(&self, seq: u32, opus: &[u8]) -> usize {
+        if !(1..=crate::proto::MAX_OPUS_VOICE).contains(&opus.len()) {
+            return 0;
+        }
+        let audience = hub(&self.hub).station_audience(Instant::now());
+        if audience.is_empty() {
+            return 0;
+        }
+        let packet = bytes::Bytes::from(crate::proto::encode_station_audio(seq, opus));
+        for (c, outbox) in &audience {
+            outbox.direct(c, Lane::Voice, packet.clone());
+        }
+        audience.len()
+    }
+
     /// Change voice policy and reset session modes on resource start/stop.
     pub fn set_voice_policy(&self, policy: Option<VoicePolicy>) {
         let mut h = hub(&self.hub);
@@ -1955,6 +2052,8 @@ pub async fn start_with_rules(options: ServerOptions, file: Option<std::path::Pa
         script_looks_sent: Instant::now(),
         quiet_zones: Default::default(),
         start_zone: None,
+        station: crate::station::Station::default(),
+        station_audience: None,
         event_limit: options.event_limit,
         character_names,
         fluxer: options.fluxer.clone().map(Arc::new),
@@ -2053,6 +2152,7 @@ async fn keep(shared: Shared, log: Log) {
             h.sync_things();
             let now = Instant::now();
             for p in h.peers.values_mut() { p.sync_radio(now); }
+            h.tell_station();
             let at: Vec<(u32, [f32; 3])> = h.peers.iter().filter_map(|(id, p)| p.pos.map(|q| (*id, q))).collect();
             let before: BTreeMap<u32, Option<u32>> = h.peers.iter().map(|(id, p)| (*id, p.population.and_then(|(l, _)| l))).collect();
             let cars: Vec<RideCar> = h.peers.iter().filter_map(|(id, p)| {
@@ -3340,6 +3440,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
             voice_wideband:false,
             voice_channels: Vec::new(),
             radio_tell: RadioTell::default(),
+            station_told: None,
             voice_heard: Vec::new(),
             feed: Feed::default(),
             out: Outbox::new(conn.clone(), GATHER),
@@ -3849,7 +3950,16 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                         if !radio.track_time_valid() {
                             continue;
                         }
-                        let relay = hub(&shared).radio_audience(id, conn.stable_id(), target, Instant::now());
+                        let relay = {
+                            let mut h = hub(&shared);
+                            let now = Instant::now();
+                            let relay = h.radio_audience(id, conn.stable_id(), target, now);
+                            // Whether this car plays the server's own station now.
+                            if let Some((stamped, ..)) = &relay {
+                                h.station.note(*stamped, &radio, now);
+                            }
+                            relay
+                        };
                         if let Some((stamped, epoch, others)) = relay {
                             // A shared car carries its owner and ownership epoch, so a
                             // peer can drop what an earlier owner, or an earlier period
@@ -4131,7 +4241,7 @@ fn a_server_without_wanted_levels_leaves_shared_wanted_out() {
     let all = offer();
     assert_eq!(welcome_bits(all, true, true), all);
     assert_ne!(welcome_bits(all, true, true).unwrap() & SHARED_WANTED, 0);
-    assert_eq!(welcome_bits(all, false, true), Some(SHOVE | COMPACT_POSE | COMPACT_STATE | CAR_LOOKS | crate::world::LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | crate::world::EMPTY_WORLD | crate::world::STREAM_FILES));
+    assert_eq!(welcome_bits(all, false, true), Some(SHOVE | COMPACT_POSE | COMPACT_STATE | CAR_LOOKS | crate::world::LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | crate::world::EMPTY_WORLD | crate::world::STREAM_FILES | crate::world::STATION_AUDIO));
     assert_eq!(welcome_bits(Some(SHARED_WANTED), true, true), Some(SHARED_WANTED));
     assert_eq!(welcome_bits(Some(SHARED_WANTED), false, true), None, "nothing left: as an old server");
     assert_eq!(welcome_bits(None, true, true), None);

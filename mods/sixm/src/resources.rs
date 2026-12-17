@@ -32,6 +32,8 @@
 //!   ones it had go back when the resource lets go); `teleport.player(who)`: go to a player, as `/tp who` does. A
 //!   resource that registers `tp` gets every `/tp`, the console's too;
 //! - `files.read(path)`: a file the resource sent;
+//! - `station.name()`, `station.tuned()`, `station.tune(on)`: the server's
+//!   own radio station in the car we drive (`server_radio`);
 //! - events `tick` (each frame), `player_joined(p)`, `player_left(p)`,
 //!   `player_died(p, death)`, `player_respawned(p)` (other players'),
 //!   `server_notice(text)`, `resource_started(name)`.
@@ -3750,6 +3752,20 @@ impl Runtime {
             })?;
         }
         car_functions(vm, &self.shared, m)?;
+        // The server's own radio station (`server_radio`): its name (nil with
+        // none on the air, or with server radio switched off here), whether
+        // the car is tuned to it, and tuning the car we drive.
+        vm.function("station", "name", |_, ()| Ok(crate::server_radio::name()))?;
+        vm.function("station", "tuned", |_, ()| Ok(crate::server_radio::tuned()))?;
+        {
+            let m = m.clone();
+            vm.function("station", "tune", move |_, on: bool| {
+                Ok(match crate::server_radio::tune(&m, on) {
+                    Ok(()) => (true, None),
+                    Err(why) => (false, Some(why)),
+                })
+            })?;
+        }
         // Only the server's god resource, which lets admins alone ask.
         if b.name == crate::god::RESOURCE {
             let shared = self.shared.clone();
