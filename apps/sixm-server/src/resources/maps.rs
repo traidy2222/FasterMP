@@ -188,7 +188,7 @@ mod tests {
         std::fs::create_dir(dir.join("maps")).unwrap();
         let p = "maps/demo.map.json";
         let m: Manifest = toml::from_str(r#"maps = ["maps/demo.map.json"]"#).unwrap();
-        let build = || super::super::client_bundle("demo", &dir, &m, None);
+        let build = || super::super::client_bundle("demo", &dir, &m, None, &Default::default());
         std::fs::write(dir.join(p), DATA).unwrap();
         let bundle = build().unwrap();
         assert_eq!(bundle.files[p], DATA);
