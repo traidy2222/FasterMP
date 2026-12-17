@@ -40,8 +40,9 @@ player's game before it is used (see
 one that fails a check does not start, and the console says why. They go only to
 a game that says it uses them; an older game gets the textures alone and joins
 as before. Games use models from this build on (see
-[Own models](../modding/own-models.md#as-a-download-s6mo)). **No game plays sounds
-yet**: the server checks and lists them, and a later build of the game plays them. A `.ztd` only
+[Own models](../modding/own-models.md#as-a-download-s6mo)) and play sounds when
+the resource's client scripts ask (`sound.play`), unless the player turned
+servers' sounds off. A `.ztd` only
 replaces a texture the game already has, it does not add a new name. The file
 names are
 [limited](../modding/stream-files.md), and the server checks each file's
