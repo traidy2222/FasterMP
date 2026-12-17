@@ -55,9 +55,9 @@ see [Stream data for script authors](../modding/stream-files.md).
 
 ## What the player sees
 
-The game says in the console and a notification that the server sends game
-files, not scripts, which replace the game's own while they are on it, and asks
-before anything is downloaded, whatever the size. `streams download CODE`
+The game says in the console and a notification that the server sends files
+for its resources, not scripts (textures that replace the game's own and sounds
+its scripts play, while they are on it), and asks before anything is downloaded, whatever the size. `streams download CODE`
 accepts, `streams without CODE` joins without (optional files only), `streams
 cancel` stops. A prompt expires after three minutes. Approval covers only the
 selected required or optional group, the exact catalogue and this TLS

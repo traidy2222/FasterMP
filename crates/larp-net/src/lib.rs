@@ -2450,7 +2450,7 @@ mod tests {
         let downloads = new.downloads.clone().unwrap();
         until(|| downloads.status(false).is_some_and(|s| s.contains("CODE")));
         let asked = downloads.status(false).unwrap();
-        assert!(asked.contains("game files, not scripts"), "{asked}");
+        assert!(asked.contains("files for its resources, not scripts"), "{asked}");
         let code = asked.rsplit("CODE ").next().unwrap().to_owned();
         assert!(downloads.answer("download", "not the code").is_err());
         downloads.answer("download", &code).unwrap();
