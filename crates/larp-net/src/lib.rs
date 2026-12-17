@@ -2467,6 +2467,47 @@ mod tests {
     }
 
     #[test]
+    fn models_and_sounds_go_only_to_a_game_that_takes_them() {
+        let dir = std::env::temp_dir().join(format!("sixm-stream-safe-{}", std::process::id()));
+        let res = dir.join("res");
+        std::fs::create_dir_all(res.join("stream").join("music")).unwrap();
+        let model = streams::model::encode(&[streams::model::tests::diamond(0, 0)]).unwrap();
+        let sound = streams::sound::tests::tone(2, 0.4);
+        std::fs::write(res.join("stream").join("blips.ztd"), little_ztd()).unwrap();
+        std::fs::write(res.join("stream").join("kiosk.s6mo"), &model).unwrap();
+        std::fs::write(res.join("stream").join("music").join("intro.opus"), &sound).unwrap();
+        let (_rt, server, addr) = serve();
+        let store = server.handle().streams();
+        let files = store.scan("shop", &res, true, false).unwrap();
+        store.publish(store.preflight("shop", files).unwrap()).unwrap();
+        let take = |c: &Client| {
+            let downloads = c.downloads.clone().unwrap();
+            until(|| downloads.status(false).is_some_and(|s| s.contains("CODE")));
+            let code = downloads.status(false).unwrap().rsplit("CODE ").next().unwrap().to_owned();
+            downloads.answer("download", &code).unwrap();
+            until(|| downloads.status(false).is_some_and(|s| s.contains("verified")));
+            let mut got: Vec<_> = downloads.take_staged().into_iter().map(|s| (s.path, std::fs::read(s.file).unwrap())).collect();
+            got.sort();
+            got
+        };
+        // A game from before: the texture alone, and in.
+        let older = Client::connect_streaming_textures(&addr, "older", Identity::generate().unwrap(), dir.join("older")).unwrap();
+        assert!(wait_for(&older, |v| v.id.is_some()).id.is_some());
+        assert_eq!(wait_for(&older, |v| v.id.is_some()).mod_bits & world::SAFE_STREAMS, 0);
+        assert_eq!(take(&older), vec![("blips.ztd".to_owned(), little_ztd())]);
+        // A game that takes them: all three, whole.
+        let newer = Client::connect_streaming(&addr, "newer", Identity::generate().unwrap(), None, None, false, dir.join("newer")).unwrap();
+        assert_ne!(wait_for(&newer, |v| v.id.is_some()).mod_bits & world::SAFE_STREAMS, 0);
+        assert_eq!(take(&newer), vec![
+            ("blips.ztd".to_owned(), little_ztd()),
+            ("kiosk.s6mo".to_owned(), model.clone()),
+            ("music/intro.opus".to_owned(), sound.clone()),
+        ]);
+        drop((older, newer));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_game_that_offered_joins_a_server_with_no_files_as_before() {
         let (_rt, server, addr) = serve();
         assert_eq!(server.handle().streams().status(), "0 downloads: ");
@@ -2491,7 +2532,7 @@ mod tests {
             let result = store.scan("paint", &dir, true, false).and_then(|files| store.preflight("paint", files)).and_then(|p| store.publish(p));
             std::fs::remove_file(dir.join("stream").join(name)).unwrap();
             result.map(|()| {
-                let offer = store.offer(true);
+                let offer = store.offer(true, true);
                 store.remove("paint");
                 offer.map_or(0, |o| serde_json::from_str::<Vec<serde_json::Value>>(&o.json).unwrap().len())
             })
@@ -2504,6 +2545,16 @@ mod tests {
         assert_eq!(offered("a.zdr", &little_ztd()), Ok(0), "a model stays on the server");
         assert_eq!(offered("a.yft", &[0, 255, 254]), Ok(0), "so do the cars of a resource made for another server");
         assert_eq!(offered("a.rpf", &little_ztd()), Ok(0), "an archive is never sent");
+        assert_eq!(offered("a.awc", &[1, 2, 3]), Ok(0), "nor a sound of the game's");
+        // FasterMP's own kinds are offered, whole and good, or the resource does not start.
+        let model = streams::model::encode(&[streams::model::tests::diamond(0, 0)]).unwrap();
+        assert_eq!(offered("a.s6mo", &model), Ok(1));
+        assert!(offered("a.s6mo", &model[..model.len() - 1]).is_err(), "a model cut short");
+        assert!(offered("a.s6mo", &little_ztd()).is_err());
+        let sound = streams::sound::tests::tone(1, 0.2);
+        assert_eq!(offered("a.opus", &sound), Ok(1));
+        assert!(offered("a.opus", &sound[..sound.len() - 1]).is_err(), "a sound cut short");
+        assert!(offered("a.opus", b"OggS but not really").is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
