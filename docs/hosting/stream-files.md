@@ -44,7 +44,9 @@ downloaded, whatever the size: how many files, how big, and whether they are
 needed to join. **Download** agrees, **Join without them** joins without
 (optional files only) and **Leave this server** disconnects. **Not now** closes
 the browser and leaves the question open: F8 shows it again until it is
-answered or expires. The browser opens once for each offer.
+answered or expires. The browser opens once for each offer, in front of the
+console if that is open, and again on every new connection that asks: after a
+server restart or a reconnect the player sees the question again.
 
 The console and a notification ask too, saying the server sends game files,
 not scripts, which replace the game's own while the player is on it.

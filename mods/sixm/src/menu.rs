@@ -1157,7 +1157,35 @@ fn browser_calls(m: &Mod, servers: &[Listed]) {
         );
     }
 }
+/// What the browser does about a server's files this tick.
+#[derive(Debug, PartialEq, Eq)]
+enum Question {
+    /// Nothing is asked.
+    None,
+    /// A question it hasn't opened for yet: open.
+    Ask,
+    /// Open already, or closed with Not now: F8 shows it again.
+    Asked,
+}
+
 impl State {
+    /// Opens once for each question, and asks again after it ends: answered, expired or the
+    /// connection gone. A server that restarts with the same files offers them under the same
+    /// code, so the code alone would keep a new connection from asking.
+    fn files_question(&mut self, pending: Option<String>) -> Question {
+        match pending {
+            None => {
+                self.files_asked = None;
+                Question::None
+            }
+            Some(code) if self.files_asked.as_ref() == Some(&code) => Question::Asked,
+            Some(code) => {
+                self.files_asked = Some(code);
+                Question::Ask
+            }
+        }
+    }
+
     fn retire_for_fallback(&mut self, use_page: bool) -> bool {
         !use_page && std::mem::take(&mut self.directory_ready)
     }
@@ -1396,16 +1424,20 @@ pub fn tick(m: &Mod) {
     if follow_join(m) {
         return;
     }
-    // A server's files waiting for the player's yes: the browser opens to ask, once for each
-    // offer. Closed without an answer, it stays closed: F8 or the console's `streams` still answer.
-    if let Some(p) = net::download_prompt()
-        && with(|s| s.files_asked.as_deref() != Some(p.code.as_str()))
-    {
-        with(|s| s.files_asked = Some(p.code.clone()));
-        if !is_open() {
-            set_open(m, true);
+    // A server's files waiting for the player's yes: the browser opens to ask.
+    match with(|s| s.files_question(net::download_prompt().map(|p| p.code))) {
+        Question::Ask => {
+            // In front of everything, the console too: a player who doesn't use the console
+            // would otherwise never see it.
+            if console::is_open() {
+                console::set_open(false);
+            }
+            if !is_open() {
+                set_open(m, true);
+            }
+            with(|s| s.rebinds = false);
         }
-        with(|s| s.rebinds = false);
+        Question::Asked | Question::None => {}
     }
     if !is_open() {
         if crate::directory::idle() && !with(|s| std::mem::replace(&mut s.prewarmed, true)) {
@@ -2339,6 +2371,19 @@ mod tests {
         assert_eq!(size_text(320_001), "321 KB");
         assert_eq!(size_text(4_200_000), "4.2 MB");
         assert_eq!(size_text(250_000_000), "250 MB");
+    }
+
+    #[test]
+    fn the_browser_asks_once_a_question_and_again_on_the_next_connection() {
+        let mut s = State::default();
+        let code = || Some("abc".to_owned());
+        assert_eq!(s.files_question(None), Question::None);
+        assert_eq!(s.files_question(code()), Question::Ask);
+        assert_eq!(s.files_question(code()), Question::Asked, "Not now: not opened again");
+        // The server restarts with the same files: the same code on a new connection.
+        assert_eq!(s.files_question(None), Question::None, "the connection is gone");
+        assert_eq!(s.files_question(code()), Question::Ask, "asked again");
+        assert_eq!(s.files_question(Some("def".into())), Question::Ask, "another offer");
     }
 
     #[test]
