@@ -100,11 +100,7 @@ fn oct([x, y, z]: [f32; 3]) -> u32 {
 /// Only the identity remap profile. Keep each cluster's original count,
 /// references, bounds metadata and order. Never move a face across clusters.
 fn triangles(b: &mut [u8], n: usize, p: &Part) -> R<()> {
-    let k = (word(b, 0)? ^ 0x80000000) as usize;
-    let t = word(b, 4)? as usize;
-    if !(1..=2048).contains(&k) || t > MAX_TRIANGLES || word(b, 8)? as usize != n {
-        return Err("unknown triangle header or pair mismatch");
-    }
+    let (_, t) = header(b, n)?;
     fit::budget(
         p,
         fit::Slots {
@@ -113,6 +109,24 @@ fn triangles(b: &mut [u8], n: usize, p: &Part) -> R<()> {
             triangles: t,
         },
     )?;
+    faces(b, n, &p.triangles)
+}
+/// Every face of the stock layout collapsed to a point: nothing drawn, nothing stretched. For a
+/// part whose corners were already ours when its faces turned out not to fit.
+fn collapsed(b: &mut [u8], n: usize) -> R<()> {
+    faces(b, n, &[])
+}
+fn header(b: &[u8], n: usize) -> R<(usize, usize)> {
+    let k = (word(b, 0)? ^ 0x80000000) as usize;
+    let t = word(b, 4)? as usize;
+    if !(1..=2048).contains(&k) || t > MAX_TRIANGLES || word(b, 8)? as usize != n {
+        return Err("unknown triangle header or pair mismatch");
+    }
+    Ok((k, t))
+}
+/// Writes `list` over the stock faces, row by row (rows past its end: collapsed).
+fn faces(b: &mut [u8], n: usize, list: &[[u32; 3]]) -> R<()> {
+    let (k, t) = header(b, n)?;
     let start = 12 + 16 * k;
     let map = start + 4 * t;
     if map + 2 * n > b.len() {
@@ -149,7 +163,7 @@ fn triangles(b: &mut [u8], n: usize, p: &Part) -> R<()> {
                 return Err("bad stock face");
             }
             let mut out = (j as u32) << 21;
-            if let Some(face) = p.triangles.get(row) {
+            if let Some(face) = list.get(row) {
                 for (&v, shift) in face.iter().zip([0, 7, 14]) {
                     let v = v as usize;
                     if !(vi..vi + nv).contains(&v) {
@@ -281,6 +295,8 @@ struct Half {
 pub(super) struct Lazy {
     halves: Vec<Half>,
     corners: Vec<AtomicUsize>,
+    /// Pairs whose faces didn't fit the stock layout: stock from then on.
+    failed: Vec<std::sync::atomic::AtomicBool>,
     off: std::sync::atomic::AtomicBool,
 }
 impl Lazy {
@@ -290,6 +306,7 @@ impl Lazy {
         }
         let pair = self.corners.len();
         self.corners.push(AtomicUsize::new(0));
+        self.failed.push(false.into());
         for (key, corners) in [(s.target.vertices, true), (s.target.indices, false)] {
             self.halves.push(Half {
                 key,
@@ -314,9 +331,10 @@ impl Lazy {
             .enumerate()
             .map(|(i, h)| {
                 format!(
-                    "pair {i} offered points={} triangles={}",
+                    "pair {i} offered points={} triangles={}{}",
                     h[0].offered.load(Relaxed),
-                    h[1].offered.load(Relaxed)
+                    h[1].offered.load(Relaxed),
+                    if self.failed[i].load(Relaxed) { " (faces don't fit the stock part: left stock)" } else { "" }
                 )
             })
             .collect::<Vec<_>>()
@@ -333,7 +351,14 @@ impl Lazy {
             if n == 0 {
                 return None;
             }
-            triangles(&mut out, n, &h.part).ok()?;
+            if triangles(&mut out, n, &h.part).is_err() {
+                // The corners already moved: rather nothing than stock faces stretched over them.
+                // Stock from the next load on.
+                self.failed[h.pair].store(true, Relaxed);
+                let mut none = b.to_vec();
+                collapsed(&mut none, n).ok()?;
+                return Some(none);
+            }
         }
         Some(out)
     }
@@ -351,9 +376,14 @@ impl Find for Lazy {
             .halves
             .iter()
             .find(|h| h.key.len as usize == b.len() && h.key.sha256 == sha)?;
+        if self.failed[h.pair].load(Relaxed) {
+            return None;
+        }
         let after = match h.after.get() {
             Some(a) => a,
             None => {
+                // Collapsed faces of a failed pair are kept here too, but only this load gets
+                // them: the check above sends every later one back stock.
                 let fitted = self.fit(h, b)?;
                 h.after.get_or_init(|| fitted)
             }
@@ -503,5 +533,25 @@ mod tests {
         assert!(s.status().contains("points=1 triangles=1"));
         s.disable();
         assert!(s.find(&v).is_none());
+    }
+
+    #[test]
+    fn faces_that_dont_fit_collapse_once_then_stock() {
+        let (v, mut t, p, mut stock) = pair();
+        // Stock faces that draw something, so collapsing shows.
+        t[28..32].copy_from_slice(&(1u32 | 2 << 7 | 3 << 14).to_le_bytes());
+        let key = |b: &[u8]| Fingerprint { sha256: crate::own_models::watch::digest(b), len: b.len() as u32 };
+        stock.target.vertices = key(&v);
+        stock.target.indices = key(&t);
+        let mut p = p;
+        p.target = stock.target;
+        p.triangles = vec![[0, 1, 5]]; // corner 5 is outside the stock cluster
+        let mut s = Lazy::default();
+        s.add(&p, stock).unwrap();
+        assert!(s.find(&v).is_some(), "corners fit");
+        let b = s.find(&t).expect("faces collapsed, not stock over moved corners");
+        assert_eq!((word(b, 28), word(b, 32)), (Ok(0), Ok(0)));
+        assert!(s.find(&v).is_none() && s.find(&t).is_none(), "stock from then on");
+        assert!(s.status().contains("left stock"));
     }
 }

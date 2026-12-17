@@ -254,15 +254,18 @@ pub(super) fn command(m: &larp_mod_api::Mod, line: &str) -> Result<String, Strin
             "watching; stock only"
         }
         Command::Enable(true) => {
-            let a: Arc<dyn Live> = match &s.capture {
-                Some(w) => {
-                    let mut x = Swaps::default();
-                    load(&dir, |p, st| {
-                        x.add(p, st, w.get(st.target.vertices)?, w.get(st.target.indices)?)
-                            .map_err(String::from)
-                    })?;
-                    Arc::new(x)
-                }
+            // A watch that caught every listed block gives checked swaps; anything less (a first
+            // watch before targets.json, a part not loaded while watching) fits on first sight.
+            let captured = s.capture.as_ref().and_then(|w| {
+                let mut x = Swaps::default();
+                load(&dir, |p, st| {
+                    x.add(p, st, w.get(st.target.vertices)?, w.get(st.target.indices)?).map_err(String::from)
+                })
+                .ok()
+                .map(|()| Arc::new(x) as Arc<dyn Live>)
+            });
+            let a: Arc<dyn Live> = match captured {
+                Some(x) => x,
                 None => {
                     let mut x = swaps::Lazy::default();
                     load(&dir, |p, st| x.add(p, st).map_err(String::from))?;
