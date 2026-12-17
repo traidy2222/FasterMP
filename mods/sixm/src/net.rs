@@ -48,7 +48,7 @@ fn refusal_text(reason: &str) -> &str {
         r if r.starts_with("protocol: refusing ") =>
             "Join data too large. Tell the host the sizes.",
         r if larp_net::same_build::wanted(r).is_some() =>
-            "Server runs another FasterMP build. See the console.",
+            "Server on another FasterMP build. See console.",
         _ => reason,
     }
 }

@@ -158,12 +158,12 @@ fn plan(want: Option<u32>, running: u32, g: Given) -> Plan {
 fn hint(plan: Plan) -> Option<&'static str> {
     Some(match plan {
         Plan::Nothing => return None,
-        Plan::Restart => "Server's FasterMP build is installed. Restart game.",
+        Plan::Restart => "Server's FasterMP build installed. Restart game.",
         Plan::Reloading | Plan::Busy(_) | Plan::Have | Plan::Get => {
-            "Getting the server's FasterMP build. Rejoins itself."
+            "Getting the server's FasterMP build; rejoins."
         }
-        Plan::Off => "Server needs another FasterMP build; updates are off.",
-        Plan::NoFile => "Server needs another FasterMP build. See the console.",
+        Plan::Off => "Server needs another FasterMP build; updates off.",
+        Plan::NoFile => "Server needs another FasterMP build. See console.",
         Plan::TooOld => "Server's FasterMP build is too old. Ask the host.",
         Plan::TooOften => "Build changed twice already. Try again later.",
     })

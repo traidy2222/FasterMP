@@ -20,7 +20,7 @@ type Pending = std::sync::Mutex<Option<&'static str>>;
 static NOTICE: Pending = std::sync::Mutex::new(None);
 const UPDATED: &str = "Helper updated. Use the latest FasterMP launcher next start.";
 const REVERTED: &str = "Old launcher reset the helper. Update the FasterMP launcher first.";
-const REPAIR: &str = "Helper repair failed. Close the game. Use the latest FasterMP launcher.";
+const REPAIR: &str = "Helper repair failed. Close the game; update the FasterMP launcher.";
 
 fn take_visible(pending: &Pending, visible: impl FnOnce() -> bool) -> Option<&'static str> {
     let waiting = pending.lock().unwrap_or_else(|e| e.into_inner()).is_some();
