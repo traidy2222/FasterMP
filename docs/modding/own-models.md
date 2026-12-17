@@ -4,7 +4,7 @@ Put a shape of your own in place of one of the game's stock shapes, in your own 
 of that stock model then shows your shape. It's off by default, uses files on your own PC only,
 and a server can't send it yet.
 
-Tested once in the game: a list of six kiosks along the shore showed a diamond instead.
+Tested in the game: six kiosks along the shore showed a diamond instead, from the first load on.
 
 ## What it can and can't do
 
@@ -35,11 +35,10 @@ All commands go in the F9 console, in free roam.
 3. **Make the shape.** Files are `*.s6mo` in the same folder. There is no maker tool yet. For
    now `OWN_MODELS_DIR=<folder> cargo test -p sixm --lib own_models::maker -- --ignored`
    writes `diamond.s6mo`, a diamond that fills each listed box.
-4. **Capture the stock blocks.** Go far away until the model has unloaded, then run
-   `models watch 30` again and go back. With a list, the watch also keeps the stock blocks.
-5. **Switch on.** Go far away again and run `models on`, then go back. `models` shows the counts:
-   both halves `offered` once per load, `replaced` up, `refused` 0. Turn it off with `models off`.
-   That only stops later loads: what's already loaded stays until it unloads.
+4. **Switch on.** Run `models on`. Every load of the listed stock blocks from then on shows your
+   shape, the first one included: no second watch needed. `models` shows the counts: both halves
+   `offered` once per load, `replaced` up, `refused` 0. Turn it off with `models off`. That only
+   stops later loads: what's already loaded stays until it unloads.
 
 A model that is still loaded when you switch on keeps its stock shape. Your shape shows the next
 time the game loads it.
