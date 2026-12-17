@@ -4560,8 +4560,9 @@ pub mod mobile {
     /// phone task's +0x290; -1 when it has none. What each value means is not known yet. Name from
     /// NotHGM/gta6-hash-database (MIT; sources onlymoisties, openrage). Live 194 (player, offline,
     /// 2026-12-16): -1 no phone in hand; 9 out on the home screen or an app's screen; 13 the camera (Camera
-    /// launched); 5 putting it away after back; 0 right after picking a contact to call, then 4 about 2 s
-    /// later until the call ended (-1). Other values not seen.
+    /// launched); 5 putting it away after back; 14 between the camera and -1 (second run, 2026-12-17); 0
+    /// right after picking a contact to call, then 4 about 2 s later until the call ended (-1). Other
+    /// values not seen.
     pub const _GET_MOBILE_PHONE_STATE_FOR_PED: u64 = 0xa0567ffc02a30d36;
     /// `void _SET_MOBILE_PHONE_STATE_FOR_PED(Ped ped, int state)`
     ///

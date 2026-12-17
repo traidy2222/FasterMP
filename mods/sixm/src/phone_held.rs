@@ -9,7 +9,8 @@
 //! The state, one live run on build 194 (on foot, offline, 2026-12-16): -1
 //! no phone in hand, 9 out on the home screen or an app's screen, 13 the
 //! camera, 5 putting it away after back, 0 then 4 (about 2 s later) a call
-//! from Contacts until it ended. Other numbers may come: they have no name.
+//! from Contacts until it ended. A second run (2026-12-17) also gave 14,
+//! between the camera and away. Other numbers may come: they have no name.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -45,7 +46,7 @@ pub fn name(state: i32) -> Option<&'static str> {
         -1 => Some("away"),
         9 => Some("home"),
         13 => Some("camera"),
-        5 => Some("closing"),
+        5 | 14 => Some("closing"),
         0 => Some("calling"),
         4 => Some("call"),
         _ => None,
@@ -170,6 +171,7 @@ mod tests {
         assert_eq!(name(9), Some("home"));
         assert_eq!(name(13), Some("camera"));
         assert_eq!(name(4), Some("call"));
+        assert_eq!(name(14), Some("closing"));
         assert_eq!(name(7), None);
     }
 }

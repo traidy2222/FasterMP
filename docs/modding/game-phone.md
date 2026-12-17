@@ -133,10 +133,11 @@ end)
 | 9 | `home` | out, on the home screen or an app's screen |
 | 13 | `camera` | the Camera app |
 | 5 | `closing` | being put away after back |
+| 14 | `closing` | being put away from the camera |
 | 0 | `calling` | a contact was picked to call |
 | 4 | `call` | about 2 s later, until the call ends |
 
-These are from one run on foot on build 194. The game has other states:
+These are from two runs on foot on build 194. The game has other states:
 their numbers come with a nil name. A call someone answers, the phone in a
 car and other apps have not been tried yet.
 
