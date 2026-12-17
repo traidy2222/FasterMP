@@ -100,13 +100,12 @@ fn catalogue(dir: &Path) -> Result<(Vec<Stock>, Vec<Fingerprint>), String> {
     }
     Ok((stocks, keys))
 }
-fn load(dir: &Path, w: &Watch) -> Result<Swaps, String> {
+fn load(dir: &Path, mut add: impl FnMut(&format::Part, Stock) -> Result<(), String>) -> Result<(), String> {
     let (mut stock, _) = catalogue(dir)?;
     if stock.is_empty() {
         return Err("need local targets.json".into());
     }
     let mut room = MAX_BYTES;
-    let mut result = Swaps::default();
     for (i, item) in std::fs::read_dir(dir)
         .map_err(|_| "models folder inaccessible")?
         .enumerate()
@@ -126,19 +125,41 @@ fn load(dir: &Path, w: &Watch) -> Result<Swaps, String> {
                 .position(|x| x.target == p.target)
                 .ok_or("duplicate target")?;
             let s = stock.swap_remove(i);
-            result.add(&p, s, w.get(s.target.vertices)?, w.get(s.target.indices)?)?;
+            add(&p, s)?;
         }
     }
     if !stock.is_empty() {
         return Err("missing model or detail level".into());
     }
-    Ok(result)
+    Ok(())
+}
+
+/// What `models on` switched on: swaps from a capture, or fitted as the game loads.
+trait Live: hook::Find {
+    fn disable(&self);
+    fn status(&self) -> String;
+}
+impl Live for Swaps {
+    fn disable(&self) {
+        Swaps::disable(self)
+    }
+    fn status(&self) -> String {
+        Swaps::status(self)
+    }
+}
+impl Live for swaps::Lazy {
+    fn disable(&self) {
+        swaps::Lazy::disable(self)
+    }
+    fn status(&self) -> String {
+        swaps::Lazy::status(self)
+    }
 }
 
 struct State {
     capture: Option<Arc<Watch>>,
     observing: bool,
-    active: Option<Arc<Swaps>>,
+    active: Option<Arc<dyn Live>>,
 }
 static STATE: Mutex<State> = Mutex::new(State {
     capture: None,
@@ -208,18 +229,27 @@ pub(super) fn command(m: &larp_mod_api::Mod, line: &str) -> Result<String, Strin
             "watching; stock only"
         }
         Command::Enable(true) => {
-            let a = Arc::new(load(
-                &dir,
-                s.capture
-                    .as_ref()
-                    .ok_or("watch stock with targets.json first")?,
-            )?);
+            let a: Arc<dyn Live> = match &s.capture {
+                Some(w) => {
+                    let mut x = Swaps::default();
+                    load(&dir, |p, st| {
+                        x.add(p, st, w.get(st.target.vertices)?, w.get(st.target.indices)?)
+                            .map_err(String::from)
+                    })?;
+                    Arc::new(x)
+                }
+                None => {
+                    let mut x = swaps::Lazy::default();
+                    load(&dir, |p, st| x.add(p, st).map_err(String::from))?;
+                    Arc::new(x)
+                }
+            };
             if !allowed(m) {
                 return Err("left free roam".into());
             }
-            hook::set(Some(a.clone()))?;
+            hook::set(Some(a.clone() as Arc<dyn hook::Find>))?;
             s.active = Some(a);
-            "enabled for future loads only; unproven, keeps materials and extra streams"
+            "enabled for loads from now on; keeps materials and extra streams"
         }
         _ => return Err("unknown command".into()),
     };

@@ -264,6 +264,104 @@ impl Find for Swaps {
         Some(&e.after)
     }
 }
+/// One half (corners or triangles) of a listed stock part, fitted the first time the game loads it.
+struct Half {
+    key: super::format::Fingerprint,
+    pair: usize,
+    corners: bool,
+    part: Part,
+    stock: Stock,
+    after: std::sync::OnceLock<Vec<u8>>,
+    offered: AtomicUsize,
+}
+/// Swaps that need no capture: a block of a listed length is hashed, and on a match our shape is
+/// fitted into a copy of it there and then. The corner half comes first and gives the triangle
+/// half its corner count; a triangle half seen before its corners stays stock that time.
+#[derive(Default)]
+pub(super) struct Lazy {
+    halves: Vec<Half>,
+    corners: Vec<AtomicUsize>,
+    off: std::sync::atomic::AtomicBool,
+}
+impl Lazy {
+    pub(super) fn add(&mut self, p: &Part, s: Stock) -> R<()> {
+        if p.target != s.target {
+            return Err("target changed");
+        }
+        let pair = self.corners.len();
+        self.corners.push(AtomicUsize::new(0));
+        for (key, corners) in [(s.target.vertices, true), (s.target.indices, false)] {
+            self.halves.push(Half {
+                key,
+                pair,
+                corners,
+                part: p.clone(),
+                stock: s,
+                after: std::sync::OnceLock::new(),
+                offered: AtomicUsize::new(0),
+            });
+        }
+        Ok(())
+    }
+    pub(super) fn disable(&self) {
+        self.off.store(true, std::sync::atomic::Ordering::Release);
+    }
+    pub(super) fn status(&self) -> String {
+        self.halves
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .enumerate()
+            .map(|(i, h)| {
+                format!(
+                    "pair {i} offered points={} triangles={}",
+                    h[0].offered.load(Relaxed),
+                    h[1].offered.load(Relaxed)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+    fn fit(&self, h: &Half, b: &[u8]) -> Option<Vec<u8>> {
+        let mut out = b.to_vec();
+        if h.corners {
+            let (n, _) = layout(b).ok()?;
+            points(&mut out, &h.part, h.stock, n).ok()?;
+            self.corners[h.pair].store(n, Relaxed);
+        } else {
+            let n = self.corners[h.pair].load(Relaxed);
+            if n == 0 {
+                return None;
+            }
+            triangles(&mut out, n, &h.part).ok()?;
+        }
+        Some(out)
+    }
+}
+impl Find for Lazy {
+    fn wants(&self, len: usize) -> bool {
+        self.halves.iter().any(|h| h.key.len as usize == len)
+    }
+    fn find(&self, b: &[u8]) -> Option<&[u8]> {
+        if self.off.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        let sha = super::watch::digest(b);
+        let h = self
+            .halves
+            .iter()
+            .find(|h| h.key.len as usize == b.len() && h.key.sha256 == sha)?;
+        let after = match h.after.get() {
+            Some(a) => a,
+            None => {
+                let fitted = self.fit(h, b)?;
+                h.after.get_or_init(|| fitted)
+            }
+        };
+        h.offered.fetch_add(1, Relaxed);
+        Some(after)
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -306,8 +404,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn complete_pair() {
+    fn pair() -> (Vec<u8>, Vec<u8>, Part, Stock) {
         let mut v = vec![0u8; 128 + 24 * 4];
         let put =
             |b: &mut [u8], at: usize, val: u32| b[at..at + 4].copy_from_slice(&val.to_le_bytes());
@@ -362,6 +459,12 @@ mod tests {
                 .to_vec(),
             triangles: vec![[0, 1, 2]],
         };
+        (v, t, p, stock)
+    }
+
+    #[test]
+    fn complete_pair() {
+        let (v, t, p, stock) = pair();
         let mut s = Swaps::default();
         assert!(s.add(&p, stock, v.clone(), t[..38].to_vec()).is_err());
         assert!(!s.wants(v.len()));
@@ -377,5 +480,28 @@ mod tests {
         assert_eq!(word(s.find(&v).unwrap(), 160).unwrap() & 0xfffff, 0x80200);
         s.disable();
         assert!(s.find(&t).is_none());
+    }
+
+    #[test]
+    fn lazy_fits_on_first_sight() {
+        let (v, t, p, mut stock) = pair();
+        let key = |b: &[u8]| Fingerprint { sha256: crate::own_models::watch::digest(b), len: b.len() as u32 };
+        stock.target.vertices = key(&v);
+        stock.target.indices = key(&t);
+        let mut p = p;
+        p.target = stock.target;
+        let mut s = Lazy::default();
+        s.add(&p, stock).unwrap();
+        assert!(s.wants(v.len()) && s.wants(t.len()) && !s.wants(7));
+        assert!(s.find(&t).is_none(), "triangles before their corners stay stock");
+        assert_eq!(word(s.find(&v).unwrap(), 160).unwrap() & 0xfffff, 0x80200);
+        let b = s.find(&t).unwrap();
+        assert_eq!(word(b, 28), Ok(128 | 2 << 14));
+        let mut other = v.clone();
+        other[200] ^= 1;
+        assert!(s.find(&other).is_none(), "same length, other bytes");
+        assert!(s.status().contains("points=1 triangles=1"));
+        s.disable();
+        assert!(s.find(&v).is_none());
     }
 }
