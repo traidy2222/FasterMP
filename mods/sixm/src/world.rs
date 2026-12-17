@@ -1194,6 +1194,9 @@ pub(crate) fn fires_bullets(group: u32) -> bool {
     GUN_GROUPS.contains(&group)
 }
 
+/// The most weapons whose group is kept (the game has about 170).
+const GROUPS_KEPT: usize = 256;
+
 /// Each weapon's group, asked once (the answer never changes).
 static GROUPS: std::sync::Mutex<Option<std::collections::HashMap<u32, u32>>> = std::sync::Mutex::new(None);
 
@@ -1206,8 +1209,9 @@ fn is_gun(m: &Mod, weapon: u32) -> bool {
         None => {
             let Some(r) = m.call(n::GET_WEAPONTYPE_GROUP, &Args::new().int(weapon as i32)) else { return false };
             let g = r.int() as u32;
-            // 0 (no group yet, e.g. a weapon still loading) is asked again.
-            if g != 0 {
+            // 0 (no group: not a weapon, or one still loading) is asked again.
+            // Weapon ids come from other players: at most GROUPS_KEPT are kept.
+            if g != 0 && groups.len() < GROUPS_KEPT {
                 groups.insert(weapon, g);
             }
             g
