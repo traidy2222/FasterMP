@@ -383,6 +383,7 @@ fn main(m: Mod, provider: *const ()) {
     let ticker = m.clone();
     let mut checked = false;
     m.on_tick(move || {
+        net::begin_frame();
         let frame = low_fps::begin();
         let _working = crash_place::Working::now();
         // Not while the mod loads: it asks for the title, which may not be
@@ -897,10 +898,10 @@ pub(crate) fn command(m: &Mod, line: &str) -> Result<String, String> {
         "ui" => ui::command(m, w.next(), w.next()),
         "update" => Ok(update::command(m, w.next())),
         "nameplates" => Ok(nameplates::command(w.next())),
-        "objects" => Ok(objects::report(net::view().as_ref())),
+        "objects" => Ok(objects::report(net::view().as_deref())),
         "slowtime" => slow_time::command(m),
         "crashcam" => crash_cam::command(m),
-        "npcs" => Ok(npcs::report(net::view().as_ref())),
+        "npcs" => Ok(npcs::report(net::view().as_deref())),
         "traffic" => Ok(npcs::traffic_report(m)),
         "ghosts" => Ok(npcs::set_ghosts(w.next() != Some("off"))),
         "handover" => Ok(npcs::set_handover(w.next() != Some("off"))),
@@ -921,7 +922,7 @@ pub(crate) fn command(m: &Mod, line: &str) -> Result<String, String> {
             Some("flow") => pose::playback::flow(w.next() == Some("clear")),
             Some("off") => pose::set_on(false),
             Some("on") => pose::set_on(true),
-            _ => pose::report(m, net::view().as_ref()),
+            _ => pose::report(m, net::view().as_deref()),
         }),
         "damage" => Ok(damage::report()),
         "maps" => Ok(map_objects::status()),
@@ -943,7 +944,7 @@ pub(crate) fn command(m: &Mod, line: &str) -> Result<String, String> {
         "doorprobe" => door_probe::report(m, w.next()),
         "dooropen" => door_probe::open_command(m, w.map(str::to_owned)),
         "iplnear" => ipl_probe::report(m, w.next()),
-        "fights" => Ok(combat::report(net::view().as_ref())),
+        "fights" => Ok(combat::report(net::view().as_deref())),
         "spawnpoint" => combat::set_spawn_point(m, w.next().unwrap_or("here")),
         "ping" => net::ping(w.next().unwrap_or("all")),
         "resources" => Ok(resources::report()),
