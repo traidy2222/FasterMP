@@ -156,9 +156,25 @@ words). Pictures likewise: `mod sixm gamephone asked on|list`.
 | Gallery | `82ee0db3` | the head of an album ("Gallery") |
 | Gallery | `9530ab91`, `54f18f9a` | the full-screen viewer's two lines (the same for every photo) |
 
-Stock app ids in free roam: WhatUp `de4c1007`, Contacts `daaf4950`, Camera
-`25584db6`, Fitness `00945ad8`, Gallery `1a7e17bc`, Snapmatic `590c3b27`,
-News `6eaf6b7d`, Weather `5e18de2b`, Settings `a4feb6f7`.
+Stock app ids in free roam, in the order of the home grid (14 tiles on build
+194):
+
+| Tile | Id | App |
+|---|---|---|
+| 1 | `de4c1007` | WhatUp |
+| 2 | `bb08193c` | not named yet |
+| 3 | `c703db5f` | not named yet |
+| 4 | `daaf4950` | Contacts |
+| 5 | `25584db6` | Camera |
+| 6 | `0c727881` | not named yet |
+| 7 | `00945ad8` | Fitness |
+| 8 | `1a7e17bc` | Gallery |
+| 9 | `590c3b27` | Snapmatic |
+| 10 | `6eaf6b7d` | News |
+| 11 | `5e18de2b` | Weather |
+| 12 | `67158214` | not named yet (a list of eight rows) |
+| 13 | `c55f9698` | not named yet (opening it puts the phone in state `0`, `calling`) |
+| 14 | `a4feb6f7` | Settings |
 
 ## Limits
 
