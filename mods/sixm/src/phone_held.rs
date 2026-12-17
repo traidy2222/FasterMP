@@ -1,5 +1,8 @@
 //! The phone in the player's hand, as the MOBILE natives report it. Read
-//! only: nothing here writes to the game.
+//! only for the player: nothing here writes to the player's phone.
+//! `gamephone held put|task|create|destroy <#id>` try the setters on a ped
+//! made with `spawn`/`clone` (research, before they go on other players'
+//! copies).
 //!
 //! Each tick the player's phone state is read once and kept, for scripts
 //! (`phone.state()`, the `phone_state` event). `gamephone held` reads every
@@ -15,7 +18,7 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
-use larp_mod_api::{Mod, game, script::mobile};
+use larp_mod_api::{Guid, Mod, game, script::mobile};
 
 /// What the natives say about one ped's phone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,6 +90,21 @@ pub fn set_read(state: Option<i32>) {
     NOW.store(state.map_or(UNKNOWN, i64::from), Ordering::Release);
 }
 
+/// Another ped's phone: only the natives that take any ped (the mode and
+/// the camera's are read from the player's own phone parts).
+fn read_ped(m: &Mod, ped: Guid) -> Held {
+    Held {
+        state: mobile::get_mobile_phone_state_for_ped(m, ped),
+        active: mobile::is_ped_mobile_phone_active(m, ped),
+        mode: None,
+        model: mobile::get_mobile_phone_model_for_ped(m, ped),
+        can_use: None,
+        can_camera: None,
+        lens: None,
+        filter: None,
+    }
+}
+
 fn read(m: &Mod) -> Option<Held> {
     let ped = game::player_ped(m)?;
     Some(Held {
@@ -135,6 +153,33 @@ pub fn tick(m: &Mod) {
         *last = Some(now);
         m.log(&line(&now));
     }
+}
+
+/// Research on another ped: `put <state>`, `task <state>`, `create <state>`,
+/// `destroy`, or nothing to read its phone.
+pub fn on_ped(m: &Mod, ped: Guid, args: &[&str]) -> Result<String, String> {
+    let state = |w: Option<&&str>| -> Result<i32, String> {
+        w.ok_or("give a state")?.parse().map_err(|_| "state: a number".to_string())
+    };
+    let done = match args {
+        [] => None,
+        ["put", s] => Some(mobile::set_mobile_phone_state_for_ped(m, ped, state(Some(s))?)),
+        ["task", s] => Some(mobile::set_mobile_phone_task_state_for_ped(m, ped, state(Some(s))?, false, 0.0)),
+        ["create", s] => {
+            // The phone model the player's own phone has.
+            let model = game::player_ped(m)
+                .and_then(|p| mobile::get_mobile_phone_model_for_ped(m, p))
+                .unwrap_or(0x27FF_07A6_69B1_98F4);
+            Some(mobile::create_mobile_phone_for_ped(m, ped, 0, state(Some(s))?, 0.0, false, model, false))
+        }
+        ["destroy"] => Some(mobile::destroy_mobile_phone_for_ped(m, ped, false, false)),
+        _ => return Err("gamephone held <#id> [put <state>|task <state>|create <state>|destroy]".into()),
+    };
+    if done == Some(None) {
+        return Err("the native was not called".into());
+    }
+    let h = read_ped(m, ped);
+    Ok(format!("{}{}", if done.is_some() { "done; " } else { "" }, line(&h)))
 }
 
 /// `gamephone held [log on|off]`.
