@@ -179,7 +179,7 @@ pub struct View {
     pub weather_clock_offset_ms: i64,
     pub weather_origin: Option<Instant>,
     /// The shared objects, by id.
-    pub objects: BTreeMap<u32, NetObject>,
+    pub objects: crate::sharded::ShardedMap<NetObject>,
     /// Officer to parked car, only on the game asked to take both.
     pub patrol_returns: BTreeMap<u32, u32>,
     /// Original dispatch driver to parked vehicle. This does not grant control.
@@ -584,6 +584,12 @@ impl Client {
         let held = OFFER_HELD.load(std::sync::atomic::Ordering::Relaxed);
         let withheld = if OFFER_STATION_AUDIO.load(std::sync::atomic::Ordering::Relaxed) { 0 } else { crate::world::STATION_AUDIO };
         Self::connect_by(addr, name, identity, fingerprint, (Some(true), true, build, held, share, withheld), Ways::usual(), downloads)
+    }
+
+    /// As [`Client::connect_streaming`], for a game that takes textures alone.
+    #[cfg(test)]
+    pub(crate) fn connect_streaming_textures(addr: &str, name: &str, identity: Identity, cache: std::path::PathBuf) -> Result<Client, Error> {
+        Self::connect_by(addr, name, identity, None, (Some(true), true, None, false, false, crate::world::STREAM_SOUNDS), Ways::usual(), Some(crate::streams::Downloads::new(cache)))
     }
 
     /// As [`Client::connect_pinned`], asking `ways` for the way in.
@@ -1105,8 +1111,13 @@ async fn run(
     // render the held player, only the protocol tests opt in here.
     #[cfg(not(test))]
     let withheld = withheld | crate::world::GRAPPLE;
+    // Servers can offer FasterMP's own sounds. Until the game plays them, only the protocol tests
+    // take them.
+    #[cfg(not(test))]
+    let withheld = withheld | crate::world::STREAM_SOUNDS;
     // What we left out of the offer stays off whatever the reply says.
-    let not_offered = if downloads.is_some() { withheld } else { withheld | crate::world::STREAM_FILES };
+    let streams = crate::world::STREAM_FILES | crate::world::STREAM_SOUNDS;
+    let not_offered = if downloads.is_some() { withheld } else { withheld | streams };
     write_msg(&mut send, &ClientMsg::Hello { name, key: identity.public_hex(), version: VERSION, build, outfits, street: street.then_some(true), things: offer_things.then_some(true), mod_v1: crate::world::offer_without(not_offered), fluxer: None }).await?;
     let (nonce, required, catalogue) = match read_msg::<ServerMsg>(&mut recv).await? {
         Some(ServerMsg::Challenge { nonce, fluxer_required, catalogue }) => (nonce, fluxer_required, catalogue),
