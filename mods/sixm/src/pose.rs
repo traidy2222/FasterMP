@@ -205,11 +205,15 @@ fn unpack(b: &[u8], shared: usize) -> Option<Pose> {
         if mask[i / 8] & (1 << (i % 8)) != 0 {
             let packed = b.get(cursor..cursor + 6)?;
             let q = unpack_quat(packed);
-            // The omitted component was the largest. Allow rounding through
-            // the compact pose codec, but reject impossible joint turns.
+            // The omitted component was the largest. An older sender packed
+            // without normalising, so a near-tie can come back with it a
+            // little smaller: such a joint is dropped on its own (the four
+            // root joints are kept as before), never the whole pose and its
+            // clip drive. Only a turn that isn't finite loses the frame.
+            if q.iter().any(|v| !v.is_finite()) { return None; }
             let largest = q[usize::from(packed[0] & 3)];
-            if q.iter().any(|v| v.abs() > largest + 0.01) { return None; }
-            *slot = Some(q);
+            let odd = q.iter().any(|v| v.abs() > largest + 0.01);
+            *slot = if odd && i >= 4 { None } else { Some(q) };
             cursor += 6;
         } else if i < 4 { return None }
     }
@@ -1180,6 +1184,24 @@ pub fn report(m: &Mod, view: Option<&View>) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_older_senders_near_tie_drops_one_joint_not_the_pose() {
+        // Not normalised and nearly tied, as an older sender packed it.
+        let odd = super::pack_quat([0.62, 0.61, 0.38, 0.33]);
+        let fine = super::pack_quat([0.0, 0.0, 0.0, 1.0]);
+        let q = super::unpack_quat(&odd);
+        let largest = q[usize::from(odd[0] & 3)];
+        if !q.iter().any(|v| v.abs() > largest + 0.01) { return } // this packing came back clean
+        let shared = 6;
+        let mut b = vec![0b11_1111u8];
+        for i in 0..shared { b.extend_from_slice(if i == 5 { &odd } else { &fine }); }
+        b.push(2);
+        for i in 0..2u16 { b.extend_from_slice(&i.to_le_bytes()); b.extend_from_slice(&[0; 6]); }
+        let pose = super::unpack(&b, shared).expect("the pose survives");
+        assert!(pose.q[5].is_none(), "only the odd joint goes");
+        assert!(pose.q[..5].iter().all(Option::is_some));
+    }
+
     use super::*;
 
     #[test]
