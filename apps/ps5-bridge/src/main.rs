@@ -332,8 +332,8 @@ fn main() {
     let mut notices: std::collections::VecDeque<String> = Default::default();
     let mut pad_held = 0u32;      // buttons held, newest PAD; 0 once PAD has been quiet for 1 s
     // the newest PAD as it came, for presses only: kept over a quiet spell, so a button still held when PAD comes
-    // back is no new press. All set at the start and for a new session: a button must be let go and pressed there.
-    let mut pad_wire = u32::MAX;
+    // back is no new press. Cleared for a new session, where the first PAD's buttons are presses.
+    let mut pad_wire = 0u32;
     let mut pad_seen = Instant::now() - Duration::from_secs(60); // when the newest PAD came
     let mut pad_edges = 0u32;     // pressed since the last script tick
     let mut last_host_tick = Instant::now();
@@ -453,7 +453,7 @@ fn main() {
                 if hot_mic { log!("hot mic off (a new PS5 session)"); }
                 hot_mic = false;
                 pad_held = 0;
-                pad_wire = u32::MAX;
+                pad_wire = 0;
                 pad_edges = 0;
                 #[cfg(feature = "voice-link")]
                 { speak_flag = (false, Instant::now() - Duration::from_secs(1)); }
@@ -911,8 +911,8 @@ mod tests {
     use super::pad_presses;
     #[test]
     fn a_button_held_through_a_quiet_spell_is_no_new_press() {
-        let mut wire = u32::MAX; // start or a new session: nothing counts until let go
-        assert_eq!(pad_presses(&mut wire, 0x800), 0);
+        let mut wire = 0; // start or a new session: the first PAD's buttons are presses
+        assert_eq!(pad_presses(&mut wire, 0x800), 0x800);
         assert_eq!(pad_presses(&mut wire, 0), 0);
         assert_eq!(pad_presses(&mut wire, 0x800), 0x800);
         // PAD goes quiet with the button down (the held state expires elsewhere), then comes back still down
