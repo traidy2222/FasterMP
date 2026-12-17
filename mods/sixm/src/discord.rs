@@ -440,7 +440,8 @@ mod tests {
         super::forget("other");
         assert!(super::state().custom.is_some(), "another resource stopping leaves them");
         if super::available() {
-            super::presence(Some(super::state().app), "other", None);
+            let app = super::state().app;
+            super::presence(Some(app), "other", None);
             assert!(super::state().custom.is_some(), "nil from another leaves them");
         }
         super::forget("racing");
