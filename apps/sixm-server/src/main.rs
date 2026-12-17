@@ -1506,7 +1506,9 @@ fn serve(
                     if let Some(every) = every
                         && every != beats.period()
                     {
-                        beats = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+                        // From when this beat started, not when its answers came back.
+                        let from = last_beat.unwrap_or_else(tokio::time::Instant::now);
+                        beats = tokio::time::interval_at(from + every, every);
                     }
                 }
                 line = lines.recv(), if console => match line {
