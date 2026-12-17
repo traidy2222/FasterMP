@@ -26,6 +26,12 @@ export const ICONS_KEPT = 512;
  * (ICON_KEEP_FOR), so a server listed for weeks keeps its icon.
  */
 export const ICON_KNOWN_MS = 24 * 3600_000;
+/**
+ * After an icon read or write fails, icons leave the database alone this
+ * long. Icons only: the listings' sync keeps its own pause, so a failing
+ * icon never stops new servers and departures reaching other instances.
+ */
+export const ICON_PAUSE_MS = 15 * 60_000;
 
 /** Icons by hash, the oldest dropped first past `most`. */
 function iconCache(most = ICONS_KEPT) {
@@ -746,6 +752,11 @@ export function createSyncedStore({ url, token, fetchImpl = fetch, now = () => D
   // One command to give one, one to read one this instance hasn't; the
   // edge keeps what it served, so most reads never get here.
   const icons = iconCache();
+  // Icons' own pause: set only by an icon command that failed. Icons also
+  // wait out the listings' pause (the database is likely down), never the
+  // other way round.
+  let iconPause = 0;
+  const iconsWait = () => Math.max(pause, iconPause);
 
   async function command(cmd) {
     const r = await fetchImpl(url.replace(/\/+$/, ""), {
@@ -877,16 +888,16 @@ export function createSyncedStore({ url, token, fetchImpl = fetch, now = () => D
     },
     async putIcon(hash, png) {
       let known = now() + ICON_KNOWN_MS;
-      if (now() < pause) {
+      if (now() < iconsWait()) {
         // Shown from here meanwhile; asked for again once the database is back.
-        known = pause;
+        known = iconsWait();
       } else {
         try {
           await command(["SET", `${prefix}icon:${hash}`, png.toString("base64"), "EX", String(ICON_KEEP_FOR)]);
         } catch (e) {
-          pause = now() + SYNC_PAUSE_MS;
-          known = pause;
-          console.error(`the list goes on from memory: ${e?.message || e}`);
+          iconPause = now() + ICON_PAUSE_MS;
+          known = iconPause;
+          console.error(`icons go on from memory: ${e?.message || e}`);
         }
       }
       icons.set(hash, { png, known });
@@ -895,7 +906,7 @@ export function createSyncedStore({ url, token, fetchImpl = fetch, now = () => D
     async getIcon(hash, { stored = true } = {}) {
       const m = icons.get(hash);
       if (m) return m.png;
-      if (!stored || now() < pause) return null;
+      if (!stored || now() < iconsWait()) return null;
       try {
         const v = await command(["GET", `${prefix}icon:${hash}`]);
         if (typeof v !== "string") return null;
@@ -907,8 +918,8 @@ export function createSyncedStore({ url, token, fetchImpl = fetch, now = () => D
         if (!icons.get(hash)) icons.set(hash, { png, known: 0 });
         return png;
       } catch (e) {
-        pause = now() + SYNC_PAUSE_MS;
-        console.error(`the list goes on from memory: ${e?.message || e}`);
+        iconPause = now() + ICON_PAUSE_MS;
+        console.error(`icons go on from memory: ${e?.message || e}`);
         return null;
       }
     },

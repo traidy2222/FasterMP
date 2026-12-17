@@ -8,7 +8,7 @@ import { deflateSync } from "node:zlib";
 
 import { GET, POST } from "../app/api/[name]/route.js";
 import { ICON_MOST, checkIcon, iconHash, setBlockedIcons } from "../lib/icons.js";
-import { SYNC_PAUSE_MS, createMemoryStore, createSyncedStore, createUpstashStore, setStore } from "../lib/store.js";
+import { ICON_PAUSE_MS, SYNC_PAUSE_MS, createMemoryStore, createSyncedStore, createUpstashStore, setStore } from "../lib/store.js";
 
 function crc(bytes) {
   let c = ~0;
@@ -258,7 +258,7 @@ test("an instance gives an icon to the database once, and another reads it from 
   const calls = db.calls.length;
   assert.equal(await c.getIcon("ef".repeat(32)), null);
   assert.equal(db.calls.length, calls, "not asked while paused");
-  at.ms += SYNC_PAUSE_MS + 1;
+  at.ms += ICON_PAUSE_MS + 1;
   assert.equal(await c.hasIcon(h), false, "asked for again once it may be back");
 });
 
@@ -378,4 +378,42 @@ test("a read that ends after a write keeps what the write knows", async () => {
   release();
   assert.deepEqual(await reading, icon);
   assert.equal(await s.hasIcon(h), true, "the write's `known` stays");
+});
+
+test("a failing icon leaves the list's sync alone; a failing sync holds icons too", async (t) => {
+  t.mock.method(console, "error", () => {});
+  const calls = [];
+  let failing = new Set(["SET", "GET"]);
+  const fetchImpl = async (_url, { body }) => {
+    const name = JSON.parse(body)[0];
+    calls.push(name);
+    return failing.has(name) ? Response.json({ error: "quota" }) : Response.json({ result: name === "EVAL" ? [] : null });
+  };
+  const now = () => at.ms;
+  const icon = png(16, 16);
+  const h = iconHash(icon);
+
+  // Icon commands fail: icons pause, the listings still sync.
+  const a = createSyncedStore({ url: "https://db.test", token: "t", fetchImpl, now });
+  await a.putIcon(h, icon);
+  assert.equal(await a.getIcon("ab".repeat(32)), null, "paused: not read");
+  assert.deepEqual(calls, ["SET"]);
+  await a.all();
+  assert.deepEqual(calls, ["SET", "EVAL"], "the sync still ran");
+  at.ms += SYNC_PAUSE_MS + 1;
+  await a.all();
+  assert.deepEqual(calls, ["SET", "EVAL", "EVAL"], "and runs on schedule");
+
+  // The sync fails: icons leave the database alone too.
+  calls.length = 0;
+  failing = new Set(["EVAL"]);
+  const b = createSyncedStore({ url: "https://db.test", token: "t", fetchImpl, now });
+  await b.all();
+  assert.equal(await b.getIcon("cd".repeat(32)), null);
+  await b.putIcon(h, icon);
+  assert.deepEqual(calls, ["EVAL"], "no icon command while the database is paused");
+  assert.deepEqual(await b.getIcon(h), icon, "shown from memory meanwhile");
+  assert.equal(await b.hasIcon(h), true, "not asked for while it can't be kept");
+  at.ms += SYNC_PAUSE_MS + 1;
+  assert.equal(await b.hasIcon(h), false, "asked for again once the database is back");
 });
