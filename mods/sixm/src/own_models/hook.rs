@@ -281,15 +281,26 @@ fn drained(page: usize, within: Duration) -> bool {
 
 /// A search of memory for the game is running (off the game's threads).
 static LOOKING: AtomicBool = AtomicBool::new(false);
-/// A search ran and didn't find it.
-static NOT_THERE: AtomicBool = AtomicBool::new(false);
+/// When a search last ran to its end without finding it (ms since the first search, 0 for never).
+/// Another may run after [`RETRY_MS`]: a runner can map the game after this mod loads.
+static MISSED_AT: AtomicU64 = AtomicU64::new(0);
+const RETRY_MS: u64 = 30_000;
+/// Asks a running search to stop between regions ([`join_search`]).
+static STOP_SEARCH: AtomicBool = AtomicBool::new(false);
+static FIRST: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+fn since_first_ms() -> u64 {
+    // At least 1, so a miss is never stored as "never".
+    (FIRST.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64).max(1)
+}
 /// The search's thread, joined before the mod unloads ([`join_search`]): a thread left running
 /// would come back into this DLL's code after it is gone.
 static SEARCH: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> = std::sync::Mutex::new(None);
 
-/// Before the mod unloads: waits for a search still running (it ends by itself: one pass over
-/// the regions).
+/// Before the mod unloads: stops a search still running (it looks at the flag between regions)
+/// and waits for its thread.
 pub(super) fn join_search() {
+    STOP_SEARCH.store(true, Ordering::Release);
     let handle = SEARCH.lock().unwrap_or_else(|e| e.into_inner()).take();
     if let Some(h) = handle {
         let _ = h.join();
@@ -305,8 +316,9 @@ fn base() -> Result<usize, String> {
     if let Some(base) = crate::pool::title_at_hand() {
         return Ok(base);
     }
-    if NOT_THERE.load(Ordering::Acquire) {
-        return Err("the game isn't found: this runner loads it where FasterMP can't see it, or it's another build".into());
+    let missed = MISSED_AT.load(Ordering::Acquire);
+    if missed != 0 && since_first_ms().saturating_sub(missed) < RETRY_MS {
+        return Err("the game isn't found: this runner loads it where FasterMP can't see it, or it's another build (looked again on `models on` or a resource change, at most every 30 s)".into());
     }
     if !super::unloading() && !LOOKING.swap(true, Ordering::AcqRel) {
         let mut slot = SEARCH.lock().unwrap_or_else(|e| e.into_inner());
@@ -314,9 +326,13 @@ fn base() -> Result<usize, String> {
         if let Some(old) = slot.take() {
             let _ = old.join();
         }
+        since_first_ms();
         *slot = Some(std::thread::spawn(|| {
-            let found = crate::pool::title_if_there().is_some();
-            NOT_THERE.store(!found, Ordering::Release);
+            let found = crate::pool::title_unless_stopped(&STOP_SEARCH).is_some();
+            // A stopped search found nothing out: no miss is noted.
+            if !found && !STOP_SEARCH.load(Ordering::Acquire) {
+                MISSED_AT.store(since_first_ms(), Ordering::Release);
+            }
             LOOKING.store(false, Ordering::Release);
             if found {
                 super::wake();

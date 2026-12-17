@@ -16,7 +16,8 @@ Tested in the game: six kiosks along the shore showed a diamond instead, from th
 - **Can't yet:** larger shapes, new models (a new name), and pictures.
 - **Runners:** works on any runner that runs this build of the game, not only larp. FasterMP finds
   the game by its own code, whatever the runner calls it. Nothing is changed if:
-  - `models` says "the game isn't found": the runner loads it where FasterMP can't see it. If it
+  - `models` says "the game isn't found": the runner loads it where FasterMP can't see it.
+    FasterMP looks again on `models on` or when a resource changes, at most every 30 seconds. If it
     says "not found yet", FasterMP is still looking: the server's models go on by themselves once
     it's found, and for your own run `models on` again.
   - `models` says "the game is found, but its code here is not the build own models are for": it's
