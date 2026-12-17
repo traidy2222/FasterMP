@@ -5,8 +5,8 @@ use serde::Deserialize;
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
-const MAX_FILES: usize = 8;
-const MAX_BYTES: usize = 2 * 1024 * 1024;
+const MAX_FILES: usize = sixm_script::content::MAX_MODELS;
+const MAX_BYTES: usize = sixm_script::content::MAX_MODEL_BYTES;
 const MAX_PARTS: usize = 64;
 const MAX_CORNERS: usize = 65_535;
 const MAX_FACES: usize = 131_072;
@@ -171,5 +171,29 @@ mod tests {
         }
         m.models = vec![path.into(); MAX_FILES + 1];
         assert!(load(dir, &m).unwrap_err().contains("at most"));
+    }
+
+    #[test]
+    fn only_declared_files_are_content_in_the_bundle() {
+        let dir = std::env::temp_dir().join(format!("sixm-models-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(dir.join("models")).unwrap();
+        std::fs::write(dir.join("models/kiosk.model.json"), data()).unwrap();
+        std::fs::write(dir.join("models/extra.model.json"), data()).unwrap();
+        std::fs::write(dir.join("client.luau"), "").unwrap();
+        let mut m = Manifest {
+            models: vec!["models/kiosk.model.json".into()],
+            client_scripts: vec!["client.luau".into()],
+            files: vec!["models/extra.model.json".into()],
+            ..Default::default()
+        };
+        let bundle = super::super::client_bundle("demo", &dir, &m, None, &Default::default()).unwrap();
+        assert!(bundle.files.contains_key("models/extra.model.json"));
+        let (maps, models) = sixm_script::content::declared(&bundle.files).unwrap();
+        assert!(maps.is_empty());
+        assert_eq!(models.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>(), ["models/kiosk.model.json"]);
+        m.files = vec![sixm_script::content::INDEX.into()];
+        assert!(super::super::client_bundle("demo", &dir, &m, None, &Default::default()).unwrap_err().contains("reserved"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

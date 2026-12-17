@@ -2898,9 +2898,16 @@ impl Runtime {
                     say(m, &format!("[{name}] {e}"), Tone::Warn);
                 }
                 say(m, &format!("resource {name} running ({} scripts)", b.scripts.len()), Tone::Dim);
-                crate::map_objects::load(m, &name, &b.files);
+                // Maps and models: only the files the server's content list names.
+                let (maps, models) = sixm_script::content::declared(&b.files).unwrap_or_else(|e| {
+                    say(m, &format!("[{name}] maps and models not used: {e}"), Tone::Warn);
+                    Default::default()
+                });
+                crate::map_objects::load(m, &name, maps);
                 #[cfg(windows)]
-                crate::own_models::serve(m, &name, &b.files);
+                crate::own_models::serve(m, &name, &models);
+                #[cfg(not(windows))]
+                let _ = models;
                 let voice = name == larp_net::server::VOICE_RESOURCE;
                 self.running.insert(name, Running { vm, hash: b.hash });
                 if voice { VOICE_RUNNING.store(true, std::sync::atomic::Ordering::Release); }

@@ -212,14 +212,11 @@ pub(crate) fn parse(text: &str) -> Option<(Vec<Spec>, Vec<HideSpec>)> {
 }
 
 /// The map files of a resource that starts: its objects from now on, in
-/// place of any it had (`files` is the bundle's, path to text).
+/// place of any it had (`files`: the declared map files, path to text).
 pub fn load<'a>(m: &Mod, owner: &str, files: impl IntoIterator<Item = (&'a String, &'a String)>) {
     let mut specs = Vec::new();
     let mut hides = Vec::new();
     for (path, text) in files {
-        if !(path.starts_with("maps/") && path.ends_with(".map.json")) {
-            continue;
-        }
         match parse(text) {
             Some((s, h)) => {
                 specs.extend(s);

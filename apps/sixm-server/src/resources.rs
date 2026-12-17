@@ -587,7 +587,14 @@ fn client_bundle(
         .files
         .iter()
         .chain(&manifest.client_scripts)
-        .any(|s| s.eq_ignore_ascii_case(nui::INDEX) || s.eq_ignore_ascii_case(sixm_script::fivem::INDEX))
+        .chain(&manifest.maps)
+        .chain(&manifest.models)
+        .chain(&manifest.ui_page)
+        .any(|s| {
+            s.eq_ignore_ascii_case(nui::INDEX)
+                || s.eq_ignore_ascii_case(sixm_script::fivem::INDEX)
+                || s.eq_ignore_ascii_case(sixm_script::content::INDEX)
+        })
     {
         return Err("reserved NUI metadata filename".into());
     }
@@ -621,6 +628,11 @@ fn client_bundle(
         info.convars = convars.clone();
         let info = serde_json::to_string(&info).map_err(|e| e.to_string())?;
         files.insert(sixm_script::fivem::INDEX.into(), info);
+    }
+    // The only files a player's game reads as maps or models: those the manifest declares.
+    let content = sixm_script::content::Declared { maps: manifest.maps.clone(), models: manifest.models.clone() };
+    if let Some(index) = content.index() {
+        files.insert(sixm_script::content::INDEX.into(), index);
     }
     let bundle = Bundle::new(name, manifest.client_scripts.clone(), files);
     if bundle.size() > larp_net::proto::MAX_BUNDLE {

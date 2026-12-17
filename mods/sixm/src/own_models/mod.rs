@@ -226,7 +226,10 @@ pub(super) fn command(m: &larp_mod_api::Mod, line: &str) -> Result<String, Strin
             if !on && s.from_server {
                 off(&mut s)?;
             }
-            refresh(m, &mut s);
+            if !refresh(m, &mut s) {
+                DIRTY.store(true, Release);
+            }
+            BUSY.store(true, Release);
             return Ok(format!("server models {}", if on { "on" } else { "off for future loads" }));
         }
         _ => {}
@@ -283,10 +286,12 @@ pub(super) fn tick(m: &larp_mod_api::Mod) {
         return;
     }
     let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    if DIRTY.swap(false, AcqRel)
-        || (allowed(m) && s.active.is_none() && !s.observing && !s.served.is_empty() && !s.server_off)
+    let dirty = DIRTY.swap(false, AcqRel);
+    if (dirty || (allowed(m) && s.active.is_none() && !s.observing && !s.served.is_empty() && !s.server_off))
+        && !refresh(m, &mut s)
     {
-        refresh(m, &mut s);
+        // The old models are still in: take them out on a later tick.
+        DIRTY.store(true, Release);
     }
     if !allowed(m) {
         if s.active.is_some() && off(&mut s).is_err() {
@@ -461,16 +466,17 @@ fn served(s: &State) -> String {
 
 /// Uses what the server sent, unless the player's own models are on, they switched the server's
 /// off, or they're not in free roam. The first resource to list a stock part wins it.
-fn refresh(m: &larp_mod_api::Mod, s: &mut State) {
+/// `false` while the server's old models couldn't be taken out yet (retry later).
+fn refresh(m: &larp_mod_api::Mod, s: &mut State) -> bool {
     if s.active.is_some() && !s.from_server {
-        return;
+        return true;
     }
     if s.from_server && off(s).is_err() {
         m.log("models: stop pending");
-        return;
+        return false;
     }
     if s.served.is_empty() || s.server_off || !allowed(m) {
-        return;
+        return true;
     }
     let mut lazy = swaps::Lazy::default();
     let mut taken = Vec::new();
@@ -492,17 +498,17 @@ fn refresh(m: &larp_mod_api::Mod, s: &mut State) {
         s.from_server = true;
         BUSY.store(true, Release);
     }
+    true
 }
 
-/// A resource started: take its model files, if any.
-pub(crate) fn serve(m: &larp_mod_api::Mod, owner: &str, files: &std::collections::BTreeMap<String, String>) {
+/// A resource started: take its declared model files (path, text), if any. At most
+/// `MAX_PARTS` parts per resource; a file that would pass that is left out whole.
+pub(crate) fn serve(m: &larp_mod_api::Mod, owner: &str, files: &[(&String, &String)]) {
     let mut parts = Vec::new();
     for (path, text) in files {
-        if !(path.starts_with("models/") && path.ends_with(".model.json")) {
-            continue;
-        }
         match sent(text) {
-            Ok(p) => parts.extend(p),
+            Ok(p) if parts.len() + p.len() <= MAX_PARTS => parts.extend(p),
+            Ok(_) => m.log(&format!("models: [{owner}] {path}: more than {MAX_PARTS} parts in all, left out")),
             Err(e) => m.log(&format!("models: [{owner}] {path}: {e}")),
         }
     }
@@ -519,7 +525,11 @@ pub(crate) fn serve(m: &larp_mod_api::Mod, owner: &str, files: &std::collections
         m.log(&format!("models: [{owner}] {} part(s) from the server", parts.len()));
         s.served.push((owner.to_owned(), parts));
     }
-    refresh(m, &mut s);
+    // Even when it can't be used now (mid mode switch, say): the tick takes it up later.
+    BUSY.store(true, Release);
+    if !refresh(m, &mut s) {
+        DIRTY.store(true, Release);
+    }
 }
 
 /// A resource stopped (`None`: the player left the server): its models are no longer used.
