@@ -2676,6 +2676,8 @@ impl Runtime {
     }
 
     fn stop(&mut self, m: &Mod, name: &str) {
+        // Its map objects and hides go at the next looks, even for a resource with only map files.
+        crate::map_objects::release(name);
         if name == "moderation" { self.check_intent(None); }
         let Some(r) = self.running.remove(name) else { return };
         // Not called from here on, not even by its own `resource_stopping`.

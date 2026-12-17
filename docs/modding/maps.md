@@ -31,6 +31,11 @@ Every player's game places the `objects` itself, with no script needed:
   ground). `rotation` is in degrees about X, Y and Z. `frozen` keeps it from
   moving; `solid` false lets people and cars pass through it.
 - One the game removes by itself (or that something breaks) is made again.
+- An object is only made where nothing of its model stands within 2 m, so a
+  map never takes another feature's prop for its own. Two objects of the same
+  model closer than 2 m wait for each other, and one may not appear: keep them
+  apart.
+- A person's or a car's model is skipped, like a model the game does not have.
 - A model the game does not have is skipped and named in the game's log;
   `mod sixm maps` in the console shows, per resource, how many entries there
   are, how many are in the game, and how many were skipped.

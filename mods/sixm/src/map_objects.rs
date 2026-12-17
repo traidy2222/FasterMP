@@ -46,7 +46,9 @@ const MAKE_FOR: Duration = Duration::from_secs(6);
 const RETRY_AFTER: Duration = Duration::from_secs(5);
 /// How far from its place a new object is looked for (m): the game may put
 /// a tall model's origin off the place it was asked for.
-const FIND_WITHIN: f32 = 5.0;
+const FIND_WITHIN: f32 = 2.0;
+/// How long an object that turns up for a request given up on is still looked for, to be deleted.
+const LATE_FOR: Duration = Duration::from_secs(30);
 /// How many shown objects are checked for still being there in one look.
 const CHECK_A_LOOK: usize = 32;
 
@@ -135,8 +137,11 @@ struct Entry {
 struct Placer {
     entries: Vec<Entry>,
     hides: Vec<Hide>,
-    /// Owners whose entries from before a generation go at the next looks.
+    /// The (owner, generation) pairs whose entries and hides go at the next looks.
     leaving: Vec<(String, u64)>,
+    /// Requests given up on (timed out, or their entry retired): an object that turns up for one
+    /// is deleted, until [`LATE_FOR`].
+    late: Vec<(Spec, Instant)>,
     generations: u64,
     looked: Option<Instant>,
     /// Where the existence check goes on from.
@@ -225,12 +230,10 @@ pub fn load<'a>(m: &Mod, owner: &str, files: impl IntoIterator<Item = (&'a Strin
     }
     specs.truncate(PER_RESOURCE);
     with(|p| {
+        // A restart: the old objects go over the next looks, the new come in.
+        retire(p, owner);
         p.generations += 1;
         let generation = p.generations;
-        // A restart: the old objects go over the next looks, the new come in.
-        if p.entries.iter().any(|e| e.owner == owner) || p.hides.iter().any(|h| h.owner == owner) {
-            p.leaving.push((owner.to_owned(), generation));
-        }
         let hide_room = HIDES_MAX.saturating_sub(p.hides.iter().filter(|h| !leaves(&p.leaving, &h.owner, h.generation)).count());
         if hides.len() > hide_room {
             m.log(&format!("map objects: [{owner}] {} hides over this game's limit are left out", hides.len() - hide_room));
@@ -254,16 +257,27 @@ pub fn load<'a>(m: &Mod, owner: &str, files: impl IntoIterator<Item = (&'a Strin
 
 /// Whether what `owner` brought with `generation` is on its way out.
 fn leaves(leaving: &[(String, u64)], owner: &str, generation: u64) -> bool {
-    leaving.iter().any(|(o, before)| o == owner && generation < *before)
+    leaving.iter().any(|(o, g)| o == owner && *g == generation)
+}
+
+/// Every generation of `owner`'s entries and hides now: what a stop or a restart retires, and
+/// nothing that comes after.
+fn retire(p: &mut Placer, owner: &str) {
+    let mut gens: Vec<u64> = p.entries.iter().filter(|e| e.owner == owner).map(|e| e.generation)
+        .chain(p.hides.iter().filter(|h| h.owner == owner).map(|h| h.generation))
+        .collect();
+    gens.sort_unstable();
+    gens.dedup();
+    for g in gens {
+        if !p.leaving.iter().any(|(o, x)| o == owner && *x == g) {
+            p.leaving.push((owner.to_owned(), g));
+        }
+    }
 }
 
 /// A resource stops or fails to start: its objects go at the next look.
 pub fn release(owner: &str) {
-    with(|p| {
-        if p.entries.iter().any(|e| e.owner == owner) || p.hides.iter().any(|h| h.owner == owner) {
-            p.leaving.push((owner.to_owned(), u64::MAX));
-        }
-    });
+    with(|p| retire(p, owner));
 }
 
 /// The player leaves the server: every object goes and every hide is taken
@@ -322,16 +336,58 @@ fn ask(m: &Mod, s: &Spec) {
     m.call(n::CREATE_OBJECT, &args);
 }
 
-/// The object made for `s`, once the game has it: ours, at its place, with
-/// its model, and none of `taken`.
-fn made(m: &Mod, s: &Spec, taken: &[Guid]) -> Option<Guid> {
+fn closest(m: &Mod, s: &Spec) -> Option<Guid> {
     let args = Args::new().vector(v3(s.pos)).float(FIND_WITHIN).u64(s.model).bool(false).bool(false).bool(false);
-    let g = m.call(n::GET_CLOSEST_OBJECT_OF_TYPE, &args)?.guid();
+    Some(m.call(n::GET_CLOSEST_OBJECT_OF_TYPE, &args)?.guid())
+}
+
+/// Where the game has `g`, if it says.
+fn at(m: &Mod, g: Guid) -> Option<Vector3> {
+    game::coords(m, g)
+}
+
+/// Nothing of `s`'s model within [`FIND_WITHIN`] of its place, other than the map's own objects
+/// (`taken`) of other entries: only then is an object asked for there, so what turns up
+/// afterwards is the one asked for and never another feature's prop. The game's search goes by
+/// size as well, so its answer is checked against where the object really is.
+fn site_empty(m: &Mod, s: &Spec, taken: &[Guid]) -> bool {
+    match closest(m, s) {
+        Some(g) if g == Guid::NONE || taken.contains(&g) => true,
+        Some(g) => at(m, g).is_some_and(|v| dist(s.pos, v) > FIND_WITHIN),
+        None => false,
+    }
+}
+
+/// The object made for `s`, once the game has it: ours, an object of its model, loose, near its
+/// place, and none of `taken`. Asked for only on an empty site (see [`site_empty`]).
+fn made(m: &Mod, s: &Spec, taken: &[Guid]) -> Option<Guid> {
+    let g = closest(m, s)?;
     if g == Guid::NONE || taken.contains(&g) {
         return None;
     }
-    let ours = m.call(n::DOES_ENTITY_BELONG_TO_THIS_SCRIPT, &Args::new().guid(g).bool(false))?.bool();
-    ours.then_some(g)
+    let a = Args::new().guid(g);
+    (dist(s.pos, at(m, g)?) <= FIND_WITHIN
+        && world::model_of(m, g)? == s.model
+        && m.call(n::GET_ENTITY_TYPE, &a)?.int() == 3
+        && m.call(n::DOES_ENTITY_BELONG_TO_THIS_SCRIPT, &Args::new().guid(g).bool(false))?.bool()
+        && m.call(n::GET_ENTITY_ATTACHED_TO, &a)?.guid() == Guid::NONE)
+        .then_some(g)
+}
+
+/// An object model, not a person's or a car's. `None`: the game didn't say.
+fn object_model(m: &Mod, model: u64) -> Option<bool> {
+    let one = Args::new().u64(model);
+    Some(!m.call(n::IS_MODEL_A_PED, &one)?.bool() && !m.call(n::IS_MODEL_A_VEHICLE, &one)?.bool())
+}
+
+/// Another request of the same model near `s` still open: the two could find each other's object.
+fn crowded(p: &Placer, s: &Spec) -> bool {
+    let near = |o: &Spec| o.model == s.model && dist(o.pos, v3(s.pos)) <= 2.0 * FIND_WITHIN;
+    p.entries.iter().any(|e| matches!(e.state, State::Asked(_)) && near(&e.spec)) || p.late.iter().any(|(o, _)| near(o))
+}
+
+fn unload(m: &Mod, model: u64) {
+    m.call(n::SET_MODEL_AS_NO_LONGER_NEEDED, &Args::new().u64(model));
 }
 
 /// Puts a new object exactly where and how its entry says, and keeps the
@@ -403,19 +459,30 @@ fn look(m: &Mod, p: &mut Placer, now: Instant) {
     if !p.leaving.is_empty() {
         let leaving = std::mem::take(&mut p.leaving);
         let mut gone = 0;
+        let mut late = Vec::new();
         p.entries.retain(|e| {
             if !leaves(&leaving, &e.owner, e.generation) {
                 return true;
             }
-            if let State::Shown(g) = e.state {
-                if gone >= ASK_A_LOOK * 8 {
-                    return true;
+            match e.state {
+                State::Shown(g) => {
+                    if gone >= ASK_A_LOOK * 8 {
+                        return true;
+                    }
+                    gone += 1;
+                    world::delete_object(m, g);
                 }
-                gone += 1;
-                world::delete_object(m, g);
+                // An object may still turn up for it: it's deleted then.
+                State::Asked(_) => {
+                    late.push((e.spec, now));
+                    unload(m, e.spec.model);
+                }
+                State::Loading(_) => unload(m, e.spec.model),
+                _ => {}
             }
             false
         });
+        p.late.extend(late);
         p.leaving = leaving
             .into_iter()
             .filter(|l| {
@@ -423,6 +490,17 @@ fn look(m: &Mod, p: &mut Placer, now: Instant) {
                 p.entries.iter().any(|e| leaves(l, &e.owner, e.generation)) || p.hides.iter().any(|h| leaves(l, &h.owner, h.generation))
             })
             .collect();
+    }
+    // Objects that turned up for requests given up on: deleted.
+    if !p.late.is_empty() {
+        let taken: Vec<Guid> = p.entries.iter().filter_map(|e| if let State::Shown(g) = e.state { Some(g) } else { None }).collect();
+        p.late.retain(|(spec, since)| {
+            if let Some(g) = made(m, spec, &taken) {
+                world::delete_object(m, g);
+                return false;
+            }
+            now.duration_since(*since) < LATE_FOR
+        });
     }
     let Some(me) = me else { return };
     let len = p.entries.len();
@@ -455,6 +533,8 @@ fn look(m: &Mod, p: &mut Placer, now: Instant) {
                     p.entries[i].state = State::Shown(g);
                 } else if now.duration_since(at) > MAKE_FOR {
                     m.log(&format!("map objects: [{}] {:016x} at {:?} not found {} s after asking", p.entries[i].owner, spec.model, spec.pos, MAKE_FOR.as_secs()));
+                    p.late.push((spec, now));
+                    unload(m, spec.model);
                     p.entries[i].state = State::Wait(now + RETRY_AFTER);
                 } else {
                     busy += 1;
@@ -462,11 +542,18 @@ fn look(m: &Mod, p: &mut Placer, now: Instant) {
             }
             State::Loading(since) => {
                 if world::load_model(m, spec.model) {
-                    ask(m, &spec);
-                    p.entries[i].state = State::Asked(now);
-                    busy += 1;
+                    let taken: Vec<Guid> = p.entries.iter().filter_map(|e| if let State::Shown(g) = e.state { Some(g) } else { None }).collect();
+                    if site_empty(m, &spec, &taken) {
+                        ask(m, &spec);
+                        p.entries[i].state = State::Asked(now);
+                        busy += 1;
+                    } else {
+                        unload(m, spec.model);
+                        p.entries[i].state = State::Wait(now + RETRY_AFTER);
+                    }
                 } else if now.duration_since(since) > LOAD_FOR {
                     m.log(&format!("map objects: [{}] {:016x} not loaded in {} s", p.entries[i].owner, spec.model, LOAD_FOR.as_secs()));
+                    unload(m, spec.model);
                     p.entries[i].state = State::Wait(now + RETRY_AFTER);
                 } else {
                     busy += 1;
@@ -493,11 +580,20 @@ fn look(m: &Mod, p: &mut Placer, now: Instant) {
             }
             continue;
         }
-        // One made for an earlier ask that was given up on: take it.
+        if object_model(m, spec.model) == Some(false) {
+            m.log(&format!("map objects: [{}] {:016x} is a person's or a car's model, not an object's", p.entries[i].owner, spec.model));
+            for e in p.entries.iter_mut().filter(|e| e.spec.model == spec.model) {
+                e.state = State::Refused;
+            }
+            continue;
+        }
+        // Never beside an open request of the same model, never where something of it stands.
+        if crowded(p, &spec) {
+            continue;
+        }
         let taken: Vec<Guid> = p.entries.iter().filter_map(|e| if let State::Shown(g) = e.state { Some(g) } else { None }).collect();
-        if let Some(g) = made(m, &spec, &taken) {
-            settle(m, g, &spec);
-            p.entries[i].state = State::Shown(g);
+        if !site_empty(m, &spec, &taken) {
+            p.entries[i].state = State::Wait(now + RETRY_AFTER);
             continue;
         }
         p.entries[i].state = State::Loading(now);
@@ -600,12 +696,18 @@ mod tests {
     }
 
     #[test]
-    fn a_restart_replaces_and_a_stop_removes_a_resources_entries() {
-        // Restarted at generation 3: its entries and hides from 1 and 2 go, 3 stays, others stay.
-        let leaving = vec![("a".to_owned(), 3)];
-        assert!(leaves(&leaving, "a", 1) && leaves(&leaving, "a", 2));
-        assert!(!leaves(&leaving, "a", 3) && !leaves(&leaving, "b", 1));
-        // Stopped: all of them.
-        assert!(leaves(&[("a".to_owned(), u64::MAX)], "a", 3));
+    fn a_restart_replaces_and_a_stop_removes_only_what_was_there() {
+        let spec = Spec { model: 1, pos: [0.0; 3], rotation: [0.0; 3], solid: true, frozen: true, distance: 10.0 };
+        let entry = |owner: &str, generation| Entry { owner: owner.into(), generation, spec, state: State::Away };
+        let mut p = Placer { entries: vec![entry("a", 1), entry("a", 2), entry("b", 1)], ..Default::default() };
+        // Stopped: what "a" has now goes.
+        retire(&mut p, "a");
+        assert!(leaves(&p.leaving, "a", 1) && leaves(&p.leaving, "a", 2) && !leaves(&p.leaving, "b", 1));
+        // Stopped again, then started again before the sweep (as load does: retire, then the
+        // new start): the new start stays, and nothing is listed twice.
+        retire(&mut p, "a");
+        p.entries.push(entry("a", 3));
+        assert!(!leaves(&p.leaving, "a", 3));
+        assert_eq!(p.leaving.len(), 2, "{:?}", p.leaving);
     }
 }
