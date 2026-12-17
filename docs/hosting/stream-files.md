@@ -39,8 +39,9 @@ player's game before it is used (see
 [Stream data for script authors](../modding/stream-files.md)). A resource with
 one that fails a check does not start, and the console says why. They go only to
 a game that says it uses them; an older game gets the textures alone and joins
-as before. **No game uses them yet**: the server checks and lists them, and a
-later build of the game puts them to use. A `.ztd` only
+as before. Games use models from this build on (see
+[Own models](../modding/own-models.md#as-a-download-s6mo)). **No game plays sounds
+yet**: the server checks and lists them, and a later build of the game plays them. A `.ztd` only
 replaces a texture the game already has, it does not add a new name. The file
 names are
 [limited](../modding/stream-files.md), and the server checks each file's

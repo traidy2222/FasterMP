@@ -182,6 +182,7 @@ mod walk;
 mod wanted;
 mod world;
 mod labels;
+mod stream_models;
 mod stream_mount;
 mod nameplates;
 mod player_data;

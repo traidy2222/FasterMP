@@ -1078,10 +1078,10 @@ async fn run(
     // render the held player, only the protocol tests opt in here.
     #[cfg(not(test))]
     let withheld = withheld | crate::world::GRAPPLE;
-    // Servers can offer FasterMP's own models and sounds. Until the game uses them, only the
-    // protocol tests take them.
+    // Servers can offer FasterMP's own sounds. Until the game plays them, only the protocol tests
+    // take them. (Models: own models use them.)
     #[cfg(not(test))]
-    let withheld = withheld | crate::world::STREAM_MODELS | crate::world::STREAM_SOUNDS;
+    let withheld = withheld | crate::world::STREAM_SOUNDS;
     // What we left out of the offer stays off whatever the reply says.
     let streams = crate::world::STREAM_FILES | crate::world::STREAM_MODELS | crate::world::STREAM_SOUNDS;
     let not_offered = if downloads.is_some() { withheld } else { withheld | streams };
