@@ -1653,6 +1653,18 @@ impl Handle {
         }
     }
 
+    /// Sends an event to player `id` only while the connection with that
+    /// number is the one of key `key` (checked as it is sent): what is meant
+    /// for one player never reaches someone given their number later.
+    /// Whether it was sent.
+    pub fn emit_to_key(&self, id: u32, key: &str, name: &str, args: Vec<serde_json::Value>) -> bool {
+        let h = hub(&self.hub);
+        h.peers
+            .get(&id)
+            .filter(|p| p.info.key == key)
+            .is_some_and(|p| p.tx.send(ServerMsg::Event { name: name.to_owned(), args }).is_ok())
+    }
+
     /// Sends an event only to peers that negotiated the feature.
     pub fn emit_for_feature(&self, to: Target, feature: u32, name: &str, args: Vec<serde_json::Value>) {
         let message = ServerMsg::Event { name: name.to_owned(), args };

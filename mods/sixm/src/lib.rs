@@ -175,6 +175,7 @@ mod world;
 mod labels;
 mod stream_mount;
 mod nameplates;
+mod player_data;
 mod chat_ids;
 mod playerblips;
 mod race;

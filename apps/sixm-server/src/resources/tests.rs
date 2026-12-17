@@ -1182,6 +1182,114 @@ fn a_fivem_resource_runs_on_the_server() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// The player data in `events`: (owner, key, value) of each `set`, and the
+/// owners of each `gone`.
+fn player_data_in(events: &[Event]) -> (Vec<(u64, String, Json)>, Vec<u64>) {
+    let (mut sets, mut gone) = (Vec::new(), Vec::new());
+    for e in events {
+        if let Event::Script { name, args } = e
+            && name == player_data::EVENT
+        {
+            match args.first().and_then(Json::as_str) {
+                Some("set") => sets.push((args[1].as_u64().unwrap(), args[2].as_str().unwrap().to_owned(), args[3].clone())),
+                Some("gone") => gone.push(args[1].as_u64().unwrap()),
+                other => panic!("unknown player data message {other:?}"),
+            }
+        }
+    }
+    (sets, gone)
+}
+
+#[test]
+fn a_private_player_data_key_reaches_only_its_owner() {
+    let root = std::env::temp_dir().join(format!("sixm-pdata-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let dir = root.join("jobs");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("resource.toml"), "server_scripts = [\"server.luau\"]\n").unwrap();
+    std::fs::write(dir.join("server.luau"), r#"
+        register_command("pd", function(_, a)
+            local id = tonumber(a[2])
+            if a[1] == "set" then print("set", player_data.set(id, a[3], tonumber(a[4]) or a[4]))
+            elseif a[1] == "secret" then
+                -- Written first, marked after, in one call: still nobody else's.
+                player_data.set(id, a[3], tonumber(a[4]))
+                print("private", player_data.private(id, a[3]))
+            elseif a[1] == "public" then print("public", player_data.private(id, a[3], false))
+            elseif a[1] == "private" then print("private", player_data.private(id, a[3], true))
+            elseif a[1] == "get" then print("get", player_data.get(id, a[3]), player_data.is_private(id, a[3]))
+            end
+        end, {restricted = true})
+        print("forged", pcall(net.emit, -1, "sixm:pdata", "set", 1, "salary", 1))
+        print("bad key", pcall(player_data.set, 1, "", 1))
+    "#).unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let options = ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), max_players: 8, ..Default::default() };
+    let server = rt.block_on(start(options, |_| {})).unwrap();
+    let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let l = lines.clone();
+    let r = Resources::start(&server, root.clone(), Admins::default(), move |line| l.lock().unwrap().push(line));
+    let addr = server.addr.to_string();
+    let a = Client::connect(&addr, "alice", Identity::generate().unwrap()).unwrap();
+    let b = Client::connect(&addr, "bob", Identity::generate().unwrap()).unwrap();
+    wait(&a, 400);
+    wait(&b, 10);
+    let ia = a.view().id.unwrap() as u64;
+    {
+        let said = lines.lock().unwrap().join("\n");
+        assert!(said.contains("forged false") && said.contains("player_data.set: a key"), "{said}");
+    }
+
+    r.console(&format!("pd secret {ia} salary 4200"));
+    r.console(&format!("pd set {ia} job taxi"));
+    let (on_a, on_b) = (player_data_in(&wait(&a, 400)).0, player_data_in(&wait(&b, 10)).0);
+    assert!(on_a.contains(&(ia, "salary".into(), json!(4200))) && on_a.contains(&(ia, "job".into(), json!("taxi"))), "{on_a:?}");
+    assert_eq!(on_b, [(ia, "job".into(), json!("taxi"))], "bob gets the public key only");
+
+    // A late joiner's first snapshot has the public key only.
+    let c = Client::connect(&addr, "carol", Identity::generate().unwrap()).unwrap();
+    let on_c = player_data_in(&wait(&c, 500)).0;
+    assert_eq!(on_c, [(ia, "job".into(), json!("taxi"))]);
+
+    // Public again: the value as it is goes to the others; private again: they are told to drop it.
+    r.console(&format!("pd public {ia} salary"));
+    for cl in [&b, &c] {
+        assert_eq!(player_data_in(&wait(cl, 300)).0, [(ia, "salary".into(), json!(4200))]);
+    }
+    r.console(&format!("pd private {ia} salary"));
+    for cl in [&b, &c] {
+        assert_eq!(player_data_in(&wait(cl, 300)).0, [(ia, "salary".into(), Json::Null)]);
+    }
+    // Later writes stay private; the server reads them as before.
+    a.events();
+    r.console(&format!("pd set {ia} salary 5000"));
+    r.console(&format!("pd get {ia} salary"));
+    assert_eq!(player_data_in(&wait(&a, 300)).0, [(ia, "salary".into(), json!(5000))]);
+    assert!(lines.lock().unwrap().iter().any(|l| l.contains("get 5000 true")));
+    let d = Client::connect(&addr, "dave", Identity::generate().unwrap()).unwrap();
+    let mut others = wait(&d, 500);
+    others.extend(wait(&b, 10));
+    others.extend(wait(&c, 10));
+    let (sets, _) = player_data_in(&others);
+    assert!(!sets.iter().any(|s| s.2 == json!(5000)), "{sets:?}");
+    assert!(sets.contains(&(ia, "job".into(), json!("taxi"))), "dave's snapshot: {sets:?}");
+
+    // Alice leaves: everyone forgets her data, and the server keeps none.
+    a.close();
+    let (_, gone) = player_data_in(&wait(&b, 800));
+    assert_eq!(gone, [ia]);
+    r.console(&format!("pd get {ia} salary"));
+    assert!(lines.lock().unwrap().iter().any(|l| l.contains("get nil false")));
+    r.console(&format!("pd set {ia} salary 1"));
+    assert!(lines.lock().unwrap().iter().any(|l| l.contains("set false no such player")));
+
+    b.close();
+    c.close();
+    d.close();
+    drop(r);
+    let _ = std::fs::remove_dir_all(root);
+}
+
 /// What a script stores when a player leaves is on the disk before a server
 /// that stops has ended.
 #[test]

@@ -81,6 +81,10 @@ A server player has `id`, `name`, `key`, `zone` and, when known, `pos={x,y,z}` a
 | `players` | none | List of server player records, not just one zone. | `players()` |
 | `player` | `id` | Player record or nil. | `player(id)` |
 | `net.emit` | `target, name, ...` | Void. One player, or all for negative targets (use -1). No delivery receipt. | `net.emit(id, "demo:count", 2)` |
+| `player_data.set` | `id, key, value` | `true`, or `false, "no such player"`. Keeps a value on player `id` that every player's game gets, for its client scripts (`player_data.get`, the `player_data` event); nil removes it. `key`: 1 to 64 bytes, no control characters; `value`: any JSON value up to 8 KiB; at most 64 keys a player. Changes go out once a turn of the server's scripts (within about 20 ms). The data is the player's, not the resource's: it stays when a resource stops and goes when the player leaves. A bad key or value raises an error that starts with `player_data.set:`. | `player_data.set(id, "job", "taxi")` |
+| `player_data.get` | `id, key` | The value, or nil. Private keys too. | `player_data.get(id, "job")` |
+| `player_data.private` | `id, key, on?` | `true`, or `false, "no such player"`. With `on` true (the default) only player `id`'s own game gets `key`, whatever writes it later, until unmarked or they leave; nobody else's game gets it, a late joiner's included. A key may be marked before it has a value, and marking it in the same handler as the first write (before or after) is enough: nothing is sent in between. Public to private: the others' games are told to remove it. Private to public (`on` false): the value as it is now goes to everyone. At most 64 private keys a player. | `player_data.private(id, "salary")` |
+| `player_data.is_private` | `id, key` | Boolean. | `player_data.is_private(id, "salary")` |
 | `notice` | `id, text` | Void. Server notice to one player. | `notice(id, "Saved")` |
 | `moderate` | `src, action, id, reason, ticket?` | Only in moderation. Session-checked kick, list, confirm, ban, bans, unban or whitelist (id 0, arguments in reason). From the server window (src 0), ban with id 0 and ticket `fluxer:<id>` bans that Fluxer account. Returns reply text. | `moderate(src, "kick", id, "Session ended")` |
 | `step_move_group` | `enabled` | Only in moderation. Advances a queued group move if it is time and the admin and destination are still eligible. Also settles every move asked of a game (arrived, refused, gone or late) and tells the admin. Returns whether anything is still to process. | `step_move_group(moves == "admin")` |
@@ -137,6 +141,7 @@ them or stops. For the ID, run `doorprobe` near a registered door.
 | Function | Arguments | Result and limits | Example |
 |---|---|---|---|
 | `me` | none | Local `{id,name}` or nil. | `me()` |
+| `player_data.get` | `id, key` | Client. The value the server's scripts keep on player `id` under `key` (`player_data.set` there), as this game has it, or nil: a private key of another player is never here. Forgotten when the connection ends; sent again on joining. | `player_data.get(me().id, "job")` |
 | `players` | none | List of `{id,name}` only: self when available plus players in view. | `players()` |
 | `player` | `id` | Record or nil. Adds `pos={x,y,z}` when known; your own also `heading`, 0–360 degrees as `GetEntityHeading` gives it. | `player(id)` |
 | `roster_session` | none | Table: `mode` (story/free at VM setup), optional `latency` (round trip ms, capped at 99999), optional `server` (the server's name as the server list shows it, without its mode, up to 48 characters; nil when it isn't on the list read; older games lack it). | `roster_session()` |
@@ -347,6 +352,7 @@ Register host events with `on`. Handler results are ignored except for `impact` 
 | `player_left` | `p` | Similar departure record, not a final position. Client visibility changes need not be disconnects. | `on("player_left", function(p) print(p.id) end)` |
 | `player_died` | `p, death` | Server: any player, when their game says they died. Client: other players only (the server does not send a player their own death). `death` is `{weapon, killer}`: `weapon` a numeric hash or 0 (may lose precision), `killer` the id of another player who is still in, absent otherwise. Notification only. | `on("player_died", function(p, death) print(p.id, death.killer) end)` |
 | `player_respawned` | `p` | Same sides and limits as `player_died`, when their game says they are back on their feet. | `on("player_respawned", function(p) print(p.id) end)` |
+| `player_data` | `id, key, value` | Client, every resource: the server changed `key` on player `id` (`value` nil: removed, also when it turned private for another player). Not raised when a player leaves. | `on("player_data", function(id, key, v) end)` |
 | `tick` | none | Client frames, not a fixed rate. Use timers on the server. | `on("tick", fn)` |
 | `server_notice` | `text` | Client receives a server notice line. | `on("server_notice", print)` |
 | `nui_ready` | `reloaded` | Client, resources with a page: the page has loaded; `reloaded` is true when an earlier copy was unloaded (send its state again). | `on("nui_ready", function(again) end)` |
@@ -389,6 +395,7 @@ These are conventions, not extra VM functions. They depend on the [shipped resou
 | `turf:held` | `id, name` | Server-local. Every ten minutes for each online member and turf held by their crew. | `on("turf:held", fn)` |
 | `wallet:balance` | `amount` | Optional convention: an economy resource may send the balance in whole dollars to a client. No built-in wallet. | `net.emit(id, "wallet:balance", amount)` |
 | `wallet:spent` | `src, amount, what` | Optional convention: an economy resource may answer a client's spending report (whole dollars and description). Validate and limit the claim server-side before changing the balance. | `net.on("wallet:spent", fn)` |
+| `sixm:pdata` | `kind, id, ...` | Client. The server's player data (`player_data.set`), taken by the game itself: resources never hear it. Server scripts may not send it (`net.emit` raises). | |
 | `sixm:mode` | `src, story` | Server. Story boolean for chat zones and handshake for traffic. | `net.on("sixm:mode", fn)` |
 | `sixm:scene` | `src, alone` | Server. Story scene isolation boolean. | `net.on("sixm:scene", fn)` |
 | `sixm:traffic` | `enabled` | Client. Traffic resource replies true. | `net.on("sixm:traffic", fn)` |
