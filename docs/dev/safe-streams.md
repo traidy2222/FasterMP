@@ -42,10 +42,9 @@ now. A game withholds each until it uses that kind.
 
 ## What each kind needs before games take it
 
-1. **Models.** Done: `stream_models` hands staged `.s6mo` files to
-   `own_models::serve` (as `models =` files are), under an owner of their own
-   (`<resource> (files)`), and games offer `STREAM_MODELS`. They stay while the
-   player is on the server. `tools/s6mo.py` turns a `models =` file into one.
+1. **Models.** Hand staged `.s6mo` files to `own_models::serve` (as `models =`
+   in `resource.toml` does today), then offer the bit. The download replaces the
+   2 MiB bundle limit for big models.
 2. **Clothes.** Clothes are models of a person's parts. They use `.s6mo` with
    people's stock parts as targets, plus `.ztd` for their textures. The loader
    must first learn the layout of a person's parts (they are bound to bones),
