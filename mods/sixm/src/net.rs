@@ -763,6 +763,16 @@ pub fn leave_for_good(m: &Mod) {
     disconnect_and_clear(m);
 }
 
+/// The server's files the player is asked about now, if any (see [`streams`] to answer).
+pub fn download_prompt() -> Option<larp_net::streams::Prompt> {
+    with_client(|c| c.downloads.as_ref().and_then(|d| d.pending())).flatten()
+}
+
+/// How far the server's files the player agreed to have come, while they download.
+pub fn download_progress() -> Option<String> {
+    with_client(|c| c.downloads.as_ref().and_then(|d| d.progress())).flatten()
+}
+
 pub fn streams(choice:Option<&str>,token:Option<&str>)->Result<String,String> {
     let files=with_client(|c|c.downloads.clone()).flatten().ok_or("no download session")?;
     match choice {
@@ -1692,6 +1702,7 @@ pub fn tick(m: &Mod) {
         crate::timed(m, "net/objects", || objects::tick(m, client, &view));
         crate::timed(m, "net/radio", || crate::radio::tick(m, client, &view));
         crate::timed(m, "net/server_radio", || crate::server_radio::tick(m, client, &view));
+        crate::timed(m, "net/sounds", || crate::stream_sounds::tick(m));
         n.wanted.tick(m, client, &view);
         crate::timed(m, "net/doubles", || crate::parked::sweep_doubles(m));
         crate::timed(m, "net/npcs", || npcs::tick(m, client, &view));
@@ -1799,6 +1810,14 @@ pub(crate) fn tick_resources(m: &Mod) {
         .is_some_and(|address| address.ip().is_loopback());
     let client = network.client.as_ref();
     resources::tick(m, client, client.map(frame_view), loopback);
+}
+
+/// The server's own Discord application, if it has one.
+pub fn discord() -> Option<u64> {
+    net()
+        .client
+        .as_ref()
+        .and_then(|c| c.with_view(|v| v.discord))
 }
 
 /// The shared world as this frame read it (see [`frame_view`]).
