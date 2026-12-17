@@ -332,6 +332,16 @@ pub(crate) fn timed<R>(m: &Mod, what: &'static str, f: impl FnOnce() -> R) -> R 
     r
 }
 
+/// Forgets the presses carried from ticks let pass once the tick that read
+/// them ends, however it ends.
+struct PressesRead<'a>(&'a Mod);
+
+impl Drop for PressesRead<'_> {
+    fn drop(&mut self) {
+        self.0.drop_carried();
+    }
+}
+
 fn main(m: Mod, provider: *const ()) {
     // First: a watcher thread an older copy left behind wakes in freed code.
     let ended = titlecrash::end_old_watchers();
@@ -387,8 +397,13 @@ fn main(m: Mod, provider: *const ()) {
         // script collection) would have the whole of sixm run twice a frame.
         let game_frame = ticker.call(larp_mod_api::natives::GET_FRAME_COUNT, &larp_mod_api::Args::new()).map(|r| r.uint());
         if !low_fps::first_in_frame(game_frame) {
+            // The runner forgets presses every tick: one pressed on this
+            // tick is kept for the frame's tick that runs (F8, F3 and the
+            // player list's key were missed now and then).
+            ticker.carry_presses();
             return;
         }
+        let _presses = PressesRead(&ticker);
         net::begin_frame();
         let frame = low_fps::begin();
         let _working = crash_place::Working::now();
