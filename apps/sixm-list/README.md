@@ -54,7 +54,8 @@ The site doesn't name the game it runs on or any other trademark; keep it that w
 
 ## Server icons
 
-A host can give a server a picture, shown instead of the initials tile: a still PNG, square, at
+A host can give a server a picture, to show instead of the initials tile (the list keeps and
+serves it; the site and the F8 browser don't draw it yet): a still PNG, square, at
 most 256×256 and 16 KiB (`ICON_MOST`); 128×128 is what hosts are told to make
 (`docs/hosting/server-toml.md`, "Server icon"), since the F8 page draws it at most 44 px wide. A game hands an icon to the F8 page in a message of its own
 (at most 32 KiB, base64 included), hence the small cap.
@@ -76,15 +77,82 @@ most 256×256 and 16 KiB (`ICON_MOST`); 128×128 is what hosts are told to make
   command; reading one this instance hasn't is one more, and the edge keeps what it served, so
   most reads never reach the function. An instance trusts the database has an icon for a day,
   then asks the server for it again, which renews it, so a server listed for weeks keeps it.
-  While the database is paused, icons are kept and served from the instance's memory.
-- **Hiding one:** put its hash in `blocked-icons.json` (`"icons": [...]`) and redeploy. Its
-  servers stay listed, without `icon`, so games and the site show their initials; `/api/icon`
-  answers 404 for it and refuses it as an upload. A deploy empties Vercel's edge, so the edge's
+  An icon command that fails pauses icons only (`ICON_PAUSE_MS`, 15 minutes), never the
+  listings' sync; icons also wait out the sync's pause. Meanwhile icons are kept and served from
+  the instance's memory.
+- **Hiding one:** put its hash in `moderation.json`'s `blocked_icons` (see Moderation) and
+  redeploy. Its servers stay listed, without `icon`, so games and the site show their initials;
+  `/api/icon` answers 404 for it and refuses it as an upload. To hide one server's icon instead,
+  whatever its picture, use a rule with `"set": { "icon": "" }`. The list takes and serves an
+  icon only for a server it shows with it: not one a rule blocks or hides the icon of. A deploy empties Vercel's edge, so the edge's
   copy goes too. A game that fetched it already keeps it until it restarts. Taking the hash out
   shows the icon again; the host does nothing.
 - **Older servers and games:** an older server sends no `icon` and never reads `"icon"` in the
   answer. Older games ignore the field. An older list drops it from the listing, as it does any
   field it doesn't know.
+
+## Moderation
+
+`moderation.json` (checked by `lib/moderation.js`) is where maintainers keep servers off the list
+or change how a listing shows. It only affects the list: a blocked server still runs, and players
+who have its address can still join it directly. Edit it in a pull request; it takes effect when
+the site is redeployed, on the next read of the list (no need to wait for heartbeats).
+
+```json
+{
+  "blocked_ips": ["192.0.2.10", "198.51.100.0/24"],
+  "blocked_icons": ["<icon SHA-256, 64 hex digits>"],
+  "rules": [
+    { "match": { "key": "<server key, 64 hex digits>" }, "block": true, "note": "why, for maintainers" },
+    { "match": { "host": "*.example.net" }, "block": true },
+    { "match": { "name": "/free\\s*money/" }, "block": true },
+    { "match": { "description": "http" }, "set": { "description": "" } },
+    { "match": { "ip": "203.0.113.7", "name": "brawl" }, "set": { "name": "Beach brawl", "tags": ["fight"] } }
+  ]
+}
+```
+
+- `blocked_ips`: IPs or CIDR ranges (v4 or v6). Short for a rule `{ "match": { "ip": ... }, "block": true }`.
+- `blocked_icons`: server icons not to show, by SHA-256 (the hash in `/api/icon?h=...` and in a
+  row's `icon`). Their servers stay listed, with their initials (see Server icons).
+- `match` takes one or more of these, and a rule applies when all of them hold. Each takes one
+  value or a list of values (any of them).
+  - `ip`: IP or range. Matches the address the heartbeats come from, and the listed address
+    (`--public`, or the host in `join`) when that is an IP. The sending address is never part
+    of the stored listing: the store keeps it apart, as the listing's owner (the same record
+    the per-IP limits use), so no version of `/api/servers` can show it.
+  - `key`: the server's public key (the `key` in `/api/servers`). It stays the same across
+    addresses until the host makes a new `sixm-server.key`.
+  - `host`: the listed host name (`--public`). `example.net` matches that name only;
+    `*.example.net` matches it and every name under it. Trailing dots are ignored.
+  - `name`, `description`, `tag`: text. A plain value matches anywhere in the text, ignoring
+    case; `/regex/flags` (flags `i`, `m`, `s`, `u`; any other is a mistake, reported like one)
+    is a regular expression. Both see the text
+    in one form (NFKC), with hidden characters removed, spaces collapsed and in lower case, so
+    look-alike letters and zero-width spaces don't get around a rule.
+- `"block": true`: the server's heartbeats are refused with 403 and
+  `{"error":"this server is not accepted on this list"}`, whatever the rule, so a host can't
+  find out which rule it hit. It is also hidden at once if it was listed. A sixm-server of any
+  version prints this as `not listed: the list said 403 Forbidden: ...` and keeps trying every
+  30 s, which the per-IP limits cover.
+- `"set"`: show another `name` (1-48), `description` (0-300, `""` removes it) or `tags` (up to 8),
+  or hide the server's icon (`"icon": ""`, the only value: a rule never gives a server another
+  picture).
+  What the host sent is kept; removing the rule shows it again. When several rules match, later
+  ones win per field; a block wins over any `set`.
+- `note`: for maintainers, never sent.
+- A wrong entry is skipped and logged (`moderation.json: ... (skipped)`), and the rest still
+  apply. A rule with any wrong part (an unknown field, a bad value) is skipped whole, never half
+  applied. `npm test` fails while the file has one.
+- Only documentation addresses (192.0.2.x, 198.51.100.x, 203.0.113.x, 2001:db8::/32) in examples,
+  tests and pull request text.
+
+What this can't do: an IP block is only as good as the address. A blocked host can list again from
+a new address (a dynamic IP, a VPN or a relay), and a tunnel's address (playit.gg and others) is
+shared by many hosts, so blocking it blocks them all. Blocking by `key` survives a new address
+until the host makes a new key; a name rule survives both until they change the name. The address
+is the one Vercel saw (`x-vercel-forwarded-for`); a self-hosted list behind another proxy needs
+`TRUSTED_PROXY` set right, or every listing looks like the proxy.
 
 ## Fluxer sign-in
 

@@ -12,7 +12,8 @@
 import * as store from "../lib/store.js";
 import { fromAddress } from "../lib/listing.js";
 import { readBoundedBody, readLimits } from "../lib/limits.js";
-import { HASH, ICON_MOST, checkIcon, iconBlocked, iconHash } from "../lib/icons.js";
+import { HASH, ICON_MOST, checkIcon, iconBlocked, iconHash, shownIcon } from "../lib/icons.js";
+import { current, moderate } from "../lib/moderation.js";
 
 const json = (status, body, extraHeaders = {}) =>
   new Response(JSON.stringify(body), {
@@ -39,6 +40,16 @@ const missing = () =>
 
 // GET has its own, larger budget (a page of icons at once); POST, one a
 // server, the list's.
+// Whether a server the list shows names the icon `hash`, as moderation.json
+// lets it: a blocked server, or one a rule hides the icon of, doesn't count.
+// The senders' addresses (for IP rules) are looked up only when a row names
+// it, so a made-up hash costs nothing more.
+async function shownBySome(hash) {
+  const rows = (await store.all()).filter((s) => s.icon === hash);
+  if (!rows.length) return false;
+  return moderate(current(), rows, await store.owners()).some((s) => shownIcon(s).icon === hash);
+}
+
 async function limited(request, bucket) {
   const limits = readLimits();
   const ip = fromAddress(request, limits.trustedProxy);
@@ -59,7 +70,7 @@ export async function GET(request) {
   // This instance's own copy first; the database only for an icon a listed
   // server names, so made-up hashes cost no database command.
   let png = await store.getIcon(hash, { stored: false });
-  if (!png && (await store.all()).some((s) => s.icon === hash)) png = await store.getIcon(hash);
+  if (!png && (await shownBySome(hash))) png = await store.getIcon(hash);
   if (!png) return missing();
   return new Response(png, {
     headers: {
@@ -87,7 +98,7 @@ export async function POST(request) {
   if (iconBlocked(hash)) return json(403, { error: "this icon is not shown on this list" });
   // Only an icon a listed server names: its heartbeat, signed, said so. A
   // heartbeat answered by another instance reaches this one within a minute.
-  const named = (await store.all()).some((s) => s.icon === hash);
+  const named = await shownBySome(hash);
   if (!named) return json(409, { error: "no listed server names this icon (yet)" });
   // Given again (a copy of a listed server's icon, sent over and over): no
   // second write while this instance knows the database has it. It asks the

@@ -7,7 +7,8 @@ import { generateKeyPairSync, randomBytes, sign } from "node:crypto";
 import { deflateSync } from "node:zlib";
 
 import { GET, POST } from "../app/api/[name]/route.js";
-import { ICON_MOST, checkIcon, iconHash, setBlockedIcons } from "../lib/icons.js";
+import { ICON_MOST, checkIcon, iconHash } from "../lib/icons.js";
+import { compile, setModeration } from "../lib/moderation.js";
 import { ICON_PAUSE_MS, SYNC_PAUSE_MS, createMemoryStore, createSyncedStore, createUpstashStore, setStore } from "../lib/store.js";
 
 function crc(bytes) {
@@ -106,7 +107,7 @@ const rows = async () => (await (await GET(new Request("https://list.test/api/se
 function fresh() {
   at.ms += 60_000;
   setStore(createMemoryStore({ now: () => at.ms }));
-  setBlockedIcons([]);
+  setModeration(null);
 }
 
 test("a listed server is asked for its icon once, and the list serves it by its hash", async (t) => {
@@ -173,7 +174,7 @@ test("no icon, or one that isn't a hash: listed as before, with nothing to send"
 test("a blocked icon falls back to the initials, and comes back when unblocked", async (t) => {
   t.after(() => {
     setStore(null);
-    setBlockedIcons([]);
+    setModeration(null);
   });
   fresh();
   const s = server();
@@ -183,7 +184,7 @@ test("a blocked icon falls back to the initials, and comes back when unblocked",
   assert.equal((await upload(icon)).status, 200);
 
   t.mock.method(console, "error", () => {});
-  setBlockedIcons([h.toUpperCase(), "not a hash"]);
+  setModeration({ blocked_icons: [h.toUpperCase(), "not a hash"] });
   const row = (await rows()).find((r) => r.key === s.key);
   assert.equal(row.name, "Icons", "the server is still listed");
   assert.equal("icon" in row, false);
@@ -192,15 +193,9 @@ test("a blocked icon falls back to the initials, and comes back when unblocked",
   at.ms += 15_000;
   assert.equal((await (await POST(beat(s, { ...listing, icon: h }))).json()).icon, undefined, "not asked for");
 
-  setBlockedIcons([]);
+  setModeration(null);
   assert.equal((await rows()).find((r) => r.key === s.key).icon, h);
   assert.equal((await fetchIcon(h)).status, 200);
-});
-
-test("the shipped blocked-icons.json is valid", async () => {
-  const { default: file } = await import("../blocked-icons.json", { with: { type: "json" } });
-  assert.ok(Array.isArray(file.icons));
-  for (const h of file.icons) assert.match(h, /^[0-9a-f]{64}$/);
 });
 
 // The database as Upstash's REST API sees single commands.
@@ -308,7 +303,7 @@ function counted() {
 test("a made-up icon address costs no database read", async (t) => {
   t.after(() => setStore(null));
   at.ms += 60_000;
-  setBlockedIcons([]);
+  setModeration(null);
   const db = counted();
   for (let i = 0; i < 50; i++) {
     const r = await fetchIcon(randomBytes(32).toString("hex"));
@@ -328,7 +323,7 @@ test("a made-up icon address costs no database read", async (t) => {
 test("an icon given again is written once", async (t) => {
   t.after(() => setStore(null));
   at.ms += 60_000;
-  setBlockedIcons([]);
+  setModeration(null);
   const db = counted();
   const s = server();
   const icon = png(28, 28);
@@ -416,4 +411,57 @@ test("a failing icon leaves the list's sync alone; a failing sync holds icons to
   assert.equal(await b.hasIcon(h), true, "not asked for while it can't be kept");
   at.ms += SYNC_PAUSE_MS + 1;
   assert.equal(await b.hasIcon(h), false, "asked for again once the database is back");
+});
+
+test("moderation.json: blocked_icons and a rule's set.icon are checked", () => {
+  const h = "ab".repeat(32);
+  const ok = compile({ blocked_icons: [h.toUpperCase()], rules: [{ match: { name: "x" }, set: { icon: "" } }] });
+  assert.deepEqual(ok.problems, []);
+  assert.deepEqual([...ok.icons], [h]);
+  assert.deepEqual(ok.rules[0].set, { icon: "" });
+  const bad = compile({ blocked_icons: ["nope"], rules: [{ match: { name: "x" }, set: { icon: h } }] });
+  assert.equal(bad.problems.length, 2, "no other server's picture, and a hash that isn't one");
+  assert.equal(bad.icons.size + bad.rules.length, 0);
+  assert.ok(compile({ blocked_icons: "x" }).problems.length);
+});
+
+test("a rule that hides a server's icon: initials, not asked for, not taken, not read", async (t) => {
+  t.after(() => { setStore(null); setModeration(null); });
+  at.ms += 60_000;
+  setModeration(null);
+  const db = counted();
+  const s = server();
+  const icon = png(36, 36);
+  const h = iconHash(icon);
+  setModeration({ rules: [{ match: { key: s.key }, set: { icon: "" } }] });
+  const r = await POST(beat(s, { ...listing, icon: h }));
+  assert.equal(r.status, 200, "still listed");
+  assert.equal((await r.json()).icon, undefined, "not asked for");
+  const row = (await rows()).find((x) => x.key === s.key);
+  assert.equal(row.name, "Icons");
+  assert.equal("icon" in row, false, "the initials");
+  assert.equal((await upload(icon)).status, 409, "not taken");
+  assert.equal((await fetchIcon(h)).status, 404);
+  assert.deepEqual([db.reads, db.writes], [0, 0]);
+
+  // Taking the rule out shows it again: asked for, taken, served.
+  setModeration(null);
+  at.ms += 15_000;
+  assert.equal((await (await POST(beat(s, { ...listing, icon: h }))).json()).icon, "send");
+  assert.equal((await upload(icon)).status, 200);
+  assert.equal((await rows()).find((x) => x.key === s.key).icon, h);
+});
+
+test("a server a rule blocks can't give its icon while its listing is still kept", async (t) => {
+  t.after(() => { setStore(null); setModeration(null); });
+  fresh();
+  setModeration(null);
+  const s = server();
+  const icon = png(40, 40);
+  const h = iconHash(icon);
+  assert.equal((await POST(beat(s, { ...listing, icon: h }))).status, 200);
+  setModeration({ rules: [{ match: { key: s.key }, block: true }] });
+  assert.equal((await rows()).some((x) => x.key === s.key), false, "hidden at once");
+  assert.equal((await upload(icon)).status, 409);
+  assert.equal((await fetchIcon(h)).status, 404);
 });

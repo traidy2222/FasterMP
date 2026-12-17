@@ -51,4 +51,4 @@ $label = Read-Host 'Distinct test label'
 & $server bot "localhost:$port" --name $label --walk --ping 2
 ```
 
-Type `players` in the server console. Expect distinct entries and check the bot output for peer pings. Reusing an identity tests reconnection instead. Replace `--walk` with `--stand` for a stationary sender or `--path <csv>` for repeated recorded movement. See [the bot options](../../apps/sixm-server/src/main.rs) for path fields. Stop the bots, then the test server, with Ctrl+C. Bots exercise [network state](network.md), not game rendering.
+Type `players` in the server console. Expect distinct entries and check the bot output for peer pings. Reusing an identity tests reconnection instead. Replace `--walk` with `--stand` for a stationary sender or `--path <csv>` for repeated recorded movement. `--phone-every <s>` has a bot on foot take its phone out, open the camera, make a call and put it away, `s` seconds each. See [the bot options](../../apps/sixm-server/src/main.rs) for path fields. Stop the bots, then the test server, with Ctrl+C. Bots exercise [network state](network.md), not game rendering.

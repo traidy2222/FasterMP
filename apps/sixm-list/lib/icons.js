@@ -6,7 +6,7 @@
 
 import { createHash } from "node:crypto";
 
-import blocked from "../blocked-icons.json" with { type: "json" };
+import { current } from "./moderation.js";
 
 /** The most an icon may be, in bytes (a game hands it to its page in a 32 KiB message). */
 export const ICON_MOST = 16 * 1024;
@@ -57,27 +57,16 @@ export function checkIcon(png) {
   }
 }
 
-// Maintainers' list of icons not to show (blocked-icons.json): their
-// servers get the initials. Kept apart from the listing, so taking a hash
-// off the list shows the icon again without the host doing anything.
-let blockedSet = new Set();
+/**
+ * Whether maintainers blocked the icon `hash` (moderation.json,
+ * `blocked_icons`): its servers get the initials.
+ */
+export const iconBlocked = (hash) => current().icons.has(hash);
 
-/** Replaces the blocked icons (for tests); a hash that isn't one is skipped. */
-export function setBlockedIcons(hashes) {
-  const out = new Set();
-  for (const h of Array.isArray(hashes) ? hashes : []) {
-    const v = typeof h === "string" ? h.trim().toLowerCase() : "";
-    if (HASH.test(v)) out.add(v);
-    else console.error(`blocked-icons.json: ${JSON.stringify(h)} is not a SHA-256 (skipped)`);
-  }
-  blockedSet = out;
-}
-setBlockedIcons(blocked.icons);
-
-/** Whether maintainers blocked the icon `hash`. */
-export const iconBlocked = (hash) => blockedSet.has(hash);
-
-/** A listing as shown: without its icon when that is blocked. */
+/**
+ * A listing as shown: without its icon when that is blocked, or a rule's
+ * `set` hid it (`"icon": ""`, after `moderate`).
+ */
 export function shownIcon(row) {
   if (row.icon === undefined) return row;
   if (typeof row.icon === "string" && HASH.test(row.icon) && !iconBlocked(row.icon)) return row;

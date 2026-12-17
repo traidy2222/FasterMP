@@ -1,4 +1,0 @@
-{
-  "about": "Server icons the list doesn't show, by SHA-256 (the hash in /api/icon?h=...). Their servers get the initials. How: the 'Server icons' part of apps/sixm-list/README.md.",
-  "icons": []
-}

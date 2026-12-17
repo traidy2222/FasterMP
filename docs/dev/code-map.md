@@ -21,9 +21,12 @@ Start with [architecture](architecture.md) for the runtime path. Paths below are
 - `sixm-list/news.js`: The news the F8 browser shows.
 - `sixm-list/lib/`: Listing logic and request limits.
 - `sixm-list/lib/store.js`: Storage backend implementations.
-- `sixm-list/lib/icons.js`, `sixm-list/routes/icon.js`: Server icons: checks, `/api/icon`, `blocked-icons.json`.
+- `sixm-list/lib/icons.js`, `sixm-list/routes/icon.js`: Server icons: checks, `/api/icon`.
+- `sixm-list/lib/moderation.js`: Checks and applies moderation.json.
+- `sixm-list/moderation.json`: Maintainers' blocked addresses and listing rules.
 - `sixm-list/test/`: Node API and backend tests.
 - `sixm-list/test/limits.test.js`: Limit tests.
+- `sixm-list/test/moderation.test.js`: Blocking and listing-rule tests.
 - `sixm-list/test/upstash.test.js`: Redis HTTP integration tests.
 - `sixm-server/docker/`: Image, entrypoint and Compose configuration.
 - `sixm-server/src/main.rs`: Server loop, console, listing and headless bot.
