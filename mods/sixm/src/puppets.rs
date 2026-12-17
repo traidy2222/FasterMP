@@ -45,6 +45,7 @@ use std::sync::Mutex;
 #[path="unseen.rs"] pub(crate) mod unseen;
 #[path="ped_admission.rs"] pub(crate) mod ped_admission;
 #[path="model_swap.rs"] mod model_swap;
+#[path="peer_delay.rs"] mod peer_delay;
 use std::time::{Duration, Instant};
 
 use larp_mod_api::{Guid, Mod, Vector3, game};
@@ -1549,6 +1550,11 @@ struct Puppets {
     // Keyed by owner life, independent of visual replica replacement.
     contacts: BTreeMap<u32, fight_contacts::Contacts>,
     pose_since: BTreeMap<u32, Instant>,
+    /// Each player's own playback delay, by player: kept while their copy
+    /// is made again, gone when they leave.
+    delays: BTreeMap<u32, peer_delay::PeerDelay>,
+    /// When the players were last steered, to tell our own hitches.
+    last_tick: Option<Instant>,
     watch: unseen::Watch,
     pop: Option<pop_in::Meter>,
     on: bool,
@@ -1557,7 +1563,7 @@ struct Puppets {
     by_object: BTreeMap<u32, Puppet>,
 }
 
-static PUPPETS: Mutex<Puppets> = Mutex::new(Puppets { far_bodies: BTreeMap::new(), contacts: BTreeMap::new(), pose_since: BTreeMap::new(), pop: None, watch: unseen::Watch::new(), on: true, by_player: BTreeMap::new(), by_object: BTreeMap::new() });
+static PUPPETS: Mutex<Puppets> = Mutex::new(Puppets { far_bodies: BTreeMap::new(), contacts: BTreeMap::new(), pose_since: BTreeMap::new(), delays: BTreeMap::new(), last_tick: None, pop: None, watch: unseen::Watch::new(), on: true, by_player: BTreeMap::new(), by_object: BTreeMap::new() });
 
 fn puppets() -> std::sync::MutexGuard<'static, Puppets> {
     PUPPETS.lock().unwrap_or_else(|e| e.into_inner())
@@ -2430,9 +2436,16 @@ fn lead(rtt: Option<Duration>, driving: bool) -> Duration {
 
 /// Bound prediction at high RTT; back off when packets arrive unevenly.
 fn motion_lead(rtt: Option<Duration>, driving: bool, history: &VecDeque<(PlayerState, Instant)>) -> Duration {
+    lead_parts(rtt, driving, history).0.saturating_sub(slow_sender(history))
+}
+
+/// [`motion_lead`] before the cut for slow senders (players steered by
+/// [`peer_delay`] get that from there), and how much of it was taken off
+/// because states came unevenly.
+fn lead_parts(rtt: Option<Duration>, driving: bool, history: &VecDeque<(PlayerState, Instant)>) -> (Duration, Duration) {
     let requested = lead(rtt, driving);
     if history.len() < 5 {
-        return requested.min(Duration::from_millis(if driving { 110 } else { 80 }));
+        return (requested.min(Duration::from_millis(if driving { 110 } else { 80 })), Duration::ZERO);
     }
     let (reference, first) = history[0];
     let mut offsets: Vec<_> = history.iter().map(|(s, at)| {
@@ -2444,8 +2457,9 @@ fn motion_lead(rtt: Option<Duration>, driving: bool, history: &VecDeque<(PlayerS
     offsets.sort_by(f64::total_cmp);
     let spread_ms = (offsets[offsets.len() * 3 / 4] - offsets[offsets.len() / 4]) * 1000.0;
     let cap_ms = if driving { 185.0 } else { 110.0 };
-    requested.min(Duration::from_millis((cap_ms - spread_ms * 1.5).max(35.0) as u64))
-        .saturating_sub(slow_sender(history))
+    let even = requested.min(Duration::from_millis(cap_ms as u64));
+    let lead = requested.min(Duration::from_millis((cap_ms - spread_ms * 1.5).max(35.0) as u64));
+    (lead, even.saturating_sub(lead))
 }
 
 /// How much later than the usual 50 ms a player's states come, as their
@@ -2709,6 +2723,7 @@ pub fn fighting_tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Gu
         let now = Instant::now();
         let mut all = puppets();
         all.pose_since.retain(|id, _| view.players.contains_key(id));
+        peer_delay::forget_gone(&mut all.delays, |id| view.players.contains_key(&id));
         all.contacts.retain(|id, contact| {
             if !view.players.contains_key(id) { return false; }
             let hp = view.states.get(id).map_or(i32::MAX, |(s, _)| {
@@ -2726,6 +2741,9 @@ pub fn fighting_tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Gu
     }
     let now = Instant::now();
     crate::pvplog::received(view, now, STALE);
+    // Our last frame, if this one comes a hitch after it.
+    let hitch = puppets().last_tick.replace(now)
+        .filter(|at| now.saturating_duration_since(*at) >= Duration::from_millis(peer_delay::HITCH_MS));
 
     let mut watches = std::mem::take(&mut puppets().far_bodies);
     watches.retain(|id, _| view.players.contains_key(id));
@@ -2783,7 +2801,15 @@ pub fn fighting_tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Gu
         let driving = history.back().is_some_and(|(s, _)| s.vehicle != 0);
         let trim = puppets().by_player.get_mut(id).map_or(0.0, |p| steady(&mut p.clock, history, now));
         let rtt = view.player_rtt.get(id).copied();
-        let desired = motion_lead(rtt, driving, history);
+        // Played `later` than DELAY by their own measured delay; turned off,
+        // the old timing with #452's cut for slow senders.
+        let (desired, later) = if peer_delay::on() {
+            let (lead, taken) = lead_parts(rtt, driving, history);
+            (lead, puppets().delays.entry(*id).or_default().update(history, now, hitch, taken))
+        } else {
+            (motion_lead(rtt, driving, history), Duration::ZERO)
+        };
+        let trim = trim + later.as_secs_f64();
         let compensation = puppets().by_player.get_mut(id)
             .map_or(desired, |p| steady_lead(&mut p.motion_lead, desired, now));
         let Some(s) = sample_body(view, false, *id, history, now, compensation, trim) else { continue };
@@ -2864,7 +2890,7 @@ pub fn fighting_tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Gu
         p.owner_grounded_now = now.saturating_duration_since(*received) < Duration::from_millis(500)
             && grounded_owner(newest);
         p.last_rtt_ms = rtt.map_or(-1.0, |r| r.as_secs_f32() * 1000.0);
-        p.window.frame(*id, history, now, DELAY.saturating_sub(compensation), rtt);
+        p.window.frame(*id, history, now, (DELAY + later).saturating_sub(compensation), rtt);
         let Some((model, invalid_advertised)) = model_swap::resolve_remote_model(m, &mut p, *id, s.model) else {
             p.doing = "waiting for remote ped model";
             puppets().by_player.insert(*id, p);
@@ -7521,6 +7547,12 @@ mod tests {
         assert_eq!(slow_sender(&slow), Duration::from_millis(93));
         assert_eq!(slow_sender(&history(0)), Duration::ZERO);
         assert_eq!(motion_lead(high, true, &slow), Duration::from_millis(185 - 93));
+        // What the cap for uneven arrivals took, for peer_delay not to count
+        // it again: nothing while the lead is under the cap anyway, and the
+        // slow sender's cut is left to peer_delay.
+        assert_eq!(lead_parts(high, true, &history(70)), (Duration::from_millis(80), Duration::from_millis(105)));
+        assert_eq!(lead_parts(low, true, &history(70)), (Duration::from_millis(20), Duration::ZERO));
+        assert_eq!(lead_parts(high, true, &slow), (Duration::from_millis(185), Duration::ZERO));
     }
 
     #[test]
