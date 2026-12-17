@@ -184,7 +184,6 @@ and press the D-pad direction. A dash means no default.
 | `page_up` | Previous page or tab | Page Up | LB |
 | `page_down` | Next page or tab | Page Down | RB |
 | `hotmic` | Hot mic on or off | — | — |
-| `voicemap` | Voice range map: who is around you and inside your voice range | F11 | — |
 
 On a fresh Neo launcher profile, use **Home** for the browser and **F8**
 for the console. In the console, type a command such as `players` and

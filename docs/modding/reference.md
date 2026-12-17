@@ -304,7 +304,7 @@ Key and action presses are hidden by the console, menu, a capturing page or anot
 | `input.hide_pad` | `name, on` | Void. Keeps a gamepad button from the game (true) or gives it back (false), from every pad and the runner's keyboard stand-in alike; FasterMP's own reads still see it. `a`, `b`, `x`, `y`, `up`, `down`, `left`, `right`, `lb`, `rb`, `ls`, `rs`; unknown raises. Given back when the resource stops. D-pad up is the game's phone. | `input.hide_pad("up", true)` |
 | `input.block` | `action, on` | Void. Requests a block on one game control (true) or gives it back (false). Use a case-insensitive `INPUT_*` name or its non-zero 32-bit hash. Examples: `attack`, `aim`, `punch`, `grapple`, `wheel`, `jump`, `enter` are aliases. A name or hash is not proof that the game applies the block: `aim`, `jump` and the walking controls (`INPUT_MOVE_UD`, `INPUT_MOVE_LR` and `INPUT_MOVE_UP_ONLY` together keep a player from walking) have been seen working in the game, the other examples not yet. Group 0, related actions not disabled. Up to 16 per resource and 64 different actions across resources. Repeat asks cost no extra calls, and stopping a resource gives its blocks back. Use `input.hide_pad` to hide physical buttons or `input.capture` for an open page. This does not promise to cover weapon selection or vehicle attacks. | `input.block("INPUT_AIM", true)` |
 
-Actions: menu, console, ride, spawn, chat, command_chat, roster, talk, radio, up, down, left, right, accept, back, secondary, tertiary, page_up, page_down, hotmic, voicemap, radio2.
+Actions: menu, console, ride, spawn, chat, command_chat, roster, talk, radio, up, down, left, right, accept, back, secondary, tertiary, page_up, page_down, hotmic, radio2.
 Pad: a, b, x, y, up, down, left, right, lb, rb, lb+left, lb+right, rb+up, rb+down.
 Keys (case-insensitive): ASCII letters and digits, f1–f12, enter/return, escape/esc, tab, space, backspace, up/down/left/right, pageup, pagedown, home, end, shift, ctrl, insert, delete, capital/capslock, lalt/alt, rshift, rcontrol, minus, equals, lbracket, rbracket, backslash, semicolon, apostrophe, comma, period, slash or /, grave/backquote or the backtick, numpad0–numpad9 and numpad followed by multiply, add, subtract, decimal or divide.
 
@@ -322,7 +322,6 @@ The functions down to `race.world` are limited to the named resources. The rest 
 |---|---|---|---|
 | `voice.wideband` | none | Void. Windows `voice` only; flags wideband support. | `voice.wideband()` |
 | `voice.settings` | none | Void. Windows `voice` only; opens settings. | `voice.settings()` |
-| `voice.talking` | `id?` | Windows `voice` only. Boolean: that player (yourself without `id`) talked a moment ago; false for someone you muted or without voice. | `voice.talking(3)` |
 | `voice.mutes` | none | Windows `roster` only. Sorted muted ID list, nil without voice. | `voice.mutes()` |
 | `voice.mute` | `id, muted` | Windows `roster` only. Boolean success; requires voice and a player in view. Session only. | `voice.mute(id, true)` |
 | `chat.show_ids` | none | Only `chat`. Boolean: the player ticked Settings > Players > Show player IDs in chat. Read it each draw; older games lack it. | `chat.show_ids()` |

@@ -947,14 +947,6 @@ export const client = [
         e: `voice.settings()`,
       },
       {
-        n: "voice.talking",
-        a: "id?",
-        r: "boolean",
-        only: "voice",
-        d: "PC only. True if that player, or you without an ID, talked a moment ago. False for someone you muted or who has no voice.",
-        e: `if voice.talking(3) then drawSpeaker(3) end`,
-      },
-      {
         n: "voice.mutes",
         r: "list or nil",
         only: "roster",
