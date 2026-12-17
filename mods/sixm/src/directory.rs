@@ -2,7 +2,10 @@
 use serde_json::Value;
 use std::{
     collections::{HashMap, VecDeque},
-    sync::{LazyLock, Mutex},
+    sync::{
+        LazyLock, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -42,6 +45,10 @@ struct Screen {
 static ICONS: LazyLock<larp_net::list::icon::Icons> = LazyLock::new(Default::default);
 /// Icon messages sent to the page in one frame at most.
 const ICONS_A_FRAME: usize = 4;
+/// Icons one background fetch takes at most, before the next frame hands it more.
+const ICONS_A_BATCH: usize = 32;
+/// An icon fetch is under way: one at a time.
+static FETCHING: AtomicBool = AtomicBool::new(false);
 static STATE: LazyLock<Mutex<Screen>> = LazyLock::new(|| Mutex::new(Screen::default()));
 fn state() -> std::sync::MutexGuard<'static, Screen> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
@@ -195,7 +202,8 @@ pub fn icons(rows: &[(String, Option<String>)], site: impl Fn() -> String) {
         return;
     }
     let mut sent = 0;
-    let mut list = None;
+    let mut fetch = Vec::new();
+    let worker_free = !FETCHING.load(Ordering::Acquire);
     for (id, hash) in rows {
         if sent == ICONS_A_FRAME {
             break;
@@ -207,7 +215,12 @@ pub fn icons(rows: &[(String, Option<String>)], site: impl Fn() -> String) {
         let Some(h) = want else {
             // No icon now: the page is told only if it showed one.
             if s.icons.get(id).is_some_and(Option::is_some) {
-                if crate::nui::send(OWNER, serde_json::json!({"type":"sixm-icon","id":id,"icon":null})).is_err() {
+                if crate::nui::send(
+                    OWNER,
+                    serde_json::json!({"type":"sixm-icon","id":id,"icon":null}),
+                )
+                .is_err()
+                {
                     return;
                 }
                 sent += 1;
@@ -216,26 +229,68 @@ pub fn icons(rows: &[(String, Option<String>)], site: impl Fn() -> String) {
             continue;
         };
         if let Some(png) = ICONS.cached(&h) {
-            use base64::Engine;
-            let url = format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(&png));
-            if crate::nui::send(OWNER, serde_json::json!({"type":"sixm-icon","id":id,"icon":url})).is_err() {
+            if crate::nui::send(OWNER, icon_message(id, &png)).is_err() {
                 return;
             }
             sent += 1;
             s.icons.insert(id.clone(), Some(h));
             continue;
         }
-        // Not here yet: one download in the background, asked again only
-        // after the cache would try again (a list without the PNG: 404).
-        if s.asked.get(&h).is_some_and(|at| at.elapsed() < larp_net::list::icon::RETRY_AFTER) {
+        // Not here yet: fetched in the background, asked again only after
+        // the cache would try again (a list without the PNG: 404).
+        if !worker_free
+            || fetch.len() == ICONS_A_BATCH
+            || fetch.contains(&h)
+            || s.asked
+                .get(&h)
+                .is_some_and(|at| at.elapsed() < larp_net::list::icon::RETRY_AFTER)
+        {
             continue;
         }
-        s.asked.insert(h.clone(), Instant::now());
-        let site = list.get_or_insert_with(&site).clone();
-        std::thread::spawn(move || {
-            let _ = ICONS.get(&site, &h);
-        });
+        fetch.push(h);
     }
+    if fetch.is_empty() || FETCHING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    if s.asked.len() > 4 * ICONS_A_BATCH {
+        s.asked
+            .retain(|_, at| at.elapsed() < larp_net::list::icon::RETRY_AFTER);
+    }
+    let now = Instant::now();
+    for h in &fetch {
+        s.asked.insert(h.clone(), now);
+    }
+    drop(s);
+    // One thread, one icon after another: a list of 240 servers must not
+    // start 240 downloads at once, and the list's agent keeps the connection.
+    let site = site();
+    let spawned = std::thread::Builder::new()
+        .name("sixm-icons".into())
+        .spawn(move || {
+            struct Done;
+            impl Drop for Done {
+                fn drop(&mut self) {
+                    FETCHING.store(false, Ordering::Release);
+                }
+            }
+            let _done = Done;
+            for h in fetch {
+                let _ = ICONS.get(&site, &h);
+            }
+        });
+    if spawned.is_err() {
+        FETCHING.store(false, Ordering::Release);
+    }
+}
+
+/// A server's icon for the page, as a `data:` URL in a message of its own.
+fn icon_message(id: &str, png: &[u8]) -> Value {
+    use base64::Engine;
+    let url = format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(png)
+    );
+    serde_json::json!({"type":"sixm-icon","id":id,"icon":url})
 }
 
 /// The signed-in Fluxer account's picture (a `data:` URL), or none: sent to
@@ -497,6 +552,19 @@ mod tests {
         assert!(!ok(r"\\.\pipe\directory"), "a device");
         assert!(!ok(r"directory"), "relative");
         assert!(!ok(r"\directory"), "no drive");
+    }
+
+    #[test]
+    fn the_biggest_icon_fits_one_message() {
+        let png = vec![0xffu8; larp_net::list::icon::MOST];
+        let message = icon_message(&"f".repeat(24), &png);
+        assert!(size(&message) <= 32 * 1024, "{} bytes", size(&message));
+        assert!(
+            message["icon"]
+                .as_str()
+                .unwrap()
+                .starts_with("data:image/png;base64,")
+        );
     }
 
     #[test]

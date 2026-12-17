@@ -55,7 +55,7 @@ The site doesn't name the game it runs on or any other trademark; keep it that w
 ## Server icons
 
 A host can give a server a picture, to show instead of the initials tile (the list keeps and
-serves it; the site and the F8 browser don't draw it yet): a still PNG, square, at
+serves it, and the F8 browser draws it; the site doesn't yet): a still PNG, square, at
 most 256×256 and 16 KiB (`ICON_MOST`); 128×128 is what hosts are told to make
 (`docs/hosting/server-toml.md`, "Server icon"), since the F8 page draws it at most 44 px wide. A game hands an icon to the F8 page in a message of its own
 (at most 32 KiB, base64 included), hence the small cap.

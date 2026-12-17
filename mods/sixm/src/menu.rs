@@ -1440,7 +1440,11 @@ pub fn tick(m: &Mod) {
                     m.log("menu: NUI directory ready on the game window");
                 }
                 crate::directory::picture(crate::fluxer::view().account.and_then(|_| crate::fluxer::picture()));
-                let rows: Vec<_> = servers.iter().take(DIRECTORY_LIMIT).map(|s| (directory_id(s), s.listing.icon.clone())).collect();
+                let rows: Vec<_> = servers
+                    .iter()
+                    .take(DIRECTORY_LIMIT)
+                    .map(|s| (directory_id(s), s.listing.icon.clone()))
+                    .collect();
                 crate::directory::icons(&rows, || browse::site(m));
                 hide(m);
 
