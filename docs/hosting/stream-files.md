@@ -55,9 +55,19 @@ see [Stream data for script authors](../modding/stream-files.md).
 
 ## What the player sees
 
-The game says in the console and a notification that the server sends files
-for its resources, not scripts (textures that replace the game's own and sounds
-its scripts play, while they are on it), and asks before anything is downloaded, whatever the size. `streams download CODE`
+The server browser (F8) opens on its own and asks before anything is
+downloaded, whatever the size: how many files, how big, and whether they are
+needed to join. **Download** agrees, **Join without them** joins without
+(optional files only) and **Leave this server** disconnects. **Not now** closes
+the browser and leaves the question open: F8 shows it again until it is
+answered or expires. The browser opens once for each offer, in front of the
+console if that is open, and again on every new connection that asks: after a
+server restart or a reconnect the player sees the question again.
+
+The console and a notification ask too, saying the server sends files for its
+resources, not scripts: textures that replace the game's own and sounds its
+scripts play, while the player is on it.
+`streams download CODE`
 accepts, `streams without CODE` joins without (optional files only), `streams
 cancel` stops. A prompt expires after three minutes. Approval covers only the
 selected required or optional group, the exact catalogue and this TLS
