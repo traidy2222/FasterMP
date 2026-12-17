@@ -63,7 +63,7 @@ and an explicitly configured optional resource still works.
 The `ambient`, `traffic`, `people` and `wanted` settings work as usual.
 
 Clients that support this mode must join in Free Roam. Free Roam ends the
-story's scripts after startup. On the supported title build SixM also hides
+story's scripts after startup. On the supported title build FasterMP also hides
 the game's map icon records and their blips while connected. This mode also
 blocks the stock shop interaction script. The map keeps
 its Map tab and hides Jason & Lucia, Brief and Progress. BuckMe and cash are
@@ -269,7 +269,7 @@ with `console_access(id)` on the server and `console_access()` on the client.
 | --- | --- | --- | --- | --- |
 | `console.cars` | string | `"all"` | `car`, `share`, `directcars`, `drop`. The server refuses `share` and `drop` itself. | `"admin"` |
 | `console.people` | string | `"all"` | `spawn`, `clone`, `walker`, `find`, `walk`, `stop`, `obey`, `health`, `del`. | `"admin"` |
-| `console.moves` | string | `"all"` | SixM's own `tp` (a resource's `/tp` keeps its own rules) and `spawnpoint`. | `"admin"` |
+| `console.moves` | string | `"all"` | FasterMP's own `tp` (a resource's `/tp` keeps its own rules) and `spawnpoint`. | `"admin"` |
 | `console.code` | string | `"all"` | `eval`, `execute`, `nui press`. | `"off"` |
 | `console.tests` | string | `"all"` | `loopback`, `fakelook`, `marker`, `notice`. | `"admin"` |
 
@@ -279,7 +279,7 @@ with `console_access(id)` on the server and `console_access()` on the client.
 `"Welcome, {name}! Join our Discord."`. Only the new player reads it, in the
 chat, each time they join. `{name}` becomes their name. It needs the stock chat.
 
-To block more names than SixM already does, make a file `names.txt` beside the
+To block more names than FasterMP already does, make a file `names.txt` beside the
 settings file with one word per line (letters and digits, what follows a `#` is
 ignored), then set `name_filter = true`. A name with one of these words is
 refused, and the player can choose another.

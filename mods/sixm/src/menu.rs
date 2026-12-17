@@ -983,7 +983,7 @@ fn browser_calls(m: &Mod, servers: &[Listed]) {
                     .map(|note| json!({"ok":true,"note":note})),
                 "wheel"=>classic(Category::Wheel),
                 "players"=>classic(Category::Players),
-                other=>fluxer_route(m, other).unwrap_or_else(|| Err("Not available in SixM controls.".into())),
+                other=>fluxer_route(m, other).unwrap_or_else(|| Err("Not available in FasterMP controls.".into())),
             };
             crate::nui::reply(crate::directory::OWNER,token,result);
             match route.as_str() {

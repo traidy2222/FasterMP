@@ -1133,7 +1133,7 @@ fn nui_manifest_builds_a_ui_only_hashed_bundle() {
     let dir = std::env::temp_dir().join(format!("sixm-nui-manifest-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let unique = dir.join("first.html");
-    std::fs::write(&unique, "<p>Hello SixM</p>").unwrap();
+    std::fs::write(&unique, "<p>Hello FasterMP</p>").unwrap();
     let manifest: Manifest = toml::from_str("ui_page='first.html'\nfiles=['first.html']").unwrap();
     let bundle = client_bundle("welcome", &dir, &manifest, None, &Default::default()).unwrap();
     assert!(bundle.is_whole());
@@ -1142,7 +1142,7 @@ fn nui_manifest_builds_a_ui_only_hashed_bundle() {
         .unwrap()
         .unwrap();
     assert_eq!(page, "first.html");
-    assert_eq!(assets[&page], b"<p>Hello SixM</p>");
+    assert_eq!(assets[&page], b"<p>Hello FasterMP</p>");
     let wrong: Manifest = toml::from_str("ui_page='../first.html'").unwrap();
     assert!(client_bundle("welcome", &dir, &wrong, None, &Default::default()).is_err());
     std::fs::remove_file(unique).unwrap();
@@ -1771,7 +1771,7 @@ fn a_take_reports_the_reason_the_game_gave_and_the_ones_that_never_answer() {
 }
 
 /// The client asks its game with `weapon.remove` and says what it answered;
-/// without that function (an older SixM) it says so instead of raising.
+/// without that function (an older FasterMP) it says so instead of raising.
 #[test]
 fn the_client_removes_what_the_server_asks_and_answers() {
     let vm = Vm::new("weapons", Limits::CLIENT, |_| {}).unwrap();
@@ -1783,7 +1783,7 @@ fn the_client_removes_what_the_server_asks_and_answers() {
     vm.load("client.luau", include_str!("../../resources/weapons/client.luau")).unwrap();
     let ask = |hash: &str| assert!(vm.fire_net("weapons:remove", None, &[json!(hash)]).is_empty());
     ask("362c337e");
-    assert_eq!(vm.eval("return sent").unwrap(), json!([["weapons:removed", "362c337e", false, "update SixM"]]));
+    assert_eq!(vm.eval("return sent").unwrap(), json!([["weapons:removed", "362c337e", false, "update FasterMP"]]));
     vm.load("game", r#"
         weapon = { remove = function(hash)
             removed[#removed + 1] = hash

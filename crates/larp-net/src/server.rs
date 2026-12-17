@@ -393,7 +393,7 @@ struct Peer {
     /// What their last state said besides where they were.
     said: Option<Said>,
     mod_bits: u32,
-    /// The SixM build the game said it is (none: one older than that hello field).
+    /// The FasterMP build the game said it is (none: one older than that hello field).
     build: Option<u32>,
     // At most one receipt per victim. Replaced with the connection.
     shove_due: Option<(u32,u64,u32,Instant)>,

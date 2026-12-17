@@ -44,7 +44,7 @@ pub mod streams;
 pub mod update;
 pub mod tls;
 
-/// The SixM build shipped with this server and its bot, not the wire version.
+/// The FasterMP build shipped with this server and its bot, not the wire version.
 /// Keep in step with the mod's update::BUILD (checked by the mod's tests).
 pub const BUILD: u32 = 194;
 
@@ -56,7 +56,7 @@ pub use proto::{Bundle, DriverInputs, EntityRef, Impact, ImpactKind, MAX_POSE, M
 pub enum Error {
     #[error("{0}")]
     Io(String),
-    #[error("This system's network refused SixM's socket: {0}")]
+    #[error("This system's network refused FasterMP's socket: {0}")]
     SocketSetup(#[source] std::io::Error),
     #[error("tls: {0}")]
     Tls(String),

@@ -2326,7 +2326,7 @@ pub fn stop_all(m: &Mod) {
     });
 }
 
-/// Sixm unloading: every resource stopped, and nothing left for a next tick.
+/// FasterMP unloading: every resource stopped, and nothing left for a next tick.
 pub fn unload(m: &Mod) {
     stop_all(m);
     with_rt(|rt| {
@@ -2803,7 +2803,7 @@ impl Runtime {
             vm.join(&self.calls);
             self.api(m, &vm, &b)?;
             if name.eq_ignore_ascii_case(crate::directory::OWNER) || name.eq_ignore_ascii_case(crate::console_ui::OWNER) {
-                return Err("Reserved SixM system UI resource name".into());
+                return Err("Reserved FasterMP system UI resource name".into());
             }
             if let Some((page, assets)) = sixm_script::nui::unpack(&b.files, &b.scripts)? {
                 crate::nui::configure_from(&m.data_dir());
@@ -5778,7 +5778,7 @@ mod input_tests {
         rt.placed_peds.clear(&m);
         assert_eq!(rt.placed_peds.counts("people-stop-bus"), (0, 1));
         assert!(rt.shared.borrow().placed_peds.is_empty());
-        // Sixm unloading: nothing is left for a next turn.
+        // FasterMP unloading: nothing is left for a next turn.
         rt.placed_peds.unload(&m);
         assert_eq!(rt.placed_peds.counts("people-stop-taxi"), (0, 0));
     }
