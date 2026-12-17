@@ -170,6 +170,8 @@ struct Npcs {
     coverage: Option<Coverage>,
     local_walkers: street::Scan,
     vehicle_source: Option<u32>,
+    /// The assigned street source and when it was first assigned.
+    source_since: Option<(u32, Instant)>,
     last_coverage_report: Option<Instant>,
     /// Empty cars moving near us, and when they were last looked at.
     ghosts: crate::ghost_cars::Watch,
@@ -695,7 +697,8 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
     let short = leader.is_some() && crate::crashfix::people_short();
     // A fresh assignment stops a second generator while the shared
     // crowd loads. Removing a local walker needs separate evidence.
-    let foot = street::suppress(chosen, foot, short);
+    let loading = with(|s| street::source_loading(&mut s.source_since, chosen, now));
+    let foot = street::suppress(loading, foot, short);
     let lanes = [foot, traffic_source.is_some(), traffic_source.is_some()];
     if lanes[FOOT] { world::ambient_ped_density(m, 0.0); }
     if lanes[MOVING] { world::ambient_moving_density(m, 0.0); }
@@ -863,7 +866,7 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
         && street::complete(&next, now, expected[FOOT], ready[FOOT])
         && crate::race::current_lock().is_none()
         && world::health(m, player).is_some_and(|hp| hp > 0));
-    let new_lanes = [street::suppress(chosen, next.foot(now), short), lanes[MOVING], lanes[PARKED]];
+    let new_lanes = [street::suppress(loading, next.foot(now), short), lanes[MOVING], lanes[PARKED]];
     if new_lanes != lanes || old_source != traffic_source || (traffic_source.is_some() && with(|s| s.last_coverage_report.is_none_or(|t| t.elapsed() >= Duration::from_secs(15)))) {
         with(|s| s.last_coverage_report = Some(now));
         let status = format!("ev=population_coverage foot_ready={} foot_expected={} moving_ready={} moving_expected={} parked_ready={} parked_expected={} suppress={:03b} street={}",

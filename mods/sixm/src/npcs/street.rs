@@ -33,8 +33,8 @@ mod tests {
         let now = Instant::now();
         let here = Vector3::default();
         let mut coverage = Coverage::next(None, now, here, Some(1), [4, 0, 0], [3, 0, 0]);
-        assert!(suppress(Some(1), false, false));
-        assert!(!suppress(None, false, false));
+        assert!(suppress(true, false, false));
+        assert!(!suppress(false, false, false));
         assert!(!complete(&coverage, now, 4, 4));
         let later = now + COVERAGE_HOLD;
         assert!(!complete(&coverage, later, 4, 3));
@@ -42,6 +42,20 @@ mod tests {
         assert!(complete(&coverage, later, 4, 4));
         coverage.foot_since = None;
         assert!(!complete(&coverage, later, 4, 4));
+    }
+
+    #[test]
+    fn a_source_with_nobody_to_show_holds_our_street_back_only_for_a_while() {
+        let now = Instant::now();
+        let mut since = None;
+        assert!(source_loading(&mut since, Some(7), now));
+        assert!(source_loading(&mut since, Some(7), now + SOURCE_GRACE / 2));
+        assert!(!source_loading(&mut since, Some(7), now + SOURCE_GRACE), "uncovered: our own people come back");
+        assert!(!suppress(source_loading(&mut since, Some(7), now + SOURCE_GRACE * 3), false, false));
+        assert!(suppress(false, true, false), "real coverage still holds them back");
+        assert!(source_loading(&mut since, Some(8), now + SOURCE_GRACE * 3), "a new source gets its own grace");
+        assert!(!source_loading(&mut since, None, now + SOURCE_GRACE * 3));
+        assert!(source_loading(&mut since, Some(8), now + SOURCE_GRACE * 4), "and again after a gap");
     }
 
     #[test]
@@ -69,8 +83,24 @@ static WALKERS: LazyLock<HashSet<u64>> = LazyLock::new(|| {
         .collect()
 });
 
-pub(super) fn suppress(source: Option<u32>, covered: bool, short: bool) -> bool {
-    source.is_some() || covered || short
+/// How long a newly assigned source may hold our own pedestrians back while
+/// its crowd loads. After that, only real coverage does: a source that sends
+/// poses but no usable people must not leave our street empty for good.
+pub(super) const SOURCE_GRACE: Duration = Duration::from_secs(20);
+
+/// Whether the source assigned now is still inside its loading grace.
+/// `since` remembers which source and from when; a new source starts again.
+pub(super) fn source_loading(since: &mut Option<(u32, Instant)>, chosen: Option<u32>, now: Instant) -> bool {
+    match (chosen, *since) {
+        (Some(id), Some((was, _))) if was == id => {}
+        (Some(id), _) => *since = Some((id, now)),
+        (None, _) => *since = None,
+    }
+    since.is_some_and(|(_, from)| now.saturating_duration_since(from) < SOURCE_GRACE)
+}
+
+pub(super) fn suppress(loading: bool, covered: bool, short: bool) -> bool {
+    loading || covered || short
 }
 
 pub(super) fn complete(coverage: &Coverage, now: Instant, expected: usize, ready: usize) -> bool {
