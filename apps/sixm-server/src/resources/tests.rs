@@ -3039,7 +3039,7 @@ fn anticheat_resource_api_exempts_and_notes_heal() {
     )
     .unwrap();
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let options = ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), anticheat: true, ..Default::default() };
+    let options = ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), anticheat: larp_net::server::AnticheatMode::Kick, ..Default::default() };
     let server = rt.block_on(start(options, |_| {})).unwrap();
     let host = Resources::start(&server, root, Admins::default(), |_| {});
     let addr = server.addr.to_string();

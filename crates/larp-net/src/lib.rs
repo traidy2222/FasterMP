@@ -3204,8 +3204,8 @@ mod tests {
         let (log_tx, log_rx) = std::sync::mpsc::channel();
         let admin_id = Identity::generate().unwrap();
         let admins = std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashSet::from([admin_id.public_hex()])));
-        let options = server::ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), max_players: 8, anticheat: true, ..Default::default() };
-        assert!(!server::ServerOptions::default().anticheat, "anticheat must be opt-in by default");
+        let options = server::ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), max_players: 8, anticheat: server::AnticheatMode::Kick, ..Default::default() };
+        assert_eq!(server::ServerOptions::default().anticheat, server::AnticheatMode::Off, "anticheat must be opt-in by default");
         let server = rt.block_on(server::start_with_admins(options, None, admins, move |line| { let _ = log_tx.send(line); })).unwrap();
         server.handle().start_resource(Bundle::new("chat", vec![], Default::default()));
         let addr = server.addr.to_string();
@@ -3302,11 +3302,63 @@ mod tests {
             "other players must see the chat announcement"
         );
         let logs: Vec<String> = log_rx.try_iter().collect();
-        assert!(logs.iter().any(|l| l.contains("kicked by anticheat")), "server log must record anticheat kick: {logs:?}");
+        let kick_line = logs.iter().find(|l| l.starts_with("ev=anticheat action=kick "));
+        assert!(
+            kick_line.is_some_and(|l| l.contains(&format!("player={ic} "))
+                && l.contains("kind=invincible ")
+                && l.contains("hp_lost=0 ")
+                && l.contains("armour_lost=0 ")
+                && l.contains("ping_ms=")
+                && l.contains("state_gap_ms=")
+                && !l.contains("cheater")
+                && !l.contains("127.0.0.1")),
+            "server log must record structured ev=anticheat kick line without name or IP: {logs:?}"
+        );
+        assert!(
+            logs.iter().any(|l| l.starts_with("ev=anticheat action=near_miss ") && l.contains(&format!("player={ic} "))),
+            "server log must record near-miss telemetry before full kick: {logs:?}"
+        );
 
-        // Turning anticheat off lets a player stay connected even if HP never moves.
-        server.set_anticheat(false);
-        assert!(!server.anticheat());
+        // Log-only mode: records `action=would_kick` once per trigger, never kicks, never announces.
+        server.set_anticheat(server::AnticheatMode::Log);
+        assert_eq!(server.anticheat(), server::AnticheatMode::Log);
+        let god_log = Client::connect(&addr, "godlog", Identity::generate().unwrap()).unwrap();
+        let ig_log = wait_for(&god_log, |v| v.players.len() >= 2).id.unwrap();
+        for _ in 0..5 {
+            god_log.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: 200, ..PlayerState::default() });
+            seq += 1;
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        for _ in 0..3 {
+            attacker.impact(Impact::hit(ig_log, ImpactKind::Bullet, 70, 0x1234, [2.0, 0.0, 0.0]));
+            for _ in 0..9 {
+                god_log.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: 200, ..PlayerState::default() });
+                seq += 1;
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+        for _ in 0..16 {
+            god_log.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: 200, ..PlayerState::default() });
+            seq += 1;
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(god_log.view().status.starts_with("connected"), "log-only mode must not kick: {}", god_log.view().status);
+        let log_mode_lines: Vec<String> = log_rx.try_iter().collect();
+        let would_kicks: Vec<_> = log_mode_lines
+            .iter()
+            .filter(|l| l.starts_with("ev=anticheat action=would_kick ") && l.contains(&format!("player={ig_log} ")))
+            .collect();
+        assert_eq!(would_kicks.len(), 1, "log-only mode must emit exactly one would_kick line per trigger: {log_mode_lines:?}");
+        assert!(!would_kicks[0].contains("godlog") && !would_kicks[0].contains("127.0.0.1"));
+        assert_eq!(
+            event(&legit, |e| matches!(e, Event::Script { name, .. } if name == "chat:add")),
+            None,
+            "log-only mode must not broadcast chat announcements"
+        );
+
+        // Turning anticheat off lets a player stay connected with no anticheat events logged.
+        server.set_anticheat(server::AnticheatMode::Off);
+        assert_eq!(server.anticheat(), server::AnticheatMode::Off);
         let god2 = Client::connect(&addr, "god2", Identity::generate().unwrap()).unwrap();
         let ig2 = wait_for(&god2, |v| v.players.len() >= 2).id.unwrap();
         for _ in 0..5 {
@@ -3328,8 +3380,10 @@ mod tests {
             std::thread::sleep(Duration::from_millis(100));
         }
         assert!(god2.view().status.starts_with("connected"), "disabled anticheat must not kick: {}", god2.view().status);
+        let off_lines: Vec<String> = log_rx.try_iter().filter(|l| l.starts_with("ev=anticheat")).collect();
+        assert!(off_lines.is_empty(), "off mode must emit no anticheat events: {off_lines:?}");
 
-        drop((attacker, cheater, legit, armoured, protected, admin, god2, server));
+        drop((attacker, cheater, legit, armoured, protected, admin, god_log, god2, server));
     }
 
 }
