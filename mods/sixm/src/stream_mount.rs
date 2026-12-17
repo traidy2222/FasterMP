@@ -209,6 +209,11 @@ pub(crate) fn place(dir: &Path, staged: &Staged) -> std::io::Result<File> {
         .next()
         .unwrap_or(&staged.path)
         .to_owned();
+    // Only a texture dictionary goes to the game. FasterMP's own models and sounds are read by
+    // FasterMP, never by the game's parsers.
+    if larp_net::streams::kind(&staged.path) != Some(larp_net::streams::Kind::Ztd) {
+        return Err(std::io::Error::other("only a texture dictionary is given to the game"));
+    }
     // The server checked the file, but a server can be modified: the game parses
     // what it is given, so its header is checked again here, on the bytes it will read.
     larp_net::streams::check_file(&staged.path, &staged.file)?;
@@ -557,6 +562,15 @@ pub(crate) fn tick(m: &larp_mod_api::Mod, downloads: &larp_net::streams::Downloa
     if staged.is_empty() {
         return;
     }
+    // Models go to own models, never to the game's streaming.
+    let (models, staged) = crate::stream_models::split(staged);
+    crate::stream_models::take(m, models);
+    // Sounds go to the resources' scripts, never to the game.
+    let (sounds, staged) = crate::stream_sounds::split(staged);
+    crate::stream_sounds::take(m, sounds);
+    if staged.is_empty() {
+        return;
+    }
     give(m, server, staged);
 }
 
@@ -624,6 +638,8 @@ fn give(m: &larp_mod_api::Mod, server: &str, staged: Vec<Staged>) {
 
 /// The end of a server: what can be put back is, and the player is told what stays.
 pub(crate) fn left(m: &larp_mod_api::Mod) {
+    crate::stream_models::left();
+    crate::stream_sounds::left();
     #[cfg(windows)]
     {
         let mut guard = state();
@@ -938,9 +954,14 @@ mod tests {
         // whatever the server said of them.
         let bad = "8".repeat(64);
         std::fs::write(cache.join(&bad), b"not a texture").unwrap();
-        let wrong = Staged { hash: bad.clone(), file: cache.join(&bad), ..staged };
+        let wrong = Staged { hash: bad.clone(), file: cache.join(&bad), ..staged.clone() };
         assert!(place(&dir.join("mount"), &wrong).is_err());
         assert!(!dir.join("mount").join(&bad).exists());
+        // FasterMP's own models and sounds never reach the game's parsers.
+        for path in ["kiosk.s6mo", "music/intro.opus"] {
+            let ours = Staged { path: path.into(), ..staged.clone() };
+            assert!(place(&dir.join("mount"), &ours).is_err(), "{path}");
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

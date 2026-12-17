@@ -83,6 +83,27 @@ A model file is the list entry from step 2 plus your shape, as JSON:
 Tested in the game: a resource on a local server turned six kiosks into diamonds for a player
 with no files of their own.
 
+### As a download (`.s6mo`)
+
+A model file can also go as a download, which allows bigger models (up to 16 MB instead of the
+2 MiB a resource's bundle may hold). Turn it into a `.s6mo` file and put it in the resource's
+`stream/` folder, with `stream = true` in `resource.toml`:
+
+```
+python tools/s6mo.py models/kiosk.model.json stream/kiosk.s6mo
+```
+
+- The player is asked before it downloads, like any file a server sends
+  ([Resource downloads](../hosting/stream-files.md)). A player who says no sees the stock shape.
+- The server checks every part when the resource starts, and the player's game checks it again.
+  Own models then apply the same rules as above: no more corners or triangles than the stock part,
+  every corner inside the box.
+- It is used from the first load after it arrives, and stays in use while the player is on the
+  server. A changed file reaches players when they join again. A `models =` file and a `.s6mo`
+  file of the same resource are used side by side; if both change the same stock part, the one
+  that came first keeps it.
+- Older games don't take `.s6mo` files: they are not offered them, and join as before.
+
 ## Adding a prop of your own
 
 There are no new model names yet, but a stock model can carry your shape: a **donor**. With
