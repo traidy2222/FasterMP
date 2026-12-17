@@ -67,6 +67,11 @@ pub(super) trait Site {
     fn corners(&self, stock: u32) -> Option<Table>;
     /// For a triangle half: the table of the part whose corners this thread grew last.
     fn triangles(&self) -> Option<Table>;
+    /// Which grown corners ([`Grown::id`]) this thread put in last and no triangles followed yet;
+    /// 0 for none.
+    fn grown(&self) -> usize {
+        0
+    }
 }
 
 /// No table: for blocks only ever written in place.
@@ -86,6 +91,9 @@ pub(super) struct Grown {
     /// What the title is handed instead of its own `init`: our bytes and their length, no memory.
     init: [u64; 6],
     half: Half,
+    /// A corner half's shape box, part space: written into the corner buffer's own box before
+    /// the title makes it, as the title takes it then ([`super::bounds`]).
+    shape: Option<([f32; 3], [f32; 3])>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -100,10 +108,14 @@ pub(super) enum Half {
 impl Grown {
     pub(super) fn new(block: Vec<u8>, half: Half) -> Grown {
         let init = [block.as_ptr() as u64, block.len() as u64, 0, 0, 0, 0];
-        Grown { block, init, half }
+        let shape = matches!(half, Half::Corners { .. }).then(|| super::bounds::Shape::of(&block)).flatten().map(|s| (s.low, s.high));
+        Grown { block, init, half, shape }
     }
     pub(super) fn len(&self) -> usize {
         self.block.len()
+    }
+    pub(super) fn bytes(&self) -> &[u8] {
+        &self.block
     }
     /// Which grown block this is: where its bytes are, which never moves.
     pub(super) fn id(&self) -> usize {
@@ -325,7 +337,7 @@ struct Region {
 
 /// Whether all `len` bytes at `at` are the title's own heap memory that may be written: committed,
 /// private, writable, no guard page. Never code, an image or a mapping.
-fn writable(at: usize, len: usize) -> bool {
+pub(super) fn writable(at: usize, len: usize) -> bool {
     const COMMIT: u32 = 0x1000;
     const PRIVATE: u32 = 0x20000;
     const WRITE: u32 = 0x04 | 0x08 | 0x40 | 0x80;
@@ -654,6 +666,9 @@ impl Site for At {
         let [id, _, table, planes] = LAST.with(std::cell::Cell::get);
         (growing() && id != 0).then(|| read_table(table, planes)).flatten()
     }
+    fn grown(&self) -> usize {
+        LAST.with(std::cell::Cell::get)[0]
+    }
 }
 
 /// A grown half goes in: checks the table again and, with the triangle half, writes the part's
@@ -666,6 +681,12 @@ fn grow(buffer: usize, stride: usize, g: &Grown) -> usize {
         Half::Corners { stock } => {
             let Some((table, planes, _)) = locate(buffer, stock) else { return 0 };
             LAST.with(|c| c.set([g.id(), buffer, table, planes]));
+            // The buffer's own box (+50 min, +60 max), before the title makes it from the buffer.
+            if let Some((low, high)) = g.shape
+                && super::bounds::holds_box(buffer + 0x50)
+            {
+                super::bounds::grow_box(buffer + 0x50, low, high);
+            }
         }
         Half::Triangles { stock, new, corners, corner_len } => {
             let [id, v, table, planes] = LAST.with(std::cell::Cell::get);
