@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-use super::{fit, format::*, hook::Find};
+use super::{fit, format::*, hook::{Find, Found}};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 type R<T> = Result<T, &'static str>;
@@ -222,8 +222,24 @@ struct Entry {
     after: Vec<u8>,
     offered: AtomicUsize,
 }
+/// Corner halves written and not yet followed by their triangle half, per pair: a triangle half
+/// is only ever written over corners of ours. Loads of one part on several threads each count.
 #[derive(Default)]
-pub(super) struct Swaps(Vec<Entry>, std::sync::atomic::AtomicBool);
+struct Armed(Vec<AtomicUsize>);
+impl Armed {
+    fn add(&mut self) {
+        self.0.push(AtomicUsize::new(0));
+    }
+    fn corners_written(&self, pair: usize) {
+        self.0[pair].fetch_add(1, Relaxed);
+    }
+    /// One corner half of `pair` written before: used up.
+    fn take(&self, pair: usize) -> bool {
+        self.0[pair].fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_ok()
+    }
+}
+#[derive(Default)]
+pub(super) struct Swaps(Vec<Entry>, std::sync::atomic::AtomicBool, Armed);
 impl Swaps {
     pub(super) fn disable(&self) {
         self.1.store(true, std::sync::atomic::Ordering::Release);
@@ -245,6 +261,7 @@ impl Swaps {
                 offered: AtomicUsize::new(0),
             });
         }
+        self.2.add();
         Ok(())
     }
     pub(super) fn status(&self) -> String {
@@ -268,14 +285,26 @@ impl Find for Swaps {
     fn wants(&self, len: usize) -> bool {
         self.0.iter().any(|x| x.before.len() == len)
     }
-    fn find(&self, b: &[u8]) -> Option<&[u8]> {
+    fn find(&self, b: &[u8], writable: bool) -> Found<'_> {
         // Capture already verified SHA-256. Compare every byte on each reload.
         if self.1.load(std::sync::atomic::Ordering::Acquire) {
-            return None;
+            return Found::No;
         }
-        let e = self.0.iter().find(|e| e.before.as_slice() == b)?;
+        let Some((i, e)) = self.0.iter().enumerate().find(|(_, e)| e.before.as_slice() == b) else {
+            return Found::No;
+        };
+        if !writable {
+            return Found::Refused;
+        }
+        let (pair, corners) = (i / 2, i % 2 == 0);
+        if corners {
+            self.2.corners_written(pair);
+        } else if !self.2.take(pair) {
+            // Its corners weren't ours this load: stock faces on stock corners.
+            return Found::No;
+        }
         e.offered.fetch_add(1, Relaxed);
-        Some(&e.after)
+        Found::Write(&e.after)
     }
 }
 /// One half (corners or triangles) of a listed stock part, fitted the first time the game loads it.
@@ -295,6 +324,7 @@ struct Half {
 pub(super) struct Lazy {
     halves: Vec<Half>,
     corners: Vec<AtomicUsize>,
+    armed: Armed,
     /// Pairs whose faces didn't fit the stock layout: stock from then on.
     failed: Vec<std::sync::atomic::AtomicBool>,
     off: std::sync::atomic::AtomicBool,
@@ -307,6 +337,7 @@ impl Lazy {
         let pair = self.corners.len();
         self.corners.push(AtomicUsize::new(0));
         self.failed.push(false.into());
+        self.armed.add();
         for (key, corners) in [(s.target.vertices, true), (s.target.indices, false)] {
             self.halves.push(Half {
                 key,
@@ -367,34 +398,51 @@ impl Find for Lazy {
     fn wants(&self, len: usize) -> bool {
         self.halves.iter().any(|h| h.key.len as usize == len)
     }
-    fn find(&self, b: &[u8]) -> Option<&[u8]> {
+    fn find(&self, b: &[u8], writable: bool) -> Found<'_> {
         if self.off.load(std::sync::atomic::Ordering::Acquire) {
-            return None;
+            return Found::No;
         }
         let sha = super::watch::digest(b);
-        let h = self
-            .halves
-            .iter()
-            .find(|h| h.key.len as usize == b.len() && h.key.sha256 == sha)?;
+        let Some(h) = self.halves.iter().find(|h| h.key.len as usize == b.len() && h.key.sha256 == sha) else {
+            return Found::No;
+        };
         if self.failed[h.pair].load(Relaxed) {
-            return None;
+            return Found::No;
+        }
+        // Nothing fitted or counted for a block that won't be written.
+        if !writable {
+            return Found::Refused;
+        }
+        // A triangle half only over corners of ours written before it.
+        if !h.corners && !self.armed.take(h.pair) {
+            return Found::No;
         }
         let after = match h.after.get() {
             Some(a) => a,
             None => {
                 // Collapsed faces of a failed pair are kept here too, but only this load gets
                 // them: the check above sends every later one back stock.
-                let fitted = self.fit(h, b)?;
+                let Some(fitted) = self.fit(h, b) else { return Found::No };
                 h.after.get_or_init(|| fitted)
             }
         };
+        if h.corners {
+            self.armed.corners_written(h.pair);
+        }
         h.offered.fetch_add(1, Relaxed);
-        Some(after)
+        Found::Write(after)
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// What the hook would write, the block being writable.
+    fn w<'a>(f: Found<'a>) -> Option<&'a [u8]> {
+        match f {
+            Found::Write(b) => Some(b),
+            _ => None,
+        }
+    }
     #[test]
     fn vector() {
         assert_eq!(
@@ -427,10 +475,11 @@ mod tests {
                 offered: AtomicUsize::new(0),
             }],
             false.into(),
+            Armed(vec![AtomicUsize::new(0)]),
         );
-        assert!(s.find(&[2]).is_none());
+        assert!(w(s.find(&[2], true)).is_none());
         for _ in 0..2 {
-            assert_eq!(s.find(&[1]), Some(&[3u8][..]))
+            assert_eq!(w(s.find(&[1], true)), Some(&[3u8][..]))
         }
     }
 
@@ -499,17 +548,15 @@ mod tests {
         assert!(s.add(&p, stock, v.clone(), t[..38].to_vec()).is_err());
         assert!(!s.wants(v.len()));
         s.add(&p, stock, v.clone(), t.clone()).unwrap();
-        std::thread::scope(|scope| {
-            scope.spawn(|| assert_eq!(&s.find(&v).unwrap()[192..], &v[192..]));
-            scope.spawn(|| {
-                let b = s.find(&t).unwrap();
-                assert_eq!(word(b, 28), Ok(128 | 2 << 14));
-                assert_eq!(word(b, 32), Ok(0))
-            });
-        });
-        assert_eq!(word(s.find(&v).unwrap(), 160).unwrap() & 0xfffff, 0x80200);
+        assert!(w(s.find(&t, true)).is_none(), "triangles before their corners stay stock");
+        assert_eq!(&w(s.find(&v, true)).unwrap()[192..], &v[192..]);
+        let b = w(s.find(&t, true)).unwrap();
+        assert_eq!(word(b, 28), Ok(128 | 2 << 14));
+        assert_eq!(word(b, 32), Ok(0));
+        assert_eq!(word(w(s.find(&v, true)).unwrap(), 160).unwrap() & 0xfffff, 0x80200);
+        assert!(w(s.find(&t, true)).is_some());
         s.disable();
-        assert!(s.find(&t).is_none());
+        assert!(w(s.find(&t, true)).is_none());
     }
 
     #[test]
@@ -523,16 +570,16 @@ mod tests {
         let mut s = Lazy::default();
         s.add(&p, stock).unwrap();
         assert!(s.wants(v.len()) && s.wants(t.len()) && !s.wants(7));
-        assert!(s.find(&t).is_none(), "triangles before their corners stay stock");
-        assert_eq!(word(s.find(&v).unwrap(), 160).unwrap() & 0xfffff, 0x80200);
-        let b = s.find(&t).unwrap();
+        assert!(w(s.find(&t, true)).is_none(), "triangles before their corners stay stock");
+        assert_eq!(word(w(s.find(&v, true)).unwrap(), 160).unwrap() & 0xfffff, 0x80200);
+        let b = w(s.find(&t, true)).unwrap();
         assert_eq!(word(b, 28), Ok(128 | 2 << 14));
         let mut other = v.clone();
         other[200] ^= 1;
-        assert!(s.find(&other).is_none(), "same length, other bytes");
+        assert!(w(s.find(&other, true)).is_none(), "same length, other bytes");
         assert!(s.status().contains("points=1 triangles=1"));
         s.disable();
-        assert!(s.find(&v).is_none());
+        assert!(w(s.find(&v, true)).is_none());
     }
 
     #[test]
@@ -548,10 +595,33 @@ mod tests {
         p.triangles = vec![[0, 1, 5]]; // corner 5 is outside the stock cluster
         let mut s = Lazy::default();
         s.add(&p, stock).unwrap();
-        assert!(s.find(&v).is_some(), "corners fit");
-        let b = s.find(&t).expect("faces collapsed, not stock over moved corners");
+        assert!(w(s.find(&v, true)).is_some(), "corners fit");
+        let b = w(s.find(&t, true)).expect("faces collapsed, not stock over moved corners");
         assert_eq!((word(b, 28), word(b, 32)), (Ok(0), Ok(0)));
-        assert!(s.find(&v).is_none() && s.find(&t).is_none(), "stock from then on");
+        assert!(w(s.find(&v, true)).is_none() && w(s.find(&t, true)).is_none(), "stock from then on");
         assert!(s.status().contains("left stock"));
+    }
+
+    #[test]
+    fn a_refused_half_never_leaves_the_other_alone() {
+        let (v, t, p, mut stock) = pair();
+        let key = |b: &[u8]| Fingerprint { sha256: crate::own_models::watch::digest(b), len: b.len() as u32 };
+        stock.target.vertices = key(&v);
+        stock.target.indices = key(&t);
+        let mut p = p;
+        p.target = stock.target;
+        let mut s = Lazy::default();
+        s.add(&p, stock).unwrap();
+        // Corners can't be written this load: refused, and its triangles stay stock.
+        assert!(matches!(s.find(&v, false), Found::Refused));
+        assert!(w(s.find(&t, true)).is_none());
+        // Next load both go; one triangle half per corner half written.
+        assert!(w(s.find(&v, true)).is_some());
+        assert!(w(s.find(&t, true)).is_some());
+        assert!(w(s.find(&t, true)).is_none(), "no corners of ours under these");
+        // Two loads at once on two threads: both pairs complete.
+        assert!(w(s.find(&v, true)).is_some() && w(s.find(&v, true)).is_some());
+        assert!(w(s.find(&t, true)).is_some() && w(s.find(&t, true)).is_some());
+        assert!(s.status().contains("points=3 triangles=3"), "{}", s.status());
     }
 }

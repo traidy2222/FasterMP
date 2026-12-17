@@ -22,8 +22,16 @@ use std::time::{Duration, Instant};
 pub(super) trait Find: Send + Sync {
     /// Whether any block of `len` bytes is replaced: asked for every buffer.
     fn wants(&self, len: usize) -> bool;
-    /// Ours for this stock block, of the same length.
-    fn find(&self, stock: &[u8]) -> Option<&[u8]>;
+    /// Ours for this stock block, of the same length. `writable`: the hook can write the block's
+    /// memory. Not writable, a block of ours is [`Found::Refused`] and nothing is kept for it: a
+    /// corner half refused leaves its triangle half stock too.
+    fn find(&self, stock: &[u8], writable: bool) -> Found<'_>;
+}
+
+pub(super) enum Found<'a> {
+    No,
+    Refused,
+    Write(&'a [u8]),
 }
 
 /// Is shown every buffer, on the same terms.
@@ -50,6 +58,10 @@ const MOST: usize = 256 << 20;
 /// In the hook's page: how many are in [`look`] now, and its address.
 const INSIDE: usize = 0;
 const LOOK: usize = 0x40;
+/// Written into the hook's page once it went in whole (table registered, guard in): a hook found
+/// in without it (after a reload, say) is never used.
+const COMPLETE: usize = 0x80;
+const COMPLETE_MARK: u64 = 0x636F_6D70_6C65_7465;
 
 static PAGE: AtomicUsize = AtomicUsize::new(0);
 /// What [`look`] works with. Only changed while nobody is in it.
@@ -187,7 +199,7 @@ fn ours(at: usize, to: usize) -> Option<usize> {
 /// Puts the hook in at `at`, or finds the one that is in: its page.
 fn hook(at: usize, to: usize) -> Result<usize, String> {
     if let Some(page) = ours(at, to) {
-        return Ok(page);
+        return if complete(page) { Ok(page) } else { Err("the hook is in but not complete (an earlier try)".into()) };
     }
     let stock = site(at, to);
     let mut now = [0; 16];
@@ -240,7 +252,14 @@ fn hook(at: usize, to: usize) -> Result<usize, String> {
         // In, but not as it must be: it stays passive (`give` is never called), fail closed.
         return Err(format!("the hook is in but not complete ({put})"));
     }
+    // SAFETY: the hook's page, ours and writable, which stays for the process.
+    unsafe { &*((page + COMPLETE) as *const AtomicU64) }.store(COMPLETE_MARK, Ordering::SeqCst);
     Ok(page)
+}
+
+fn complete(page: usize) -> bool {
+    // SAFETY: the hook's page, readable by `ours`.
+    unsafe { &*((page + COMPLETE) as *const AtomicU64) }.load(Ordering::SeqCst) == COMPLETE_MARK
 }
 
 fn give(page: usize, on: bool) {
@@ -377,23 +396,28 @@ fn one(buffer: usize, init: usize) {
         ABSENT.fetch_add(1, Ordering::Relaxed);
         return;
     }
+    // Readable is not writable: a read-only or foreign destination would fault where nothing
+    // catches it. Asked before the finder, so what it keeps is only for blocks written.
+    let can_write = find.is_some() && writable(memory, len);
     let to = {
         // SAFETY: the buffer's memory, all of it there by the look above.
         let stock = unsafe { std::slice::from_raw_parts(memory as *const u8, len) };
         if let Some(see) = &work.see {
             see.saw(stock);
         }
-        find.and_then(|f| f.find(stock))
+        find.map_or(Found::No, |f| f.find(stock, can_write))
     };
-    let Some(to) = to else { return };
+    let to = match to {
+        Found::No => return,
+        Found::Refused => {
+            MATCHED.fetch_add(1, Ordering::Relaxed);
+            REFUSED.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        Found::Write(to) => to,
+    };
     MATCHED.fetch_add(1, Ordering::Relaxed);
-    if to.len() != len {
-        REFUSED.fetch_add(1, Ordering::Relaxed);
-        return;
-    }
-    // Readable is not writable: a read-only or foreign destination would fault where nothing
-    // catches it. Then the stock block stays.
-    if !writable(memory, len) {
+    if to.len() != len || !can_write {
         REFUSED.fetch_add(1, Ordering::Relaxed);
         return;
     }
@@ -445,8 +469,12 @@ mod tests {
         fn wants(&self, len: usize) -> bool {
             len == self.from.len()
         }
-        fn find(&self, stock: &[u8]) -> Option<&[u8]> {
-            (stock == self.from).then_some(&self.to[..])
+        fn find(&self, stock: &[u8], writable: bool) -> Found<'_> {
+            match (stock == self.from, writable) {
+                (false, _) => Found::No,
+                (true, false) => Found::Refused,
+                (true, true) => Found::Write(&self.to[..]),
+            }
         }
     }
     struct Sizes(AtomicUsize);
