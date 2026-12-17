@@ -816,6 +816,10 @@ fn clear_replicas(m: &Mod) {
     crate::ipl_probe::clear_scan();
     crate::ride::reset(m);
     crate::radio::reset();
+    // Neither Radio key stays armed past the connection that armed it: the
+    // next server has to say so again before the mic is taken for radio.
+    crate::voice::set_radio_armed(false);
+    crate::voice::set_radio2_armed(false);
 }
 
 /// `f` with the client, if there is one.
@@ -1314,6 +1318,7 @@ pub fn tick(m: &Mod) {
                 crate::radio::reset();
                 crate::server_radio::reset();
                 crate::voice::set_radio_armed(false);
+                crate::voice::set_radio2_armed(false);
                 crate::npcs::set_traffic(true);
                 // The server may keep story players and free roam apart.
                 let story = crate::story::active(m);
