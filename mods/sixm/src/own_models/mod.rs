@@ -274,3 +274,69 @@ pub(super) fn stop() {
     // a timeout here can only concern the permanent pass-through stub.
     let _stub_idle = hook::stop();
 }
+
+/// The maker for now (no maker tool yet): `OWN_MODELS_DIR=<folder with targets.json> cargo test -p sixm
+/// --lib own_models::maker -- --ignored` writes `diamond.s6mo` there, a diamond filling each listed
+/// part's box, in place of every listed stock part.
+#[cfg(test)]
+mod maker {
+    use super::format::{Corner, Part, encode};
+
+    fn diamond(low: [f32; 3], high: [f32; 3]) -> (Vec<Corner>, Vec<[u32; 3]>) {
+        let c = [(low[0] + high[0]) / 2., (low[1] + high[1]) / 2.];
+        let r = 0.95 * ((high[0] - low[0]).min(high[1] - low[1])) / 2.;
+        let mid = (low[2] + high[2]) / 2.;
+        let ring: Vec<[f32; 3]> = (0..4)
+            .map(|i| {
+                let a = i as f32 * std::f32::consts::FRAC_PI_2;
+                [c[0] + r * a.cos(), c[1] + r * a.sin(), mid]
+            })
+            .collect();
+        let (top, bottom) = ([c[0], c[1], high[2]], [c[0], c[1], low[2]]);
+        let mut corners = Vec::new();
+        let mut triangles = Vec::new();
+        for i in 0..4 {
+            let (a, b) = (ring[i], ring[(i + 1) % 4]);
+            for (tip, up) in [(top, true), (bottom, false)] {
+                let tri = if up { [a, b, tip] } else { [b, a, tip] };
+                let u = [0, 1, 2].map(|k| tri[1][k] - tri[0][k]);
+                let v = [0, 1, 2].map(|k| tri[2][k] - tri[0][k]);
+                let n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+                let len = n.iter().map(|x| x * x).sum::<f32>().sqrt();
+                let normal = n.map(|x| x / len);
+                let first = corners.len() as u32;
+                for position in tri {
+                    corners.push(Corner { position, normal, rgba: [230, 40, 160, 255] });
+                }
+                triangles.push([first, first + 1, first + 2]);
+            }
+        }
+        (corners, triangles)
+    }
+
+    #[test]
+    #[ignore]
+    fn make_diamond() {
+        let dir = std::path::PathBuf::from(std::env::var("OWN_MODELS_DIR").expect("OWN_MODELS_DIR"));
+        let (stock, _) = super::catalogue(&dir).unwrap();
+        assert!(!stock.is_empty(), "no targets.json");
+        let parts: Vec<Part> = stock
+            .iter()
+            .map(|s| {
+                let (corners, triangles) = diamond(s.low, s.high);
+                Part { target: s.target, corners, triangles }
+            })
+            .collect();
+        let bytes = encode(&parts, &stock).unwrap();
+        assert_eq!(super::format::decode(&bytes, &stock).unwrap(), parts);
+        std::fs::write(dir.join("diamond.s6mo"), bytes).unwrap();
+    }
+
+    #[test]
+    fn diamond_stays_in_its_box() {
+        let (c, t) = diamond([-0.418, -0.418, 0.], [0.418, 0.418, 2.234]);
+        assert_eq!((c.len(), t.len()), (24, 8));
+        assert!(c.iter().all(|c| c.position.iter().zip([-0.418, -0.418, 0.]).zip([0.418, 0.418, 2.234])
+            .all(|((v, lo), hi)| (lo..=hi).contains(v))));
+    }
+}
