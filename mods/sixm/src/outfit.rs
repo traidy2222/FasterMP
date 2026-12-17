@@ -21,6 +21,7 @@ mod strip;
 #[allow(unused_imports)]
 pub use variants::{active_variants, variant_context};
 pub(crate) use own::{Look, MOST_ITEMS};
+pub(crate) use strip::Stripped;
 
 use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -479,11 +480,7 @@ impl own::Game for OwnGame<'_> {
     }
 
     fn read_drawn(&mut self, ped: Guid) -> Option<own::Look> {
-        // What the look others get is read from: each drawn piece the game
-        // confirms is worn, with its colour.
-        let records = variants::ordinary_records(ped, None)?;
-        let (items, variants) = confirmed_render(records, |item| wearing(self.m, ped, item))?;
-        Some(own::Look { items, variants })
+        read_drawn(self.m, ped)
     }
 
     fn is_clothing(&mut self, ped: Guid, model: u64, item: u32) -> Option<bool> {
@@ -509,8 +506,8 @@ impl own::Game for OwnGame<'_> {
         );
     }
 
-    fn strip(&mut self, ped: Guid) -> Result<usize, String> {
-        strip::strip(ped)
+    fn strip(&mut self, ped: Guid, may_go: &[u32]) -> Result<strip::Stripped, String> {
+        strip::strip(ped, Some(may_go))
     }
 
     fn enqueue(
@@ -576,10 +573,38 @@ pub(crate) fn script_read(m: &Mod) -> Result<own::Look, String> {
 }
 
 /// Takes the clothes and accessories off a ped this game made (a placed
-/// person), never its body, face or hair: how many categories came off, or why
-/// none did.
-pub(crate) fn strip_ped(ped: Guid) -> Result<usize, String> {
-    strip::strip(ped)
+/// person), never its body, face or hair: what came off, or why none did.
+/// Nothing needs to go back on it: a person SixM made can be made again.
+pub(crate) fn strip_ped(ped: Guid) -> Result<strip::Stripped, String> {
+    strip::strip(ped, None)
+}
+
+/// What `ped` is drawn in now, its model's own pieces too, if all of it can
+/// be read: what the look others get is read from, each drawn piece the game
+/// confirms is worn, with its colour. Only for the player: on a placed person
+/// it was followed by the game reading freed memory once the person went.
+fn read_drawn(m: &Mod, ped: Guid) -> Option<Look> {
+    let records = variants::ordinary_records(ped, None)?;
+    let (items, variants) = confirmed_render(records, |item| wearing(m, ped, item))?;
+    Some(Look { items, variants })
+}
+
+/// Whether every item of `look` is clothing for `model` and every colour
+/// asked for is one the game has for it on `ped`: `None` while that can't be
+/// told yet.
+pub(crate) fn fits(ped: Guid, model: u64, look: &Look) -> Option<Result<(), String>> {
+    for &item in &look.items {
+        match variants::known_wearable(ped, model, item)? {
+            true => {}
+            false => return Some(Err(format!("{item:08x} is not clothing for this model"))),
+        }
+    }
+    for &(item, v) in &look.variants {
+        if variant_context(ped, item, v).is_none() {
+            return Some(Err(format!("{item:08x} has no colour {v:08x} on this model")));
+        }
+    }
+    Some(Ok(()))
 }
 
 /// `skin.outfit_done()`: items on, and items asked for.

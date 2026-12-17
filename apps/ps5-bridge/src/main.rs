@@ -118,10 +118,10 @@ fn put_name(b: &mut Vec<u8>, name: &str, max: usize) {
     b.extend_from_slice(n);
 }
 
-struct Args { exit_after: Option<Duration>, feed: bool, open_mic: bool, server: String, name: String, key: PathBuf, listen: String, fp: Option<String>, build: Option<u32>, ps5: Option<SocketAddr>, companion: Option<String>, list: String, cache: PathBuf }
+struct Args { loader: Option<String>, update: bool, exit_after: Option<Duration>, feed: bool, open_mic: bool, server: String, name: String, key: PathBuf, listen: String, fp: Option<String>, build: Option<u32>, ps5: Option<SocketAddr>, companion: Option<String>, list: String, cache: PathBuf }
 
 fn args() -> Result<Args, String> {
-    let mut a = Args { exit_after: None, feed: true, open_mic: false, server: String::new(), name: "PS5".into(), key: "ps5.key".into(), listen: "0.0.0.0:30180".into(), fp: None, build: Some(larp_net::BUILD), ps5: None,
+    let mut a = Args { loader: if cfg!(feature = "ps5") { Some("127.0.0.1:9021".into()) } else { None }, update: true, exit_after: None, feed: false, open_mic: false, server: String::new(), name: "PS5".into(), key: "ps5.key".into(), listen: "0.0.0.0:30180".into(), fp: None, build: Some(larp_net::BUILD), ps5: None,
         companion: Some("0.0.0.0:30182".into()), list: larp_net::list::DEFAULT_LIST.into(), cache: "resources-cache".into() };
     let mut it = arg_list().into_iter();
     while let Some(x) = it.next() {
@@ -136,9 +136,12 @@ fn args() -> Result<Args, String> {
             "--companion" => a.companion = Some(val()?),
             "--no-companion" => a.companion = None,
             "--no-feed" => a.feed = false,
+            "--feed" => a.feed = true,
             "--open-mic" => a.open_mic = true,
             "--list" => a.list = val()?,
             "--cache" => a.cache = val()?.into(),
+            "--loader" => a.loader = Some(val()?),
+            "--no-update" => a.update = false,
             "--exit-after" => a.exit_after = Some(Duration::from_secs(val()?.parse().map_err(|_| "bad --exit-after")?)),
             "-h" | "--help" => return Err(String::new()),
             s if s.starts_with('-') => return Err(format!("unknown option {s}")),
@@ -192,6 +195,34 @@ fn own_ip() -> Option<std::net::IpAddr> {
     (!ip.is_unspecified()).then_some(ip)
 }
 
+mod self_update;
+
+/// What to tell a PS5 player whose bridge a server turned away for its build
+/// (`ours`), or None for any other refusal. The server's own text is for PC
+/// (F9, `update now`); a bridge is a file the player sends to the console.
+fn out_of_date(reason: &str, ours: u32) -> Option<String> {
+    let theirs = larp_net::same_build::wanted(reason).filter(|b| *b != ours)?;
+    let which = if theirs > ours { "a newer" } else { "an older" };
+    Some(format!(
+        "This bridge is for FasterMP build {ours}, but the server runs {which} build, {theirs}. \
+         Download sixm-bridge-ps5.elf from the FasterMP release for build {theirs} \
+         (github.com/traidy2222/FasterMP/releases) and send that one."
+    ))
+}
+
+#[cfg(test)]
+#[test]
+fn a_build_refusal_says_which_bridge_to_get() {
+    let refused = larp_net::same_build::refusal(195, Some(194));
+    let text = out_of_date(&refused, 194).unwrap();
+    assert!(text.contains("for FasterMP build 194") && text.contains("a newer build, 195") && text.contains("sixm-bridge-ps5.elf"), "{text}");
+    assert!(!text.contains("F9"), "no PC advice: {text}");
+    assert!(out_of_date(&larp_net::same_build::refusal(193, Some(194)), 194).unwrap().contains("an older build, 193"));
+    // Not a build refusal, or the same build: left as it was.
+    assert_eq!(out_of_date("banned", 194), None);
+    assert_eq!(out_of_date(&larp_net::same_build::refusal(194, None), 194), None);
+}
+
 /// The command line; on the PS5, which gives a payload none, BRIDGE_ARGS from the build, then the lines of
 /// /data/sixm-bridge/args.txt (one argument per line, # for comments).
 fn arg_list() -> Vec<String> {
@@ -235,7 +266,7 @@ fn main() {
         Ok(a) => a,
         Err(e) => {
             if !e.is_empty() { eprintln!("{e}"); }
-            eprintln!("usage: sixm-ps5-bridge <server ip[:port]> [--name PS5] [--key ps5.key] [--listen 0.0.0.0:30180] [--fp FINGERPRINT] [--build N] [--ps5 IP[:30181]]\n       [--companion 0.0.0.0:30182 | --no-companion] [--list URL] [--cache resources-cache]\n       [--no-feed] [--open-mic]");
+            eprintln!("usage: sixm-ps5-bridge <server ip[:port]> [--name PS5] [--key ps5.key] [--listen 0.0.0.0:30180] [--fp FINGERPRINT] [--build N] [--ps5 IP[:30181]]\n       [--companion 0.0.0.0:30182 | --no-companion] [--list URL] [--cache resources-cache]\n       [--feed] [--open-mic]");
             std::process::exit(2);
         }
     };
@@ -244,7 +275,9 @@ fn main() {
         libc::signal(libc::SIGINT, on_signal as *const () as libc::sighandler_t);
         libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t);
     }
-    let sock = UdpSocket::bind(&a.listen).unwrap_or_else(|e| { eprintln!("can't listen on {}: {e}", a.listen); std::process::exit(1) });
+    // Retried: a bridge that just handed over to this one may hold it a moment longer.
+    let sock = self_update::retry(|| UdpSocket::bind(&a.listen))
+        .unwrap_or_else(|e| { eprintln!("can't listen on {}: {e}", a.listen); std::process::exit(1) });
     #[cfg(not(feature = "ps5"))]
     sock.set_read_timeout(Some(Duration::from_millis(5))).ok();
     // PS5: non-blocking and polled. The first payload run's main loop stopped ~30 s in with the game linked;
@@ -273,7 +306,7 @@ fn main() {
     // M15: the server's client scripts run here (host.rs); the companion page
     // (companion.rs) gives the player a keyboard, the server browser and the log.
     let mut host = host::Host::new(a.cache.clone());
-    let page = a.companion.as_deref().and_then(|addr| match companion::start(addr) {
+    let page = a.companion.as_deref().and_then(|addr| match self_update::retry(|| companion::start(addr)) {
         Ok((p, tok)) => {
             // the address the PS5's network reaches this laptop on (no packet is sent: a UDP connect only picks a route)
             let here = UdpSocket::bind("0.0.0.0:0").ok().and_then(|u| { u.connect(a.ps5.unwrap_or_else(|| "192.0.2.1:9".parse().unwrap())).ok()?; u.local_addr().ok() })
@@ -297,6 +330,10 @@ fn main() {
     // the server browser
     let mut servers: Vec<larp_net::list::Listed> = Vec::new();
     let mut servers_note = String::from("not fetched yet");
+    // M15c: the server browser on the TV (SixM's menu action, R1 + Up)
+    let mut browser = Browser::default();
+    let mut feed_last: Option<host::Panel> = None;
+    let mut hot_mic = false;
     let (list_tx, list_rx) = std::sync::mpsc::channel::<Result<Vec<larp_net::list::Listed>, String>>();
     // hits and deaths
     let mut last_hit: Option<(u32, u64, Instant)> = None;
@@ -326,6 +363,30 @@ fn main() {
         if a.exit_after.is_some_and(|d| started.elapsed() >= d) && !STOP.load(Ordering::SeqCst) {
             log!("--exit-after reached: leaving the server");
             STOP.store(true, Ordering::SeqCst);
+        }
+        if let Some(update) = self_update::ready() {
+            match update {
+                Ok((build, elf)) => {
+                    log!("bridge build {build} downloaded and checked against the signed release: handing over");
+                    let _ = client.farewell().say(None, Duration::from_millis(1500));
+                    if let Some(to) = ps5 {
+                        let _ = sock.send_to(&wire::notify(&format!("Bridge updated to build {build}: starting it."), 8000), to);
+                    }
+                    let _ = std::fs::write("sixm-bridge-ps5.elf", &elf);
+                    match self_update::hand_over(a.loader.as_deref().unwrap_or_default(), &elf) {
+                        Ok(()) => { log!("handed to the loader: this bridge stops, build {build} starts"); std::process::exit(0); }
+                        Err(e) => {
+                            log!("the loader didn't take the new bridge ({e}); send sixm-bridge-ps5.elf by hand");
+                            notices.push_back(format!("Update to build {build} couldn't start: {e}. Send the new bridge by hand."));
+                            rejoin_at = Some(Instant::now() + Duration::from_secs(3));
+                        }
+                    }
+                }
+                Err(e) => {
+                    log!("bridge update failed: {e}");
+                    notices.push_back(format!("Bridge update failed: {e}. Download the new sixm-bridge-ps5.elf from the release."));
+                }
+            }
         }
         if STOP.load(Ordering::SeqCst) {
             let said = client.farewell().say(None, Duration::from_millis(1500));
@@ -378,6 +439,7 @@ fn main() {
                             last_hit = None;
                         }
                         was_dead = dead;
+                        host.set_own(s.pos, s.heading);
                         client.send_state(s);
                     }
                 }
@@ -439,7 +501,28 @@ fn main() {
                     }
                 }
             }
-            if let Event::Disconnected(_) | Event::Refused(_) = e {
+            // A server on another build turns this bridge away every time: say
+            // so where the player looks (TV, companion page), not in PC terms,
+            // and ask again only once a minute.
+            if let Event::Refused(reason) = &e
+                && let Some(text) = out_of_date(reason, a.build.unwrap_or(larp_net::BUILD))
+            {
+                // A newer server: fetch its bridge, signed, and hand over to it.
+                if let Some(want) = larp_net::same_build::wanted(reason)
+                    && a.update && a.loader.is_some() && want > a.build.unwrap_or(larp_net::BUILD)
+                    && self_update::start(a.build.unwrap_or(larp_net::BUILD), want)
+                {
+                    let note = format!("Updating this bridge to build {want} by itself: about a minute.");
+                    log!("{note}");
+                    notices.push_back(note.clone());
+                    if let Some(to) = ps5 { let _ = sock.send_to(&wire::notify(&note, 15_000), to); }
+                }
+                log!("{text}");
+                notices.push_back(text.clone());
+                while notices.len() > 30 { notices.pop_front(); }
+                if let Some(to) = ps5 { let _ = sock.send_to(&wire::notify(&text, 15_000), to); }
+                rejoin_at = Some(Instant::now() + Duration::from_secs(60));
+            } else if let Event::Disconnected(_) | Event::Refused(_) = e {
                 log!("server link closed; rejoining in 3 s");
                 rejoin_at = Some(Instant::now() + Duration::from_secs(3));
             }
@@ -512,7 +595,23 @@ fn main() {
         if last_host_tick.elapsed() >= Duration::from_millis(16) {
             last_host_tick = Instant::now();
             // what the companion page sent
-            let inbox = page.as_ref().map(|p| std::mem::take(&mut p.lock().unwrap().inbox)).unwrap_or_default();
+            let mut inbox = page.as_ref().map(|p| std::mem::take(&mut p.lock().unwrap().inbox)).unwrap_or_default();
+            // M15c: the server browser takes the controller while it is open
+            let mut edges = std::mem::take(&mut pad_edges);
+            let was_open = browser.open;
+            if let Some(i) = browser.pad(edges, pad_held, host.texting(), &servers, &server) { inbox.push(i); }
+            if browser.open || was_open { edges = 0; }
+            // hot mic (SixM's action, R1 + Left on the PS5): talk without holding the touchpad, until pressed again
+            if host::pad_action(edges, pad_held, 0, host::action("hotmic").map_or(0, |a| a.1)) && !host.texting() {
+                hot_mic = !hot_mic;
+                log!("hot mic {}", if hot_mic { "on" } else { "off" });
+                if let (true, Some(to)) = (ps5_live, ps5) { let _ = sock.send_to(&wire::notify(if hot_mic { "Hot mic on" } else { "Hot mic off" }, 2500), to); }
+            }
+            if browser.open && !was_open {
+                if servers.is_empty() || browser.fetched.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
+                    inbox.push(companion::Input::Browse);
+                }
+            }
             for i in inbox {
                 match i {
                     companion::Input::Type(t) => host.type_text(&t),
@@ -549,6 +648,7 @@ fn main() {
                         }
                     }
                     companion::Input::Browse => {
+                        browser.fetched = Some(Instant::now());
                         servers_note = "fetching the list...".into();
                         let (tx, list) = (list_tx.clone(), a.list.clone());
                         std::thread::spawn(move || { let _ = tx.send(larp_net::list::fetch(&list).map_err(|e| e.to_string())); });
@@ -563,9 +663,8 @@ fn main() {
                 }
             }
             // push-to-talk: the companion page's button, or the PS5's touchpad held
-            let talk = page_talk.held(Instant::now()) || a.open_mic || (ps5_live && pad_held & host::pad::TOUCHPAD != 0 && !host.capturing());
+            let talk = page_talk.held(Instant::now()) || a.open_mic || hot_mic || (ps5_live && pad_held & host::pad::TOUCHPAD != 0 && !host.capturing());
             voice.tick(&client, host.running().iter().any(|r| r == "voice"), talk);
-            let edges = std::mem::take(&mut pad_edges);
             let out = host.tick(&client, &client.view(), &a.name, edges, pad_held);
             for o in &out {
                 match o {
@@ -573,34 +672,48 @@ fn main() {
                     host::ToPs5::Panel(k, p) => {
                         let k = (*k as usize).min(1);
                         if panels[k] == *p { continue; }
-                        // M15a: the PS5 can't draw panels yet: new chat lines go to its ticker instead
-                        if a.feed && k == 0 && host.owner(0).as_deref() == Some("chat") {
-                            let lines = |p: &Option<host::Panel>| -> Vec<String> { p.as_ref().map(|p| p.rows.iter().filter(|r| r.band == 0)
-                                .map(|r| r.spans.iter().map(|s| s.1.as_str()).collect::<String>().trim().to_string()).filter(|t| !t.is_empty()).collect()).unwrap_or_default() };
-                            let (old, new) = (lines(&panels[k]), lines(p));
-                            // the box scrolls: new = old[d..] + what was added
-                            let d = (0..=old.len()).find(|&d| new.len() >= old.len() - d && new[..old.len() - d] == old[d..]).unwrap_or(old.len());
-                            // only the closed box's lines (new ones): the open box lists the history again
-                            if p.as_ref().is_some_and(|p| !p.rows.iter().any(|r| r.band == 1)) {
-                                for t in &new[old.len() - d..] {
-                                    if let (true, Some(to)) = (ps5_live, ps5) { let _ = sock.send_to(&wire::notify(t, 6000), to); }
-                                }
-                            }
-                        }
                         panels[k] = p.clone();
                     }
                     host::ToPs5::Notify(t, _) => { notices.push_back(t.clone()); while notices.len() > 30 { notices.pop_front(); } }
                     _ => {}
                 }
+                if browser.open && matches!(o, host::ToPs5::Panel(0, _)) { continue; }
                 if let (true, Some(to)) = (ps5_live, ps5) {
                     for d in wire::to_ps5(&mut serials, o) { let _ = sock.send_to(&d, to); }
                 }
+            }
+            // the chat feed (--feed): new lines of the closed chat box go to the PS5's ticker too. Off by
+            // default since M15c: the PS5 draws the chat box itself (M15b)
+            let chat = host.panel_of(0, "chat");
+            if a.feed && chat != feed_last {
+                let lines = |p: &Option<host::Panel>| -> Vec<String> { p.as_ref().map(|p| p.rows.iter().filter(|r| r.band == 0)
+                    .map(|r| r.spans.iter().map(|s| s.1.as_str()).collect::<String>().trim().to_string()).filter(|t| !t.is_empty()).collect()).unwrap_or_default() };
+                let (old, new) = (lines(&feed_last), lines(&chat));
+                // the box scrolls: new = old[d..] + what was added
+                let d = (0..=old.len()).find(|&d| new.len() >= old.len() - d && new[..old.len() - d] == old[d..]).unwrap_or(old.len());
+                // only the closed box's lines (new ones): the open box lists the history again
+                if chat.as_ref().is_some_and(|p| !p.rows.iter().any(|r| r.band == 1)) {
+                    for t in &new[old.len() - d..] {
+                        if let (true, Some(to)) = (ps5_live, ps5) { let _ = sock.send_to(&wire::notify(t, 6000), to); }
+                    }
+                }
+                feed_last = chat;
+            }
+            // the server browser's panel, when it changed; closed: the scripts' panel comes back
+            let shown = browser.open.then(|| browser.panel(&servers, &servers_note, &server));
+            if shown != browser.sent {
+                let p = if browser.open { shown.clone() } else { panels[0].clone() };
+                if let (true, Some(to)) = (ps5_live, ps5) {
+                    for d in wire::to_ps5(&mut serials, &host::ToPs5::Panel(0, p)) { let _ = sock.send_to(&d, to); }
+                }
+                browser.sent = shown;
             }
             // what is shown, again every 2 s: a PS5 that missed a datagram (or just came) catches up
             if last_panels.elapsed() > Duration::from_secs(2) {
                 last_panels = Instant::now();
                 if let (true, Some(to)) = (ps5_live, ps5) {
                     for (k, p) in panels.iter().enumerate() {
+                        let p = if k == 0 && browser.open { &browser.sent } else { p };
                         if p.is_some() {
                             for d in wire::to_ps5(&mut serials, &host::ToPs5::Panel(k as u8, p.clone())) { let _ = sock.send_to(&d, to); }
                         }
@@ -608,7 +721,7 @@ fn main() {
                 }
             }
             // keys: while a box is open the PS5 keeps its controller from the game
-            let cap = (host.capturing(), host.texting());
+            let cap = (host.capturing() || browser.open, host.texting());
             if let (true, Some(to)) = (ps5_live, ps5) {
                 if cap != capture_sent || (cap.0 && last_capture.elapsed() > Duration::from_secs(1)) {
                     capture_sent = cap;
@@ -663,6 +776,72 @@ pub unsafe extern "C" fn getentropy(buf: *mut libc::c_void, len: usize) -> libc:
     unsafe extern "C" { fn getrandom(buf: *mut libc::c_void, len: usize, flags: u32) -> isize; }
     if len > 256 { unsafe { *libc::__error() = libc::EIO }; return -1; }
     if unsafe { getrandom(buf, len, 0) } == len as isize { 0 } else { -1 }
+}
+
+/// M15c: the server browser on the TV, SixM's way (its menu action, R1 + Up): the public list as a
+/// panel on the left box, picked with the controller. Up/Down choose, L1/R1 page, Cross joins,
+/// Square fetches the list again, Circle or R1 + Up closes.
+#[derive(Default)]
+struct Browser {
+    open: bool,
+    sel: usize,
+    fetched: Option<Instant>,
+    sent: Option<host::Panel>,
+}
+
+const BROWSER_ROWS: usize = 7;
+
+impl Browser {
+    /// The controller's presses this tick; what the player asked for (a join, or the list again).
+    fn pad(&mut self, edges: u32, held: u32, typing: bool, servers: &[larp_net::list::Listed], here: &str) -> Option<companion::Input> {
+        use host::pad::*;
+        let menu = host::action("menu").map_or(0, |a| a.1);
+        if host::pad_action(edges, held, 0, menu) && (self.open || !typing) {
+            self.open = !self.open;
+            if self.open { self.sel = servers.iter().position(|s| s.join == here).unwrap_or(0); }
+            return None;
+        }
+        if !self.open { return None; }
+        let n = servers.len();
+        let plain = held & (L1 | R1) == 0;
+        if edges & CIRCLE != 0 { self.open = false; return None; }
+        if n > 0 {
+            if plain && edges & DOWN != 0 { self.sel = (self.sel + 1) % n; }
+            if plain && edges & UP != 0 { self.sel = (self.sel + n - 1) % n; }
+            if edges & R1 != 0 { self.sel = (self.sel + BROWSER_ROWS).min(n - 1); }
+            if edges & L1 != 0 { self.sel = self.sel.saturating_sub(BROWSER_ROWS); }
+            self.sel = self.sel.min(n - 1);
+            if edges & CROSS != 0 {
+                let s = &servers[self.sel];
+                self.open = false;
+                if s.join != here {
+                    return Some(companion::Input::Join(s.join.clone(), Some(s.listing.fingerprint.clone()).filter(|f| !f.is_empty())));
+                }
+                return None;
+            }
+        }
+        if edges & SQUARE != 0 { return Some(companion::Input::Browse); }
+        None
+    }
+
+    fn panel(&self, servers: &[larp_net::list::Listed], note: &str, here: &str) -> host::Panel {
+        use host::{Row, Tone::Named};
+        let cut = |t: &str, n: usize| -> String { let t: String = t.chars().filter(|c| !c.is_control()).collect(); if t.chars().count() > n { t.chars().take(n - 1).collect::<String>() + "~" } else { t } };
+        let mut rows = vec![Row { band: 1, spans: vec![(0, format!("Servers ({})", servers.len()), Named(1)), (28, "R1+Up / Circle".into(), Named(2))] }];
+        if !note.is_empty() { rows.push(Row { band: 0, spans: vec![(0, cut(note, 44), Named(2))] }); }
+        let top = self.sel.saturating_sub(BROWSER_ROWS - 1).min(servers.len().saturating_sub(BROWSER_ROWS));
+        for (i, s) in servers.iter().enumerate().skip(top).take(BROWSER_ROWS) {
+            let mut spans = vec![(0, cut(&s.listing.name, 30), Named(0)), (32, format!("{}/{}", s.listing.players.len(), s.listing.max_players), Named(3))];
+            if s.join == here { spans.push((40, "here".into(), Named(4))); }
+            rows.push(Row { band: if i == self.sel { 2 } else { 0 }, spans });
+        }
+        if let Some(s) = servers.get(self.sel) {
+            rows.push(Row { band: 3, spans: vec![] });
+            if !s.listing.description.trim().is_empty() { rows.push(Row { band: 0, spans: vec![(0, cut(&s.listing.description, 44), Named(2))] }); }
+        }
+        rows.push(Row { band: 0, spans: vec![(0, "Cross join  Square refresh  L1/R1 page".into(), Named(2))] });
+        host::Panel { columns: 46, rows }
+    }
 }
 
 #[cfg(test)]

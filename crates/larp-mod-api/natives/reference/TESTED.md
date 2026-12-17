@@ -64,6 +64,23 @@ work too, but nobody has written down that it does: try it with `mod call` first
 | `void SET_WEATHER_TYPE(uint32_t weather, bool p1, bool p2, bool p3, float transition, bool p5, bool p6)` | joaat('rain') = 0x54A69840 (with true,true,true,0.0,false,false and _SET_WEATHER_TYPE_FROZEN(true)) gave rain at once; the game then reports 0x2F55E2BE from _GET_NEXT/_PREV_WEATHER_TYPE_HASH_NAME. |
 | `void SHOOT_SINGLE_BULLET_BETWEEN_COORDS(Vector3 p0, Vector3 p1, int p2, bool p3, int p4, Vector3 p5, int p6, float p7, int p8)` | Live 2026-12-08: WORKS once a ped holds the weapon (given with _GIVE_WEAPON_TO_PED_BY_DESCRIPTOR): damage 30 took an NPC from 130 to 109, and a tracer shows. With no such ped about, the weapon is not loaded and nothing happens. |
 
+## MOBILE
+
+| native | what we saw |
+|---|---|
+| `bool _CAN_PED_USE_MOBILE_PHONE(Ped ped)` | Name from NotHGM/gta6-hash-database (MIT; sources onlymoisties, openrage). Live 194: true throughout on foot (in a car not tried). |
+| `bool _CAN_PED_USE_PHONE_CAMERA(Ped ped)` | Name from NotHGM/gta6-hash-database (MIT; sources onlymoisties, openrage). Live 194: true throughout on foot. |
+| `void _CREATE_MOBILE_PHONE_FOR_PED(Ped ped, Any unused, int state, float p3, bool p4, uint64_t model, bool p6)` | Static only, title+0x4C12940 -> 0x4C22140, which packs the arguments into the struct _CREATE_MOBILE_PHONE_FOR_PED_WITH_PARAMS takes. The handler never reads slot 2. `model` goes through the model store (title+0xBF810). |
+| `void _DESTROY_MOBILE_PHONE_FOR_PED(Ped ped, bool p1, bool p2)` | Static only, title+0x4C12E30 -> 0x4C1A2F0. Name from NotHGM/gta6-hash-database (MIT; sources onlymoisties, openrage). Live 194 (2026-12-17): (ped, false, false) puts the phone away on a clone or a player copy. |
+| `int _GET_CELL_CAM_FILTER_INDEX(Ped ped)` | Name from NotHGM/gta6-hash-database (MIT; sources onlymoisties, openrage). Live 194: 0 throughout, also with the camera open (whether the filter was changed is not known). |
+| `int _GET_CELL_CAM_LENS_INDEX(Ped ped)` | Name from NotHGM/gta6-hash-database (MIT; sources onlymoisties, openrage). Live 194: 0 throughout, also with the camera open (whether the lens was changed is not known). |
+| `Any _GET_MOBILE_PHONE_MODEL_FOR_PED(Ped ped)` | A 64-bit model hash, 0 for no ped. Name from NotHGM/gta6-hash-database (MIT; sources onlymoisties, openrage). Live 194: 27ff07a669b198f4 for the player throughout, the phone away or out. |
+| `int _GET_MOBILE_PHONE_STATE_FOR_PED(Ped ped)` | The state of the ped's phone: its phone component's +0x70, else a phone task's +0x290; -1 when it has none. What each value means is not known yet. Name from NotHGM/gta6-hash-database (MIT; sources onlymoisties, openrage). |
+| `int _GET_PLAYER_MOBILE_PHONE_MODE(Ped ped)` | The phone component's +0x90; 0 for a ped without one or not of kind 2. Name from NotHGM/gta6-hash-database (MIT; sources onlymoisties, openrage). Live 194: 0 until the camera was first opened, 1 from then on (also after the phone was put away). |
+| `bool _IS_PED_MOBILE_PHONE_ACTIVE(Ped ped)` | Name from NotHGM/gta6-hash-database (MIT; sources onlymoisties, openrage). Live 194: true for 20 ms to 1 s at each change of state (a move between states under way), false while the phone sits in one state or is away. Not 'the phone is out'. |
+| `void _SET_MOBILE_PHONE_STATE_FOR_PED(Ped ped, int state)` | Static only, title+0x4C16E80 -> 0x4C1A250. -1 takes the phone away (calls the destroy path with false, false). |
+| `void _SET_MOBILE_PHONE_TASK_STATE_FOR_PED(Ped ped, int state, bool p2, float p3)` | Static only, title+0x4C18380 -> 0x4C18420. Name from NotHGM/gta6-hash-database (MIT; sources onlymoisties, openrage). Live 194 (2026-12-17): (ped, 9, false, 0.0) on a clone with a phone out showed no difference. |
+
 ## NETWORK
 
 | native | what we saw |
@@ -134,10 +151,12 @@ work too, but nobody has written down that it does: try it with `mod call` first
 | `bool IS_THIS_MODEL_A_JETSKI(uint64_t model)` | True when the 64-bit model is a jetski (IS_THIS_MODEL_A_BOAT is true for jetskis too). Alphabetical between IS_THIS_MODEL_A_HELI and IS_THIS_MODEL_A_PLANE. Checked live 2026-12-11 (seashark true, dodo false). |
 | `bool IS_THIS_MODEL_A_PLANE(uint64_t model)` | True when the 64-bit model is a plane. Alphabetical between IS_THIS_MODEL_A_BOAT and IS_THIS_MODEL_A_TRAIN. Checked live 2026-12-11 (seasparrow heli, dodo plane, bombora boat, default car). |
 | `bool IS_VEHICLE_SIREN_ON(Vehicle vehicle)` | 0.2.1). True while the vehicle's emergency lights are on. Tested in the game: it follows the lights, not the sound (it read 0 while only the sound ran). |
+| `void MODIFY_VEHICLE_TOP_SPEED(Vehicle vehicle, float percent)` | Top speed of that one car as a relative percent, the game using 1 + 0.01 * percent: -50 took one car from 140 to 89 km/h, and 0 put it back. It holds after one call (a whole 25 s run), and it is a set, not an add: the same number again changes nothing. |
 | `void _SET_EMERGENCY_VEHICLE_SIREN_STATE(Vehicle vehicle, int state, int p2, int p3)` | 0.2.1). Sets the emergency light pattern, state 0 (off) to 5. GotTwoApples calls the worker with (state, 0, 0); a lightbar fitted after the state was set can reset it. |
 | `void SET_HELI_BLADES_FULL_SPEED(Vehicle vehicle)` | Spins a helicopter's blades up to full speed at once. Between SET_FORCE_VEHICLE_ENGINE_DAMAGE_BY_BULLET and SET_MISSION_TRAIN_AS_NO_LONGER_NEEDED in handler order. Checked live 2026-12-12: a parked heli copy's still rotor turned. |
 | `void SET_HELI_BLADES_SPEED(Vehicle vehicle, float speed)` | Sets a helicopter's blade speed (0 to 1). Right after SET_HELI_BLADES_FULL_SPEED in handler order. Checked live 2026-12-12: 0.0 stopped a spinning rotor. |
 | `void SET_VEHICLE_BODY_HEALTH(Vehicle vehicle, float health)` | Takes 0 to 1; GET reads 0.2 + 0.8 * health. |
+| `void SET_VEHICLE_CHEAT_POWER_INCREASE(Vehicle vehicle, float value)` | Stores value on the car's control part; the game drives with 1 + value, so 0.0 is normal (a fresh car stores 0), 1.0 is double, 2.0 is triple and -0.5 is half. Tested in the game on one car, 0 to 100 km/h: no call 5.04 s, 0.0 5.03 s, 1.0 2.97 s. |
 | `void _SET_VEHICLE_DENSITY_MULTIPLIER_CAP(float cap)` | Caps ambient traffic, moving (title+0xA4A7D1C) and parked (title+0xA4A7D24), until set again: unlike the *_THIS_FRAME multipliers the game never resets it. 0 = no new ambient cars; 1 = the game's own. Checked live 2026-12-12 (both floats took 0.5, then 1.0). |
 | `void SET_VEHICLE_DOOR_BROKEN(Vehicle vehicle, int door, bool p2)` | Does nothing while SET_VEHICLE_CAN_BREAK is false. |
 | `void SET_VEHICLE_ENGINE_ON(Vehicle p0, bool p1, bool p2, bool p3)` | (vehicle, on, instantly, disableAutoStart). Live 2026-12-08: turning off needs disableAutoStart true, or a seated driver starts it again. |

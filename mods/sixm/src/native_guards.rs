@@ -42,6 +42,36 @@ pub(super) const LINK_GONE_BYTES: [u8; 26] = [
     0xE8, 0xB1, 0x0C, 0, 0, 0x31, 0xFF, 0xE9, 0x52, 0xFF, 0xFF, 0xFF,
 ];
 
+/// A person's model flags read for a second object (sub at title+625430):
+/// its model info, looked up by the archetype id at +9Ch, is used without a
+/// check and faults (read of 15h at title+62569D) when the id has none.
+/// Fluxer ticket 20, builds 192-193, about ten minutes into busy servers.
+/// Its sibling lookup (title+62545B) is checked; with no model info the
+/// guard takes the way the code goes when neither flag is set.
+pub(super) const MODEL_FLAGS_AT: usize = 0x62_568F;
+pub(super) const MODEL_FLAGS_BYTES: [u8; 14] = [
+    0x48, 0x89, 0xCB, // mov rbx,rcx
+    0x8B, 0x89, 0x9C, 0, 0, 0, // mov ecx,[rcx+9Ch]
+    0xE8, 0xE3, 0x0B, 0x8D, 0x04, // call title+4EF6280 (model info)
+];
+/// Where the code goes with neither flag set, `mov rcx,rbx` done first.
+pub(super) const MODEL_FLAGS_NONE: usize = 0x62_54D2;
+pub(super) const MODEL_FLAGS_NONE_BYTES: [u8; 5] = [0xE8, 0x89, 0x0C, 0x8D, 0x04];
+pub(super) const MODEL_INFO: usize = 0x4EF_6280;
+
+/// [`MODEL_FLAGS_AT`]: the lookup, then on to the flag tests only with an answer.
+pub(super) fn model_flags(resume: usize, none: usize, lookup: usize) -> Vec<u8> {
+    let mut code = MODEL_FLAGS_BYTES[..9].to_vec();
+    code.extend_from_slice(&call(lookup));
+    code.extend_from_slice(&[0x48, 0x85, 0xC0, 0x74, 0]); // test rax,rax; jz none
+    let branch = code.len() - 1;
+    code.extend_from_slice(&jump(resume));
+    code[branch] = u8::try_from(code.len() - branch - 1).expect("short guard branch");
+    code.extend_from_slice(&[0x48, 0x89, 0xD9]); // mov rcx,rbx
+    code.extend_from_slice(&jump(none));
+    code
+}
+
 pub(super) const VEHICLE_AT: usize = 0x35F_43BA;
 pub(super) const COLLISION_AT: usize = 0x505_AC22;
 pub(super) const COLLISION_BYTES: [u8; 19] = [
@@ -782,6 +812,28 @@ mod tests {
 
     extern "system" fn link_place(me: *const usize, out: *mut [u32; 4]) {
         unsafe { out.write([me.add(1).read() as u32, 2, 3, 4]); }
+    }
+
+    static MODEL: [u8; 0xA2] = [0x20; 0xA2];
+    extern "system" fn model_info(id: u32) -> usize {
+        if id == 0 { 0 } else { MODEL.as_ptr() as usize }
+    }
+    #[test]
+    fn a_person_without_model_info_takes_the_no_flags_way() {
+        let wrapper = [0x53, 0x48, 0x83, 0xEC, 0x20]; // push rbx; sub rsp,20h
+        let end = [0x48, 0x83, 0xC4, 0x20, 0x5B, 0xC3];
+        // The flag tests: what the model info says; the no-flags way: the object + 1.
+        let valid = [&[0x48, 0x0F, 0xB6, 0x40, 0x15][..], &end].concat(); // movzx rax,byte [rax+15h]
+        let none = [&[0x48, 0x8D, 0x41, 0x01][..], &end].concat(); // lea rax,[rcx+1]
+        let h = Harness::new(&wrapper, &valid, &none, |resume, none| {
+            model_flags(resume, none, model_info as *const () as usize)
+        });
+        let mut object = [0u32; 0xA0 / 4];
+        object[0x9C / 4] = 0xBAE;
+        let with = object.as_ptr() as usize;
+        assert_eq!(unsafe { h.call(with, 0) }, 0x20);
+        object[0x9C / 4] = 0;
+        assert_eq!(unsafe { h.call(with, 0) }, with as u64 + 1);
     }
 
     #[test]

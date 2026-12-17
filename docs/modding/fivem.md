@@ -30,7 +30,7 @@ Before you start, some scripts won't work whatever you do:
 | A database (oxmysql, mysql-async) | not possible; small data can go in `SetResourceKvp` |
 | `PerformHttpRequest`, so Discord webhooks | always fails |
 | JavaScript or C# scripts | not run, only Lua |
-| `stream/` (its own cars, clothes, maps) | not loaded |
+| `stream/` (its own cars, clothes, maps) | only texture files (`.ztd`) are sent, and replace the game's own of the same name; the rest are not loaded |
 | `@other/file.lua` in the manifest | not loaded; copy the file in |
 | A `ui_page` on the web | only pages in the resource itself |
 | More than 1,024 threads or timeouts waiting at once in one resource | refused: "too many timers at once"; the thread that hit it ends |

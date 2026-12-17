@@ -35,7 +35,7 @@ FP=$(grep -ohE '[0-9a-f]{64}' "$R/server.log" | head -1)
 mkdir -p "$R/list/api"
 printf '{"servers":[{"name":"Test server (fake list)","description":"no-PS5 test","tags":[],"port":30120,"players":["Chatter"],"max_players":32,"fingerprint":"%s","version":0,"key":"00","join":"127.0.0.1:30120","seen":0}]}' "$FP" > "$R/list/api/servers"
 (cd "$R/list" && exec python3 -I -m http.server 30199 --bind 127.0.0.1) > "$R/list.log" 2>&1 & PIDS+=($!)
-(cd "$R" && exec "$T/sixm-ps5-bridge" 127.0.0.1 --name PS5 --key ps5.key --listen 127.0.0.1:30180 \
+(cd "$R" && exec "$T/sixm-ps5-bridge" 127.0.0.1 --name PS5 --key ps5.key --listen 127.0.0.1:30180 --feed \
     --companion 127.0.0.1:30182 --list http://127.0.0.1:30199 --cache "$R/cache") > "$R/bridge.log" 2>&1 & PIDS+=($!)
 sleep 3
 # the bridge joined first: it is #1, the bot #2

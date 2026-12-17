@@ -58,6 +58,15 @@ impl Setup {
     }
 }
 
+/// The newest settings not yet written, and whether a writer is on its way.
+struct Newest {
+    bytes: Option<(std::path::PathBuf, Vec<u8>)>,
+    queued: bool,
+}
+static NEWEST: std::sync::Mutex<Newest> = std::sync::Mutex::new(Newest { bytes: None, queued: false });
+/// One settings write at a time.
+static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn save(dir: &Path, file: &str, bytes: Vec<u8>) -> Reply {
     fs::create_dir_all(dir).map_err(|_| "Cannot create settings folder.")?;
     let tmp = dir.join(format!("{file}.tmp"));
@@ -321,7 +330,10 @@ impl Setup {
             });
             if self.profile.drive {
                 ui.label(drive::status());
-                drive::force::show(ui);
+                if drive::force::show(ui, &mut self.profile.force) {
+                    drive::configure(&self.profile);
+                    self.save_settings(dir);
+                }
                 ui.small("Switch driving off to edit calibration. Close setup to drive.");
                 if !self.note.is_empty() {
                     ui.label(&self.note);
@@ -473,15 +485,33 @@ impl Setup {
         });
     }
 
+    /// Saves are one at a time and only the newest is written: dragging the
+    /// strength slider asks many times, and an older save must never land
+    /// after a newer one (both share the one temporary file).
     fn save_settings(&mut self, dir: &Path) {
-        let path = dir.to_owned();
-        let encoded = serde_json::to_vec(&self.profile);
+        let Ok(encoded) = serde_json::to_vec(&self.profile) else {
+            self.note = "Cannot save these settings.".into();
+            return;
+        };
+        let start = {
+            let mut newest = NEWEST.lock().unwrap_or_else(|e| e.into_inner());
+            newest.bytes = Some((dir.to_owned(), encoded));
+            !std::mem::replace(&mut newest.queued, true)
+        };
+        if !start {
+            return;
+        }
         self.task(move || {
-            save(
-                &path,
-                CONFIG,
-                encoded.map_err(|_| "Cannot save these settings.")?,
-            )
+            let _turn = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+            let bytes = {
+                let mut newest = NEWEST.lock().unwrap_or_else(|e| e.into_inner());
+                newest.queued = false;
+                newest.bytes.take()
+            };
+            match bytes {
+                Some((path, bytes)) => save(&path, CONFIG, bytes),
+                None => Ok(("Wheel settings saved. Keep the settings file private.", None)),
+            }
         });
     }
     fn more(&mut self, ui: &mut Ui, frame: Option<Frame>) {
@@ -706,6 +736,29 @@ mod tests {
         let loaded = Setup::load_settings(dir.path());
         assert_eq!(loaded.profile, p);
         assert!(loaded.worker.is_none());
+    }
+    #[test]
+    fn quick_saves_write_only_the_newest_and_start_few_writers() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut setup = Setup::default();
+        for n in 10..=100u8 {
+            setup.profile.force.strength = n;
+            setup.save_settings(dir.path());
+        }
+        assert!(setup.files.len() < 91, "one writer per change");
+        for job in setup.files.drain(..) {
+            job.join().unwrap();
+        }
+        let saved: Profile = serde_json::from_slice(&fs::read(dir.path().join(CONFIG)).unwrap()).unwrap();
+        assert_eq!(saved.force.strength, 100);
+        // A later change after the writers finished is written too.
+        setup.profile.force.on = true;
+        setup.save_settings(dir.path());
+        for job in setup.files.drain(..) {
+            job.join().unwrap();
+        }
+        let saved: Profile = serde_json::from_slice(&fs::read(dir.path().join(CONFIG)).unwrap()).unwrap();
+        assert!(saved.force.on);
     }
     #[test]
     fn no_reader_by_default_and_demo_is_disposable() {

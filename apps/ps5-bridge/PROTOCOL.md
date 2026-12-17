@@ -81,3 +81,12 @@ port 30181 (the relay treats 127.0.0.1 as the game, so the packets never leave t
 `http://<laptop>:30182/?t=<token>` (printed by the bridge at start; every request
 needs the token): chat and /commands typed on a phone or the laptop, the server
 browser (the public list, or `--list URL`), what the TV shows, the scripts' log.
+
+## M15c: no new messages
+Everything in M15c is the bridge's: the PS5 side (Leonida Duo M15b) is unchanged and speaks the same SXB1.
+- The PS5's PAD (type 10) is now read through SixM's actions (`input.action_*`, SixM `keys.rs`): every action
+  has a controller combo on the PS5 (the table in `src/host.rs`, `ACTIONS`). L1 or R1 alone is a tap.
+- The server browser, the player list and the voice range map are PANELs (type 7) the bridge makes itself.
+- Hot mic on/off is said with a NOTIFY (type 8).
+- The chat feed (new chat lines also as NOTIFY) is off by default since the PS5 draws the chat box (M15b);
+  `--feed` turns it back on (for a PS5 side that can't draw panels, like M15a2).

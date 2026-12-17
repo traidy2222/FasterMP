@@ -355,11 +355,14 @@ const SETUP: u8 = 7;
 const ZONE: u8 = 8;
 const OTHER: u8 = 9;
 const INPUT: u8 = 10;
+/// After the first exercise: only a release is asked for.
+const RELEASE: u8 = 11;
 
 pub(super) fn status() -> &'static str {
     match STATUS.load(SeqCst) {
         WAIT => "Get into the driver’s seat of a car in free roam.",
         ARM => "Press gas and brake once, then release both.",
+        RELEASE => "Release gas and brake.",
         DEVICE => "Check the wheel and pedal connections.",
         MOVING => "Wheel input is active.",
         PROFILE => "Calibrate steering, gas and brake first.",
@@ -373,8 +376,10 @@ pub(super) fn status() -> &'static str {
 }
 
 pub(super) fn configure(p: &Profile) {
+    force::apply(&p.force);
     let mut command = SETTINGS.lock().unwrap_or_else(|e| e.into_inner());
-    if command.as_ref() == Some(p) {
+    if command.as_ref().map(Profile::driving) == Some(p.driving()) {
+        *command = Some(p.clone());
         return;
     }
     force::stop();
@@ -457,6 +462,9 @@ impl Runtime {
 }
 
 impl Drive {
+    fn arm(&self) -> u8 {
+        if self.cert.proven() { RELEASE } else { ARM }
+    }
     fn pause(&mut self, now: u64, keep: bool) {
         self.controls.1.released.fill(None);
         if self.car.take().is_some() {
@@ -503,7 +511,7 @@ impl Drive {
             self.car = Some(car);
             WINDOW.store(window, SeqCst);
             self.epoch = EPOCH.load(SeqCst);
-            return ARM;
+            return self.arm();
         }
         let (Some(brake), Some(gas)) = (self.controls.travel(&s, 2), self.controls.travel(&s, 1))
         else {
@@ -523,7 +531,7 @@ impl Drive {
             if !self.cert.ready() {
                 self.controls.1.released.fill(None);
             }
-            return ARM;
+            return self.arm();
         }
         rig.buttons = self.controls.1.read(&s);
         let oldest = now.min(at);
@@ -602,6 +610,9 @@ pub(crate) fn tick(m: &Mod) {
             return;
         }
         let result = d.update(m, car, at, window, epoch);
+        if result == MOVING {
+            force::keep();
+        }
         if result != MOVING && force::interested() {
             force::suspend(result, window);
         }

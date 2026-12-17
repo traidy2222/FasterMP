@@ -398,7 +398,7 @@ fn open(m: &Mod, addr: &str) -> Result<String, String> {
         let n = net();
         (n.pin.clone(), n.share_fluxer)
     };
-    let client = Client::connect_listed(addr, &name, identity, pin.as_deref(), Some(crate::update::BUILD), share).map_err(|e| format!("Check the address and port with the host. {e}"))?;
+    let client = Client::connect_streaming(addr, &name, identity, pin.as_deref(), Some(crate::update::BUILD), share, m.data_dir().join("stream-cache")).map_err(|e| format!("Check the address and port with the host. {e}"))?;
     DELIVERY.lock().unwrap_or_else(|e| e.into_inner()).start(None);
     crate::things::stop();
     // Mutes use this server's session numbers, not global player identities.
@@ -726,9 +726,24 @@ pub fn leave_for_good(m: &Mod) {
     disconnect_and_clear(m);
 }
 
+pub fn streams(choice:Option<&str>,token:Option<&str>)->Result<String,String> {
+    let files=with_client(|c|c.downloads.clone()).flatten().ok_or("no download session")?;
+    match choice {
+        None=>Ok(files.status(false).unwrap_or_else(||"No stream files offered".into())),
+        Some("cancel")=>{files.cancel(); Ok("Download cancelled".into())}
+        Some(c @ ("download"|"without"))=>{
+            files.answer(c,token.unwrap_or_default())?;
+            Ok(if c=="download" {"Download approved"} else {"Joining without files"}.into())
+        }
+        _=>Err("streams [download CODE|without CODE|cancel]".into()),
+    }
+}
+
 pub fn disconnect_and_clear(m: &Mod) -> bool {
     let was = disconnect();
     clear_replicas(m);
+    // Textures the server sent: the game's own go back where they can, and the player is told of what stays.
+    crate::stream_mount::left(m);
     was
 }
 
@@ -741,7 +756,7 @@ fn clear_replicas(m: &Mod) {
     crate::story::suppress_shops(m, false);
     net().wanted.stop(m);
     crate::tp::disconnected(m);
-    puppets::forget_far_bodies();
+    puppets::forget_connection();
     puppets::purge_streamed(m);
     objects::clear(m);
     crate::vehicle_looks::reset_session();
@@ -831,6 +846,8 @@ pub(crate) fn player_state(m: &Mod, time: u32, enrolling:Option<&Client>) -> Opt
     let mut s = PlayerState { time, health, model, weapon, ..PlayerState::default() };
     s.armour = if dead { Some(0.0) } else { world::armour(m, player) };
     log_armour(m, s.armour);
+    // The phone while it is out (larp-net sends it only where agreed).
+    s.phone = if dead { None } else { crate::phone_held::state().and_then(crate::phone_held::wire) };
     match world::vehicle_of(m, player) {
         Some(v) => {
             let at = game::coords(m, v)?;
@@ -1176,6 +1193,14 @@ pub fn tick(m: &Mod) {
     let mut progress = n.progress;
     let mut story_notice = n.story_notice;
     if let Some(client) = n.client.as_ref() {
+        if let Some(text)=client.downloads.as_ref().and_then(|d|d.status(true)) {
+            console::line_from(m,"streams",&text,larp_mod_api::Tone::Value);
+            crate::ui::notify(m,&format!("F9: {text}"),5000);
+        }
+        // Files that finished downloading are given to the game once the server has let us in.
+        if let Some(d)=client.downloads.as_ref().filter(|_|client.joined()) {
+            crate::stream_mount::tick(m,d,n.server.as_deref().unwrap_or("this server"));
+        }
         let events = client.events();
         let view_now = client.view();
         let empty_world = empty_world(&view_now);
@@ -1189,7 +1214,7 @@ pub fn tick(m: &Mod) {
             console::line_from(m, "net", hint, larp_mod_api::Tone::Warn);
             return;
         }
-        crate::story::suppress_shops(m, empty_world);
+        crate::story::suppress_shops(m, empty_part(&view_now, larp_net::proto::EmptyParts::BLOCK_SHOPS));
         // Even a teleport or a missing body can skip the later NPC tick.
         if view_now.id.is_none() || !crate::story::free(m) { npcs::stock_tick(m); }
         crate::scene::tick(m, client);
@@ -1238,6 +1263,7 @@ pub fn tick(m: &Mod) {
                 crate::vehicle_looks::reset_session();
                 crate::scene::reset();
                 crate::radio::reset();
+                crate::server_radio::reset();
                 crate::voice::set_radio_armed(false);
                 crate::npcs::set_traffic(true);
                 // The server may keep story players and free roam apart.
@@ -1291,6 +1317,15 @@ pub fn tick(m: &Mod) {
             }
             if matches!(e, Event::Disconnected(_) | Event::Refused(_)) {
                 crate::voice::set_radio_armed(false);
+                crate::server_radio::reset();
+            }
+            // The server's own radio station: its name, or null when it went off the air.
+            if let Event::Script { name, args } = &e
+                && name == larp_net::station::STATION_EVENT
+            {
+                let station = args.first().and_then(|v| v.as_str()).map(|n| n.chars().take(48).collect::<String>());
+                m.log(&format!("server radio: {}", station.as_deref().unwrap_or("off the air")));
+                crate::server_radio::set_station(station);
             }
             if let Event::Script { name, args } = &e
                 && name == "sixm:flightreq"
@@ -1597,6 +1632,7 @@ pub fn tick(m: &Mod) {
         }
         crate::timed(m, "net/objects", || objects::tick(m, client, &view));
         crate::timed(m, "net/radio", || crate::radio::tick(m, client, &view));
+        crate::timed(m, "net/server_radio", || crate::server_radio::tick(m, client, &view));
         n.wanted.tick(m, client, &view);
         crate::timed(m, "net/doubles", || crate::parked::sweep_doubles(m));
         crate::timed(m, "net/npcs", || npcs::tick(m, client, &view));
@@ -1689,6 +1725,12 @@ pub(crate) fn empty_world(view: &larp_net::View) -> bool {
     view.id.is_some()
         && view.mod_bits & larp_net::world::EMPTY_WORLD != 0
         && view.world_now().is_some_and(|world| world.empty_world)
+}
+
+/// Whether the server keeps `part` (a [`larp_net::proto::EmptyParts`] bit)
+/// of its empty world on. A server from before parts keeps them all on.
+pub(crate) fn empty_part(view: &larp_net::View, part: u32) -> bool {
+    empty_world(view) && view.world_now().is_some_and(|world| world.empty_part(part))
 }
 
 pub(crate) fn tick_resources(m: &Mod) {

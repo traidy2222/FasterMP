@@ -24,8 +24,6 @@ const DEFAULT_RESOURCES: &[(&str, &str)] = &[
     ("voice/ui/index.html", include_str!("../resources/voice/ui/index.html")),
     ("voice/ui/voicemap.css", include_str!("../resources/voice/ui/voicemap.css")),
     ("voice/ui/voicemap.js", include_str!("../resources/voice/ui/voicemap.js")),
-    ("voice/ui/voicelist.css", include_str!("../resources/voice/ui/voicelist.css")),
-    ("voice/ui/voicelist.js", include_str!("../resources/voice/ui/voicelist.js")),
     ("weapons/resource.toml", include_str!("../resources/weapons/resource.toml")),
     ("weapons/server.luau", include_str!("../resources/weapons/server.luau")),
     ("weapons/client.luau", include_str!("../resources/weapons/client.luau")),
@@ -84,6 +82,10 @@ const DEFAULT_RESOURCES: &[(&str, &str)] = &[
     ("race/races.luau", include_str!("../resources/race/races.luau")),
     ("race/server.luau", include_str!("../resources/race/server.luau")),
     ("race/client.luau", include_str!("../resources/race/client.luau")),
+    ("radio/resource.toml", include_str!("../resources/radio/resource.toml")),
+    ("radio/config.luau", include_str!("../resources/radio/config.luau")),
+    ("radio/server.luau", include_str!("../resources/radio/server.luau")),
+    ("radio/client.luau", include_str!("../resources/radio/client.luau")),
     ("save/resource.toml", include_str!("../resources/save/resource.toml")),
     ("save/server.luau", include_str!("../resources/save/server.luau")),
     ("save/client.luau", include_str!("../resources/save/client.luau")),
@@ -142,6 +144,48 @@ pub enum OldBuilds {
     Refuse,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum Anticheat {
+    #[default]
+    Off,
+    Log,
+    #[value(alias = "on")]
+    Kick,
+}
+
+impl From<Anticheat> for larp_net::server::AnticheatMode {
+    fn from(v: Anticheat) -> Self {
+        match v {
+            Anticheat::Off => Self::Off,
+            Anticheat::Log => Self::Log,
+            Anticheat::Kick => Self::Kick,
+        }
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Anticheat {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Bool(bool),
+            Str(String),
+        }
+        match Raw::deserialize(deserializer)? {
+            Raw::Bool(false) => Ok(Self::Off),
+            Raw::Bool(true) => Ok(Self::Kick),
+            Raw::Str(s) => match s.as_str() {
+                "off" => Ok(Self::Off),
+                "log" => Ok(Self::Log),
+                "on" | "kick" => Ok(Self::Kick),
+                _ => Err(serde::de::Error::custom(format!(
+                    "anticheat must be false, true, \"off\", \"log\", \"on\", or \"kick\", got `{s}`"
+                ))),
+            },
+        }
+    }
+}
+
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -152,6 +196,8 @@ pub struct Config {
     bind: Option<String>,
     max_players: Option<usize>,
     same_build: Option<bool>,
+    stream_player_kib: Option<u32>,
+    stream_server_kib: Option<u32>,
     min_build: Option<u32>,
     old_builds: Option<OldBuilds>,
     time: Option<String>,
@@ -160,6 +206,7 @@ pub struct Config {
     ambient: Option<bool>,
     empty_world: Option<bool>,
     nameplates: Option<bool>,
+    empty_world_parts: Option<EmptyWorldParts>,
     wanted: Option<bool>,
     idle_heartbeat: Option<bool>,
     compact_voice: Option<bool>,
@@ -168,6 +215,7 @@ pub struct Config {
     first_join: Option<bool>,
     welcome: Option<String>,
     name_filter: Option<bool>,
+    anticheat: Option<Anticheat>,
     resources: Option<String>,
     update_resources: Option<bool>,
     #[serde(default)]
@@ -263,6 +311,47 @@ struct FluxerConfig {
     trust: Option<Vec<String>>,
 }
 
+/// `[empty_world_parts]`: which parts of an empty world are on. A part
+/// left out stays on, so `empty_world = true` alone is every part.
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct EmptyWorldParts {
+    hide_cash: Option<bool>,
+    hide_map_icons: Option<bool>,
+    hide_map_tabs: Option<bool>,
+    hide_story_feeds: Option<bool>,
+    block_weapon_wheel: Option<bool>,
+    block_phone: Option<bool>,
+    block_shops: Option<bool>,
+    unlimited_stamina: Option<bool>,
+    disable_focus: Option<bool>,
+    unlock_doors: Option<bool>,
+}
+
+impl EmptyWorldParts {
+    fn bits(&self) -> larp_net::proto::EmptyParts {
+        use larp_net::proto::EmptyParts as P;
+        let mut bits = P::ALL.0;
+        for (on, part) in [
+            (self.hide_cash, P::HIDE_CASH),
+            (self.hide_map_icons, P::HIDE_MAP_ICONS),
+            (self.hide_map_tabs, P::HIDE_MAP_TABS),
+            (self.hide_story_feeds, P::HIDE_STORY_FEEDS),
+            (self.block_weapon_wheel, P::BLOCK_WEAPON_WHEEL),
+            (self.block_phone, P::BLOCK_PHONE),
+            (self.block_shops, P::BLOCK_SHOPS),
+            (self.unlimited_stamina, P::UNLIMITED_STAMINA),
+            (self.disable_focus, P::DISABLE_FOCUS),
+            (self.unlock_doors, P::UNLOCK_DOORS),
+        ] {
+            if on == Some(false) {
+                bits &= !part;
+            }
+        }
+        P(bits)
+    }
+}
+
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct ListConfig {
@@ -272,6 +361,8 @@ struct ListConfig {
     name: Option<String>,
     description: Option<String>,
     tags: Option<Vec<String>>,
+    /// A PNG file the list shows for the server (`--icon`).
+    icon: Option<String>,
     public: Option<String>,
     /// Listed twice: free roam and story mode.
     story: Option<bool>,
@@ -373,13 +464,23 @@ pub fn apply(args: &mut Args, given: &ArgMatches, c: Config) {
     if args.same_build.is_none() && c.min_build.is_some() {
         args.same_build = Some(false);
     }
+    take!(stream_player_kib);
+    take!(stream_server_kib);
     take!(min_build);
     take!(old_builds);
     take!(time);
     take!(minute_ms);
     take!(resources);
     take!(empty_world);
+    if let Some(parts) = &c.empty_world_parts {
+        args.empty_world_parts = parts.bits();
+    }
     take!(first_join);
+    if let Some(ac) = c.anticheat
+        && !flag("anticheat")
+    {
+        args.anticheat = Some(ac);
+    }
     take!(introduce);
     take!(key);
     if let Some(w) = c.weather
@@ -458,6 +559,11 @@ pub fn apply(args: &mut Args, given: &ArgMatches, c: Config) {
         && !flag("tags")
     {
         args.tags = v.join(",");
+    }
+    if let Some(v) = l.icon.filter(|f| !f.trim().is_empty())
+        && !flag("icon")
+    {
+        args.icon = Some(v);
     }
     if let Some(v) = l.story
         && !flag("list_story")
@@ -664,6 +770,23 @@ mod tests {
     }
 
     #[test]
+    fn empty_world_parts_left_out_stay_on() {
+        use larp_net::proto::EmptyParts as P;
+        let c: Config = toml::from_str("empty_world = true\n").unwrap();
+        assert!(c.empty_world_parts.is_none());
+        let c: Config = toml::from_str("empty_world = true\n[empty_world_parts]\n").unwrap();
+        assert_eq!(c.empty_world_parts.unwrap().bits(), P::ALL);
+        let c: Config = toml::from_str(
+            "empty_world = true\n[empty_world_parts]\nblock_weapon_wheel = false\nhide_map_icons = false\nhide_cash = true\n",
+        )
+        .unwrap();
+        let bits = c.empty_world_parts.unwrap().bits();
+        assert!(!bits.has(P::BLOCK_WEAPON_WHEEL) && !bits.has(P::HIDE_MAP_ICONS));
+        assert!(bits.has(P::HIDE_CASH) && bits.has(P::HIDE_MAP_TABS) && bits.has(P::UNLIMITED_STAMINA));
+        assert!(toml::from_str::<Config>("[empty_world_parts]\nhide_money = false\n").is_err(), "a misspelt part is refused");
+    }
+
+    #[test]
     fn fluxer_settings_apply_and_a_secret_is_refused_in_the_file() {
         let key = "ab".repeat(32);
         let c: Config = toml::from_str(&format!("[fluxer]\nrequired = true\ntrust = [\"{key}\"]\n")).unwrap();
@@ -729,6 +852,44 @@ mod tests {
         let (mut args, flags) = parse(&["sixm-server", "--traffic", "0.25"]);
         apply(&mut args, &flags, toml::from_str("traffic = 1\npeople = 0").unwrap());
         assert_eq!((args.traffic.value(), args.people.value()), (0.25, 0.0));
+    }
+
+    #[test]
+    fn the_icon_comes_from_the_file_unless_a_flag_says() {
+        let c = || toml::from_str::<Config>("[list]\nicon = \"icon.png\"\n").unwrap();
+        let (mut a, m) = parse(&["sixm-server"]);
+        apply(&mut a, &m, c());
+        assert_eq!(a.icon.as_deref(), Some("icon.png"));
+        let (mut a, m) = parse(&["sixm-server", "--icon", "other.png"]);
+        apply(&mut a, &m, c());
+        assert_eq!(a.icon.as_deref(), Some("other.png"));
+        let (mut a, m) = parse(&["sixm-server"]);
+        apply(
+            &mut a,
+            &m,
+            toml::from_str("[list]\nicon = \" \"\n").unwrap(),
+        );
+        assert!(a.icon.is_none(), "blank is no icon");
+    }
+
+    #[test]
+    fn anticheat_defaults_off_and_flags_win() {
+        let state = |line: &[&str], text: &str| {
+            let (mut a, m) = parse(line);
+            apply(&mut a, &m, toml::from_str(text).unwrap());
+            a.anticheat.unwrap_or_default()
+        };
+        assert_eq!(state(&["sixm-server"], ""), Anticheat::Off);
+        assert_eq!(state(&["sixm-server"], TEMPLATE), Anticheat::Off);
+        assert_eq!(state(&["sixm-server"], "anticheat = true\n"), Anticheat::Kick);
+        assert_eq!(state(&["sixm-server"], "anticheat = \"kick\"\n"), Anticheat::Kick);
+        assert_eq!(state(&["sixm-server"], "anticheat = \"on\"\n"), Anticheat::Kick);
+        assert_eq!(state(&["sixm-server"], "anticheat = \"log\"\n"), Anticheat::Log);
+        assert_eq!(state(&["sixm-server"], "anticheat = \"off\"\n"), Anticheat::Off);
+        assert_eq!(state(&["sixm-server", "--anticheat"], "anticheat = false\n"), Anticheat::Kick);
+        assert_eq!(state(&["sixm-server", "--anticheat", "log"], "anticheat = false\n"), Anticheat::Log);
+        assert_eq!(state(&["sixm-server", "--anticheat=off"], "anticheat = \"log\"\n"), Anticheat::Off);
+        assert!(toml::from_str::<Config>("anticheat = \"yes\"").is_err());
     }
 
     #[test]

@@ -29,8 +29,30 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  release:
+  # The PS5 bridge (apps/ps5-bridge), built first from the same commit so the release signs its
+  # hash into update.json: a bridge updates itself to a newer release only from a signed file.
+  # A failure here doesn't stop the PC release: it goes out without the bridge.
+  ps5:
     if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build for the PS5
+        run: bash apps/ps5-bridge/ps5/ci-build.sh "$RUNNER_TEMP/ps5"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ps5-bridge
+          path: |
+            ${{ runner.temp }}/ps5/sixm-bridge-ps5.elf
+            ${{ runner.temp }}/ps5/sixm-bridge-ps5.elf.sha256
+          retention-days: 3
+
+  release:
+    needs: ps5
+    # Goes on when the PS5 build failed (the PC release goes out without it), never when the run
+    # was cancelled.
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
     runs-on: windows-latest
     environment: release
     timeout-minutes: 90
@@ -89,6 +111,29 @@ jobs:
           python tools/verify_client_host.py release-out/sixm.dll release-out/sixm_host.dll apps/sixm-launcher/host.sha256
           if ($LASTEXITCODE) { throw 'Client helper verification failed.' }
 
+      - name: Fetch the PS5 bridge built beside this job
+        id: ps5_fetch
+        if: ${{ needs.ps5.result == 'success' }}
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: ps5-bridge
+          path: ${{ runner.temp }}\ps5-in
+
+      # Into the release only whole and checked: a fetch that failed leaves nothing to sign, and
+      # only these two files are taken, never anything else from the PS5 job.
+      - name: Take the PS5 bridge if it arrived whole
+        if: ${{ steps.ps5_fetch.outcome == 'success' }}
+        run: |
+          $in = Join-Path $env:RUNNER_TEMP 'ps5-in'
+          $elf = Join-Path $in 'sixm-bridge-ps5.elf'
+          $sum = Join-Path $in 'sixm-bridge-ps5.elf.sha256'
+          if (-not ((Test-Path $elf -PathType Leaf) -and (Test-Path $sum -PathType Leaf))) { Write-Host 'No PS5 bridge: the release goes out without it.'; exit 0 }
+          $want = ((Get-Content -Raw $sum).Trim() -split '\s+')[0].ToLower()
+          $have = (Get-FileHash -Algorithm SHA256 $elf).Hash.ToLower()
+          if ($want -ne $have) { Write-Host "The PS5 bridge doesn't match its checksum: the release goes out without it."; exit 0 }
+          Copy-Item -LiteralPath $elf, $sum -Destination release-out
+
       - name: Sign the update
         env:
           RELEASE_KEY: ${{ secrets.SIXM_RELEASE_KEY }}
@@ -98,7 +143,9 @@ jobs:
           $key = Join-Path $env:RUNNER_TEMP 'release.key'
           [IO.File]::WriteAllBytes($key, [Convert]::FromBase64String($env:RELEASE_KEY))
           try {
-            $said = & target\release\examples\sign-update.exe $key '${{ steps.plan.outputs.build }}' release-out\sixm.dll release-out
+            # The PS5 bridge's hash goes in the signed manifest (servers), when it was built.
+            $more = @(Get-Item release-out\sixm-bridge-ps5.elf -ErrorAction SilentlyContinue | ForEach-Object FullName)
+            $said = & target\release\examples\sign-update.exe $key '${{ steps.plan.outputs.build }}' release-out\sixm.dll release-out @more
             if ($LASTEXITCODE) { throw 'Signing failed.' }
             $public = ([regex]::Match(($said -join "`n"), 'public key (\w+)')).Groups[1].Value
             $trusted = ([regex]::Match((Get-Content -Raw crates\larp-net\src\update.rs), 'RELEASE_KEY: &str = "(\w+)"')).Groups[1].Value
@@ -123,7 +170,8 @@ jobs:
           }
           $voice.Dispose()
           Set-Location release-out
-          Get-FileHash sixm.dll, sixm-server.exe, sixm_host.dll, sixm-voice-resource.zip, sixm-mod-p11.zip, sixm-server-p11.zip, SixM-Windows-Launcher.zip, update.json, update.sig |
+          $ps5 = @(Get-Item sixm-bridge-ps5.elf -ErrorAction SilentlyContinue | ForEach-Object Name)
+          Get-FileHash (@('sixm.dll', 'sixm-server.exe', 'sixm_host.dll', 'sixm-voice-resource.zip', 'sixm-mod-p11.zip', 'sixm-server-p11.zip', 'SixM-Windows-Launcher.zip', 'update.json', 'update.sig') + $ps5) |
             ForEach-Object { $_.Hash.ToLower() + ' *' + (Split-Path $_.Path -Leaf) } | Set-Content -Encoding ascii SHA256SUMS.txt
 
       - name: Check before publishing
@@ -141,30 +189,10 @@ jobs:
         if: ${{ !inputs.dry_run }}
         run: |
           Set-Location release-out
+          $ps5 = @(Get-Item sixm-bridge-ps5.elf, sixm-bridge-ps5.elf.sha256 -ErrorAction SilentlyContinue | ForEach-Object Name)
           gh release create '${{ steps.plan.outputs.tag }}' --repo '${{ github.repository }}' `
             --target '${{ steps.plan.outputs.commit }}' --title '${{ steps.plan.outputs.title }}' `
             --notes-file ..\.github\release-notes.md `
             sixm.dll sixm_host.dll sixm-server.exe sixm-mod-p11.zip sixm-server-p11.zip sixm-voice-resource.zip `
-            SixM-Windows-Launcher.zip update.json update.sig SHA256SUMS.txt
+            SixM-Windows-Launcher.zip update.json update.sig SHA256SUMS.txt @ps5
           if ($LASTEXITCODE) { exit 1 }
-
-  # The PS5 bridge (apps/ps5-bridge), built from the same commit for the PS5 and attached to the
-  # release just made, so a PS5 player's bridge is always on the servers' build. A failure here
-  # leaves the release as it is: the PC files are already out.
-  ps5:
-    needs: release
-    if: ${{ !inputs.dry_run }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    env:
-      GH_TOKEN: ${{ github.token }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.release.outputs.commit }}
-      - name: Build for the PS5
-        run: bash apps/ps5-bridge/ps5/ci-build.sh "$RUNNER_TEMP/ps5"
-      - name: Attach to the release
-        run: |
-          gh release upload '${{ needs.release.outputs.tag }}' --repo '${{ github.repository }}' \
-            "$RUNNER_TEMP/ps5/sixm-bridge-ps5.elf" "$RUNNER_TEMP/ps5/sixm-bridge-ps5.elf.sha256"

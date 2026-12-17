@@ -81,29 +81,45 @@ fn categories() -> Vec<u32> {
     out
 }
 
-/// What to take off a ped wearing components of `worn` categories: those of
-/// them that are clothes, or why nothing may come off.
-pub(super) fn plan(worn: &[u32]) -> Result<Vec<u32>, &'static str> {
-    let has = |c: u32| worn.contains(&c);
+/// What a strip did: categories taken off, and clothing categories left on
+/// because they held a piece that couldn't be put back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Stripped {
+    pub(crate) off: usize,
+    pub(crate) kept: usize,
+}
+
+/// What to take off a ped drawn with `worn` pieces (item, category): the
+/// clothing categories in it, or why nothing may come off. With `may_go`, a
+/// category comes off only when every piece drawn in it is one of those
+/// items (what can be put back, or was put on by a script); the others stay,
+/// counted as kept.
+pub(super) fn plan(worn: &[(u32, u32)], may_go: Option<&[u32]>) -> Result<(Vec<u32>, usize), &'static str> {
+    let has = |c: u32| worn.iter().any(|&(_, cat)| cat == c);
     if !BODY.iter().any(|[up, down]| has(*up) && has(*down)) {
         return Err("this model has no body under its clothes");
     }
-    let mut off: Vec<u32> = categories().into_iter().filter(|c| has(*c)).collect();
-    off.sort_unstable();
-    off.dedup();
-    Ok(off)
+    let goes = |c: u32| {
+        may_go.is_none_or(|ok| worn.iter().filter(|&&(_, cat)| cat == c).all(|(item, _)| *item != 0 && ok.contains(item)))
+    };
+    let mut clothes: Vec<u32> = categories().into_iter().filter(|c| has(*c)).collect();
+    clothes.sort_unstable();
+    clothes.dedup();
+    let (off, kept): (Vec<u32>, Vec<u32>) = clothes.into_iter().partition(|&c| goes(c));
+    Ok((off, kept.len()))
 }
 
-/// Takes the clothes and accessories off `ped`: how many categories came
-/// off, or why none did.
-pub(super) fn strip(ped: Guid) -> Result<usize, String> {
+/// Takes the clothes and accessories off `ped` (with `may_go`, only the
+/// categories [`plan`] lets go): what came off and what stayed, or why
+/// nothing did.
+pub(super) fn strip(ped: Guid, may_go: Option<&[u32]>) -> Result<Stripped, String> {
     let b = base().ok_or("clothes cannot be changed on this game build")?;
     if !read::<[u8; 30]>(b + REMOVE).is_some_and(|got| starts_right(&got)) {
         return Err("clothes cannot be taken off on this game build".into());
     }
     let done = variants::with_drawn_categories(ped, |b, obj, worn| {
-        let off = match plan(worn) {
-            Ok(off) => off,
+        let (off, kept) = match plan(worn, may_go) {
+            Ok(planned) => planned,
             Err(why) => return Some(Err(why.to_owned())),
         };
         if !off.is_empty() {
@@ -116,7 +132,7 @@ pub(super) fn strip(ped: Guid) -> Result<usize, String> {
                 remove(obj, &slice, 0, FLAGS);
             }
         }
-        Some(Ok(off.len()))
+        Some(Ok(Stripped { off: off.len(), kept }))
     });
     done.unwrap_or_else(|| Err("your clothes cannot be read now".into()))
 }
@@ -152,15 +168,39 @@ mod tests {
     fn only_clothes_come_off_and_only_over_a_body() {
         let (shirts, hats, heads, hair) = (joaat("shirts"), joaat("hats"), joaat("heads"), joaat("hair"));
         let body = [joaat("basetops"), joaat("basebottoms")];
-        let worn = [body[0], body[1], shirts, hats, heads, hair, joaat("altpants")];
+        let worn: Vec<(u32, u32)> = [body[0], body[1], shirts, hats, heads, hair, joaat("altpants")]
+            .iter()
+            .enumerate()
+            .map(|(i, &c)| (i as u32 + 1, c))
+            .collect();
         let mut want = vec![shirts, hats, joaat("altpants")];
         want.sort_unstable();
-        assert_eq!(plan(&worn), Ok(want));
+        assert_eq!(plan(&worn, None), Ok((want, 0)));
         // The story models' body layers count too.
-        assert!(plan(&[joaat("bodyuppers"), joaat("bodylowers"), shirts]).is_ok());
+        assert!(plan(&[(1, joaat("bodyuppers")), (2, joaat("bodylowers")), (3, shirts)], None).is_ok());
         // Clothes that are the skin stay on.
-        assert!(plan(&[shirts, hats]).is_err());
-        assert!(plan(&[body[0], shirts]).is_err());
+        assert!(plan(&[(1, shirts), (2, hats)], None).is_err());
+        assert!(plan(&[(1, body[0]), (2, shirts)], None).is_err());
+    }
+
+    #[test]
+    fn a_category_with_a_piece_that_cant_go_back_stays_on() {
+        let (shirts, hats, pants) = (joaat("shirts"), joaat("hats"), joaat("pants"));
+        let worn = [
+            (1, joaat("basetops")),
+            (2, joaat("basebottoms")),
+            (10, shirts),
+            (11, hats),
+            (12, hats),
+            (13, pants),
+            (0, pants),
+        ];
+        // 12 (a second hat) wasn't read, and a pants piece has no item.
+        let (off, kept) = plan(&worn, Some(&[10, 11, 13])).unwrap();
+        assert_eq!((off, kept), (vec![shirts], 2));
+        // With nothing to keep, everything that is clothing comes off.
+        let (off, kept) = plan(&worn, None).unwrap();
+        assert_eq!((off.len(), kept), (3, 0));
     }
 
     #[test]

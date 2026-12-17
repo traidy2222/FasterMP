@@ -321,9 +321,21 @@ pub struct Certification {
     ready: bool,
     paused: bool,
     retired: u64,
+    /// Both pedals went down and came back once with this setup. After that a
+    /// new car, a reopened device or a hitch only asks for both released.
+    proven: bool,
 }
 
 impl Certification {
+    /// The full exercise was done once with this setup.
+    pub fn proven(&self) -> bool {
+        self.proven
+    }
+    /// Where the pedals start after a reset: the whole exercise until it has
+    /// been done once, then only a release.
+    fn start(&self) -> [u8; 2] {
+        if self.proven { [2; 2] } else { [0; 2] }
+    }
     pub fn ready(&self) -> bool {
         self.ready
     }
@@ -332,7 +344,7 @@ impl Certification {
     /// when identity, layout and uninterrupted physical presence are proven.
     pub fn stop(&mut self, now: u64, continuity: bool) {
         if !continuity {
-            self.pedal = [0; 2];
+            self.pedal = self.start();
         }
         self.ready = false;
         self.retired = self.retired.max(self.epoch);
@@ -375,21 +387,23 @@ impl Certification {
         if at <= self.after {
             return false;
         }
-        if self.epoch != 0 && at - self.after >= 200 {
+        // A hitch: before the first exercise it starts again; after it the
+        // fresh sample is as good as any.
+        if self.epoch != 0 && at - self.after >= 200 && !self.proven {
             self.ready = false;
             self.pedal = [0; 2];
         }
         if self.epoch != epoch {
             self.ready = false;
             if self.epoch != 0 {
-                self.pedal = [0; 2];
+                self.pedal = self.start();
             }
             self.epoch = epoch;
         }
         self.after = at;
         let mut both = true;
         for (i, (level, (pre, raw))) in [rig.lt, rig.rt].into_iter().zip(travel).enumerate() {
-            let rest = raw <= 0.015 && level <= 0.03;
+            let rest = raw <= super::RELEASED && level <= super::RELEASED_LEVEL;
             both &= rest;
             match self.pedal[i] {
                 0 if rest => self.pedal[i] = 1,
@@ -399,6 +413,7 @@ impl Certification {
             }
         }
         self.ready |= both && self.pedal == [3; 2];
+        self.proven |= self.ready;
         self.ready
     }
 }
@@ -422,9 +437,10 @@ mod tests {
         assert!(!cert.sample(2, 6, 7, bent, rest));
         assert!(!cert.sample(2, 7, 7, PEDAL, travel));
         assert!(cert.sample(2, 8, 8, bent, rest));
+        // A reopened device after the first exercise: released is enough.
         cert.stop(9, false);
         cert.resume(9);
-        assert!(!cert.sample(3, 10, 10, bent, rest));
+        assert!(cert.sample(3, 10, 10, bent, rest));
     }
     fn armed() -> Certification {
         let mut cert = Certification::default();
@@ -435,12 +451,47 @@ mod tests {
     }
 
     #[test]
-    fn gap_cancels_ready_even_when_current_sample_is_fresh() {
+    fn a_gap_before_the_first_exercise_starts_it_again() {
+        for now in [205, 300] {
+            let mut c = Certification::default();
+            assert!(!c.sample(1, 1, 1, REST, [(0., 0.); 2]));
+            assert!(!c.sample(1, 2, 2, PEDAL, [(0.9, 0.5); 2]));
+            assert!(!c.sample(1, now, now, REST, [(0., 0.); 2]));
+        }
+    }
+
+    #[test]
+    fn after_the_first_exercise_a_hitch_keeps_driving() {
         for now in [205, 300] {
             let mut c = armed();
-            assert!(!c.sample(1, now, now, PEDAL, [(0.9, 0.5); 2]));
-            assert!(!c.sample(1, now + 1, now + 1, REST, [(0., 0.); 2]));
+            assert!(c.sample(1, now, now, PEDAL, [(0.9, 0.5); 2]));
         }
+    }
+
+    #[test]
+    fn after_the_first_exercise_a_new_car_or_device_only_needs_a_release() {
+        let rest = [(0., 0.); 2];
+        let mut c = armed();
+        // A new car (new epoch) with the gas still down: not yet.
+        assert!(!c.sample(2, 10, 10, PEDAL, [(0.9, 0.5); 2]));
+        assert!(c.sample(2, 11, 11, REST, rest));
+        // A reopened device: the same.
+        c.stop(12, false);
+        c.resume(12);
+        assert!(!c.sample(3, 13, 13, PEDAL, [(0.9, 0.5); 2]));
+        assert!(c.sample(3, 14, 14, REST, rest));
+    }
+
+    #[test]
+    fn a_load_cell_brake_resting_a_little_down_counts_as_released() {
+        let mut c = Certification::default();
+        let resting = [(0.04, 0.04); 2];
+        assert!(!c.sample(1, 1, 1, REST, resting));
+        assert!(!c.sample(1, 2, 2, PEDAL, [(0.9, 0.5); 2]));
+        assert!(c.sample(1, 3, 3, REST, resting));
+        // A foot pressing harder than that is not released.
+        let mut c = Certification::default();
+        assert!(!c.sample(1, 1, 1, REST, [(0.08, 0.08); 2]));
     }
 
     #[test]

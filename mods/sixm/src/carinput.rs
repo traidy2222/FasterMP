@@ -581,6 +581,27 @@ unsafe fn write_forced(base: usize, entity_id: u32, comp: usize, keys: &[u32], v
     }
 }
 
+/// What kind of vehicle `veh` is, for a caller that must act on some kinds
+/// only (`car_tune`): [`VehicleClass::Road`] or [`VehicleClass::Bike`] for a
+/// live one, [`VehicleClass::Other`] for anything else that is gone or not a
+/// road vehicle, and `None` when this build is not one we can read or the
+/// lookup failed for now (try again).
+pub fn vehicle_class(veh: Guid) -> Option<VehicleClass> {
+    if !veh.is_some() || !available() {
+        return None;
+    }
+    pool::with_native_lock(|base| {
+        // SAFETY: `available()` verified all entry bytes and `with_native_lock`
+        // holds the title's native lock, as in `read_inputs`.
+        match unsafe { resolve_road_comp(base, veh) } {
+            CompLookup::Ready(class, _, _) => Some(class),
+            CompLookup::Gone => Some(VehicleClass::Other),
+            CompLookup::Unavailable => None,
+        }
+    })
+    .flatten()
+}
+
 /// Reads the resolved `(steering, throttle, brake, handbrake)` inputs from our
 /// own Road/Bike vehicle's control component. Returns `None` for non-road
 /// vehicles or unsupported builds.

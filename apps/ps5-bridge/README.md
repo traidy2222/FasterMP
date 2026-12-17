@@ -8,7 +8,7 @@ A jailbroken PS5 joins FasterMP servers alongside PC players. Two payloads run o
 | **sixm-bridge-ps5.elf** | this folder, attached to every release | Joins the server with our own network code (`larp-net`), runs the server's client scripts (`sixm-script`), and talks to Leonida Duo over the console's own address ([PROTOCOL.md](PROTOCOL.md)). |
 
 The bridge is built from the same commit as each release, so it is always on the servers' build.
-A bridge from an older release can't join a newer server.
+**It updates itself:** when a server on a newer build turns it away, it downloads that release's bridge, takes it only if the release key signed its hash (in the release's `update.json`), sends it to the console's ELF loader and stops; the new one starts with the same `args.txt` and key. The companion page's address changes with it (a new token, in `bridge.log`). `--no-update` turns this off; `--loader <ip:port>` is the loader it sends to (127.0.0.1:9021 on a PS5).
 
 ## On a PS5
 
