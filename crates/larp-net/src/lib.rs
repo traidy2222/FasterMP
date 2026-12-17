@@ -2493,11 +2493,11 @@ mod tests {
         // A game from before: the texture alone, and in.
         let older = Client::connect_streaming_textures(&addr, "older", Identity::generate().unwrap(), dir.join("older")).unwrap();
         assert!(wait_for(&older, |v| v.id.is_some()).id.is_some());
-        assert_eq!(wait_for(&older, |v| v.id.is_some()).mod_bits & world::SAFE_STREAMS, 0);
+        assert_eq!(wait_for(&older, |v| v.id.is_some()).mod_bits & (world::STREAM_MODELS | world::STREAM_SOUNDS), 0);
         assert_eq!(take(&older), vec![("blips.ztd".to_owned(), little_ztd())]);
         // A game that takes them: all three, whole.
         let newer = Client::connect_streaming(&addr, "newer", Identity::generate().unwrap(), None, None, false, dir.join("newer")).unwrap();
-        assert_ne!(wait_for(&newer, |v| v.id.is_some()).mod_bits & world::SAFE_STREAMS, 0);
+        assert_ne!(wait_for(&newer, |v| v.id.is_some()).mod_bits & (world::STREAM_MODELS | world::STREAM_SOUNDS), 0);
         assert_eq!(take(&newer), vec![
             ("blips.ztd".to_owned(), little_ztd()),
             ("kiosk.s6mo".to_owned(), model.clone()),
@@ -2532,7 +2532,7 @@ mod tests {
             let result = store.scan("paint", &dir, true, false).and_then(|files| store.preflight("paint", files)).and_then(|p| store.publish(p));
             std::fs::remove_file(dir.join("stream").join(name)).unwrap();
             result.map(|()| {
-                let offer = store.offer(true, true);
+                let offer = store.offer(true, streams::Takes::ALL);
                 store.remove("paint");
                 offer.map_or(0, |o| serde_json::from_str::<Vec<serde_json::Value>>(&o.json).unwrap().len())
             })

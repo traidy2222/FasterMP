@@ -8,8 +8,9 @@
 //!   on the server before it is offered and in the player's game before it is used.
 //!
 //! Game files of any other kind (models, cars, clothes, archives, sounds) are never sent: the
-//! game's own parsers are not built for files from strangers. Models and sounds go only to a game
-//! that said it takes them ([`crate::world::SAFE_STREAMS`]); an older game gets the textures alone.
+//! game's own parsers are not built for files from strangers. Models go only to a game that said it
+//! takes them ([`crate::world::STREAM_MODELS`]), and sounds likewise
+//! ([`crate::world::STREAM_SOUNDS`]): any other game gets the kinds it takes, at least the textures.
 //!
 //! The download is the owner's own (hash-pinned, resumable, one cache, per-server consent).
 use std::{collections::{BTreeMap, BTreeSet}, fs, io::{self, Read}, path::{Path, PathBuf},
@@ -78,9 +79,27 @@ impl Kind {
             Kind::Sound => sound::MAX_BYTES as u64,
         }
     }
-    /// Whether a game from before [`crate::world::SAFE_STREAMS`] takes it.
-    fn legacy(self) -> bool {
-        self == Kind::Ztd
+}
+
+/// Which of FasterMP's own kinds a game takes, besides textures: from the bits it agreed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Takes {
+    pub models: bool,
+    pub sounds: bool,
+}
+
+impl Takes {
+    pub const ALL: Takes = Takes { models: true, sounds: true };
+    pub const TEXTURES: Takes = Takes { models: false, sounds: false };
+    /// From the bits agreed with a game.
+    pub fn of(bits: u32) -> Takes {
+        Takes { models: bits & crate::world::STREAM_MODELS != 0, sounds: bits & crate::world::STREAM_SOUNDS != 0 }
+    }
+    pub fn takes(self, kind: Kind) -> bool {
+        match kind { Kind::Ztd => true, Kind::Model => self.models, Kind::Sound => self.sounds }
+    }
+    fn index(self) -> usize {
+        usize::from(self.models) | usize::from(self.sounds) << 1
     }
 }
 
@@ -249,14 +268,14 @@ pub(crate) struct Offer {
     pub json: String,
     files: Vec<Source>,
     required: bool,
-    /// What a game from before [`crate::world::SAFE_STREAMS`] is offered: the textures alone.
-    older: Older,
+    /// What a game that takes fewer kinds is offered, by [`Takes::index`] (all kinds: this one).
+    narrower: [Narrower; 3],
 }
 
-enum Older {
-    /// Every file is one an older game takes: it gets this offer.
+enum Narrower {
+    /// Every file is of a kind that game takes: it gets this offer.
     Same,
-    /// It gets this one (none when there is no texture).
+    /// It gets this one (none when no file is of a kind it takes).
     Other(Option<Arc<Offer>>),
 }
 
@@ -267,22 +286,36 @@ impl Offer {
         validate(&rows)?;
         let json = serde_json::to_string(&rows).map_err(|e| e.to_string())?;
         let required = rows.iter().any(|r| r.required);
-        let older = if rows.iter().all(|r| kind(&r.path).is_some_and(Kind::legacy)) { Older::Same } else {
-            let textures = files.iter().filter(|f| kind(&f.row.path).is_some_and(Kind::legacy)).cloned().collect();
-            Older::Other(Offer::of(textures)?)
+        let narrow = |takes: Takes| -> Result<Narrower, String> {
+            let taken = |f: &&Source| kind(&f.row.path).is_some_and(|k| takes.takes(k));
+            if files.iter().all(|f| taken(&f)) { return Ok(Narrower::Same); }
+            Ok(Narrower::Other(Offer::narrow(files.iter().filter(taken).cloned().collect())?))
         };
-        Ok(Some(Arc::new(Offer { json, files, required, older })))
+        let narrower = [
+            narrow(Takes::TEXTURES)?,
+            narrow(Takes { models: true, sounds: false })?,
+            narrow(Takes { models: false, sounds: true })?,
+        ];
+        Ok(Some(Arc::new(Offer { json, files, required, narrower })))
     }
-    /// The offer a game gets: this one, or for a game that takes textures alone, those.
-    fn view(self: &Arc<Self>, safe: bool) -> Option<Arc<Offer>> {
-        match &self.older {
-            Older::Other(o) if !safe => o.clone(),
+    /// An offer of part of another's files, for a game that takes fewer kinds.
+    fn narrow(files: Vec<Source>) -> Result<Option<Arc<Offer>>, String> {
+        if files.is_empty() { return Ok(None); }
+        let rows: Vec<_> = files.iter().map(|f| f.row.clone()).collect();
+        let json = serde_json::to_string(&rows).map_err(|e| e.to_string())?;
+        let required = rows.iter().any(|r| r.required);
+        Ok(Some(Arc::new(Offer { json, files, required, narrower: [Narrower::Same, Narrower::Same, Narrower::Same] })))
+    }
+    /// The offer a game gets: the files of the kinds it takes.
+    fn view(self: &Arc<Self>, takes: Takes) -> Option<Arc<Offer>> {
+        match self.narrower.get(takes.index()) {
+            Some(Narrower::Other(o)) => o.clone(),
             _ => Some(self.clone()),
         }
     }
-    /// Whether `o` is this offer or the one an older game gets of it.
+    /// Whether `o` is this offer or one a game that takes fewer kinds gets of it.
     fn holds(self: &Arc<Self>, o: &Arc<Offer>) -> bool {
-        Arc::ptr_eq(self, o) || matches!(&self.older, Older::Other(Some(x)) if Arc::ptr_eq(x, o))
+        Arc::ptr_eq(self, o) || self.narrower.iter().any(|n| matches!(n, Narrower::Other(Some(x)) if Arc::ptr_eq(x, o)))
     }
 }
 
@@ -377,17 +410,16 @@ impl Store {
         let a = self.active.lock().unwrap();
         format!("{} downloads: {}",a.len(),a.values().cloned().collect::<Vec<_>>().join(", "))
     }
-    /// The offer for a game: none unless it takes files at all, and the textures alone unless it
-    /// also takes FasterMP's models and sounds (`safe`).
-    pub(crate) fn offer(&self, capable: bool, safe: bool) -> Option<Arc<Offer>> {
+    /// The offer for a game: none unless it takes files at all, then the files of the kinds it takes.
+    pub(crate) fn offer(&self, capable: bool, takes: Takes) -> Option<Arc<Offer>> {
         if !capable { return None; }
-        self.current.lock().unwrap().as_ref().and_then(|o| o.view(safe))
+        self.current.lock().unwrap().as_ref().and_then(|o| o.view(takes))
     }
     /// The catalogue as it stands, if `expected` (what the game was offered) is still part of it.
-    pub(crate) fn admission(&self,expected:&Option<Arc<Offer>>, safe: bool)
+    pub(crate) fn admission(&self,expected:&Option<Arc<Offer>>, takes: Takes)
         ->Result<std::sync::MutexGuard<'_,Option<Arc<Offer>>>,String> {
         let current=self.current.lock().unwrap();
-        let now = current.as_ref().and_then(|o| o.view(safe));
+        let now = current.as_ref().and_then(|o| o.view(takes));
         if now.as_ref().map(Arc::as_ptr)!=expected.as_ref().map(Arc::as_ptr) {
             return Err("stream catalogue changed; reconnect".into());
         }
@@ -568,22 +600,29 @@ mod checks {
             store.publish(p).unwrap();
         };
         publish(vec![src("a.ztd"), src("b.s6mo"), src("c.opus")]);
-        let (new, old) = (store.offer(true, true), store.offer(true, false));
+        let (new, old) = (store.offer(true, Takes::ALL), store.offer(true, Takes::TEXTURES));
         assert_eq!(rows(&new).unwrap(), ["a.ztd", "b.s6mo", "c.opus"]);
         assert_eq!(rows(&old).unwrap(), ["a.ztd"]);
         assert!(old.as_ref().unwrap().json.contains("a.ztd") && !old.as_ref().unwrap().json.contains("s6mo"));
         // Each is admitted against what it was offered, and both are live.
-        assert!(store.admission(&new, true).is_ok() && store.admission(&old, false).is_ok());
-        assert!(store.admission(&new, false).is_err() && store.admission(&old, true).is_err());
+        assert!(store.admission(&new, Takes::ALL).is_ok() && store.admission(&old, Takes::TEXTURES).is_ok());
+        assert!(store.admission(&new, Takes::TEXTURES).is_err() && store.admission(&old, Takes::ALL).is_err());
         assert!(store.live(new.as_ref().unwrap()) && store.live(old.as_ref().unwrap()));
         // Models and sounds alone: an older game gets no offer and joins as before.
         publish(vec![src("b.s6mo")]);
-        assert!(store.offer(true, false).is_none());
-        assert!(store.admission(&None, false).is_ok());
+        assert!(store.offer(true, Takes::TEXTURES).is_none());
+        assert!(store.admission(&None, Takes::TEXTURES).is_ok());
         assert!(!store.live(old.as_ref().unwrap()), "an earlier catalogue is over");
+        // A game that takes models but not sounds gets the models and textures, and its own offer.
+        publish(vec![src("a.ztd"), src("b.s6mo"), src("c.opus")]);
+        let models = store.offer(true, Takes { models: true, sounds: false });
+        assert_eq!(rows(&models).unwrap(), ["a.ztd", "b.s6mo"]);
+        assert!(store.admission(&models, Takes { models: true, sounds: false }).is_ok());
+        assert!(store.live(models.as_ref().unwrap()));
+        assert_eq!(rows(&store.offer(true, Takes { models: false, sounds: true })).unwrap(), ["a.ztd", "c.opus"]);
         // Textures alone: both get the same offer.
         publish(vec![src("a.ztd")]);
-        assert!(Arc::ptr_eq(&store.offer(true, false).unwrap(), &store.offer(true, true).unwrap()));
+        assert!(Arc::ptr_eq(&store.offer(true, Takes::TEXTURES).unwrap(), &store.offer(true, Takes::ALL).unwrap()));
     }
     /// The header of a resource file of 16 bytes: made up here, from the sizes alone.
     fn header(version: u32, system: u32, graphics: u32) -> [u8; 16] {
@@ -667,14 +706,14 @@ mod checks {
     #[test]
     fn old_peers_get_nothing_even_if_required() {
         let store=Store::default();
-        *store.current.lock().unwrap()=Some(Arc::new(Offer {json:"[]".into(),files:vec![],required:true,older:Older::Same}));
-        assert!(store.offer(false, true).is_none());
-        assert!(store.offer(true, false).is_some());
-        assert!(store.admission(&None, false).is_err());
-        let snapshot=store.offer(true, false);
-        assert!(store.admission(&snapshot, false).is_ok());
+        *store.current.lock().unwrap()=Some(Arc::new(Offer {json:"[]".into(),files:vec![],required:true,narrower:[Narrower::Same,Narrower::Same,Narrower::Same]}));
+        assert!(store.offer(false, Takes::ALL).is_none());
+        assert!(store.offer(true, Takes::TEXTURES).is_some());
+        assert!(store.admission(&None, Takes::TEXTURES).is_err());
+        let snapshot=store.offer(true, Takes::TEXTURES);
+        assert!(store.admission(&snapshot, Takes::TEXTURES).is_ok());
         *store.current.lock().unwrap()=None;
-        assert!(store.admission(&snapshot, false).is_err());
+        assert!(store.admission(&snapshot, Takes::TEXTURES).is_err());
     }
     #[test]
     fn slow_reader_budget_stays_below_timeout() {

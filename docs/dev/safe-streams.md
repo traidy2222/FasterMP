@@ -34,10 +34,11 @@ in FasterMP's data folder.
 
 ## Old and new games
 
-Models and sounds go only to a game that offers `world::SAFE_STREAMS`. Every
-other game is offered the textures alone, as before, and an older game never
-sees a kind it doesn't know (it would refuse the whole catalogue). Servers accept
-the bit now. Games withhold it until they use the files.
+Models go only to a game that offers `world::STREAM_MODELS`, and sounds only to
+one that offers `world::STREAM_SOUNDS`. Every other game is offered the kinds it
+takes, at least the textures, as before, so an older game never sees a kind it
+doesn't know (it would refuse the whole catalogue). Servers accept both bits
+now. A game withholds each until it uses that kind.
 
 ## What each kind needs before games take it
 
@@ -53,8 +54,7 @@ the bit now. Games withhold it until they use the files.
    script API to play a sound at a place or for a player, its own volume setting
    and a limit on how many play at once.
 
-Each one is its own pull request, and each turns the bit on only for what it
-uses.
+Each one is its own pull request, and each turns on only its own bit.
 
 ## Not covered
 

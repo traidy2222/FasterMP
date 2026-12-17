@@ -586,10 +586,10 @@ impl Client {
         Self::connect_by(addr, name, identity, fingerprint, (Some(true), true, build, held, share, withheld), Ways::usual(), downloads)
     }
 
-    /// As [`Client::connect_streaming`], for a game from before [`crate::world::SAFE_STREAMS`].
+    /// As [`Client::connect_streaming`], for a game that takes textures alone.
     #[cfg(test)]
     pub(crate) fn connect_streaming_textures(addr: &str, name: &str, identity: Identity, cache: std::path::PathBuf) -> Result<Client, Error> {
-        Self::connect_by(addr, name, identity, None, (Some(true), true, None, false, false, crate::world::SAFE_STREAMS), Ways::usual(), Some(crate::streams::Downloads::new(cache)))
+        Self::connect_by(addr, name, identity, None, (Some(true), true, None, false, false, crate::world::STREAM_MODELS | crate::world::STREAM_SOUNDS), Ways::usual(), Some(crate::streams::Downloads::new(cache)))
     }
 
     /// As [`Client::connect_pinned`], asking `ways` for the way in.
@@ -1081,9 +1081,10 @@ async fn run(
     // Servers can offer FasterMP's own models and sounds. Until the game uses them, only the
     // protocol tests take them.
     #[cfg(not(test))]
-    let withheld = withheld | crate::world::SAFE_STREAMS;
+    let withheld = withheld | crate::world::STREAM_MODELS | crate::world::STREAM_SOUNDS;
     // What we left out of the offer stays off whatever the reply says.
-    let not_offered = if downloads.is_some() { withheld } else { withheld | crate::world::STREAM_FILES | crate::world::SAFE_STREAMS };
+    let streams = crate::world::STREAM_FILES | crate::world::STREAM_MODELS | crate::world::STREAM_SOUNDS;
+    let not_offered = if downloads.is_some() { withheld } else { withheld | streams };
     write_msg(&mut send, &ClientMsg::Hello { name, key: identity.public_hex(), version: VERSION, build, outfits, street: street.then_some(true), things: offer_things.then_some(true), mod_v1: crate::world::offer_without(not_offered), fluxer: None }).await?;
     let (nonce, required, catalogue) = match read_msg::<ServerMsg>(&mut recv).await? {
         Some(ServerMsg::Challenge { nonce, fluxer_required, catalogue }) => (nonce, fluxer_required, catalogue),
