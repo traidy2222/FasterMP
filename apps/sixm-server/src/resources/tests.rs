@@ -183,7 +183,7 @@ fn the_chat_resource_routes_lines() {
     let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let l = log.clone();
     let resources = Resources::start(&server, shipped(), Admins::default(), move |line| l.lock().unwrap().push(line));
-    assert!(resources.console("resources").contains("chat 1.5: running, sent to players"), "{}", resources.console("resources"));
+    assert!(resources.console("resources").contains("chat 1.6: running, sent to players"), "{}", resources.console("resources"));
     let addr = server.addr.to_string();
 
     let a = Client::connect(&addr, "alice", Identity::generate().unwrap()).unwrap();
@@ -1040,6 +1040,36 @@ fn help_with_multibyte_text_reaches_the_page_cut_on_a_whole_character() {
     vm.fire_net("chat:suggestions", None, &[json!([{"name": "é".repeat(60), "help": "ü".repeat(70)}])]);
     let sent = reopen(&vm, &g);
     assert!(sent["commands"].as_array().unwrap().iter().any(|c| c["name"].as_str().unwrap().starts_with("éé")));
+}
+
+#[test]
+fn a_system_line_shows_in_its_own_colour_when_it_has_one() {
+    let (vm, g) = client_vm_with(PAGE);
+    vm.fire_net("chat:add", None, &[json!({"kind": "system", "text": "plain"})]);
+    vm.fire_net("chat:add", None, &[json!({"kind": "system", "text": "yellow", "color": [255, 214, 0]})]);
+    // A colour that isn't one is left out, and the line still shows.
+    for bad in [json!([255, 214]), json!([300, 0, 0]), json!("yellow"), json!([1, "2", 3])] {
+        vm.fire_net("chat:add", None, &[json!({"kind": "system", "text": "bad", "color": bad})]);
+    }
+    let sent = reopen(&vm, &g);
+    let colours: Vec<(Json, Json)> = sent["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| (l[0]["text"].clone(), l[0]["color"].clone()))
+        .collect();
+    let line = |text: &str, color: Json| (json!(text), color);
+    assert_eq!(
+        colours,
+        [
+            line("plain", json!("dim")),
+            line("yellow", json!([255, 214, 0])),
+            line("bad", json!("dim")),
+            line("bad", json!("dim")),
+            line("bad", json!("dim")),
+            line("bad", json!("dim")),
+        ]
+    );
 }
 
 #[test]

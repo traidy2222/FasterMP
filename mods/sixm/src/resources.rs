@@ -2457,6 +2457,7 @@ pub fn stop_all(m: &Mod) {
         rt.shared.borrow_mut().ped_asks.clear();
         rt.ped_flags.clear(m);
         rt.god.clear_all(m);
+        crate::wanted::set_never(false);
         crate::car_tune::clear(m);
         crate::map_objects::clear(m);
         crate::map_parts::clear(m);
@@ -2934,7 +2935,7 @@ impl Runtime {
             crate::race::set_lock(None);
         }
         if name == "car-tools" { s.car_tool = None; s.repair = None; }
-        if name == crate::god::RESOURCE { s.god = None; self.god.clear(m); }
+        if name == crate::god::RESOURCE { s.god = None; self.god.clear(m); crate::wanted::set_never(false); }
         // What it asked of the character is given back by the next tick.
         s.ped_asks.forget(name);
         // Its notices go with it: one asked for a long time (a tip held
@@ -4144,6 +4145,15 @@ impl Runtime {
             // Whether it is on as the game has done it: nil while a change
             // is still pending (an off whose undo fails stays nil).
             vm.function("", "god_state", move |_, ()| Ok(crate::god::state()))?;
+            // `/clearwanted`: our stars and the chase, on the next tick;
+            // false outside free roam or without a character.
+            let m = m.clone();
+            vm.function("", "clear_wanted", move |_, ()| Ok(crate::wanted::ask_clear(&m)))?;
+            // `/neverwanted`: stars held at 0 in free roam until it is off.
+            vm.function("", "never_wanted", |_, on: bool| {
+                crate::wanted::set_never(on);
+                Ok(true)
+            })?;
         }
         let files = b.files.clone();
         vm.function("files", "read", move |_, path: String| Ok(files.get(&path).cloned()))?;

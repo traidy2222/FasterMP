@@ -2017,6 +2017,8 @@ fn bot(
     // Dead since (seconds in), and the next death.
     let mut dead_at: Option<f32> = None;
     let mut next_death = fight.die_every;
+    // An admin's /kill (the god resource's `kill:do`): die as a game would.
+    let mut killed = false;
     let mut held: Option<PlayerState> = None;
     let mut car: Option<(u32, PlayerState)> = None;
     let mut car_asked = false;
@@ -2165,6 +2167,7 @@ fn bot(
                         println!("{} moved by an admin's group to slot {slot}", stamp());
                     }
                 }
+                Event::Script { name, .. } if name == "kill:do" => killed = true,
                 Event::Script { name, args } if name == "chat:add" && talk.line.is_some() => {
                     // The chat resource's line: {kind, author_id, to, text, ...}.
                     let m = args.first().cloned().unwrap_or_default();
@@ -2250,6 +2253,24 @@ fn bot(
                         client.impact(Impact::hit(target, ImpactKind::Melee, fight.damage, 0, [0.0; 3]));
                     }
                 }
+            }
+            if std::mem::take(&mut killed) {
+                // Answered as a game does: true once dead, here at once.
+                if dead_at.is_none() {
+                    dead_at = Some(t);
+                    client.died(None, 0);
+                    println!("{} killed by /kill", stamp());
+                }
+                client.emit("kill:done", vec![true.into()]);
+            }
+            if fight.die_every <= 0.0
+                && let Some(at) = dead_at
+                && t - at >= DEAD_FOR
+            {
+                dead_at = None;
+                held = None;
+                client.respawned();
+                println!("{} respawned", stamp());
             }
             if fight.die_every > 0.0 {
                 match dead_at {
