@@ -118,10 +118,10 @@ fn put_name(b: &mut Vec<u8>, name: &str, max: usize) {
     b.extend_from_slice(n);
 }
 
-struct Args { loader: Option<String>, update: bool, exit_after: Option<Duration>, feed: bool, open_mic: bool, server: String, name: String, key: PathBuf, listen: String, fp: Option<String>, build: Option<u32>, ps5: Option<SocketAddr>, companion: Option<String>, list: String, cache: PathBuf }
+struct Args { loader: Option<String>, update: bool, exit_after: Option<Duration>, feed: bool, open_mic: bool, ps5_voice: bool, server: String, name: String, key: PathBuf, listen: String, fp: Option<String>, build: Option<u32>, ps5: Option<SocketAddr>, companion: Option<String>, list: String, cache: PathBuf }
 
 fn args() -> Result<Args, String> {
-    let mut a = Args { loader: if cfg!(feature = "ps5") { Some("127.0.0.1:9021".into()) } else { None }, update: true, exit_after: None, feed: false, open_mic: false, server: String::new(), name: "PS5".into(), key: "ps5.key".into(), listen: "0.0.0.0:30180".into(), fp: None, build: Some(larp_net::BUILD), ps5: None,
+    let mut a = Args { loader: if cfg!(feature = "ps5") { Some("127.0.0.1:9021".into()) } else { None }, update: true, exit_after: None, feed: false, open_mic: false, ps5_voice: false, server: String::new(), name: "PS5".into(), key: "ps5.key".into(), listen: "0.0.0.0:30180".into(), fp: None, build: Some(larp_net::BUILD), ps5: None,
         companion: Some("0.0.0.0:30182".into()), list: larp_net::list::DEFAULT_LIST.into(), cache: "resources-cache".into() };
     let mut it = arg_list().into_iter();
     while let Some(x) = it.next() {
@@ -138,6 +138,9 @@ fn args() -> Result<Args, String> {
             "--no-feed" => a.feed = false,
             "--feed" => a.feed = true,
             "--open-mic" => a.open_mic = true,
+            // voice through the PS5's own mic and TV: off unless asked for, until the game side stops its mic by
+            // itself when the bridge goes quiet (PROTOCOL.md, SPEAK)
+            "--ps5-voice" => a.ps5_voice = true,
             "--list" => a.list = val()?,
             "--cache" => a.cache = val()?.into(),
             "--loader" => a.loader = Some(val()?),
@@ -351,7 +354,6 @@ fn main() {
 
     let mut ps5: Option<SocketAddr> = None;
     let mut ps5_seen = Instant::now() - Duration::from_secs(60);
-    #[cfg(feature = "voice-link")]
     let mut ps5_was_live = false;
     let mut sent_to_ps5: HashMap<u32, u32> = HashMap::new(); // id -> last seq relayed
     let mut known: HashSet<u32> = HashSet::new();
@@ -422,6 +424,7 @@ fn main() {
             if ps5.is_some_and(|p| p != from) && ps5_seen.elapsed() < Duration::from_secs(5) { dropped += 1; continue; }
             #[cfg(feature = "voice-link")]
             if b[4] == wire::T_MIC && n == 8 + 640 && ps5 == Some(from) {
+                if !a.ps5_voice { dropped += 1; continue; }
                 if mic_frames == 0 { log!("voice: first mic frame from the PS5"); }
                 mic_frames += 1;
                 voice::from_ps5(&b[8..]);
@@ -568,6 +571,7 @@ fn main() {
             host.stop_all();
             client = join(&a, &server, server_fp.as_deref());
             page_talk.clear();
+            hot_mic = false;
         }
 
         stage(5);
@@ -577,14 +581,19 @@ fn main() {
             for id in view.players.keys() { client.ping(*id); }
         }
         let ps5_live = ps5.is_some() && ps5_seen.elapsed() < Duration::from_secs(5);
-        #[cfg(feature = "voice-link")]
-        if let (false, true, Some(to)) = (ps5_live, ps5_was_live, ps5) {
-            log!("PS5 silent for 5 s: mic released");
-            let _ = sock.send_to(&voice::release_ps5(), to);
-            speak_flag = (false, Instant::now());
+        if let (false, true, Some(_to)) = (ps5_live, ps5_was_live, ps5) {
+            log!("PS5 silent for 5 s: mic released, hot mic off");
+            hot_mic = false;
+            #[cfg(feature = "voice-link")]
+            {
+                let _ = sock.send_to(&voice::release_ps5(), _to);
+                speak_flag = (false, Instant::now());
+            }
         }
-        #[cfg(feature = "voice-link")]
-        { ps5_was_live = ps5_live; }
+        ps5_was_live = ps5_live;
+        // hot mic belongs to one session on one server: not joined (a drop, a rejoin, another server) ends it, and
+        // only a new press turns it on again
+        if hot_mic && !client.joined() { log!("hot mic off (not joined)"); hot_mic = false; }
         // PAD comes on every change and about 5 times a second: a held button with no PAD for 1 s is not held any more
         if pad_seen.elapsed() > Duration::from_secs(1) { pad_held = 0; }
         stage(6);
@@ -674,6 +683,7 @@ fn main() {
                                 sent_to_ps5.clear();
                                 std::mem::replace(&mut client, c).close();
                                 page_talk.clear();
+                                hot_mic = false;
                                 server = addr;
                                 server_fp = fp;
                                 rejoin_at = None;
@@ -702,7 +712,7 @@ fn main() {
             voice.tick(&client, host.running().iter().any(|r| r == "voice"), talk);
             #[cfg(feature = "voice-link")]
             if let (true, Some(to)) = (ps5_live, ps5) {
-                let on = client.joined() && host.running().iter().any(|r| r == "voice") && !voice.failed;
+                let on = a.ps5_voice && client.joined() && host.running().iter().any(|r| r == "voice") && !voice.failed;
                 for d in voice::to_ps5(on, talk, &mut speak_flag) { let _ = sock.send_to(&d, to); }
             }
             let out = host.tick(&client, &client.view(), &a.name, edges, pad_held);

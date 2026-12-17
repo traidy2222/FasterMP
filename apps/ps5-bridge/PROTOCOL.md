@@ -72,7 +72,8 @@ type 14 SPEAK : bridge -> PS5. u8 flags (1: push-to-talk held), u16 n, n x i16 a
                 The flags come every half second while the PS5 is linked, with flag 0 while
                 voice is off (not joined, no voice resource). The bridge also sends flag 0 when
                 the PS5 goes quiet for 5 s and to an old address when a new session starts.
-                The game should stop its mic when no SPEAK with flag 1 came for 1.5 s.
+                The game should stop its mic when no SPEAK with flag 1 came for 1.5 s. Until a
+                game side does, the bridge uses the PS5's mic only with `--ps5-voice`.
 
 Deaths need no message: the STATE flag DEAD (128) going on makes the bridge
 report the death (with whoever hit us in the last 10 s); going off, the respawn.
