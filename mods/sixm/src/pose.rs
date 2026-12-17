@@ -207,13 +207,14 @@ fn unpack(b: &[u8], shared: usize) -> Option<Pose> {
             let q = unpack_quat(packed);
             // The omitted component was the largest. An older sender packed
             // without normalising, so a near-tie can come back with it a
-            // little smaller: such a joint is dropped on its own (the four
-            // root joints are kept as before), never the whole pose and its
-            // clip drive. Only a turn that isn't finite loses the frame.
+            // little smaller: such a joint is dropped on its own, never the
+            // whole pose and its clip drive. The four root joints are
+            // required, so an impossible root still rejects the frame.
             if q.iter().any(|v| !v.is_finite()) { return None; }
             let largest = q[usize::from(packed[0] & 3)];
             let odd = q.iter().any(|v| v.abs() > largest + 0.01);
-            *slot = if odd && i >= 4 { None } else { Some(q) };
+            if odd && i < 4 { return None; }
+            *slot = if odd { None } else { Some(q) };
             cursor += 6;
         } else if i < 4 { return None }
     }
