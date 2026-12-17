@@ -1649,6 +1649,8 @@ fn drop_claims(shared: &RefCell<Shared>, name: &str) {
     crate::ped_hide::release(name);
     crate::car_tune::release(name);
     crate::map_objects::release(name);
+    #[cfg(windows)]
+    crate::own_models::release(Some(name));
 }
 
 /// Whether `players.me()`'s copy of the saved name must be read again: a
@@ -2005,6 +2007,8 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<View>, local_server: 
             // The map tick runs only while connected: the map's objects and hides go now.
             crate::map_objects::clear(m);
         crate::map_parts::clear(m);
+        #[cfg(windows)]
+        crate::own_models::release(None);
         }
         if let Some((id,stamp,anchors,slot)) = rt.visit.take() && let Some(c) = client {
             let v = c.view();
@@ -2294,6 +2298,8 @@ pub fn stop_all(m: &Mod) {
         crate::car_tune::clear(m);
         crate::map_objects::clear(m);
         crate::map_parts::clear(m);
+        #[cfg(windows)]
+        crate::own_models::release(None);
         crate::list_menu::close(m);
         if let Some((h, _)) = rt.race_prompt.take() {
             crate::game_prompt::delete(m, h);
@@ -2562,6 +2568,8 @@ impl Runtime {
                 self.wanted.clear();
                 crate::map_objects::clear(m);
         crate::map_parts::clear(m);
+        #[cfg(windows)]
+        crate::own_models::release(None);
             }
             // A welcome names every resource that runs; it comes before the
             // client's Connected, so that one changes nothing here.
@@ -2678,6 +2686,8 @@ impl Runtime {
     fn stop(&mut self, m: &Mod, name: &str) {
         // Its map objects and hides go at the next looks, even for a resource with only map files.
         crate::map_objects::release(name);
+        #[cfg(windows)]
+        crate::own_models::release(Some(name));
         if name == "moderation" { self.check_intent(None); }
         let Some(r) = self.running.remove(name) else { return };
         // Not called from here on, not even by its own `resource_stopping`.
@@ -2889,6 +2899,8 @@ impl Runtime {
                 }
                 say(m, &format!("resource {name} running ({} scripts)", b.scripts.len()), Tone::Dim);
                 crate::map_objects::load(m, &name, &b.files);
+                #[cfg(windows)]
+                crate::own_models::serve(m, &name, &b.files);
                 let voice = name == larp_net::server::VOICE_RESOURCE;
                 self.running.insert(name, Running { vm, hash: b.hash });
                 if voice { VOICE_RUNNING.store(true, std::sync::atomic::Ordering::Release); }

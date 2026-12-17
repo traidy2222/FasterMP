@@ -79,6 +79,7 @@ use sixm_script::{Json, Limits, Vm, to_json};
 
 mod fivem;
 mod maps;
+mod models;
 
 mod registry;
 mod places;
@@ -107,6 +108,8 @@ struct Manifest {
     files: Vec<String>,
     #[serde(default)]
     maps: Vec<String>,
+    #[serde(default)]
+    models: Vec<String>,
     #[serde(default)]
     ui_page: Option<String>,
     #[serde(default = "yes")]
@@ -575,6 +578,7 @@ fn client_bundle(
 ) -> Result<Bundle, String> {
     use sixm_script::nui;
     let mut files = maps::load(dir, manifest)?;
+    files.extend(models::load(dir, manifest)?);
     if manifest.files.iter().chain(&manifest.client_scripts).chain(&manifest.ui_page)
         .any(|p| larp_net::streams::reserved(p)) {
         return Err("stream/ is reserved for binary data".into());
@@ -1284,7 +1288,7 @@ impl Host {
                 }
             }
             let has_client = manifest.ui_page.is_some() || !manifest.client_scripts.is_empty()
-                || !manifest.maps.is_empty();
+                || !manifest.maps.is_empty() || !manifest.models.is_empty();
             store.publish(publication)?;
             if name == VOICE_RESOURCE { self.handle.set_voice_policy(voice); }
             if has_client {

@@ -205,7 +205,7 @@ for the current character model. A queued request doesn't guarantee a spawn.
 | Console command | Arguments | Effect |
 |---|---|---|
 | `model` | none | Show your character model hash or fallback. |
-| `models` | `[status/on/off/find <model>/watch <1..300>]` | Own models (off by default, local files only): `watch` records the stock blocks the game loads, `on`/`off` swaps listed stock shapes for your own `.s6mo` files from the next load. |
+| `models` | `[status/on/off/server on-off/find <model>/watch <1..300>]` | Own models: `watch` lists the stock blocks the game loads, `on`/`off` uses your own `.s6mo` files, `server off` stops using the server's model files. |
 | `spawn` | `[model [metres]]` | Queue a pedestrian (default your model, 3 m ahead). |
 | `clone` | none | Request a copy of your character. |
 | `walker` | `[metres]` | Queue a pedestrian ahead (default 3 m) to walk 15 m farther. |
