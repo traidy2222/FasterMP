@@ -80,6 +80,7 @@ struct Row {
     key: Fingerprint,
     n: usize,
     f: [u8; 5],
+    bx: Option<([f32; 3], [f32; 3])>,
 }
 pub(super) struct Watch {
     start: Instant,
@@ -134,6 +135,9 @@ impl Watch {
             for b in x.key.sha256 {
                 write!(file, "{b:02x}")?
             }
+            if let Some((lo, hi)) = x.bx {
+                write!(file, " box {:.3},{:.3},{:.3} {:.3},{:.3},{:.3}", lo[0], lo[1], lo[2], hi[0], hi[1], hi[2])?
+            }
             writeln!(file)?;
         }
         Ok(())
@@ -167,6 +171,7 @@ impl See for Watch {
                 key,
                 n,
                 f,
+                bx: super::swaps::bounds(b, n),
             });
         }
     }

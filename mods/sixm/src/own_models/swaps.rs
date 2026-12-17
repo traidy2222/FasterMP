@@ -56,6 +56,33 @@ pub(super) fn layout(b: &[u8]) -> R<(usize, [u8; 5])> {
     }
     Ok((n, formats))
 }
+/// The box of a packed block's first `n` corners, in the part's own space: what a model's
+/// `low`/`high` in targets.json may be. Read-only, cheap enough for the loading callback.
+pub(super) fn bounds(b: &[u8], n: usize) -> Option<([f32; 3], [f32; 3])> {
+    if n == 0 || b.len() < 128 + n * 8 {
+        return None;
+    }
+    let f = |j: usize| word(b, 96 + 4 * j).ok().map(|x| f32::from_bits(x) as f64);
+    let mut q = [[u64::MAX, 0]; 3];
+    for i in 0..n {
+        let u = u64::from_le_bytes(b[128 + i * 8..136 + i * 8].try_into().ok()?);
+        let code = [u >> 48, ((u >> 32) & 0xffff) << 8 | (u & 255), (u >> 8) & 0xff_ffff];
+        for (r, c) in q.iter_mut().zip(code) {
+            r[0] = r[0].min(c);
+            r[1] = r[1].max(c);
+        }
+    }
+    let (mut low, mut high) = ([0f32; 3], [0f32; 3]);
+    for a in 0..3 {
+        let (lo, step) = (f(2 - a)?, f(6 - a)?);
+        if !lo.is_finite() || !step.is_finite() {
+            return None;
+        }
+        low[a] = (lo + step * q[a][0] as f64) as f32;
+        high[a] = (lo + step * q[a][1] as f64) as f32;
+    }
+    Some((low, high))
+}
 fn pack([x, y, z]: [u64; 3]) -> u64 {
     x << 48 | (y >> 8) << 32 | z << 8 | (y & 255)
 }
@@ -248,6 +275,20 @@ mod tests {
         );
         assert_eq!(oct([0., 0., 1.]), 0x80200);
         assert_eq!(oct([1., 0., 0.]), 0x803ff);
+    }
+    #[test]
+    fn bounds_read_the_packed_corners() {
+        let mut b = vec![0u8; 128 + 2 * 8];
+        for (j, v) in [0.0f32, -0.5, -1.0, 0., 0.001, 0.002, 0.004].iter().enumerate() {
+            b[96 + 4 * j..100 + 4 * j].copy_from_slice(&v.to_bits().to_le_bytes());
+        }
+        b[128..136].copy_from_slice(&pack([10, 20, 30]).to_le_bytes());
+        b[136..144].copy_from_slice(&pack([500, 1000, 2000]).to_le_bytes());
+        let (lo, hi) = bounds(&b, 2).unwrap();
+        let near = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-4);
+        assert!(near(lo, [-1.0 + 0.04, -0.5 + 0.04, 0.03]), "{lo:?}");
+        assert!(near(hi, [-1.0 + 2.0, -0.5 + 2.0, 2.0]), "{hi:?}");
+        assert!(bounds(&b, 3).is_none(), "more corners than the block holds");
     }
     #[test]
     fn reload() {
