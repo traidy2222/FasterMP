@@ -2208,7 +2208,12 @@ export const compat = [
         d: "Only license is available.",
       },
       { n: "GetPlayerEndpoint", a: "id", r: "string", d: "Always empty." },
-      { n: "GetPlayerPing", a: "id", r: "number", d: "Always 0." },
+      {
+        n: "GetPlayerPing",
+        a: "id",
+        r: "number",
+        d: "The round trip to the player in whole milliseconds, from the connection's own running estimate. 0 for no such player. Safe to read every frame.",
+      },
       { n: "DropPlayer", a: "id, why?", r: "boolean", d: "Kicks the player." },
       {
         n: "IsPlayerAceAllowed",
@@ -2464,6 +2469,18 @@ export const compat = [
         a: "e",
         r: "number",
         d: "Health as a whole number.",
+      },
+      {
+        n: "GetEntityMaxHealth",
+        a: "e",
+        r: "number",
+        d: "Maximum health as a whole number. 0 for no entity.",
+      },
+      {
+        n: "GetPedMaxHealth",
+        a: "ped",
+        r: "number",
+        d: "Maximum health of a ped as a whole number. 0 when it is not a ped.",
       },
       { n: "IsEntityDead", a: "e", r: "boolean", d: "Whether it is dead." },
       {

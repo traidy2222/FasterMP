@@ -414,7 +414,7 @@ impl Resources {
         server: &larp_net::server::Server,
         dir: PathBuf,
         admins: Admins,
-        admin_tag: crate::config::AdminTag,
+        (admin_tag, convars): (crate::config::AdminTag, crate::config::Convars),
         online: bool,
         log: impl Fn(String) + Send + 'static,
     ) -> Resources {
@@ -427,7 +427,18 @@ impl Resources {
         let handle = server.handle();
         std::thread::Builder::new()
             .name("sixm-resources".into())
-            .spawn(move || Host::new(db, handle, dir, admins, admin_tag, online, Box::new(log)).run(rx, warnings))
+            .spawn(move || {
+                Host::new(
+                    db,
+                    handle,
+                    dir,
+                    admins,
+                    (admin_tag, convars),
+                    online,
+                    Box::new(log),
+                )
+                .run(rx, warnings)
+            })
             .expect("the resources' thread");
         Resources { tx }
     }
@@ -489,6 +500,9 @@ struct Host {
     admins: Admins,
     /// `[admin_tag]`, for the chat resource (`chat.admin_tag()`).
     admin_tag: crate::config::AdminTag,
+    /// `[convars]` and `[convars_players]`, for `GetConvar`: both to the
+    /// server's scripts, only `[convars_players]` in each client's copy.
+    convars: crate::config::Convars,
     log: Arc<dyn Fn(String) + Send>,
     world: registry::World,
     projection: projection::Projection,
@@ -552,7 +566,13 @@ fn bounded_file(resource: &Path, path: &str, remaining: usize, limit: &str) -> R
     Ok(bytes)
 }
 
-fn client_bundle(name: &str, dir: &Path, manifest: &Manifest, fx: Option<&fivem::Fx>) -> Result<Bundle, String> {
+fn client_bundle(
+    name: &str,
+    dir: &Path,
+    manifest: &Manifest,
+    fx: Option<&fivem::Fx>,
+    convars: &BTreeMap<String, String>,
+) -> Result<Bundle, String> {
     use sixm_script::nui;
     let mut files = maps::load(dir, manifest)?;
     if manifest.files.iter().chain(&manifest.client_scripts).chain(&manifest.ui_page)
@@ -593,7 +613,9 @@ fn client_bundle(name: &str, dir: &Path, manifest: &Manifest, fx: Option<&fivem:
         for p in &fx.texts {
             files.insert(p.clone(), read(dir, p)?);
         }
-        let info = serde_json::to_string(&fx.said.info("client")).map_err(|e| e.to_string())?;
+        let mut info = fx.said.info("client");
+        info.convars = convars.clone();
+        let info = serde_json::to_string(&info).map_err(|e| e.to_string())?;
         files.insert(sixm_script::fivem::INDEX.into(), info);
     }
     let bundle = Bundle::new(name, manifest.client_scripts.clone(), files);
@@ -687,7 +709,7 @@ pub(crate) fn check_declarations(root: &Path, online: bool) -> Vec<String> {
         // without installing resources or running their scripts. Don't
         // allocate for files already known oversized or outside the root.
         if out.len() == declared
-            && let Err(e) = client_bundle(name, &dir, &manifest, fx.as_ref())
+            && let Err(e) = client_bundle(name, &dir, &manifest, fx.as_ref(), &BTreeMap::new())
         {
             out.push(format!("{name}: {e}"));
         }
@@ -777,7 +799,7 @@ impl Host {
         handle: Handle,
         dir: PathBuf,
         admins: Admins,
-        admin_tag: crate::config::AdminTag,
+        (admin_tag, convars): (crate::config::AdminTag, crate::config::Convars),
         online: bool,
         log: Box<dyn Fn(String) + Send>,
     ) -> Host {
@@ -790,6 +812,7 @@ impl Host {
             dir,
             admins,
             admin_tag,
+            convars,
             log: Arc::from(log),
             world: registry::World::default(),
             projection: Default::default(),
@@ -1216,7 +1239,7 @@ impl Host {
             let files = store.scan(name, &dir, manifest.stream, manifest.stream_required)?;
             let publication = store.preflight(name, files)?;
             // The client's files, checked before anything runs.
-            let bundle = client_bundle(name, &dir, &manifest, fx.as_ref())?;
+            let bundle = client_bundle(name, &dir, &manifest, fx.as_ref(), &self.convars.public())?;
             let log = self.log.clone();
             let vm = Vm::new(name, Limits::SERVER, move |l| log(l))?;
             vm.join(&self.calls);
@@ -1238,7 +1261,9 @@ impl Host {
                 })?;
                 fivem::files_api(&vm, &dir)?;
                 vm.fivem_kvp(dir.join("kvp.json"))?;
-                vm.enable_fivem(&fx.said.info("server"))?;
+                let mut info = fx.said.info("server");
+                info.convars = self.convars.all();
+                vm.enable_fivem(&info)?;
                 vm.load("mysql", include_str!("mysql.luau"))?;
                 let mut sources = Vec::new();
                 for path in &manifest.server_scripts {
@@ -1410,6 +1435,7 @@ impl Host {
             let list: Vec<Json> = h.players().iter().map(|p| {
                 let mut j = player_json(p, h.player(p.id).and_then(|(_, pos)| pos), h.zone(p.id), h.fluxer(p.id), h.seat(p.id));
                 with_weapon(&mut j, h.weapon(p.id));
+                with_ping(&mut j, h.ping(p.id));
                 j
             }).collect();
             sixm_script::to_lua(lua, &Json::Array(list))
@@ -1446,6 +1472,7 @@ impl Host {
             Some((p, pos)) => {
                 let mut j = player_json(&p, pos, h.zone(id), h.fluxer(id), h.seat(id));
                 with_weapon(&mut j, h.weapon(id));
+                with_ping(&mut j, h.ping(id));
                 sixm_script::to_lua(lua, &j)
             }
             None => Ok(Value::Nil),
@@ -1792,6 +1819,14 @@ fn player_json(p: &PlayerInfo, pos: Option<[f32; 3]>, zone: Option<u32>, fluxer:
         None => {}
     }
     j
+}
+
+/// `ping`: the round trip to the player in whole milliseconds, as their
+/// connection last measured it. Only `player` and `players` carry it.
+fn with_ping(player: &mut Json, ping: Option<u32>) {
+    if let Some(p) = ping {
+        player["ping"] = Json::from(p);
+    }
 }
 
 /// `weapon`: the hash of what the player's last state said they hold, as hex

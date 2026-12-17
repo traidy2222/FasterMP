@@ -195,6 +195,7 @@ mod world_markers;
 mod sky_cam;
 mod killer_cam;
 mod script_cam;
+mod screen_fx;
 mod fx_trace;
 mod switch_fx;
 mod game_notice;
