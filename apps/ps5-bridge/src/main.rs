@@ -348,6 +348,8 @@ fn main() {
     let mut browser = Browser::default();
     let mut feed_last: Option<host::Panel> = None;
     let mut hot_mic = false;
+    // the hot-mic chord counts only once it has been let go in this session: held through a reconnect, it is no press
+    let mut hot_mic_ready = false;
     let (list_tx, list_rx) = std::sync::mpsc::channel::<Result<Vec<larp_net::list::Listed>, String>>();
     // hits and deaths
     let mut last_hit: Option<(u32, u64, Instant)> = None;
@@ -452,6 +454,7 @@ fn main() {
                 if let Some(old) = ps5 { let _ = sock.send_to(&voice::release_ps5(), old); }
                 if hot_mic { log!("hot mic off (a new PS5 session)"); }
                 hot_mic = false;
+                hot_mic_ready = false;
                 pad_held = 0;
                 pad_wire = 0;
                 pad_edges = 0;
@@ -486,6 +489,9 @@ fn main() {
                     if let Some(p) = wire::get_pad(&b[5..]) {
                         pad_edges |= pad_presses(&mut pad_wire, p);
                         pad_held = p;
+                        // from a real PAD only: one with the hot-mic chord not all down arms it
+                        let chord = host::action("hotmic").map_or(0, |a| a.1);
+                        if chord != 0 && p & chord != chord { hot_mic_ready = true; }
                         pad_seen = Instant::now();
                     }
                 }
@@ -658,7 +664,10 @@ fn main() {
             if let Some(i) = browser.pad(edges, pad_held, host.texting(), &servers, &server) { inbox.push(i); }
             if browser.open || was_open { edges = 0; }
             // hot mic (FasterMP's action, R1 + Left on the PS5): talk without holding the touchpad, until pressed again
-            if host::pad_action(edges, pad_held, 0, host::action("hotmic").map_or(0, |a| a.1)) && !host.texting() {
+            let hot_chord = host::action("hotmic").map_or(0, |a| a.1);
+            let chord_pressed = host::pad_action(edges, pad_held, 0, hot_chord);
+            if chord_pressed && !hot_mic_ready { log!("hot mic chord held from before: let go and press again"); }
+            if chord_pressed && hot_mic_ready && !host.texting() {
                 hot_mic = !hot_mic;
                 log!("hot mic {}", if hot_mic { "on" } else { "off" });
                 if let (true, Some(to)) = (ps5_live, ps5) { let _ = sock.send_to(&wire::notify(if hot_mic { "Hot mic on" } else { "Hot mic off" }, 2500), to); }
