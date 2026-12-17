@@ -34,7 +34,7 @@ not access to the server window. Use Ctrl+C to shut down; `stop` is for a resour
 | `players` | none | Count, IDs, names and shortened public keys. |
 | `admin` | none or `list`; `add <player or fluxer:id>`; `remove <player, full public key or fluxer:id>` | Show admin count, file and online admins; grant to an online player or a Fluxer account; or revoke, including offline by key or account. |
 | `admins` | same as `admin` | Alias for all three operations. |
-| `anticheat` | none, `on`, or `off` | Show whether server-side god mode anticheat is enabled, or toggle it until restart. Admins bypass anticheat. |
+| `anticheat` | none, `on`, or `off` | Show whether server-side god mode anticheat is enabled (off by default), or toggle it until restart. Admins and resource-exempt players bypass anticheat. |
 
 ### Machine-readable status
 

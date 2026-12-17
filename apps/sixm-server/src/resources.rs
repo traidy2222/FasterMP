@@ -451,6 +451,7 @@ impl Drop for Cars {
     fn drop(&mut self) {
         self.0.stop_cars(&self.1);
         self.0.stop_join_zone(&self.1);
+        self.0.stop_anticheat_exempt(&self.1);
     }
 }
 
@@ -1340,6 +1341,8 @@ impl Host {
         let fleet = instance.clone();
         // The same token holds the start zone this resource chose, if it did.
         let holder = instance.clone();
+        // And any god mode anticheat exemptions held by this resource.
+        let anticheat_holder = instance.clone();
         vm.function("", "spawn_car", move |_, (id, model, options): (u32, String, Value)| {
             let (mut handoff, mut place, mut version) = (false, None, Some(0));
             if let Value::Table(t) = &options {
@@ -1398,6 +1401,14 @@ impl Host {
         vm.function("", "set_zone_ambient", move |_, (zone, on): (u32, bool)| { h.set_zone_ambient(zone, on); Ok(()) })?;
         let (h, admins) = (self.handle.clone(), self.admins.clone());
         vm.function("", "is_admin", move |_, id: u32| Ok(id == 0 || h.who(id, None).is_some_and(|(key, account)| admin_key(&admins, &key, account.as_ref()))))?;
+        let h = self.handle.clone();
+        vm.function("anticheat", "exempt", move |_, (id, on): (u32, bool)| {
+            Ok(h.set_anticheat_exempt(&anticheat_holder, id, on))
+        })?;
+        let h = self.handle.clone();
+        vm.function("anticheat", "note_heal", move |_, id: u32| {
+            Ok(h.note_anticheat_heal(id))
+        })?;
         // Which families of the F9 console's tools player `id` may use (`[console]`).
         let (h, admins) = (self.handle.clone(), self.admins.clone());
         vm.function("", "console_access", move |lua, id: u32| {

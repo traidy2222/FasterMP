@@ -384,6 +384,7 @@ pub fn apply(args: &mut Args, given: &ArgMatches, c: Config) {
     take!(resources);
     take!(empty_world);
     take!(first_join);
+    take!(anticheat);
     take!(introduce);
     take!(key);
     if let Some(w) = c.weather
@@ -397,11 +398,6 @@ pub fn apply(args: &mut Args, given: &ArgMatches, c: Config) {
         && !flag("no_ambient")
     {
         args.no_ambient = !a;
-    }
-    if let Some(ac) = c.anticheat
-        && !flag("no_anticheat")
-    {
-        args.no_anticheat = !ac;
     }
     if let Some(w) = c.wanted
         && !flag("no_wanted")
@@ -736,16 +732,16 @@ mod tests {
     }
 
     #[test]
-    fn anticheat_defaults_on_and_flags_win() {
+    fn anticheat_defaults_off_and_flags_win() {
         let state = |line: &[&str], text: &str| {
             let (mut a, m) = parse(line);
             apply(&mut a, &m, toml::from_str(text).unwrap());
-            !a.no_anticheat
+            a.anticheat
         };
-        assert!(state(&["sixm-server"], ""));
-        assert!(state(&["sixm-server"], TEMPLATE));
-        assert!(!state(&["sixm-server"], "anticheat = false\n"));
-        assert!(!state(&["sixm-server", "--no-anticheat"], "anticheat = true\n"));
+        assert!(!state(&["sixm-server"], ""));
+        assert!(!state(&["sixm-server"], TEMPLATE));
+        assert!(state(&["sixm-server"], "anticheat = true\n"));
+        assert!(state(&["sixm-server", "--anticheat"], "anticheat = false\n"));
         assert!(toml::from_str::<Config>("anticheat = \"yes\"").is_err());
     }
 

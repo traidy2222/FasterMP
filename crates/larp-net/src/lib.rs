@@ -3205,20 +3205,27 @@ mod tests {
         let admin_id = Identity::generate().unwrap();
         let admins = std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashSet::from([admin_id.public_hex()])));
         let options = server::ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), max_players: 8, anticheat: true, ..Default::default() };
+        assert!(!server::ServerOptions::default().anticheat, "anticheat must be opt-in by default");
         let server = rt.block_on(server::start_with_admins(options, None, admins, move |line| { let _ = log_tx.send(line); })).unwrap();
         server.handle().start_resource(Bundle::new("chat", vec![], Default::default()));
         let addr = server.addr.to_string();
 
-        // Enabled by default: a non-admin absorbing PvP damage without losing HP is kicked;
-        // a legit player and an admin with god mode both stay connected.
+        // When enabled: a non-admin absorbing PvP damage without losing HP/armour is kicked;
+        // a legit player, an armoured player, a resource-exempt non-admin, and an admin all stay connected.
         let attacker = Client::connect(&addr, "attacker", Identity::generate().unwrap()).unwrap();
         let cheater = Client::connect(&addr, "cheater", Identity::generate().unwrap()).unwrap();
         let legit = Client::connect(&addr, "legit", Identity::generate().unwrap()).unwrap();
+        let armoured = Client::connect(&addr, "armoured", Identity::generate().unwrap()).unwrap();
+        let protected = Client::connect(&addr, "protected", Identity::generate().unwrap()).unwrap();
         let admin = Client::connect(&addr, "admin", admin_id).unwrap();
-        let ic = wait_for(&cheater, |v| v.players.len() == 3).id.unwrap();
-        let il = wait_for(&legit, |v| v.players.len() == 3).id.unwrap();
-        let iadmin = wait_for(&admin, |v| v.players.len() == 3).id.unwrap();
-        wait_for(&attacker, |v| v.players.len() == 3);
+        let ic = wait_for(&cheater, |v| v.players.len() == 5).id.unwrap();
+        let il = wait_for(&legit, |v| v.players.len() == 5).id.unwrap();
+        let iarm = wait_for(&armoured, |v| v.players.len() == 5).id.unwrap();
+        let iprot = wait_for(&protected, |v| v.players.len() == 5).id.unwrap();
+        let iadmin = wait_for(&admin, |v| v.players.len() == 5).id.unwrap();
+        wait_for(&attacker, |v| v.players.len() == 5);
+        let res_token = std::sync::Arc::new(());
+        assert!(server.handle().set_anticheat_exempt(&res_token, iprot, true));
 
         // Wait past JOIN_GRACE (2s) while sending initial living states.
         let mut seq = 1u32;
@@ -3226,21 +3233,31 @@ mod tests {
             attacker.send_state(PlayerState { seq, pos: [0.0, 0.0, 0.0], health: 200, ..PlayerState::default() });
             cheater.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: 200, ..PlayerState::default() });
             legit.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: 200, ..PlayerState::default() });
+            armoured.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: 200, armour: Some(200.0), ..PlayerState::default() });
+            protected.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: 200, ..PlayerState::default() });
             admin.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: 5000, ..PlayerState::default() });
             seq += 1;
             std::thread::sleep(Duration::from_millis(500));
         }
 
-        // Hit cheater (stays at 200 HP), legit (loses HP normally), and admin (god mode + 5000 HP).
+        // Hit all five targets: cheater (stays at 200 HP), legit (loses HP),
+        // armoured (loses armour while HP stays 200), protected (resource-exempt non-admin),
+        // and admin (god mode + 5000 HP).
         let mut legit_hp = 200i16;
+        let mut arm_val = 200.0f32;
         for _ in 0..3 {
             attacker.impact(Impact::hit(ic, ImpactKind::Bullet, 65, 0x1234, [2.0, 0.0, 0.0]));
             attacker.impact(Impact::hit(il, ImpactKind::Bullet, 65, 0x1234, [2.0, 0.0, 0.0]));
+            attacker.impact(Impact::hit(iarm, ImpactKind::Bullet, 65, 0x1234, [2.0, 0.0, 0.0]));
+            attacker.impact(Impact::hit(iprot, ImpactKind::Bullet, 65, 0x1234, [2.0, 0.0, 0.0]));
             attacker.impact(Impact::hit(iadmin, ImpactKind::Bullet, 65, 0x1234, [2.0, 0.0, 0.0]));
             legit_hp = (legit_hp - 65).max(1);
+            arm_val = (arm_val - 65.0).max(0.0);
             for _ in 0..9 {
                 cheater.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: 200, ..PlayerState::default() });
                 legit.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: legit_hp, ..PlayerState::default() });
+                armoured.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: 200, armour: Some(arm_val), ..PlayerState::default() });
+                protected.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: 200, ..PlayerState::default() });
                 admin.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: 5000, ..PlayerState::default() });
                 seq += 1;
                 std::thread::sleep(Duration::from_millis(100));
@@ -3253,6 +3270,8 @@ mod tests {
         while std::time::Instant::now() < deadline {
             cheater.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: 200, ..PlayerState::default() });
             legit.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: legit_hp, ..PlayerState::default() });
+            armoured.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: 200, armour: Some(arm_val), ..PlayerState::default() });
+            protected.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: 200, ..PlayerState::default() });
             admin.send_state(PlayerState { seq, pos: [2.0, 0.0, 0.0], health: 5000, ..PlayerState::default() });
             seq += 1;
             if let Some(why) = cheater.events().into_iter().find_map(|e| match e {
@@ -3269,7 +3288,10 @@ mod tests {
             "expected god mode kick, got {kicked_reason:?}"
         );
         assert!(legit.view().status.starts_with("connected"), "legit player must stay connected: {}", legit.view().status);
+        assert!(armoured.view().status.starts_with("connected"), "armoured player must stay connected: {}", armoured.view().status);
+        assert!(protected.view().status.starts_with("connected"), "resource-exempt non-admin must stay connected: {}", protected.view().status);
         assert!(admin.view().status.starts_with("connected"), "admin must bypass anticheat: {}", admin.view().status);
+        server.handle().stop_anticheat_exempt(&res_token);
         let announced = event(&legit, |e| matches!(e, Event::Script { name, .. } if name == "chat:add"));
         assert_eq!(
             announced,
@@ -3307,7 +3329,7 @@ mod tests {
         }
         assert!(god2.view().status.starts_with("connected"), "disabled anticheat must not kick: {}", god2.view().status);
 
-        drop((attacker, cheater, legit, admin, god2, server));
+        drop((attacker, cheater, legit, armoured, protected, admin, god2, server));
     }
 
 }

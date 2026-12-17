@@ -19,6 +19,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -123,7 +124,7 @@ pub struct ServerOptions {
     /// `[console]`: who may use the F9 console's tools (all, by default).
     /// The server refuses a closed `share` and `drop` itself.
     pub console: crate::proto::ConsoleAccess,
-    /// Server-side god mode detection and kick (default: on).
+    /// Server-side god mode detection and kick (default: off; opt-in).
     pub anticheat: bool,
 }
 
@@ -217,7 +218,7 @@ pub fn reach(kind: ImpactKind) -> f32 {
 
 impl Default for ServerOptions {
     fn default() -> Self {
-        ServerOptions { console: Default::default(), bind: SocketAddr::from(([0, 0, 0, 0], crate::proto::DEFAULT_PORT)), max_players: 64, builds: BuildPolicy::default(), world: World::default(), cert: None, event_limit: Some(Limit::default()), character_names: None, introduce: None, behind_router: false, held: false, wanted: true, compact_voice: true, idle: true, fluxer: None, anticheat: true }
+        ServerOptions { console: Default::default(), bind: SocketAddr::from(([0, 0, 0, 0], crate::proto::DEFAULT_PORT)), max_players: 64, builds: BuildPolicy::default(), world: World::default(), cert: None, event_limit: Some(Limit::default()), character_names: None, introduce: None, behind_router: false, held: false, wanted: true, compact_voice: true, idle: true, fluxer: None, anticheat: false }
     }
 }
 
@@ -692,8 +693,9 @@ struct Hub {
     object_window: ObjectWindow,
     /// Every player runs their own people: no one is told to show another's.
     own_peds: bool,
-    /// Server-side god mode detection and kick.
-    anticheat: bool,
+    /// Server-side god mode detection and kick (shared atomic so hot paths
+    /// skip taking the admin lock when anticheat is off).
+    anticheat: Arc<AtomicBool>,
     next_id: u32,
     /// Each player's id, by key, for as long as the server runs: a player
     /// who comes back (a game reloaded, crashed or lost its network) gets
@@ -1888,16 +1890,41 @@ impl Handle {
 
     /// Whether server-side god mode anticheat is enabled.
     pub fn anticheat(&self) -> bool {
-        hub(&self.hub).anticheat
+        hub(&self.hub).anticheat.load(Ordering::Relaxed)
     }
 
     /// Turns server-side god mode anticheat on or off and clears in-flight suspicion state.
     pub fn set_anticheat(&self, enabled: bool) {
         let mut h = hub(&self.hub);
-        h.anticheat = enabled;
+        h.anticheat.store(enabled, Ordering::Relaxed);
         for p in h.peers.values_mut() {
             p.anticheat.reset();
         }
+    }
+
+    /// Marks or unmarks player `id` exempt from god mode anticheat on behalf of resource `holder`.
+    pub fn set_anticheat_exempt(&self, holder: &Arc<()>, id: u32, on: bool) -> bool {
+        let mut h = hub(&self.hub);
+        let Some(peer) = h.peers.get_mut(&id) else { return false };
+        peer.anticheat.set_exempt(holder, on, Instant::now());
+        true
+    }
+
+    /// Releases all god mode anticheat exemptions held by resource `holder`.
+    pub fn stop_anticheat_exempt(&self, holder: &Arc<()>) {
+        let now = Instant::now();
+        let mut h = hub(&self.hub);
+        for peer in h.peers.values_mut() {
+            peer.anticheat.release_holder(holder, now);
+        }
+    }
+
+    /// Notes a legitimate script-initiated heal for player `id` so it does not trip combat auto-heal.
+    pub fn note_anticheat_heal(&self, id: u32) -> bool {
+        let mut h = hub(&self.hub);
+        let Some(peer) = h.peers.get_mut(&id) else { return false };
+        peer.anticheat.note_heal(Instant::now());
+        true
     }
 
     /// Closes player `id`'s connection with `reason`.
@@ -1971,7 +1998,7 @@ pub async fn start_with_rules(options: ServerOptions, file: Option<std::path::Pa
         rules, bans, whitelist,
         object_window: ObjectWindow::default(),
         own_peds: false,
-        anticheat: options.anticheat,
+        anticheat: Arc::new(AtomicBool::new(options.anticheat)),
         next_id: 1,
         ids: std::collections::HashMap::new(),
         peers: BTreeMap::new(),
@@ -3139,6 +3166,7 @@ fn the_door_leaves_out_only_this_machines_own_and_private_addresses() {
 }
 
 async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: Log, max_players: usize, builds: BuildPolicy, roles: Roles) -> Result<(), Error> {
+    let anticheat = hub(&shared).anticheat.clone();
     let from = conn.remote_address();
     let late = || Error::Protocol("did not join in time".into());
     let (mut send, mut recv) = waiting.until(conn.accept_bi()).await.ok_or_else(late)?.map_err(|e| Error::Io(e.to_string()))?;
@@ -3677,11 +3705,13 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                         }
                         impact.damage = impact.damage.clamp(0, 10_000);
                         if send_to(&shared, owner, ServerMsg::Impact { from: id, impact }) && impact.damage > 0 {
-                            if matches!(impact.target, EntityRef::Player(target) if target == owner) {
+                            if matches!(impact.target, EntityRef::Player(target) if target == owner)
+                                && anticheat.load(Ordering::Relaxed)
+                            {
                                 // The admins before the hub, as a join takes them: never the other way round.
                                 let admins = roles.read().unwrap_or_else(|e| e.into_inner());
                                 let mut h = hub(&shared);
-                                if h.anticheat
+                                if h.anticheat.load(Ordering::Relaxed)
                                     && let Some(victim) = h.peers.get_mut(&owner)
                                     && !is_admin(&admins, &victim.info.key, victim.fluxer.as_ref())
                                 {
@@ -3921,9 +3951,10 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                         if let Some(o) = out { o.direct(&conn, Lane::Echo, bytes); } }
                     Some(Datagram::State { mut state, .. }) => {
                         moved = Some(Instant::now());
-                        let (kick, others) = {
+                        let others = {
                             // The admins before the hub, as a join takes them: never the other way round.
-                            let admins = roles.read().unwrap_or_else(|e| e.into_inner());
+                            // Skip the read lock altogether when anticheat is off.
+                            let admins = anticheat.load(Ordering::Relaxed).then(|| roles.read().unwrap_or_else(|e| e.into_inner()));
                             let mut h=hub(&shared);
                             let Some(peer)=h.peers.get(&id) else { continue };
                             if peer.conn.stable_id()!=conn.stable_id() || !state.pos.iter().all(|v|v.is_finite())
@@ -3960,72 +3991,66 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                                     *n=n.saturating_add(1);
                                 }
                             }
-                            let anticheat_on = h.anticheat;
-                            let has_chat = h.resources.contains_key("chat");
-                            let peer=h.peers.get_mut(&id).expect("same locked peer");
-                            let exempt = anticheat_on && is_admin(&admins, &peer.info.key, peer.fluxer.as_ref());
-                            drop(admins);
-                            let kick = if anticheat_on && !exempt {
-                                let rtt = peer.conn.rtt();
-                                peer.anticheat.on_state(Instant::now(), &state, rtt).and_then(|d| {
-                                    peer.anticheat.mark_kicked().then(|| (peer.conn.clone(), peer.info.name.clone(), has_chat, d))
-                                })
-                            } else {
-                                if exempt {
+                            if let Some(admins) = admins {
+                                let has_chat = h.resources.contains_key("chat");
+                                let peer = h.peers.get_mut(&id).expect("same locked peer");
+                                let admin = is_admin(&admins, &peer.info.key, peer.fluxer.as_ref());
+                                drop(admins);
+                                if admin {
                                     peer.anticheat.reset();
+                                } else if anticheat.load(Ordering::Relaxed)
+                                    && let Some(d) = peer.anticheat.on_state(Instant::now(), &state, peer.conn.rtt())
+                                    && peer.anticheat.mark_kicked()
+                                {
+                                    let (target_conn, name) = (peer.conn.clone(), peer.info.name.clone());
+                                    drop(h);
+                                    log(format!("#{id} kicked by anticheat: {}", d.detail()));
+                                    if has_chat {
+                                        broadcast(&shared, id, &anticheat::announcement(&name));
+                                    }
+                                    close_kicked(&target_conn, anticheat::KICK_REASON);
+                                    continue;
                                 }
-                                None
+                            }
+                            let peer=h.peers.get_mut(&id).expect("same locked peer");
+                            peer.seat=if admitted.is_some() { state.seat } else { crate::proto::NO_SEAT };
+                            peer.on_foot=state.vehicle==0 && state.flags & crate::proto::flags::IN_VEHICLE==0 && admitted.is_none();
+                            peer.alive=map_alive(&state);
+                            peer.raw_pose=Some((raw,Instant::now()));
+                            peer.last_state_seq=Some(state.seq);
+                            peer.mobility.sample(state.time, state.flags);
+                            if peer.seat_parent != admitted || !peer.alive || state.flags & crate::proto::flags::IN_VEHICLE == 0 {
+                                peer.wanted = None;
+                            }
+                            peer.seat_parent=admitted;
+                            let driving=crate::proto::flags::IN_VEHICLE | crate::proto::flags::DRIVER;
+                            peer.driver_at=(admitted.is_some() && state.seat == -1 && state.flags & driving == driving).then(Instant::now);
+                            if let (Some(car),Some(at))=(admitted,peer.driver_at) {
+                                peer.driver_hold=Some((car,at));
+                            } else if (state.vehicle==0 && state.flags & crate::proto::flags::IN_VEHICLE==0)
+                                || (admitted.is_some() && state.seat>=0) {
+                                peer.driver_hold=None;
+                            } // An unresolved link is not proof the previous driver exited.
+                            peer.passenger_at=(admitted.is_some() && state.seat>=0).then(Instant::now);
+                            peer.car=(state.vehicle!=0 && state.flags & crate::proto::flags::IN_VEHICLE!=0)
+                                .then(|| (state.vehicle, state.seat==-1 && state.flags & driving==driving, state.seat, Instant::now()));
+                            peer.pos=Some(state.pos);
+                            peer.weapon=state.weapon;
+                            peer.heading=state.heading;
+                            let before=peer.things_ready;
+                            peer.things_ready=things::pose(before,peer.alive);
+                            if peer.things.is_some() && before!=peer.things_ready {
+                                if peer.things_ready!=Some(true) { h.retire_things(id); }
+                                h.sync_things();
+                            }
+                            // Standing still: one now and then (crate::idle). The
+                            // server's own record above is kept up all the same.
+                            let beat = match idle.state(&state, Instant::now()) {
+                                Go::Hold => continue,
+                                go => go == Go::Beat,
                             };
-                            if kick.is_some() {
-                                (kick, Vec::new())
-                            } else {
-                                peer.seat=if admitted.is_some() { state.seat } else { crate::proto::NO_SEAT };
-                                peer.on_foot=state.vehicle==0 && state.flags & crate::proto::flags::IN_VEHICLE==0 && admitted.is_none();
-                                peer.alive=map_alive(&state);
-                                peer.raw_pose=Some((raw,Instant::now()));
-                                peer.last_state_seq=Some(state.seq);
-                                peer.mobility.sample(state.time, state.flags);
-                                if peer.seat_parent != admitted || !peer.alive || state.flags & crate::proto::flags::IN_VEHICLE == 0 {
-                                    peer.wanted = None;
-                                }
-                                peer.seat_parent=admitted;
-                                let driving=crate::proto::flags::IN_VEHICLE | crate::proto::flags::DRIVER;
-                                peer.driver_at=(admitted.is_some() && state.seat == -1 && state.flags & driving == driving).then(Instant::now);
-                                if let (Some(car),Some(at))=(admitted,peer.driver_at) {
-                                    peer.driver_hold=Some((car,at));
-                                } else if (state.vehicle==0 && state.flags & crate::proto::flags::IN_VEHICLE==0)
-                                    || (admitted.is_some() && state.seat>=0) {
-                                    peer.driver_hold=None;
-                                } // An unresolved link is not proof the previous driver exited.
-                                peer.passenger_at=(admitted.is_some() && state.seat>=0).then(Instant::now);
-                                peer.car=(state.vehicle!=0 && state.flags & crate::proto::flags::IN_VEHICLE!=0)
-                                    .then(|| (state.vehicle, state.seat==-1 && state.flags & driving==driving, state.seat, Instant::now()));
-                                peer.pos=Some(state.pos);
-                                peer.weapon=state.weapon;
-                                peer.heading=state.heading;
-                                let before=peer.things_ready;
-                                peer.things_ready=things::pose(before,peer.alive);
-                                if peer.things.is_some() && before!=peer.things_ready {
-                                    if peer.things_ready!=Some(true) { h.retire_things(id); }
-                                    h.sync_things();
-                                }
-                                // Standing still: one now and then (crate::idle). The
-                                // server's own record above is kept up all the same.
-                                let beat = match idle.state(&state, Instant::now()) {
-                                    Go::Hold => continue,
-                                    go => go == Go::Beat,
-                                };
-                                (None, h.hearing(&state,id,beat))
-                            }
+                            h.hearing(&state,id,beat)
                         };
-                        if let Some((target_conn, name, has_chat, detection)) = kick {
-                            log(format!("#{id} kicked by anticheat: {}", detection.detail()));
-                            if has_chat {
-                                broadcast(&shared, id, &anticheat::announcement(&name));
-                            }
-                            close_kicked(&target_conn, anticheat::KICK_REASON);
-                            continue;
-                        }
                         relay_to(others, || Datagram::State { from: id, state }.encode(),
                             |o, out| o.send(Kind::State(Thing::Player(id), said(&state)), out));
                     }

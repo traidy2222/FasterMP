@@ -2889,3 +2889,37 @@ server_scripts = ['server.luau']
     drop((host, server));
     let _ = std::fs::remove_dir_all(base);
 }
+
+#[test]
+fn anticheat_resource_api_exempts_and_notes_heal() {
+    let base = std::env::temp_dir().join(format!("sixm-ac-api-{}", std::process::id()));
+    let root = base.join("resources");
+    let res = root.join("guard");
+    std::fs::create_dir_all(&res).unwrap();
+    std::fs::write(res.join("resource.toml"), "version = '1'\nserver_scripts = ['server.luau']\n").unwrap();
+    std::fs::write(
+        res.join("server.luau"),
+        "assert(anticheat.exempt(9999, true) == false)\n\
+         assert(anticheat.note_heal(9999) == false)\n\
+         on('player_joined', function(p)\n\
+             assert(anticheat.exempt(p.id, true) == true)\n\
+             assert(anticheat.note_heal(p.id) == true)\n\
+             net.emit(p.id, 'guard:ok', true)\n\
+         end)\n",
+    )
+    .unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let options = ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), anticheat: true, ..Default::default() };
+    let server = rt.block_on(start(options, |_| {})).unwrap();
+    let host = Resources::start(&server, root, Admins::default(), |_| {});
+    let addr = server.addr.to_string();
+    let c = Client::connect(&addr, "protected", Identity::generate().unwrap()).unwrap();
+    until("guard:ok", || {
+        c.events().into_iter().any(|e| matches!(e, Event::Script { name, .. } if name == "guard:ok"))
+    });
+    // Stopping the resource releases its exemptions cleanly.
+    assert!(host.console("stop guard").contains("stopped"));
+    c.close();
+    drop((host, server));
+    let _ = std::fs::remove_dir_all(base);
+}
