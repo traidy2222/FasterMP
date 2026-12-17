@@ -439,7 +439,7 @@ fn main(m: Mod, provider: *const ()) {
         low_fps::part(frame, "drive", || drive::tick(&ticker));
         timed(&ticker, "spawns", || tick(&ticker));
         timed(&ticker, "net", || net::tick(&ticker));
-        if discord::available() { discord::sample(net::joined(), story::active(&ticker)); }
+        if discord::available() { discord::sample(net::joined(), story::active(&ticker), net::discord()); }
         timed(&ticker, "tp", || tp::tick(&ticker));
         noclip::tick(&ticker);
         sky_cam::tick(&ticker);
@@ -873,7 +873,8 @@ pub(crate) fn command(m: &Mod, line: &str) -> Result<String, String> {
         "save" => free_save::command(m, w.next()),
         "discord" if discord::available() => match (w.next(), w.next()) {
             (Some(arg @ ("on" | "off")), None) => discord::save(m, arg == "on"),
-            _ => Err("discord on|off".into()),
+            (Some("servers"), Some(arg @ ("on" | "off"))) => discord::save_servers(m, arg == "on"),
+            _ => Err("discord on|off, or discord servers on|off".into()),
         },
         "bind" => keys::command(m, w.next(), w.next()),
         "rebinds" | "settings" => {menu::open_rebinds(m,line.split_whitespace().next()==Some("rebinds"));Ok("FasterMP settings opened.".into())},
