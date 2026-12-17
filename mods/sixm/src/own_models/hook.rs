@@ -283,6 +283,18 @@ fn drained(page: usize, within: Duration) -> bool {
 static LOOKING: AtomicBool = AtomicBool::new(false);
 /// A search ran and didn't find it.
 static NOT_THERE: AtomicBool = AtomicBool::new(false);
+/// The search's thread, joined before the mod unloads ([`join_search`]): a thread left running
+/// would come back into this DLL's code after it is gone.
+static SEARCH: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> = std::sync::Mutex::new(None);
+
+/// Before the mod unloads: waits for a search still running (it ends by itself: one pass over
+/// the regions).
+pub(super) fn join_search() {
+    let handle = SEARCH.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(h) = handle {
+        let _ = h.join();
+    }
+}
 
 /// The game, as found already: under larp's name for it, or by `pool`'s search at load (matched
 /// by the game's own code, under any runner's name or none). Never searches memory here: this runs
@@ -296,15 +308,20 @@ fn base() -> Result<usize, String> {
     if NOT_THERE.load(Ordering::Acquire) {
         return Err("the game isn't found: this runner loads it where FasterMP can't see it, or it's another build".into());
     }
-    if !LOOKING.swap(true, Ordering::AcqRel) {
-        std::thread::spawn(|| {
+    if !super::unloading() && !LOOKING.swap(true, Ordering::AcqRel) {
+        let mut slot = SEARCH.lock().unwrap_or_else(|e| e.into_inner());
+        // A search that ended earlier: its thread is done, joined at once.
+        if let Some(old) = slot.take() {
+            let _ = old.join();
+        }
+        *slot = Some(std::thread::spawn(|| {
             let found = crate::pool::title_if_there().is_some();
             NOT_THERE.store(!found, Ordering::Release);
             LOOKING.store(false, Ordering::Release);
             if found {
                 super::wake();
             }
-        });
+        }));
     }
     Err("the game isn't found yet; looking for it (the server's models go on by themselves once it is; for yours, `models on` again)".into())
 }
