@@ -2468,14 +2468,15 @@ mod tests {
     }
 
     #[test]
-    fn models_and_sounds_go_only_to_a_game_that_takes_them() {
+    fn sounds_go_only_to_a_game_that_takes_them() {
         let dir = std::env::temp_dir().join(format!("sixm-stream-safe-{}", std::process::id()));
         let res = dir.join("res");
         std::fs::create_dir_all(res.join("stream").join("music")).unwrap();
-        let model = streams::model::encode(&[streams::model::tests::diamond(0, 0)]).unwrap();
         let sound = streams::sound::tests::tone(2, 0.4);
         std::fs::write(res.join("stream").join("blips.ztd"), little_ztd()).unwrap();
-        std::fs::write(res.join("stream").join("kiosk.s6mo"), &model).unwrap();
+        // A model file left in `stream/` (models go in the manifest's list): it stays on the
+        // server, and the rest is offered as before.
+        std::fs::write(res.join("stream").join("kiosk.s6mo"), b"S6MO\x01\x00\x01\x00").unwrap();
         std::fs::write(res.join("stream").join("music").join("intro.opus"), &sound).unwrap();
         let (_rt, server, addr) = serve();
         let store = server.handle().streams();
@@ -2494,14 +2495,13 @@ mod tests {
         // A game from before: the texture alone, and in.
         let older = Client::connect_streaming_textures(&addr, "older", Identity::generate().unwrap(), dir.join("older")).unwrap();
         assert!(wait_for(&older, |v| v.id.is_some()).id.is_some());
-        assert_eq!(wait_for(&older, |v| v.id.is_some()).mod_bits & (world::STREAM_MODELS | world::STREAM_SOUNDS), 0);
+        assert_eq!(wait_for(&older, |v| v.id.is_some()).mod_bits & world::STREAM_SOUNDS, 0);
         assert_eq!(take(&older), vec![("blips.ztd".to_owned(), little_ztd())]);
-        // A game that takes them: all three, whole.
+        // A game that takes sounds: the texture and the sound, whole.
         let newer = Client::connect_streaming(&addr, "newer", Identity::generate().unwrap(), None, None, false, dir.join("newer")).unwrap();
-        assert_ne!(wait_for(&newer, |v| v.id.is_some()).mod_bits & (world::STREAM_MODELS | world::STREAM_SOUNDS), 0);
+        assert_ne!(wait_for(&newer, |v| v.id.is_some()).mod_bits & world::STREAM_SOUNDS, 0);
         assert_eq!(take(&newer), vec![
             ("blips.ztd".to_owned(), little_ztd()),
-            ("kiosk.s6mo".to_owned(), model.clone()),
             ("music/intro.opus".to_owned(), sound.clone()),
         ]);
         drop((older, newer));
@@ -2547,11 +2547,10 @@ mod tests {
         assert_eq!(offered("a.yft", &[0, 255, 254]), Ok(0), "so do the cars of a resource made for another server");
         assert_eq!(offered("a.rpf", &little_ztd()), Ok(0), "an archive is never sent");
         assert_eq!(offered("a.awc", &[1, 2, 3]), Ok(0), "nor a sound of the game's");
-        // FasterMP's own kinds are offered, whole and good, or the resource does not start.
-        let model = streams::model::encode(&[streams::model::tests::diamond(0, 0)]).unwrap();
-        assert_eq!(offered("a.s6mo", &model), Ok(1));
-        assert!(offered("a.s6mo", &model[..model.len() - 1]).is_err(), "a model cut short");
-        assert!(offered("a.s6mo", &little_ztd()).is_err());
+        // A model file stays on the server, whatever is in it: models go in the manifest's list.
+        assert_eq!(offered("a.s6mo", b"S6MO\x01\x00\x01\x00"), Ok(0), "a model file stays on the server");
+        assert_eq!(offered("a.s6mo", &little_ztd()), Ok(0));
+        // FasterMP's own sounds are offered, whole and good, or the resource does not start.
         let sound = streams::sound::tests::tone(1, 0.2);
         assert_eq!(offered("a.opus", &sound), Ok(1));
         assert!(offered("a.opus", &sound[..sound.len() - 1]).is_err(), "a sound cut short");

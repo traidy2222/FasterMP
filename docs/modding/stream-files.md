@@ -6,38 +6,29 @@ executing or approving downloads. Handle players with no content gracefully:
 a player who refused the files, or whose game already drew the texture, sees
 the game's own.
 
-What is sent is [explained for hosts](../hosting/stream-files.md). Three kinds
+What is sent is [explained for hosts](../hosting/stream-files.md). Two kinds
 are sent:
 
 - `.ztd`, a texture dictionary. It replaces a game texture of the same name for
   the player until their game restarts. A name the game does not have is not
   added. The game reads it with its own code.
-- `.s6mo`, a FasterMP model (below).
 - `.opus`, a sound (below).
 
 Any other file in `stream/` is left on the server. In particular, game model,
 clothing and sound files (`.zdr`, `.zft`, `.zdd`, `.awc` and the like) are never
 sent: the game's own parsers would read them, and they are not built for files
-from strangers. A model or a sound goes only to a game that says it uses them.
-No game does yet: the server checks and lists them now, and a later build of the
-game uses them.
+from strangers. A model file (`.s6mo`) stays on the server too: a server's
+models go in the resource's `models` list
+([own models from a server](own-models.md#from-a-server)). A sound goes only to
+a game that says it uses them. No game does yet: the server checks and lists
+them now, and a later build of the game uses them.
 
 Use short ASCII names (letters, digits, underscore, hyphen), one extension.
 Example: stream/liveries/police.ztd. No links or archives. Up to 8
 components, 80 bytes each, 180 bytes relative; 1,024 files across all
-resources, 128 MB each (16 MB for a model, 32 MB for a sound), 16 GB total.
+resources, 128 MB each (32 MB for a sound), 16 GB total.
 Empty files are rejected. SHA-256 checks integrity only. Never treat cached
 bytes as trusted.
-
-## Models (`.s6mo`)
-
-Version 2 of the [own models](own-models.md) file: plain numbers, no game
-structure. It holds, for each stock part it changes, the part's detail level
-and number, the SHA-256 and length of the stock corner and triangle blocks, the
-part's box, your corners (position, unit normal, colour) and your triangles. The
-same rules as own models apply: no more corners or triangles than the stock
-part, every corner inside the box. Every number is checked on the server and
-again in the player's game, and bytes after the last part are refused.
 
 ## Sounds (`.opus`)
 

@@ -23,8 +23,13 @@ before it is used:
 | Kind | Read by | What becomes of it |
 |---|---|---|
 | `.ztd` texture | The game (header checked) | Replaces a game texture of the same name. The one exception, kept from before: textures are simple and needed for liveries. |
-| `.s6mo` model | `streams::model` | FasterMP writes its corners and triangles into the stock part it names (own models). |
 | `.opus` sound | `streams::sound`, then the Opus decoder voice chat uses | FasterMP plays it through its own audio output. |
+
+Models are not sent through `stream/`. A server's models already have one route,
+the resource's `models` list ([own models](../modding/own-models.md#from-a-server)),
+with its own checks and caps (8 files and 2 MiB per resource, 64 parts per
+file). One route and one format keep a model file meaning one thing. A `.s6mo`
+left in `stream/` stays on the server, like any other file that isn't sent.
 
 Every check runs twice: on the server when the resource starts (so the host sees
 the reason) and in the player's game before use (a server can be modified).
@@ -34,27 +39,23 @@ in FasterMP's data folder.
 
 ## Old and new games
 
-Models go only to a game that offers `world::STREAM_MODELS`, and sounds only to
-one that offers `world::STREAM_SOUNDS`. Every other game is offered the kinds it
-takes, at least the textures, as before, so an older game never sees a kind it
-doesn't know (it would refuse the whole catalogue). Servers accept both bits
-now. A game withholds each until it uses that kind.
+Sounds go only to a game that offers `world::STREAM_SOUNDS`. Every other game is
+offered the textures, as before, so an older game never sees a kind it doesn't
+know (it would refuse the whole catalogue). Servers accept the bit now. A game
+withholds it until it plays sounds.
 
 ## What each kind needs before games take it
 
-1. **Models.** Hand staged `.s6mo` files to `own_models::serve` (as `models =`
-   in `resource.toml` does today), then offer the bit. The download replaces the
-   2 MiB bundle limit for big models.
-2. **Clothes.** Clothes are models of a person's parts. They use `.s6mo` with
-   people's stock parts as targets, plus `.ztd` for their textures. The loader
-   must first learn the layout of a person's parts (they are bound to bones),
-   the same work car parts need. Until then the loader refuses them, as it
-   refuses car parts.
-3. **Sounds.** A player of staged `.opus` files on FasterMP's own output, with a
+1. **Clothes.** Clothes are models of a person's parts. They would go through
+   the same `models` list, with people's stock parts as targets, plus `.ztd` for
+   their textures. The loader must first learn the layout of a person's parts
+   (they are bound to bones), the same work car parts need. Until then the
+   loader refuses them, as it refuses car parts.
+2. **Sounds.** A player of staged `.opus` files on FasterMP's own output, with a
    script API to play a sound at a place or for a player, its own volume setting
    and a limit on how many play at once.
 
-Each one is its own pull request, and each turns on only its own bit.
+Each one is its own pull request.
 
 ## Not covered
 
