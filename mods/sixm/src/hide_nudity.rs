@@ -2,10 +2,12 @@
 //! `hide-nudity.txt` is kept. Nothing is sent: other players see what each
 //! player chose.
 //!
-//! Once a second, everyone the game has made (other players, shared and
+//! Twice a second, the people the game has made (other players, shared and
 //! script characters, the crowd), but this player, is looked over, and the
 //! nude get a t-shirt and bottoms (see `outfit::cover`). They keep their own
-//! model, skin, face and hair. Turned off, what was put on comes off again.
+//! model, skin, face and hair. Turned off, what was put on comes off again;
+//! a nude man's genitals, taken off under the bottoms, come back only when he
+//! is made again.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -51,12 +53,12 @@ fn keep(dir: &std::path::Path, on: bool) -> std::io::Result<()> {
     }
 }
 
-const LOOK_AGAIN: Duration = Duration::from_secs(1);
+const LOOK_AGAIN: Duration = Duration::from_millis(500);
 
 /// When everyone was last looked over, and whether it was on then.
 static LOOKED: Mutex<(Option<Instant>, bool)> = Mutex::new((None, false));
 
-/// Once a second while on: the nude dressed. Once when turned off: what was
+/// Twice a second while on: the nude dressed. Once when turned off: what was
 /// put on taken off again.
 pub(crate) fn tick(m: &Mod) {
     let now = Instant::now();

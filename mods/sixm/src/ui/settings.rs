@@ -430,10 +430,13 @@ impl State {
         if ui.checkbox(&mut hidden, "Hide nudity").changed() {
             actions.push(Action::HideNudity(hidden));
         }
-        hint(
-            ui,
-            "Nude players and characters wear a t-shirt and shorts or pants, and keep their own skin, face and hair. Only on your screen.",
-        );
+        ui.horizontal_wrapped(|ui| {
+            hint(
+                ui,
+                "Nude players and characters wear a t-shirt and shorts or pants, and keep their own skin, face and hair. Only on your screen.",
+            );
+            ui.label(RichText::new("- Experimental").small().strong().color(LIME));
+        });
 
         group(ui, "Online", false);
         if let Some(mut on) = g.discord && ui.checkbox(&mut on, "Show FasterMP on Discord").changed() {
