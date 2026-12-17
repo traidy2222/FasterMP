@@ -1671,6 +1671,8 @@ struct Runtime {
     /// Whether the last `input.block` call to the game was taken (logged once
     /// per change, not each frame).
     block_taken: Option<bool>,
+    /// The game's own HUD as the scripts last heard of it (`hud_changed`).
+    hud_visible: Option<bool>,
 }
 
 /// The runtime, behind a lock: larp calls a mod's ticks from whichever
@@ -1888,6 +1890,14 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<View>, local_server: 
         }
         for e in std::mem::take(&mut rt.queue) {
             rt.event(m, client, e);
+        }
+        // The game's own HUD came or went: `hud_changed(visible)`. Hidden until
+        // it is first seen, and a moment it can't be read changes nothing.
+        if let Some(visible) = crate::money_hud::hud_visible() {
+            if visible != rt.hud_visible.unwrap_or(false) {
+                rt.fire_all(m, "hud_changed", &[Json::from(visible)]);
+            }
+            rt.hud_visible = Some(visible);
         }
         // No connection (disconnected, joining another): nothing of the last
         // server's runs.
@@ -3535,6 +3545,7 @@ impl Runtime {
         vm.function("input", "action_key", move |_, id: String| {
             Ok(crate::keys::resource_key(&names,&id))
         })?;
+        vm.function("hud", "visible", |_, ()| Ok(crate::money_hud::hud_visible()))?;
         vm.function("input", "overlay_busy", |_, ()| {
             Ok(holding_input() || console::is_open() || crate::menu::is_open()
                 || crate::nui::captures_game_input())

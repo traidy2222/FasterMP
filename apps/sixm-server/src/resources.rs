@@ -21,6 +21,9 @@
 //! common ones (`docs/resources.md` has them all):
 //! - `net.emit(target, name, ...)`: an event to player `target`'s client
 //!   scripts (-1: everyone's);
+//! - `net.limit(name, count, ms)`: each player may send event `name` at
+//!   most `count` times in any `ms`; more are dropped and the resources
+//!   hear `net_limited(player, name)` ([`event_limits`]);
 //! - `players()`, `player(id)` (`{id, name, key, pos}`), `notice(id, text)`,
 //!   `kick(id, reason)`, `is_admin(id)` (the console, id 0, is);
 //! - `store.get(key)`, `store.set(key, value)`: kept between runs.
@@ -80,6 +83,7 @@ mod areas;
 mod projection;
 mod doors;
 mod player_data;
+mod event_limits;
 
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
@@ -455,6 +459,7 @@ impl Drop for Cars {
     fn drop(&mut self) {
         self.0.stop_cars(&self.1);
         self.0.stop_join_zone(&self.1);
+        self.0.stop_anticheat_exempt(&self.1);
     }
 }
 
@@ -465,6 +470,8 @@ struct Running {
     vm: std::rc::Rc<Vm>,
     manifest: Manifest,
     has_client: bool,
+    /// This running copy's number, for what it holds in [`Host::limits`].
+    owner: u64,
 }
 
 struct Host {
@@ -492,6 +499,10 @@ struct Host {
     refusal_log: std::cell::RefCell<RefusalLog>,
     /// Shared player data (`player_data`), sent once a turn.
     player_data: std::rc::Rc<std::cell::RefCell<player_data::PlayerData>>,
+    /// The scripts' limits on players' events (`net.limit`).
+    limits: std::rc::Rc<std::cell::RefCell<event_limits::EventLimits>>,
+    /// The last number given to a running copy of a resource.
+    last_owner: u64,
 }
 
 /// A path in a manifest: relative, inside the resource.
@@ -780,6 +791,8 @@ impl Host {
             commands: Default::default(),
             refusal_log: Default::default(),
             player_data: Default::default(),
+            limits: Default::default(),
+            last_owner: 0,
         }
     }
 
@@ -886,6 +899,7 @@ impl Host {
                 self.send_player_data();
                 let gone = self.player_data.borrow_mut().left(p.id, &p.key);
                 self.send(gone);
+                self.limits.borrow_mut().left(p.id);
             }
             In::Died { player, killer, weapon } => {
                 let p = player_json(&player, None, self.handle.zone(player.id), None, None);
@@ -900,6 +914,16 @@ impl Host {
                 self.fire_all("player_respawned", &[p]);
             }
             In::Event { from, name, args, .. } => {
+                // Dropped before any resource hears it; not a kick.
+                let over = self.limits.borrow_mut().check(from, &name, Instant::now());
+                if let Some(over) = over {
+                    if over.report {
+                        (self.log)(format!("#{from} sent event {} faster than a resource's limit: dropping", log_event_name(&name)));
+                        self.fire_all("net_limited", &[Json::from(from), Json::from(name)]);
+                    }
+                    self.do_later();
+                    return;
+                }
                 let mut heard = false;
                 for (rname, r) in &self.running {
                     if r.vm.listens(&name) {
@@ -1146,6 +1170,8 @@ impl Host {
                 self.calls.withdraw(name);
                 r.lease.seal();
                 r.vm.fire("resource_stopping", &[]);
+                // After its last callback, which may still set a limit.
+                self.limits.borrow_mut().stopped(r.owner);
                 r.db.stop();
                 if r.has_client {
                     self.handle.stop_resource(name);
@@ -1166,6 +1192,8 @@ impl Host {
             return format!("`{name}` is no resource name (letters, digits, - and _)");
         }
         let dir = self.dir.join(name);
+        self.last_owner += 1;
+        let owner = self.last_owner;
         let loaded = (|| -> Result<Running, String> {
             let (manifest, fx) = match fivem::file(&dir) {
                 Some(file) => fivem::load(&dir, file).map(|(m, fx)| (m, Some(fx)))?,
@@ -1185,7 +1213,7 @@ impl Host {
             vm.join(&self.calls);
             let lease = self.world.load(name)?;
             let cars = Cars(self.handle.clone(), Arc::new(()));
-            self.api(&vm, cars.1.clone())?;
+            self.api(&vm, cars.1.clone(), owner)?;
             if fx.is_none(){ areas::bind(&vm, lease.0.clone(), self.handle.clone())?; }
             let db = self.db.bind(&vm)?;
             store_api(&vm, dir.join("store.json"))?;
@@ -1233,6 +1261,7 @@ impl Host {
                 manifest,
                 has_client,
                 _cars: cars,
+                owner,
             })
         })();
         match loaded {
@@ -1243,6 +1272,8 @@ impl Host {
                     self.calls.withdraw(name);
                     old.lease.seal();
                     old.vm.fire("resource_stopping", &[]);
+                    // After its last callback, which may still set a limit.
+                    self.limits.borrow_mut().stopped(old.owner);
                     old.db.stop();
                 }
                 if had_client && !r.has_client {
@@ -1267,7 +1298,11 @@ impl Host {
                 }
                 what
             }
-            Err(e) => format!("{name} not started: {e}"),
+            Err(e) => {
+                // What its scripts set before they failed goes with them.
+                self.limits.borrow_mut().stopped(owner);
+                format!("{name} not started: {e}")
+            }
         }
     }
 
@@ -1282,7 +1317,7 @@ impl Host {
     }
 
     /// The server's functions for a resource's scripts.
-    fn api(&self, vm: &Vm, instance: Arc<()>) -> Result<(), String> {
+    fn api(&self, vm: &Vm, instance: Arc<()>, owner: u64) -> Result<(), String> {
         doors::bind(vm, self.doors.clone(), self.handle.world().empty_world)?;
         if vm.name() == VOICE_RESOURCE {
             let h = self.handle.clone();
@@ -1346,6 +1381,19 @@ impl Host {
         })?;
         let data = self.player_data.clone();
         vm.function("player_data", "is_private", move |_, (id, key): (u32, String)| Ok(data.borrow().is_private(id, &key)))?;
+        let limits = self.limits.clone();
+        vm.function("net", "limit", move |_, (name, count, ms): (Value, Value, Value)| {
+            let fail = |why: &str| mlua::Error::runtime(format!("net.limit: {why}"));
+            let Value::String(name) = name else { return Err(fail("the event's name is a string")) };
+            let name = name.to_str().map_err(|_| fail("the event's name is UTF-8 text"))?.to_owned();
+            if count.is_nil() {
+                return Ok(limits.borrow_mut().clear(owner, &name));
+            }
+            let count = whole(&count).and_then(|n| u32::try_from(n).ok()).ok_or_else(|| fail("count is a whole number, or nil to take the limit away"))?;
+            let ms = whole(&ms).ok_or_else(|| fail("ms is a whole number of milliseconds"))?;
+            limits.borrow_mut().set(owner, &name, count, ms).map_err(|why| fail(&why))?;
+            Ok(true)
+        })?;
         let h = self.handle.clone();
         vm.function("", "players", move |lua, ()| {
             let list: Vec<Json> = h.players().iter().map(|p| {
@@ -1403,6 +1451,8 @@ impl Host {
         let fleet = instance.clone();
         // The same token holds the start zone this resource chose, if it did.
         let holder = instance.clone();
+        // And any god mode anticheat exemptions held by this resource.
+        let anticheat_holder = instance.clone();
         vm.function("", "spawn_car", move |_, (id, model, options): (u32, String, Value)| {
             let (mut handoff, mut place, mut version) = (false, None, Some(0));
             if let Value::Table(t) = &options {
@@ -1461,6 +1511,14 @@ impl Host {
         vm.function("", "set_zone_ambient", move |_, (zone, on): (u32, bool)| { h.set_zone_ambient(zone, on); Ok(()) })?;
         let (h, admins) = (self.handle.clone(), self.admins.clone());
         vm.function("", "is_admin", move |_, id: u32| Ok(id == 0 || h.who(id, None).is_some_and(|(key, account)| admin_key(&admins, &key, account.as_ref()))))?;
+        let h = self.handle.clone();
+        vm.function("anticheat", "exempt", move |_, (id, on): (u32, bool)| {
+            Ok(h.set_anticheat_exempt(&anticheat_holder, id, on))
+        })?;
+        let h = self.handle.clone();
+        vm.function("anticheat", "note_heal", move |_, id: u32| {
+            Ok(h.note_anticheat_heal(id))
+        })?;
         // Which families of the F9 console's tools player `id` may use (`[console]`).
         let (h, admins) = (self.handle.clone(), self.admins.clone());
         vm.function("", "console_access", move |lua, id: u32| {
@@ -1609,6 +1667,15 @@ impl CarLooks {
 }
 
 /// The looks `car_looks` hands a script, in the shape `set_car_looks` takes.
+/// A Lua number that is a whole number from 0.
+fn whole(v: &Value) -> Option<u64> {
+    match *v {
+        Value::Integer(n) => u64::try_from(n).ok(),
+        Value::Number(n) if n.fract() == 0.0 && (0.0..=u64::MAX as f64).contains(&n) => Some(n as u64),
+        _ => None,
+    }
+}
+
 fn car_looks_json(looks: &larp_net::proto::VehicleLooks) -> Json {
     let hex = |v: u32| Json::from(format!("{v:x}"));
     let mut out = serde_json::json!({
