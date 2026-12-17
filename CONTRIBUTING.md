@@ -45,7 +45,8 @@ Big changes are welcome: they just land as a few smaller pull requests rather th
   never reaches `main`.
 - **Rebased on current `main`** and green in CI before review.
 - **Say how you tested it in the game.** For anything that changes what other players see (sync, combat,
-  vehicles, traffic), tell us how many players, for how long, on which runner, and post any crash logs.
+  vehicles, traffic), tell us how many players, for how long, on which runner, and post any crash logs
+  (remove your Windows user name, folder paths, IP addresses and keys from them first).
   For large sync changes the maintainers will also run a crowd test and can set up a test slot with players.
 
 If you aren't sure how to split something, open an issue or ask in the Fluxer first: we're happy to help.
