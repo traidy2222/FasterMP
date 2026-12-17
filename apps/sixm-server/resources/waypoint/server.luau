@@ -92,7 +92,8 @@ end)
 net.on("waypoint:ask", function(src, action, target, seq, x, y, z)
     local p = player(src)
     if not p or now() < (cooldown[src] or 0) then return end
-    cooldown[src] = now() + 1
+    -- Coordinates are straight moves an admin may make one after another.
+    cooldown[src] = now() + (if action == "coords" then 0.2 else 1)
     if not ready(p) then return notice(src, "This works in free roam, once you have joined.") end
     if action ~= "share" and action ~= "travel" and action ~= "go" and action ~= "coords" then return end
     local role = if action == "share" then access.share elseif action == "coords" then access.coords else access.travel

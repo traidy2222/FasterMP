@@ -4076,11 +4076,18 @@ impl Runtime {
                 return Err(mlua::Error::runtime("not a place"));
             }
             // No sky camera, and no longer than finding the ground takes.
-            let direct = match opts {
+            let direct = match &opts {
                 Some(o) => o.get::<Option<bool>>("direct")?.unwrap_or(false),
                 None => false,
             };
-            if ground == Some(true) {
+            // Exactly there at once: no trip at all (`/tp x y z`).
+            let exact = match &opts {
+                Some(o) => o.get::<Option<bool>>("exact")?.unwrap_or(false),
+                None => false,
+            };
+            if exact {
+                crate::tp::ask_exact(x, y, z);
+            } else if ground == Some(true) {
                 crate::tp::ask_ground(x, y, direct, &from);
             } else {
                 crate::tp::ask_at(x, y, z, direct, &from);

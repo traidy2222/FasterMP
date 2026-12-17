@@ -633,6 +633,40 @@ pub(crate) fn ask_ground(x: f32, y: f32, direct: bool, from: &str) {
     *PLACE.lock().unwrap_or_else(PoisonError::into_inner) = Some((Vector3::new(x, y, 0.), true, direct, from.to_owned()));
 }
 
+/// A place to be put at once (`/tp x y z`), with when it was asked, kept for
+/// [`tick`]. None of a trip's stages: no sky camera, no freeze, no ground
+/// search and no going back. The player, or the car they drive alone, goes
+/// to exactly there, and falls from there if it is in the air.
+static EXACT: Mutex<Option<(Vector3, Instant)>> = Mutex::new(None);
+
+pub fn ask_exact(x: f32, y: f32, z: f32) {
+    *EXACT.lock().unwrap_or_else(PoisonError::into_inner) = Some((Vector3::new(x, y, z), Instant::now()));
+}
+
+/// [`ask_exact`]: `Ok(false)` while still getting out of a car that can't
+/// come along (a passenger, or other players on board).
+fn jump(m: &Mod, to: Vector3) -> Result<bool, String> {
+    // A trip under way holds the player and would put them back.
+    if busy() { return Err("still teleporting".into()); }
+    let me = game::player_ped(m).ok_or("no player")?;
+    let mut body = me;
+    if game::in_any_vehicle(m, me) != Some(false) {
+        let car = world::vehicle_of(m, me).ok_or("wait for a confirmed seat")?;
+        let alone = net::view().and_then(|v| driver(m, &v, me, car))
+            .is_some_and(|r| matches!(r, Route::Solo { .. }));
+        if !alone {
+            world::stop(m, me);
+            return Ok(false);
+        }
+        body = car;
+    }
+    request(m, to);
+    world::set_velocity(m, body, Vector3::default());
+    world::set_coords_no_offset(m, body, to).ok_or("could not move")?;
+    m.log(&format!("tp: straight to {to}"));
+    Ok(true)
+}
+
 /// Drops a place `from` asked for that has not started yet: a race's move
 /// to the grid once the racer has left it, or its script stopped.
 pub(crate) fn drop_asked(from: &str) {
@@ -780,6 +814,18 @@ pub fn tick(m: &Mod) {
         match go(m, &who) {
             Ok(done) => crate::ui::notify(&m, &done, 3000),
             Err(e) => crate::ui::notify(&m, &e, 4000),
+        }
+    }
+    let exact = EXACT.lock().unwrap_or_else(PoisonError::into_inner).take();
+    if let Some((to, since)) = exact {
+        match jump(m, to) {
+            Ok(true) => {}
+            Ok(false) if since.elapsed() < GET_OUT => {
+                // Unless a newer place was asked for meanwhile.
+                EXACT.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert((to, since));
+            }
+            Ok(false) => crate::ui::notify(m, "could not confirm exit", 4000),
+            Err(e) => crate::ui::notify(m, &e, 4000),
         }
     }
     let place = PLACE.lock().unwrap_or_else(PoisonError::into_inner).take();

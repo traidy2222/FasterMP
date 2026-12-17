@@ -380,11 +380,14 @@ fn coordinates_need_the_right_and_keep_their_height() {
     // An old server says nothing of coords: not allowed.
     let vm = tp_client(None);
     assert_eq!(asked_place(&vm, "1 2 3").1, Json::Null);
-    // Allowed: the answer moves me to the exact height, with no marker.
+    // Allowed: the answer moves me straight to the exact height, with no
+    // marker and no trip, even while the game reports one under way (it
+    // refuses that itself).
     let vm = tp_client(Some(json!({"admin": true, "player": true, "coords": true})));
     vm.load(
         "to",
-        "function teleport.to(x, y, z, ground) went_to = {x, y, z, ground} end",
+        "function teleport.to(x, y, z, ground, opts) went_to = {x, y, z, ground, opts.exact, opts.direct} end
+         function teleport.busy() return true end",
     )
     .unwrap();
     assert_eq!(place_of(&vm, "1 2 300"), json!(["coords", 1, 2, 300]));
@@ -399,7 +402,7 @@ fn coordinates_need_the_right_and_keep_their_height() {
     );
     assert_eq!(
         vm.eval("return went_to").unwrap(),
-        json!([1, 2, 300, false])
+        json!([1, 2, 300, false, true, true])
     );
     // A place the server didn't echo back is not used.
     vm.load("reset", "went_to = nil").unwrap();

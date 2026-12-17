@@ -77,7 +77,8 @@ net.on("waypoint:ok", function(n, token, x, y, z)
     local a = pending
     if not a or n ~= a.seq or token ~= a.token then return end
     pending = nil
-    if now() >= a.expires or not available() or teleport.busy() then return end
+    -- Coordinates don't wait for a trip: the game says if one is under way.
+    if now() >= a.expires or not available() or (teleport.busy() and not a.coords) then return end
     if not (echoed(a.x,x) and echoed(a.y,y) and echoed(a.z,z)) then return end
     if a.coords then
         -- Coordinates: no marker to compare with.
@@ -86,8 +87,10 @@ net.on("waypoint:ok", function(n, token, x, y, z)
         if px ~= a.x or py ~= a.y or pz ~= a.z then return ui.notify("Your marker has moved. Try again.") end
     elseif not invite or invite.token ~= token or now() >= invite.expires then return end
     if token ~= 0 then settle(nil) end
-    -- Coordinates keep the height given, as in Minecraft; a marker has none.
-    teleport.to(a.x,a.y,a.z,not a.coords)
+    -- Coordinates go straight there at the height given, as in Minecraft:
+    -- no sky camera and no trip. An older game ignores `exact`.
+    if a.coords then return teleport.to(a.x,a.y,a.z,false,{exact=true, direct=true}) end
+    teleport.to(a.x,a.y,a.z,true)
 end)
 
 local function cancel()
@@ -153,7 +156,6 @@ local function coords(args)
         if rights.admin then return ui.notify("This server has turned off /tp to coordinates.") end
         return ui.notify("Only an admin can teleport to coordinates.")
     end
-    if teleport.busy() then return ui.notify("You are already on your way.") end
     local at, here = {}, nil
     for i = 1, 3 do
         local n, relative = coord(args[i])
