@@ -7,10 +7,8 @@
 //! A panel with no title (chat lines fading while the box is closed) has
 //! only a faint backing, as FiveM's chat has.
 
-use std::sync::Arc;
-
 use larp_mod_api::{Band, Panel, Surface};
-use sixm_egui::egui::{self, Color32, FontId, Galley, Pos2, Rect, Stroke, vec2};
+use sixm_egui::egui::{self, Color32, FontId, Pos2, Rect, Stroke, vec2};
 
 use super::browser::{INK, LIME, LINE, MUTE, SOFT};
 
@@ -185,19 +183,6 @@ fn card(painter: &egui::Painter, rect: Rect, fade: f32) {
         .rect_filled(rect, ROUND, alpha(LIME));
 }
 
-/// The small letter-spaced capitals over a card's text, as the page's kicker.
-fn kicker(painter: &egui::Painter, text: &str, colour: Color32) -> Arc<Galley> {
-    let mut job = egui::text::LayoutJob::default();
-    let format = egui::TextFormat {
-        font_id: FontId::proportional(10.5),
-        color: colour,
-        extra_letter_spacing: 1.5,
-        ..Default::default()
-    };
-    job.append(text, 0.0, format);
-    painter.layout_job(job)
-}
-
 /// The note that sixm is loaded and how the browser opens, where the
 /// left panels go; `fade` from 1 (shown) to 0 (gone).
 pub fn notice(ui: &egui::Ui, key: &str, fade: f32) {
@@ -262,7 +247,7 @@ impl Toast {
 /// The most notifications shown at once; older ones go first.
 const TOASTS: usize = 4;
 
-/// Adds a notification: `sixm:` before it goes (the card says FasterMP), and
+/// Adds a notification: `sixm:` before it goes (the card is ours anyway), and
 /// the same one again only shows longer.
 pub fn add_toast(toasts: &mut Vec<Toast>, text: &str, ms: u32) {
     let text = strip_prefix(text).chars().take(300).collect::<String>();
@@ -321,15 +306,14 @@ pub fn toasts(ui: &egui::Ui, toasts: &[Toast]) {
             continue;
         }
         let alpha = |c: Color32| c.gamma_multiply(fade);
-        let label = kicker(painter, "FASTERMP", alpha(MUTE));
         let text = painter.layout(
             toast.text.clone(),
             body.clone(),
             alpha(INK),
             widest - INSET - CARD_PAD,
         );
-        let width = toast_width(text.size().x.max(label.size().x), widest);
-        let height = CARD_PAD_Y + label.size().y + 3.0 + text.size().y + CARD_PAD_Y;
+        let width = toast_width(text.size().x, widest);
+        let height = CARD_PAD_Y + text.size().y + CARD_PAD_Y;
         // Slides in from the right as it fades in.
         let slide = (1.0 - fade) * 24.0;
         let rect = Rect::from_min_size(
@@ -339,9 +323,7 @@ pub fn toasts(ui: &egui::Ui, toasts: &[Toast]) {
         .round();
         card(painter, rect, fade);
         let at = egui::pos2(rect.left() + INSET, rect.top() + CARD_PAD_Y);
-        let under = at + vec2(0.0, label.size().y + 3.0);
-        painter.galley(at, label, Color32::WHITE);
-        painter.galley(under, text, Color32::WHITE);
+        painter.galley(at, text, Color32::WHITE);
         // The time left: a hairline along the bottom edge, round at its corners.
         let age = now.duration_since(toast.from).as_secs_f32();
         let left = (1.0 - age / toast.lasts.as_secs_f32()).clamp(0.0, 1.0);
