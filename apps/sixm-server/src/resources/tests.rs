@@ -183,7 +183,7 @@ fn the_chat_resource_routes_lines() {
     let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let l = log.clone();
     let resources = Resources::start(&server, shipped(), Admins::default(), move |line| l.lock().unwrap().push(line));
-    assert!(resources.console("resources").contains("chat 1.5: running, sent to players"), "{}", resources.console("resources"));
+    assert!(resources.console("resources").contains("chat 1.6: running, sent to players"), "{}", resources.console("resources"));
     let addr = server.addr.to_string();
 
     let a = Client::connect(&addr, "alice", Identity::generate().unwrap()).unwrap();

@@ -3285,6 +3285,14 @@ impl Runtime {
         // Whether this player wants IDs by names in text chat (the settings).
         if name == crate::chat_ids::RESOURCE {
             vm.function("chat", "show_ids", |_, ()| Ok(crate::chat_ids::shown()))?;
+            // Whether this player wants swearing starred out, and a line
+            // with it starred out.
+            vm.function("chat", "filter_swearing", |_, ()| {
+                Ok(crate::chat_filter::on())
+            })?;
+            vm.function("chat", "masked", |_, text: String| {
+                Ok(larp_net::names::masked(&text).into_owned())
+            })?;
             // Admins' tags, for their nameplates.
             vm.function("chat", "set_tags", |_, list: Table| {
                 crate::nameplates::set_tags(&list);

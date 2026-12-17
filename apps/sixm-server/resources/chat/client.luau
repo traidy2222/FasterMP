@@ -72,6 +72,33 @@ local function show_ids(): boolean
 	return type(chat) == "table" and type(chat.show_ids) == "function" and chat.show_ids() == true
 end
 
+-- Whether swearing is starred out (the settings), asked as `show_ids` is.
+-- A game that can't star it out filters nothing.
+local function filtering(): boolean
+	return type(chat) == "table" and type(chat.filter_swearing) == "function" and type(chat.masked) == "function"
+		and chat.filter_swearing() == true
+end
+
+-- Texts with their swearing starred out, kept: lines are drawn many times
+-- a second and never change.
+local masks: { [string]: string } = {}
+local mask_count = 0
+local function masked(text: string): string
+	local out = masks[text]
+	if out == nil then
+		if mask_count >= KEEP * 8 then
+			masks, mask_count = {}, 0
+		end
+		out = chat.masked(text)
+		if type(out) ~= "string" then
+			out = text
+		end
+		masks[text] = out
+		mask_count += 1
+	end
+	return out
+end
+
 -- `name` with player `id`'s ID by it, as "Ann #5"; nil if `id` is no player's.
 local function tagged(name: string, id: any): string?
 	if type(id) ~= "number" or id < 1 or id % 1 ~= 0 or name == "#" .. id then
@@ -86,11 +113,13 @@ local function named(before: string, name: string, id: any, after: string, color
 	return { text = before .. name .. after, color = color, with_id = tag and (before .. tag .. after) }
 end
 
--- A line's pieces as shown: with IDs by names when `ids`.
-local function as_shown(pieces: { Piece }, ids: boolean): { Piece }
+-- A line's pieces as shown: with IDs by names when `ids`, swearing
+-- starred out when `filter`.
+local function as_shown(pieces: { Piece }, ids: boolean, filter: boolean): { Piece }
 	local out = {}
 	for _, p in pieces do
-		table.insert(out, { text = if ids and p.with_id then p.with_id else p.text, color = p.color, bold = p.bold })
+		local text = if ids and p.with_id then p.with_id else p.text
+		table.insert(out, { text = if filter then masked(text) else text, color = p.color, bold = p.bold })
 	end
 	return out
 end
@@ -731,9 +760,10 @@ local function draw()
 	local t = now()
 	local all = {}
 	local ids = show_ids()
+	local filter = filtering()
 	for _, l in lines do
 		if open or t - l.at < FADE then
-			for _, r in rows(as_shown(l.pieces, ids), COLUMNS) do
+			for _, r in rows(as_shown(l.pieces, ids, filter), COLUMNS) do
 				table.insert(all, r)
 			end
 		end
@@ -797,11 +827,12 @@ local function draw_web()
     local interactive = open and web
     local max = interactive and ROWS_OPEN or ROWS_CLOSED
     local ids = show_ids()
+    local filter = filtering()
     for i = #lines, 1, -1 do
         if #view >= max then break end
-        if interactive or t - lines[i].at < FADE then table.insert(view, 1, as_shown(lines[i].pieces, ids)) end
+        if interactive or t - lines[i].at < FADE then table.insert(view, 1, as_shown(lines[i].pieces, ids, filter)) end
     end
-    local key = tostring(serial) .. ":" .. tostring(#view) .. ":" .. tostring(interactive) .. ":" .. tostring(ids)
+    local key = tostring(serial) .. ":" .. tostring(#view) .. ":" .. tostring(interactive) .. ":" .. tostring(ids) .. ":" .. tostring(filter)
     if key == last_web then return end
     local history, commands = {}, {}
     if interactive then
