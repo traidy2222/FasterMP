@@ -458,24 +458,65 @@ impl Write for Sliced {
     }
 }
 
-/// [`addresses`], with the lookup on a thread of its own: it can't be called
-/// off, so it is left to end by itself when the setup is.
-fn resolve(url: &Url, setup: &Setup) -> Result<Vec<SocketAddr>, String> {
-    let Host::Name(name) = &url.host else { return addresses(url) };
+/// Lookups and connects that can't be called off run on helper threads the
+/// fetch stops waiting for; at most this many are alive at once, so a station
+/// that keeps being set again can't pile them up.
+pub const MOST_HELPERS: usize = 8;
+static HELPERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// How many helper threads are alive.
+pub fn helpers() -> usize {
+    HELPERS.load(Ordering::Acquire)
+}
+
+/// Counts a helper thread while it lives.
+struct Helper;
+
+impl Helper {
+    fn take() -> Result<Self, String> {
+        HELPERS
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < MOST_HELPERS).then_some(n + 1))
+            .map(|_| Helper)
+            .map_err(|_| "too many lookups and connects still ending; trying again later".into())
+    }
+}
+
+impl Drop for Helper {
+    fn drop(&mut self) {
+        HELPERS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Runs `work` on a counted helper thread and waits for it in slices, so a
+/// stop or the setup's deadline ends the wait within [`SLICE`]; the thread
+/// then ends by itself (its own step has a time limit).
+fn on_helper<T: Send + 'static>(name: &str, setup: &Setup, work: impl FnOnce() -> T + Send + 'static) -> Result<Option<T>, String> {
+    let helper = Helper::take()?;
     let (tx, rx) = mpsc::channel();
-    let (n, port) = (name.clone(), url.port);
     std::thread::Builder::new()
-        .name("sixm-station-dns".into())
+        .name(name.into())
         .spawn(move || {
-            let _ = tx.send((n.as_str(), port).to_socket_addrs().map(|a| a.collect::<Vec<_>>()));
+            let _helper = helper;
+            let _ = tx.send(work());
         })
         .map_err(|e| e.to_string())?;
     loop {
-        match rx.recv_timeout(setup.left(Instant::now(), Duration::from_millis(100))?) {
-            Ok(Ok(found)) => return checked(found),
-            Ok(Err(_)) | Err(RecvTimeoutError::Disconnected) => return Err(format!("{name} was not found")),
+        match rx.recv_timeout(setup.left(Instant::now(), SLICE)?) {
+            Ok(done) => return Ok(Some(done)),
+            Err(RecvTimeoutError::Disconnected) => return Ok(None),
             Err(RecvTimeoutError::Timeout) => {}
         }
+    }
+}
+
+/// [`addresses`], with the lookup on a helper thread: it can't be called
+/// off, so it is left to end by itself when the setup is.
+fn resolve(url: &Url, setup: &Setup) -> Result<Vec<SocketAddr>, String> {
+    let Host::Name(name) = &url.host else { return addresses(url) };
+    let (n, port) = (name.clone(), url.port);
+    match on_helper("sixm-station-dns", setup, move || (n.as_str(), port).to_socket_addrs().map(|a| a.collect::<Vec<_>>()))? {
+        Some(Ok(found)) => checked(found),
+        _ => Err(format!("{name} was not found")),
     }
 }
 
@@ -484,12 +525,16 @@ fn connect(url: &Url, at: &[SocketAddr], setup: &Arc<Setup>) -> Result<Box<dyn C
     let mut last = String::from("no address");
     let mut tcp = None;
     for a in at {
-        match TcpStream::connect_timeout(a, setup.left(Instant::now(), CONNECT)?) {
-            Ok(s) => {
+        // On a helper: a stop ends the wait within a slice, and the connect
+        // itself gives up after its own time.
+        let (a, step) = (*a, setup.left(Instant::now(), CONNECT)?);
+        match on_helper("sixm-station-connect", setup, move || TcpStream::connect_timeout(&a, step))? {
+            Some(Ok(s)) => {
                 tcp = Some(s);
                 break;
             }
-            Err(e) => last = e.to_string(),
+            Some(Err(e)) => last = e.to_string(),
+            None => last = "the connect ended without an answer".into(),
         }
     }
     let tcp = tcp.ok_or_else(|| format!("could not connect: {last}"))?;
@@ -579,6 +624,28 @@ fn open_from(mut url: Url, setup: &Arc<Setup>, find: &dyn Fn(&Url, &Setup) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stop_ends_the_wait_on_a_helper_and_the_helper_ends_by_itself() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let setup = Setup::new(Instant::now() + SETUP, stop.clone());
+        let (started, stopper) = (Instant::now(), stop.clone());
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            stopper.store(true, Ordering::Release);
+        });
+        // A step that can't be called off: it takes 1.5 s whatever happens.
+        let got = on_helper("test-helper", &setup, || std::thread::sleep(Duration::from_millis(1500)));
+        assert!(got.is_err(), "a stop is an error, not an answer");
+        assert!(started.elapsed() < Duration::from_millis(600), "ended {:?} in", started.elapsed());
+        // The helper still counts while its step runs, and not after.
+        assert!(helpers() >= 1);
+        let until = Instant::now() + Duration::from_secs(5);
+        while helpers() > 0 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(helpers() < MOST_HELPERS);
+    }
 
     #[test]
     fn addresses_are_read_and_odd_ones_refused() {
