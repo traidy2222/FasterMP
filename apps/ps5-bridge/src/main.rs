@@ -118,6 +118,13 @@ fn put_name(b: &mut Vec<u8>, name: &str, max: usize) {
     b.extend_from_slice(n);
 }
 
+/// The buttons in PAD mask `p` that are pressed now: down in `p`, up in the PAD before it (`wire`), which it becomes.
+fn pad_presses(wire: &mut u32, p: u32) -> u32 {
+    let pressed = p & !*wire;
+    *wire = p;
+    pressed
+}
+
 struct Args { loader: Option<String>, update: bool, exit_after: Option<Duration>, feed: bool, open_mic: bool, ps5_voice: bool, server: String, name: String, key: PathBuf, listen: String, fp: Option<String>, build: Option<u32>, ps5: Option<SocketAddr>, companion: Option<String>, list: String, cache: PathBuf }
 
 fn args() -> Result<Args, String> {
@@ -323,7 +330,10 @@ fn main() {
     let mut serials = [0u16; 2];
     let mut panels: [Option<host::Panel>; 2] = [None, None];
     let mut notices: std::collections::VecDeque<String> = Default::default();
-    let mut pad_held = 0u32;      // buttons held, newest PAD
+    let mut pad_held = 0u32;      // buttons held, newest PAD; 0 once PAD has been quiet for 1 s
+    // the newest PAD as it came, for presses only: kept over a quiet spell, so a button still held when PAD comes
+    // back is no new press. All set at the start and for a new session: a button must be let go and pressed there.
+    let mut pad_wire = u32::MAX;
     let mut pad_seen = Instant::now() - Duration::from_secs(60); // when the newest PAD came
     let mut pad_edges = 0u32;     // pressed since the last script tick
     let mut last_host_tick = Instant::now();
@@ -443,6 +453,8 @@ fn main() {
                 if hot_mic { log!("hot mic off (a new PS5 session)"); }
                 hot_mic = false;
                 pad_held = 0;
+                pad_wire = u32::MAX;
+                pad_edges = 0;
                 #[cfg(feature = "voice-link")]
                 { speak_flag = (false, Instant::now() - Duration::from_secs(1)); }
             }
@@ -472,7 +484,7 @@ fn main() {
                 }
                 wire::T_PAD => {
                     if let Some(p) = wire::get_pad(&b[5..]) {
-                        pad_edges |= p & !pad_held;
+                        pad_edges |= pad_presses(&mut pad_wire, p);
                         pad_held = p;
                         pad_seen = Instant::now();
                     }
@@ -896,6 +908,18 @@ impl Browser {
 
 #[cfg(test)]
 mod tests {
+    use super::pad_presses;
+    #[test]
+    fn a_button_held_through_a_quiet_spell_is_no_new_press() {
+        let mut wire = u32::MAX; // start or a new session: nothing counts until let go
+        assert_eq!(pad_presses(&mut wire, 0x800), 0);
+        assert_eq!(pad_presses(&mut wire, 0), 0);
+        assert_eq!(pad_presses(&mut wire, 0x800), 0x800);
+        // PAD goes quiet with the button down (the held state expires elsewhere), then comes back still down
+        assert_eq!(pad_presses(&mut wire, 0x800), 0);
+        assert_eq!(pad_presses(&mut wire, 0x880), 0x080);
+    }
+
     #[test]
     fn a_name_is_cut_on_a_character() {
         let mut b = Vec::new();
