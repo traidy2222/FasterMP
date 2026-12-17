@@ -2171,6 +2171,7 @@ pub fn stop_all(m: &Mod) {
         for n in names {
             rt.stop(m, &n);
         }
+        rt.shared.borrow_mut().player_data.clear();
         rt.player_blips.clear(m);
         rt.race_marks.clear(m);
         rt.map_marks.clear(m);
@@ -2427,6 +2428,10 @@ impl Runtime {
         let mut s = self.shared.borrow_mut();
         s.out.clear();
         s.typed.clear();
+        // The previous server's player data, private values included: the
+        // next server's resources must never read it. The old receiver's
+        // disconnect event is dropped on a switch, so it can't do this.
+        s.player_data.clear();
     }
 
     fn event(&mut self, m: &Mod, client: Option<&Client>, e: Event) {
@@ -4682,6 +4687,25 @@ mod input_tests {
         rt.wanted.insert("chat".into(), "same".into());
         rt.finish_change(|_, _| unreachable!());
         assert_eq!(rt.wanted.len(), 1);
+    }
+
+    #[test]
+    fn a_server_change_forgets_the_old_servers_player_data() {
+        use super::Runtime;
+        use serde_json::json;
+        let mut rt = Runtime::default();
+        let set = [json!("set"), json!(4), json!("salary"), json!(4200)];
+        rt.shared.borrow_mut().player_data.apply(&set);
+        assert!(rt.shared.borrow().player_data.get(4, "salary").is_some());
+        // Switching servers: the old receiver's disconnect never arrives.
+        rt.change_server();
+        rt.finish_change(|_, _| {});
+        assert!(rt.shared.borrow().player_data.get(4, "salary").is_none(),
+            "the next server's resources must not read the previous server's values");
+        // What the new server sends after the switch is kept.
+        rt.shared.borrow_mut().player_data.apply(&[json!("set"), json!(4), json!("job"), json!("taxi")]);
+        rt.finish_change(|_, _| unreachable!());
+        assert!(rt.shared.borrow().player_data.get(4, "job").is_some());
     }
 
     use super::{
