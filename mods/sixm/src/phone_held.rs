@@ -1,10 +1,18 @@
-//! The phone in the player's hand, as the MOBILE natives report it: a
-//! read-only probe (`gamephone held`). The natives' layouts are from the
-//! disassembly only; what their state numbers mean is still to be learnt,
-//! which is what the log here is for. Nothing is written to the game.
+//! The phone in the player's hand, as the MOBILE natives report it. Read
+//! only: nothing here writes to the game.
+//!
+//! Each tick the player's phone state is read once and kept, for scripts
+//! (`phone.state()`, the `phone_state` event). `gamephone held` reads every
+//! phone native once, and `gamephone held log on` logs them on each change:
+//! the probe the state names below came from.
+//!
+//! The state, one live run on build 194 (on foot, offline, 2026-12-16): -1
+//! no phone in hand, 9 out on the home screen or an app's screen, 13 the
+//! camera, 5 putting it away after back, 0 then 4 (about 2 s later) a call
+//! from Contacts until it ended. Other numbers may come: they have no name.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
 use larp_mod_api::{Mod, game, script::mobile};
 
@@ -23,6 +31,60 @@ pub struct Held {
 
 static LOGGING: AtomicBool = AtomicBool::new(false);
 static LAST: Mutex<Option<Held>> = Mutex::new(None);
+
+/// No state read yet (no player, or the native could not be called).
+const UNKNOWN: i64 = i64::MIN;
+/// The player's phone state as last read.
+static NOW: AtomicI64 = AtomicI64::new(UNKNOWN);
+/// The state scripts were last told of.
+static TOLD: AtomicI64 = AtomicI64::new(UNKNOWN);
+
+/// A state's name, for the numbers seen in the game.
+pub fn name(state: i32) -> Option<&'static str> {
+    match state {
+        -1 => Some("away"),
+        9 => Some("home"),
+        13 => Some("camera"),
+        5 => Some("closing"),
+        0 => Some("calling"),
+        4 => Some("call"),
+        _ => None,
+    }
+}
+
+/// The player's phone state as last read: None before the first read.
+pub fn state() -> Option<i32> {
+    match NOW.load(Ordering::Acquire) {
+        UNKNOWN => None,
+        v => Some(v as i32),
+    }
+}
+
+/// What to tell scripts, from the state they were told and the state now:
+/// the new state when it changed. The first state read is not a change.
+fn change(told: i64, now: i64) -> (i64, Option<i32>) {
+    if now == UNKNOWN || now == told {
+        (told, None)
+    } else if told == UNKNOWN {
+        (now, None)
+    } else {
+        (now, Some(now as i32))
+    }
+}
+
+/// The state, once each time it changed since the last call (for the
+/// `phone_state` event).
+pub fn take_change() -> Option<i32> {
+    let (told, new) = change(TOLD.load(Ordering::Acquire), NOW.load(Ordering::Acquire));
+    TOLD.store(told, Ordering::Release);
+    new
+}
+
+/// The state as if read from the game (tests of the script functions).
+#[cfg(test)]
+pub fn set_read(state: Option<i32>) {
+    NOW.store(state.map_or(UNKNOWN, i64::from), Ordering::Release);
+}
 
 fn read(m: &Mod) -> Option<Held> {
     let ped = game::player_ped(m)?;
@@ -56,8 +118,13 @@ pub fn line(h: &Held) -> String {
     )
 }
 
-/// Each tick while logging: a line in the log when anything changed.
+/// Each tick: the state for scripts, and while logging a line in the log
+/// when anything changed.
 pub fn tick(m: &Mod) {
+    if let Some(s) = game::player_ped(m).and_then(|p| mobile::get_mobile_phone_state_for_ped(m, p))
+    {
+        NOW.store(i64::from(s), Ordering::Release);
+    }
     if !LOGGING.load(Ordering::Acquire) {
         return;
     }
@@ -79,5 +146,30 @@ pub fn command(m: &Mod, args: &[&str]) -> Result<String, String> {
             Ok(format!("phone held: changes to the log {on}"))
         }
         _ => Err("gamephone held [log on|off]".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_first_state_is_no_change_and_each_new_one_is_told_once() {
+        assert_eq!(change(UNKNOWN, UNKNOWN), (UNKNOWN, None));
+        assert_eq!(change(UNKNOWN, -1), (-1, None));
+        assert_eq!(change(-1, -1), (-1, None));
+        assert_eq!(change(-1, 9), (9, Some(9)));
+        assert_eq!(change(9, 9), (9, None));
+        assert_eq!(change(9, UNKNOWN), (9, None));
+        assert_eq!(change(9, 13), (13, Some(13)));
+    }
+
+    #[test]
+    fn names_only_for_the_states_seen() {
+        assert_eq!(name(-1), Some("away"));
+        assert_eq!(name(9), Some("home"));
+        assert_eq!(name(13), Some("camera"));
+        assert_eq!(name(4), Some("call"));
+        assert_eq!(name(7), None);
     }
 }

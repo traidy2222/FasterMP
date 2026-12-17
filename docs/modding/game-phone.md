@@ -73,6 +73,7 @@ stops.
 
 | Function | Arguments | Result and limits |
 |---|---|---|
+| `phone.state` | none | The phone in the player's hand: its state number and name (see [below](#the-phone-in-hand)). |
 | `phone.available` | none | Boolean: this build's phone can be changed. Check it first. |
 | `phone.app_add` | `name, words, icon?, screen?` | The new tile's id. `name` is your key for it; `words` its name on the home screen; `icon` a stock app whose icon it shows; `screen` the stock app whose screen it opens (without one, a launch opens nothing and comes as a `taken` event). Up to 12 apps. Shows from the next time the phone opens. |
 | `phone.app_remove` | `name` | Boolean: there was such an app. |
@@ -107,6 +108,37 @@ stops.
 On a borrowed Settings screen the rows are: 0 and 1 the two rows (1 opens
 the list page when the app has one), 2 the section title (it cannot be
 chosen), 3 and 4 the extra rows.
+
+## The phone in hand
+
+The phone's screens are one half; the other is the phone as a thing in the
+player's hand. `phone.state()` gives its state, and the `phone_state` event
+comes each time it changes (once per change, before that frame's `tick`).
+Both work without the screen hook (`phone.available()` false) and only read:
+nothing here opens, closes or changes the phone.
+
+```lua
+on("phone_state", function(state, name)
+    if name == "camera" then
+        -- the player is taking a photo
+    elseif name == "away" then
+        -- the phone is put away
+    end
+end)
+```
+
+| State | Name | When |
+|---|---|---|
+| -1 | `away` | no phone in hand |
+| 9 | `home` | out, on the home screen or an app's screen |
+| 13 | `camera` | the Camera app |
+| 5 | `closing` | being put away after back |
+| 0 | `calling` | a contact was picked to call |
+| 4 | `call` | about 2 s later, until the call ends |
+
+These are from one run on foot on build 194. The game has other states:
+their numbers come with a nil name. A call someone answers, the phone in a
+car and other apps have not been tried yet.
 
 ## Labels of the screens
 
