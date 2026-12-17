@@ -383,6 +383,12 @@ fn main(m: Mod, provider: *const ()) {
     let ticker = m.clone();
     let mut checked = false;
     m.on_tick(move || {
+        // Once a game frame: a runner that ticks more often (larp, once per
+        // script collection) would have the whole of sixm run twice a frame.
+        let game_frame = ticker.call(larp_mod_api::natives::GET_FRAME_COUNT, &larp_mod_api::Args::new()).map(|r| r.uint());
+        if !low_fps::first_in_frame(game_frame) {
+            return;
+        }
         net::begin_frame();
         let frame = low_fps::begin();
         let _working = crash_place::Working::now();
@@ -898,6 +904,7 @@ pub(crate) fn command(m: &Mod, line: &str) -> Result<String, String> {
         "ui" => ui::command(m, w.next(), w.next()),
         "update" => Ok(update::command(m, w.next())),
         "nameplates" => Ok(nameplates::command(w.next())),
+        "costs" => Ok(low_fps::command()),
         "objects" => Ok(objects::report(net::view().as_deref())),
         "slowtime" => slow_time::command(m),
         "crashcam" => crash_cam::command(m),

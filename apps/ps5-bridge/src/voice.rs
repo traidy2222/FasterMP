@@ -7,8 +7,13 @@
 //! headset plugged into it). The server decides who hears whom (range,
 //! zones); nothing is recorded.
 #![allow(dead_code)]
+#[cfg(all(feature = "voice", feature = "voice-link"))]
+compile_error!("features voice (the laptop's sound card) and voice-link (the PS5 through Leonida Duo) are exclusive");
+#[cfg(feature = "voice")]
 use cpal::{FromSample, Sample, SampleFormat, SizedSample, traits::{DeviceTrait, HostTrait, StreamTrait}};
-use larp_net::{Client, proto::{LEGACY_VOICE_LEN, MAX_OPUS_VOICE, OPUS_VOICE_MARKER, voice_extension}};
+#[cfg(feature = "voice")]
+type Stream = cpal::Stream;
+use larp_net::{Client, proto::{LEGACY_VOICE_LEN, MAX_OPUS_VOICE, OPUS_VOICE_MARKER, compact_voice, voice_extension}};
 use opus_pure::{Application, OpusEncoder, OpusDecoder};
 use std::{
     collections::{HashMap, VecDeque},
@@ -187,9 +192,13 @@ struct Decoders(HashMap<u32, (OpusDecoder, Instant, Option<u32>)>);
 
 impl Decoders {
     fn frame(&mut self, id: u32, seq: u32, frame: &[u8], now: Instant) -> Option<Pcm> {
-        if frame.first() != Some(&MARKER) { return None; }
-        if frame.len() == WIRE { self.0.remove(&id); return Some(legacy_pcm(frame)); }
-        let (legacy, packet) = voice_extension(frame)?;
+        // As mods/sixm/src/voice.rs: the bridge joins with COMPACT_VOICE, so the server sends Opus alone
+        // (compact_voice) to it; this copy only took whole frames and dropped every compact one.
+        let (legacy, packet) = match frame.first() {
+            Some(&MARKER) if frame.len() == WIRE => { self.0.remove(&id); return Some(legacy_pcm(frame)); }
+            Some(&MARKER) => voice_extension(frame).map(|(legacy, packet)| (Some(legacy), packet))?,
+            _ => (None, compact_voice(frame)?),
+        };
         self.0.retain(|_, (_, last, _)| now.saturating_duration_since(*last) < Duration::from_millis(320));
         if !self.0.contains_key(&id) && self.0.len() < MAX_SPEAKERS && let Ok(codec) = OpusDecoder::new(RATE as i32, 1) {
             self.0.insert(id,(codec,now,None));
@@ -206,7 +215,7 @@ impl Decoders {
             }
             let _ = codec.reset_state();
         }
-        Some(legacy_pcm(legacy))
+        legacy.map(legacy_pcm)
     }
 }
 
@@ -289,7 +298,8 @@ impl Mixer {
     }
 }
 
-fn mic(send: SyncSender<Capture>, gate: Arc<AtomicBool>, status: Arc<AtomicU8>) -> Option<cpal::Stream> {
+#[cfg(feature = "voice")]
+fn mic(send: SyncSender<Capture>, gate: Arc<AtomicBool>, status: Arc<AtomicU8>) -> Option<Stream> {
     let device = cpal::default_host().default_input_device()?;
     let supported = device.default_input_config().ok()?;
     let config = supported.config();
@@ -337,7 +347,8 @@ fn mic(send: SyncSender<Capture>, gate: Arc<AtomicBool>, status: Arc<AtomicU8>) 
     Some(stream)
 }
 
-fn speakers(shared: Arc<Mutex<Mixer>>, status: Arc<AtomicU8>) -> Option<cpal::Stream> {
+#[cfg(feature = "voice")]
+fn speakers(shared: Arc<Mutex<Mixer>>, status: Arc<AtomicU8>) -> Option<Stream> {
     let device = cpal::default_host().default_output_device()?;
     let supported = device.default_output_config().ok()?;
     let config = supported.config();
@@ -375,6 +386,117 @@ fn speakers(shared: Arc<Mutex<Mixer>>, status: Arc<AtomicU8>) -> Option<cpal::St
     }?;
     stream.play().ok()?;
     Some(stream)
+}
+
+#[cfg(feature = "voice-link")]
+pub use ps5::{from_ps5, to_ps5};
+#[cfg(feature = "voice-link")]
+use ps5::{mic, speakers};
+
+/// The PS5's mic and speakers, which Leonida Duo opens inside the game (the console gives audio only to the app in
+/// front): its MIC frames come in here and are what cpal's input callback would have captured; the mixer's output
+/// goes back as SPEAK frames, 20 ms at a time, in place of cpal's output callback.
+#[cfg(feature = "voice-link")]
+mod ps5 {
+    use super::*;
+    use crate::wire::T_SPEAK;
+
+    const DUO_RATE: u32 = 16000;
+    const FRAME: usize = 320;
+    struct Mic { send: SyncSender<Capture>, gate: Arc<AtomicBool>, resample: Resampler }
+    static MIC: Mutex<Option<Mic>> = Mutex::new(None);
+    static OUT: Mutex<VecDeque<Vec<u8>>> = Mutex::new(VecDeque::new());
+
+    pub enum Stream {
+        Mic,
+        Speakers(Arc<AtomicBool>),
+    }
+    impl Drop for Stream {
+        fn drop(&mut self) {
+            match self {
+                Stream::Mic => { if let Ok(mut m) = MIC.lock() { *m = None; } }
+                Stream::Speakers(stop) => stop.store(true, Ordering::Release),
+            }
+        }
+    }
+
+    pub fn mic(send: SyncSender<Capture>, gate: Arc<AtomicBool>, _status: Arc<AtomicU8>) -> Option<Stream> {
+        *MIC.lock().ok()? = Some(Mic { send, gate, resample: Resampler::new() });
+        Some(Stream::Mic)
+    }
+
+    /// A MIC frame's samples (after its 8-byte header), as cpal's input callback would hand them over.
+    pub fn from_ps5(samples: &[u8]) {
+        let Ok(mut m) = MIC.lock() else { return };
+        let Some(m) = m.as_mut() else { return };
+        if !m.gate.load(Ordering::Acquire) { m.resample = Resampler::new(); return; }
+        for s in samples.chunks_exact(2) {
+            let x = f32::from(i16::from_le_bytes([s[0], s[1]])) / 32768.0;
+            if let Some(frame) = m.resample.push(x, DUO_RATE) {
+                CAPTURED.fetch_add(1, Ordering::Relaxed);
+                let _ = m.send.try_send((Instant::now(), frame));
+            }
+        }
+    }
+
+    /// The mixer, 20 ms at a time on its own clock; only frames with something in them are sent.
+    pub fn speakers(shared: Arc<Mutex<Mixer>>, _status: Arc<AtomicU8>) -> Option<Stream> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        thread::Builder::new().name("sixm-voice-out".into()).spawn(move || {
+            let tick = Duration::from_millis(20);
+            let mut next = Instant::now() + tick;
+            let mut ticks = 0u32;
+            while !stopped.load(Ordering::Acquire) {
+                ticks += 1;
+                if ticks % 500 == 0 {
+                    log!("voice: mic frames {} (open {}, errors {}), mixed {}, audible frames {}", CAPTURED.load(Ordering::Relaxed),
+                        MIC_OPENED.load(Ordering::Relaxed), MIC_ERRORS.load(Ordering::Relaxed), MIXED.load(Ordering::Relaxed),
+                        AUDIBLE_CALLBACKS.load(Ordering::Relaxed));
+                }
+                let now = Instant::now();
+                if next > now { thread::sleep(next - now); }
+                next += tick;
+                if Instant::now() > next + tick * 5 { next = Instant::now() + tick; } // fell far behind: start over
+                let gain = OUTPUT_GAIN.load(Ordering::Relaxed);
+                let now = Instant::now();
+                let mut b = Vec::with_capacity(8 + 2 * FRAME);
+                b.extend_from_slice(b"SXB1");
+                b.extend_from_slice(&[T_SPEAK, 0, (FRAME & 255) as u8, (FRAME >> 8) as u8]);
+                let mut audible = false;
+                if let Ok(mut mix) = shared.lock() {
+                    for _ in 0..FRAME {
+                        let x = boosted(mix.next(now), gain);
+                        audible |= x.abs() >= 0.001;
+                        b.extend_from_slice(&((x.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes());
+                    }
+                }
+                if !audible { continue; }
+                AUDIBLE_CALLBACKS.fetch_add(1, Ordering::Relaxed);
+                if let Ok(mut q) = OUT.lock() {
+                    while q.len() >= 10 { q.pop_front(); } // the main loop is stalled: keep the latest 200 ms
+                    q.push_back(b);
+                }
+            }
+        }).ok()?;
+        Some(Stream::Speakers(stop))
+    }
+
+    /// Frames for the PS5: what the mixer made since the last call, the push-to-talk flag set on each, and the flag
+    /// alone when it changes or every half second, so the game knows to send its mic and that voice is on.
+    pub fn to_ps5(on: bool, talk: bool, last: &mut (bool, Instant)) -> Vec<Vec<u8>> {
+        let mut out: Vec<Vec<u8>> = OUT.lock().map(|mut q| q.drain(..).collect()).unwrap_or_default();
+        if !on { return Vec::new(); }
+        let flag = u8::from(talk);
+        for b in &mut out { b[5] = flag; }
+        if out.is_empty() && (last.0 != talk || last.1.elapsed() >= Duration::from_millis(500)) {
+            let mut b = b"SXB1".to_vec();
+            b.extend_from_slice(&[T_SPEAK, flag, 0, 0]);
+            out.push(b);
+        }
+        if !out.is_empty() { *last = (talk, Instant::now()); }
+        out
+    }
 }
 
 impl Audio {

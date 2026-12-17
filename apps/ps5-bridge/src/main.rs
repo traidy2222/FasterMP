@@ -37,9 +37,9 @@ macro_rules! log { ($($a:tt)*) => { println!("{} {}", crate::stamp(), format!($(
 
 mod companion;
 mod host;
-#[cfg(feature = "voice")]
+#[cfg(any(feature = "voice", feature = "voice-link"))]
 mod voice;
-#[cfg(not(feature = "voice"))]
+#[cfg(not(any(feature = "voice", feature = "voice-link")))]
 #[path = "voice_off.rs"]
 mod voice;
 #[cfg(feature = "ps5")]
@@ -343,6 +343,10 @@ fn main() {
     // voice: push-to-talk is the PS5 touchpad held (see PROTOCOL.md), or the companion page button
     let mut voice = voice::Voice::new();
     let mut page_talk = companion::TalkLease::default();
+    #[cfg(feature = "voice-link")]
+    let mut speak_flag = (false, Instant::now());
+    #[cfg(feature = "voice-link")]
+    let mut mic_frames = 0u64;
 
     let mut ps5: Option<SocketAddr> = None;
     let mut ps5_seen = Instant::now() - Duration::from_secs(60);
@@ -413,6 +417,13 @@ fn main() {
             // until it has been silent for 5 s (a restarted PS5 payload gets a new port).
             if a.ps5.is_some_and(|p| p.ip() != from.ip()) { dropped += 1; continue; }
             if ps5.is_some_and(|p| p != from) && ps5_seen.elapsed() < Duration::from_secs(5) { dropped += 1; continue; }
+            #[cfg(feature = "voice-link")]
+            if b[4] == wire::T_MIC && n == 8 + 640 && ps5 == Some(from) {
+                if mic_frames == 0 { log!("voice: first mic frame from the PS5"); }
+                mic_frames += 1;
+                voice::from_ps5(&b[8..]);
+                continue;
+            }
             if !matches!(b[4], T_HELLO | T_STATE | wire::T_PAD | wire::T_HIT | wire::T_TEXT) {
                 if unknown_logged.insert(b[4]) { log!("PS5 sent unknown type {} (logged once)", b[4]); }
                 dropped += 1;
@@ -665,6 +676,11 @@ fn main() {
             // push-to-talk: the companion page's button, or the PS5's touchpad held
             let talk = page_talk.held(Instant::now()) || a.open_mic || hot_mic || (ps5_live && pad_held & host::pad::TOUCHPAD != 0 && !host.capturing());
             voice.tick(&client, host.running().iter().any(|r| r == "voice"), talk);
+            #[cfg(feature = "voice-link")]
+            if let (true, Some(to)) = (ps5_live, ps5) {
+                let on = client.joined() && host.running().iter().any(|r| r == "voice") && !voice.failed;
+                for d in voice::to_ps5(on, talk, &mut speak_flag) { let _ = sock.send_to(&d, to); }
+            }
             let out = host.tick(&client, &client.view(), &a.name, edges, pad_held);
             for o in &out {
                 match o {
