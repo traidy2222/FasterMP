@@ -1458,6 +1458,11 @@ struct Puppet {
     held_on: Option<(Guid, Guid)>,
     ambient_wake_at: Option<Instant>,
     ambient_burst: Option<TrafficBurst>,
+    /// Last time the 30-60 m stuck-copy fallback pushed or smoothly stepped.
+    close_fallback_at: Option<Instant>,
+    /// True once the 30-60 m smooth fallback engaged so its own step doesn't
+    /// reset `still_since` and cause 1 s stop-and-go pauses.
+    close_smooth_active: bool,
     /// Ticks its vehicle stood still for someone in the way, since the last report.
     yields: u32,
     /// Take-off queue, air/climb state machine, and Euphoria ragdoll state.
@@ -1552,7 +1557,7 @@ impl Puppet {
     }
 
     fn new() -> Self {
-        Puppet { bullet_block: None, moves: Default::default(), move_refused_at: None, caught_since: None, fought_at: None, left_since: None, blow_at: None, felled: None, aim_kept: None, seat_deferred: false, player_spawn: Default::default(), npc_spawn: Default::default(), model_swap: model_swap::ModelSwapTracker::new(), pending_swap: None, ped: Slot::None, ped_missing_since: None, look: None, look_epoch: Default::default(), look_variants: Vec::new(), look_preset:None, dressed: Default::default(), vehicle: Slot::None, lights: Default::default(), walk: Default::default(), health: 0, weapon: 0, armed_at: None, phone: None, phone_at: None, phone_checked: None, phone_remade: 0, seated_check: None, copy_renewed: None, held_since: None, boat_freed: None, seat_fails: (None, 0), boat_born: None, road_born: None, road_woken: None, rotor_at: None, doors: 0, engine: None, doing: "new", wanted: None, asked: None, error: 0.0, ticks: 0, error_sum: 0.0, error_max: 0.0, snaps: 0, vehicle_tick: None, cabin_bias: (0.0, 0.0), cabin_track: None, cabin_probe: None, cabin_write_probe: None, cabin_travel: Default::default(), last_at: None, fresh_time: None, seat_miss: None, seat_said: None, prev_target_z: None, sunk_since: None, player_floor_attempt: None, player_hard_floor_since: None, last_rtt_ms: 0.0, still_since: None, freed_at: None, ambient_wake_at: None, ambient_burst: None, yields: 0, air: crate::takeoff::PuppetAirState::new(), jumps: 0, shot_at: None, shot_seen: None, shots: Vec::new(), died_at: None, ducked_at: None, riding: None, last_ride_seat: None, ride_status:"seat unverified", base: None, dead: false, hurt: 0, ped_since: None, held: 0, fights_stopped: 0, swung_at: None, swing_queued: None, local_frame: None, aim: None, fall: Default::default(), distant:true, action: None, firing: None, owner: None, swing_retried: 0, swing_dropped: 0, fight_cleared_at: None, swings: 0, hurt_by_vehicle: false, reaction_level: None, hit_visual: None, struck_at: None, melee_reaction: false, observed: false, eligible_fall: false, stale_knockdown: None, knockdown_repair_at: None, owner_walking_now: false, owner_grounded_now: false, handback: Handback::Idle, impact: None, impacts: 0, events_open: false, aiming: None, boarding: None, occupant_relation: None, friend_check: None, shake: (None, 0.0, 0.0, 0), clock: None, motion_lead: None, steering: None, yaw_track: None, far_since: None, glide: Glide::default(), held_on: None, window: Default::default() }
+        Puppet { bullet_block: None, moves: Default::default(), move_refused_at: None, caught_since: None, fought_at: None, left_since: None, blow_at: None, felled: None, aim_kept: None, seat_deferred: false, player_spawn: Default::default(), npc_spawn: Default::default(), model_swap: model_swap::ModelSwapTracker::new(), pending_swap: None, ped: Slot::None, ped_missing_since: None, look: None, look_epoch: Default::default(), look_variants: Vec::new(), look_preset:None, dressed: Default::default(), vehicle: Slot::None, lights: Default::default(), walk: Default::default(), health: 0, weapon: 0, armed_at: None, phone: None, phone_at: None, phone_checked: None, phone_remade: 0, seated_check: None, copy_renewed: None, held_since: None, boat_freed: None, seat_fails: (None, 0), boat_born: None, road_born: None, road_woken: None, rotor_at: None, doors: 0, engine: None, doing: "new", wanted: None, asked: None, error: 0.0, ticks: 0, error_sum: 0.0, error_max: 0.0, snaps: 0, vehicle_tick: None, cabin_bias: (0.0, 0.0), cabin_track: None, cabin_probe: None, cabin_write_probe: None, cabin_travel: Default::default(), last_at: None, fresh_time: None, seat_miss: None, seat_said: None, prev_target_z: None, sunk_since: None, player_floor_attempt: None, player_hard_floor_since: None, last_rtt_ms: 0.0, still_since: None, freed_at: None, ambient_wake_at: None, ambient_burst: None, close_fallback_at: None, close_smooth_active: false, yields: 0, air: crate::takeoff::PuppetAirState::new(), jumps: 0, shot_at: None, shot_seen: None, shots: Vec::new(), died_at: None, ducked_at: None, riding: None, last_ride_seat: None, ride_status:"seat unverified", base: None, dead: false, hurt: 0, ped_since: None, held: 0, fights_stopped: 0, swung_at: None, swing_queued: None, local_frame: None, aim: None, fall: Default::default(), distant:true, action: None, firing: None, owner: None, swing_retried: 0, swing_dropped: 0, fight_cleared_at: None, swings: 0, hurt_by_vehicle: false, reaction_level: None, hit_visual: None, struck_at: None, melee_reaction: false, observed: false, eligible_fall: false, stale_knockdown: None, knockdown_repair_at: None, owner_walking_now: false, owner_grounded_now: false, handback: Handback::Idle, impact: None, impacts: 0, events_open: false, aiming: None, boarding: None, occupant_relation: None, friend_check: None, shake: (None, 0.0, 0.0, 0), clock: None, motion_lead: None, steering: None, yaw_track: None, far_since: None, glide: Glide::default(), held_on: None, window: Default::default() }
     }
 }
 
@@ -1796,7 +1801,8 @@ pub(crate) fn steer_copy(m: &Mod, veh: Guid, id:u32, history: &VecDeque<(PlayerS
             place = Some(&mut kept.stop.placed);
         }
     } else { kept.stop.run = None; }
-    steer_vehicle(m, place, &mut kept.puppet, veh, &s, confirmed_stationary(&history, now), owner_fresh(&history, now), close_timing, if ambient { "ambient_shared" } else { "shared" }, id, kept.far_tier.map(|(owner, tier)| (EntityRef::Object(id), owner, tier)), latest_motion(&history, &s, now));
+    let fresh_owner = if ambient { owner_fresh_traffic(&history, now) } else { owner_fresh(&history, now) };
+    steer_vehicle(m, place, &mut kept.puppet, veh, &s, confirmed_stationary(&history, now), fresh_owner, close_timing, if ambient { "ambient_shared" } else { "shared" }, id, kept.far_tier.map(|(owner, tier)| (EntityRef::Object(id), owner, tier)), latest_motion(&history, &s, now));
     Some(kept.puppet.doing)
 }
 
@@ -3832,7 +3838,7 @@ pub fn tick_npcs(m: &Mod, view: &View) -> Vec<Impact> {
             crate::vehtrace::note(*id, crate::vehtrace::Role::Npc, car, history, cursor, at, s.pos, rtt, here);
         }
         p.air.ingest_history(history);
-        step(m, &mut p, &s, model, &[], o.owner, EntityRef::Object(*id), false, confirmed_stationary(history, now), owner_fresh(history, now), latest_motion(history, &s, now).filter(|_| view.players.contains_key(&o.owner)), world::OccupantRelation::Entry, None);
+        step(m, &mut p, &s, model, &[], o.owner, EntityRef::Object(*id), false, confirmed_stationary(history, now), owner_fresh_traffic(history, now), latest_motion(history, &s, now).filter(|_| view.players.contains_key(&o.owner)), world::OccupantRelation::Entry, None);
         if let Some(i) = p.impact.take() {
             hits.push(i);
         }
@@ -6081,8 +6087,66 @@ fn collision_motion_uses_the_fresh_packet_not_the_prediction() {
     }
 }
 
+const OWNER_FRESH_BASE: Duration = Duration::from_millis(250);
+const TRAFFIC_FRESH_MAX: Duration = Duration::from_millis(750);
+
 fn owner_fresh(history: &VecDeque<(PlayerState, Instant)>, now: Instant) -> bool {
-    history.back().is_some_and(|(_, rx)| now.saturating_duration_since(*rx) <= Duration::from_millis(250))
+    history.back().is_some_and(|(_, rx)| now.saturating_duration_since(*rx) <= OWNER_FRESH_BASE)
+}
+
+/// Sender's expected state interval estimated from recent timestamp gaps.
+/// Falls back to 200 ms before enough gaps arrive so new unwatched traffic/NPC
+/// copies do not flap on their first interval.
+fn expected_send_interval(history: &VecDeque<(PlayerState, Instant)>) -> Duration {
+    let mut gaps: Vec<u32> = history.iter().zip(history.iter().skip(1))
+        .map(|((a, _), (b, _))| b.time.saturating_sub(a.time))
+        .filter(|g| *g > 0 && *g < 1500)
+        .collect();
+    if gaps.len() < 3 {
+        return Duration::from_millis(200);
+    }
+    gaps.sort_unstable();
+    Duration::from_millis(u64::from(gaps[gaps.len() / 2]))
+}
+
+/// Freshness window for a given expected sender interval:
+/// player-driven cars keep [`OWNER_FRESH_BASE`] (250 ms), while traffic and
+/// NPC copies scale with `2.5 * expected` clamped to `[250 ms, 750 ms]`.
+fn fresh_window_for_interval(expected: Duration, traffic: bool) -> Duration {
+    if !traffic {
+        return OWNER_FRESH_BASE;
+    }
+    let scaled = Duration::from_secs_f64((expected.as_secs_f64() * 2.5).max(0.0));
+    scaled.clamp(OWNER_FRESH_BASE, TRAFFIC_FRESH_MAX)
+}
+
+fn owner_fresh_traffic(history: &VecDeque<(PlayerState, Instant)>, now: Instant) -> bool {
+    let window = fresh_window_for_interval(expected_send_interval(history), true);
+    history.back().is_some_and(|(_, rx)| now.saturating_duration_since(*rx) <= window)
+}
+
+#[test]
+fn freshness_window_scales_only_for_traffic_and_npc_copies() {
+    let ms = Duration::from_millis;
+    // Player-driven cars always keep 250 ms.
+    assert_eq!(fresh_window_for_interval(ms(50), false), ms(250));
+    assert_eq!(fresh_window_for_interval(ms(200), false), ms(250));
+    assert_eq!(fresh_window_for_interval(ms(500), false), ms(250));
+    // Traffic / NPC copies scale with expected interval and clamp to [250, 750] ms.
+    assert_eq!(fresh_window_for_interval(ms(50), true), ms(250));
+    assert_eq!(fresh_window_for_interval(ms(100), true), ms(250));
+    assert_eq!(fresh_window_for_interval(ms(200), true), ms(500));
+    assert_eq!(fresh_window_for_interval(ms(240), true), ms(600));
+    assert_eq!(fresh_window_for_interval(ms(1000), true), ms(750));
+    let t = Instant::now();
+    let h: VecDeque<_> = (0..5).map(|i| (PlayerState { time: i * 200, ..Default::default() }, t)).collect();
+    assert!(owner_fresh_traffic(&h, t + ms(499)));
+    assert!(!owner_fresh_traffic(&h, t + ms(501)));
+    assert!(!owner_fresh(&h, t + ms(251)));
+    // Sparse history for a new unwatched copy uses the 200 ms default (500 ms window).
+    let short = VecDeque::from([(PlayerState { time: 0, ..Default::default() }, t)]);
+    assert!(owner_fresh_traffic(&short, t + ms(400)));
+    assert!(!owner_fresh_traffic(&short, t + ms(501)));
 }
 fn confirmed_stationary(history: &VecDeque<(PlayerState, Instant)>, now: Instant) -> bool {
     let mut last = history.iter().rev();
@@ -6357,6 +6421,8 @@ struct Carried {
     traffic: bool,
     /// When it was last put on its owner's place.
     placed: Option<Instant>,
+    /// When `fresh_owner` first turned false while carried (for stale hysteresis).
+    stale_since: Option<Instant>,
 }
 
 /// What is known of a car's carrying: whether it is carried now, when it
@@ -6456,7 +6522,10 @@ const CARRY_KEEP: f32 = 30.0;
 const CARRY_ASK: Duration = Duration::from_secs(1);
 
 /// How many street traffic copies are carried at once, at most.
-const TRAFFIC_CARRIED: usize = 8;
+/// At 4 Hz (`TRAFFIC_PLACE_EVERY = 250 ms`), 16 copies average 1.07 placements
+/// per frame at 60 fps (~2.1 proximity reads + 3.2 writes/frame), doubling the
+/// previous 8-slot cap without running `place_clear` every frame.
+const TRAFFIC_CARRIED: usize = 16;
 /// How often a carried street traffic copy is put in place: 4 times a
 /// second. Past 60 m that is a few metres a step, where it jumped 12 to 22 m
 /// every two or three seconds (192's public server: 9,762 `frozen_far` a
@@ -6507,6 +6576,171 @@ enum Carry {
     /// Given its owner's velocity only this tick: the next tick's read of
     /// its velocity says whether the game moves it again.
     Ask,
+}
+
+/// Grace period before a carried traffic/NPC copy is dropped for a stale
+/// owner, so one late packet or brief gap never kicks it out of carrying.
+const CARRY_STALE_GRACE: Duration = Duration::from_millis(600);
+
+/// Whether a carried copy stays carried when `fresh_owner` is false.
+/// Player-driven copies drop immediately; traffic/NPC copies wait until
+/// `fresh_owner` has stayed false for [`CARRY_STALE_GRACE`].
+fn carry_stale_keeps(stale_since: &mut Option<Instant>, traffic: bool, fresh_owner: bool, now: Instant) -> bool {
+    if fresh_owner {
+        *stale_since = None;
+        return true;
+    }
+    if !traffic {
+        *stale_since = None;
+        return false;
+    }
+    let since = *stale_since.get_or_insert(now);
+    now.saturating_duration_since(since) < CARRY_STALE_GRACE
+}
+
+/// Reason token for `ev=vehicle_carry_end why=...`.
+fn carry_end_reason(
+    off: Option<f32>,
+    owner_mps: f32,
+    fresh_owner: bool,
+    may_without_fresh: bool,
+    read_mps: Option<f32>,
+) -> &'static str {
+    if off.is_none_or(|d| !d.is_finite()) {
+        "no_dist"
+    } else if off.is_some_and(|d| d < CARRY_KEEP) {
+        "near"
+    } else if !owner_mps.is_finite() || owner_mps.abs() <= 1.0 {
+        "stopped"
+    } else if !fresh_owner {
+        "stale_owner"
+    } else if !may_without_fresh {
+        "disallowed"
+    } else if read_mps.is_some_and(|v| v >= (owner_mps.abs() * 0.5).max(1.0)) {
+        "woke"
+    } else {
+        "other"
+    }
+}
+
+/// Extra catch-up speed (m/s) when smoothly moving a stuck traffic copy toward
+/// its owner, capped per placement at [`TRAFFIC_SMOOTH_CATCHUP_MAX_M`] so a
+/// lagging car closes gaps cleanly instead of jumping 15 m at once.
+const TRAFFIC_SMOOTH_CATCHUP_MPS: f32 = 12.0;
+const TRAFFIC_SMOOTH_CATCHUP_MAX_M: f32 = 4.0;
+
+/// Rate-bounded move from `at` toward `target` for a stuck traffic copy:
+/// travels up to `|owner_speed| * dt + min(12 * dt, 4.0)` metres (never past
+/// `target`). Invalid inputs leave `at` unchanged.
+fn smooth_traffic_step(at: [f32; 3], target: [f32; 3], owner_speed: f32, dt: f32) -> [f32; 3] {
+    if !at.iter().chain(target.iter()).all(|v| v.is_finite()) || !dt.is_finite() || dt <= 0.0 {
+        return at;
+    }
+    let dt = dt.clamp(0.0, 0.5);
+    let speed = if owner_speed.is_finite() { owner_speed.abs() } else { 0.0 };
+    let budget = speed * dt + (TRAFFIC_SMOOTH_CATCHUP_MPS * dt).min(TRAFFIC_SMOOTH_CATCHUP_MAX_M);
+    let (dx, dy, dz) = (target[0] - at[0], target[1] - at[1], target[2] - at[2]);
+    let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+    if dist <= budget || dist <= 1e-4 {
+        return target;
+    }
+    let t = budget / dist;
+    [at[0] + dx * t, at[1] + dy * t, at[2] + dz * t]
+}
+
+const CARRY_STATS_EVERY: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CarryCounters {
+    cap_full: u64,
+    stale_drop: u64,
+    blocked: u64,
+    close_push: u64,
+    close_smooth: u64,
+}
+
+impl CarryCounters {
+    fn summary(self, carried_traffic: usize) -> String {
+        format!(
+            "ev=carry_stats cap_full={} stale_drop={} blocked={} carried={} close_push={} close_smooth={}",
+            self.cap_full, self.stale_drop, self.blocked, carried_traffic, self.close_push, self.close_smooth
+        )
+    }
+}
+
+#[derive(Default)]
+struct CarryStats {
+    counters: CarryCounters,
+    last_logged: CarryCounters,
+    last_log: Option<Instant>,
+}
+
+static CARRY_STATS: Mutex<CarryStats> = Mutex::new(CarryStats {
+    counters: CarryCounters { cap_full: 0, stale_drop: 0, blocked: 0, close_push: 0, close_smooth: 0 },
+    last_logged: CarryCounters { cap_full: 0, stale_drop: 0, blocked: 0, close_push: 0, close_smooth: 0 },
+    last_log: None,
+});
+
+fn note_carry_stat(update: impl FnOnce(&mut CarryCounters)) {
+    let mut s = CARRY_STATS.lock().unwrap_or_else(|e| e.into_inner());
+    update(&mut s.counters);
+}
+
+fn maybe_log_carry_stats(now: Instant, carried_traffic: usize) {
+    let line = {
+        let mut s = CARRY_STATS.lock().unwrap_or_else(|e| e.into_inner());
+        if s.counters == s.last_logged
+            || s.last_log.is_some_and(|at| now.saturating_duration_since(at) < CARRY_STATS_EVERY)
+        {
+            None
+        } else {
+            s.last_log = Some(now);
+            s.last_logged = s.counters;
+            Some(s.counters.summary(carried_traffic))
+        }
+    };
+    if let Some(line) = line {
+        crate::stats::event(line);
+    }
+}
+
+#[test]
+fn carry_hysteresis_reason_smooth_step_and_counters() {
+    let t = Instant::now();
+    let ms = |n| t + Duration::from_millis(n);
+    // Carry stale hysteresis keeps traffic copies across brief stale ticks.
+    let mut stale = None;
+    assert!(carry_stale_keeps(&mut stale, true, true, t));
+    assert!(carry_stale_keeps(&mut stale, true, false, t));
+    assert!(carry_stale_keeps(&mut stale, true, false, ms(599)));
+    assert!(!carry_stale_keeps(&mut stale, true, false, ms(600)));
+    assert!(carry_stale_keeps(&mut stale, true, true, ms(610)));
+    assert!(stale.is_none());
+    // Player-driven copies drop immediately on a stale tick.
+    assert!(!carry_stale_keeps(&mut stale, false, false, t));
+    // Carry-end reasons cover every exit path.
+    assert_eq!(carry_end_reason(None, 10.0, true, true, Some(0.0)), "no_dist");
+    assert_eq!(carry_end_reason(Some(20.0), 10.0, true, true, Some(0.0)), "near");
+    assert_eq!(carry_end_reason(Some(80.0), 0.5, true, true, Some(0.0)), "stopped");
+    assert_eq!(carry_end_reason(Some(80.0), 10.0, false, true, Some(0.0)), "stale_owner");
+    assert_eq!(carry_end_reason(Some(80.0), 10.0, true, false, Some(0.0)), "disallowed");
+    assert_eq!(carry_end_reason(Some(80.0), 10.0, true, true, Some(6.0)), "woke");
+    assert_eq!(carry_end_reason(Some(80.0), 10.0, true, true, Some(0.0)), "other");
+    // Smooth step bounds catch-up so a 15 m gap closes in multiple steps.
+    let stepped = smooth_traffic_step([0.0, 0.0, 0.0], [15.0, 0.0, 0.0], 12.0, 0.25);
+    assert!((stepped[0] - 6.0).abs() < 1e-4 && stepped[1] == 0.0 && stepped[2] == 0.0);
+    // Normal step never overshoots target.
+    assert_eq!(smooth_traffic_step([0.0, 0.0, 0.0], [2.0, 0.0, 0.0], 12.0, 0.25), [2.0, 0.0, 0.0]);
+    // Highway speed keeps up without getting capped below owner_speed * dt.
+    let hwy = smooth_traffic_step([0.0, 0.0, 0.0], [20.0, 0.0, 0.0], 25.0, 0.25);
+    assert!((hwy[0] - 9.25).abs() < 1e-4);
+    // Invalid input leaves position unchanged.
+    assert_eq!(smooth_traffic_step([1.0, 2.0, 3.0], [9.0, 0.0, 0.0], 10.0, f32::NAN), [1.0, 2.0, 3.0]);
+    // Counter summary matches allowed log character set and length.
+    let c = CarryCounters { cap_full: 3, stale_drop: 2, blocked: 5, close_push: 1, close_smooth: 4 };
+    let line = c.summary(12);
+    assert_eq!(line, "ev=carry_stats cap_full=3 stale_drop=2 blocked=5 carried=12 close_push=1 close_smooth=4");
+    assert!(crate::stats::is_safe_event_line(&line));
 }
 
 /// Whether `car` is being carried now (see [`carry_next`]).
@@ -6677,6 +6911,97 @@ fn npc_wake_due(fresh: bool, grounded: bool, gap: f32, speed: f32, local_speed: 
         && speed.is_finite() && speed >= 5.0
         && local_speed.is_some_and(|v| (0.0..1.0).contains(&v))
         && still >= Duration::from_millis(300) && cooldown
+}
+
+/// Whether the handbrake may be released on a moving traffic or NPC copy.
+/// Player-driven copies are excluded (they send real driver inputs).
+fn may_release_handbrake(
+    source: &str,
+    driver_present: bool,
+    protect: bool,
+    fresh_owner: bool,
+    speed: f32,
+    braking: Option<bool>,
+) -> bool {
+    let kind_ok = (source == "ambient_shared" && !driver_present) || source == "npc_copy";
+    kind_ok && !protect && fresh_owner && speed.is_finite() && speed > 1.0 && braking.is_none_or(|b| !b)
+}
+
+const CLOSE_FALLBACK_MIN_M: f32 = 30.0;
+const CLOSE_FALLBACK_MAX_M: f32 = CARRY_FROM;
+const CLOSE_FALLBACK_STILL: Duration = Duration::from_millis(500);
+const CLOSE_FALLBACK_GAP_M: f32 = 3.0;
+const CLOSE_FALLBACK_OWNER_MPS: f32 = 3.0;
+const CLOSE_FALLBACK_READ_MPS: f32 = 0.5;
+const CLOSE_FALLBACK_EVERY: Duration = Duration::from_millis(500);
+
+/// Close-range (30..60 m) fallback eligibility for stuck moving traffic/NPC copies.
+#[allow(clippy::too_many_arguments)]
+fn close_fallback_due(
+    ambient: bool,
+    protect: bool,
+    fresh_owner: bool,
+    grounded: bool,
+    from_us: Option<f32>,
+    gap: f32,
+    owner_mps: f32,
+    read_mps: Option<f32>,
+    still_for: Duration,
+    cooldown_ok: bool,
+    braking: Option<bool>,
+    already_active: bool,
+) -> bool {
+    let Some(d) = from_us.filter(|d| d.is_finite()) else { return false; };
+    ambient && !protect && fresh_owner && grounded
+        && (CLOSE_FALLBACK_MIN_M..CLOSE_FALLBACK_MAX_M).contains(&d)
+        && gap.is_finite() && gap >= CLOSE_FALLBACK_GAP_M
+        && owner_mps.is_finite() && owner_mps.abs() >= CLOSE_FALLBACK_OWNER_MPS
+        && read_mps.is_some_and(|r| r.is_finite() && r < CLOSE_FALLBACK_READ_MPS)
+        && (already_active || still_for >= CLOSE_FALLBACK_STILL)
+        && cooldown_ok
+        && braking.is_none_or(|b| !b)
+}
+
+/// Checks points along `from..=to` (excluding `veh` and its riders) so a
+/// smooth close-range move never passes through a player, ped, or another car.
+fn path_clear_for_car(m: &Mod, veh: Guid, driver: Option<Guid>, from: Vector3, to: Vector3) -> bool {
+    let dist = from.distance(to);
+    if !dist.is_finite() {
+        return false;
+    }
+    let steps = (dist / 2.5).ceil().clamp(1.0, 6.0) as u32;
+    for i in 1..=steps {
+        let t = i as f32 / steps as f32;
+        let p = Vector3::new(
+            from.x + (to.x - from.x) * t,
+            from.y + (to.y - from.y) * t,
+            from.z + (to.z - from.z) * t,
+        );
+        if !place_clear(m, veh, driver, p) {
+            return false;
+        }
+    }
+    true
+}
+
+#[test]
+fn handbrake_release_and_close_fallback_cover_npc_and_30_to_60m() {
+    assert!(may_release_handbrake("ambient_shared", false, false, true, 5.0, None));
+    assert!(!may_release_handbrake("ambient_shared", true, false, true, 5.0, None));
+    assert!(may_release_handbrake("npc_copy", true, false, true, 5.0, Some(false)));
+    assert!(!may_release_handbrake("npc_copy", true, false, true, 5.0, Some(true)));
+    assert!(!may_release_handbrake("player_copy", true, false, true, 5.0, Some(false)));
+    assert!(!may_release_handbrake("npc_copy", true, true, true, 5.0, Some(false)));
+
+    let ms = Duration::from_millis;
+    assert!(close_fallback_due(true, false, true, true, Some(33.9), 4.6, 10.0, Some(0.0), ms(500), true, Some(false), false));
+    assert!(!close_fallback_due(true, false, true, true, Some(29.9), 4.6, 10.0, Some(0.0), ms(500), true, Some(false), false));
+    assert!(!close_fallback_due(true, false, true, true, Some(60.0), 4.6, 10.0, Some(0.0), ms(500), true, Some(false), false));
+    assert!(!close_fallback_due(false, false, true, true, Some(40.0), 4.6, 10.0, Some(0.0), ms(500), true, Some(false), false));
+    assert!(!close_fallback_due(true, false, true, true, Some(40.0), 4.6, 10.0, Some(1.0), ms(500), true, Some(false), false));
+    assert!(!close_fallback_due(true, false, true, true, Some(40.0), 4.6, 10.0, Some(0.0), ms(499), true, Some(false), false));
+    assert!(close_fallback_due(true, false, true, true, Some(40.0), 4.6, 10.0, Some(0.0), ms(0), true, Some(false), true));
+    assert!(!close_fallback_due(true, false, true, true, Some(40.0), 4.6, 10.0, Some(0.0), ms(500), true, Some(true), false));
 }
 
 // Vehicle-native longitudinal recovery on the same stretch of road.
@@ -7237,7 +7562,7 @@ fn steer_vehicle(m: &Mod, place: Option<&mut bool>, p: &mut Puppet, veh: Guid, s
     {
         // Street traffic too, since 194: a few at once, placed less often.
         let traffic = source == "npc_copy" || source == "ambient_shared";
-        let may = !protect && fresh_owner && (source == "player_copy" || watched || traffic)
+        let may_without_fresh = !protect && (source == "player_copy" || watched || traffic)
             && !crate::flight::floats(m, s.vehicle)
             && p.road_born.is_some_and(|(_, t)| now.saturating_duration_since(t) >= Duration::from_secs(1))
             && !retired(veh) && !crate::tp::busy();
@@ -7245,21 +7570,34 @@ fn steer_vehicle(m: &Mod, place: Option<&mut bool>, p: &mut Puppet, veh: Guid, s
         let read_mps = measured.map(|r| r.x.hypot(r.y));
         let mut all = CARRYING.lock().unwrap_or_else(|e| e.into_inner());
         all.retain(|c| c.car == veh || now.saturating_duration_since(c.seen) < Duration::from_secs(10));
+        let carried_traffic = all.iter().filter(|c| c.carried.is_some_and(|c| c.traffic)).count();
         let known = all.iter().position(|c| c.car == veh);
         let (carried, ended) = known.map_or((None, None), |i| (all[i].carried, all[i].ended));
+        let mut stale_since = carried.and_then(|c| c.stale_since);
+        let keep_stale = carried.is_some() && carry_stale_keeps(&mut stale_since, traffic, fresh_owner, now);
+        let may = may_without_fresh && (fresh_owner || keep_stale);
         let state = carried.map(|c| (now.saturating_duration_since(c.asked), c.hold.is_some_and(|until| now < until)));
         // The nearer of the copy and where it goes: neither is to be near us.
         let off = distance.zip(crate::far_cars::from_us(target)).map(|(a, b)| a.min(b));
         let mut step = carry_next(state, may, off, owner_mps, far, still_for, read_mps);
+        let mut step_dt = TRAFFIC_PLACE_EVERY.as_secs_f32();
         if traffic && step == Carry::Place {
-            let carried_traffic = all.iter().filter(|c| c.carried.is_some_and(|c| c.traffic)).count();
             let since = carried.and_then(|c| c.placed).map(|t| now.saturating_duration_since(t));
+            if let Some(d) = since { step_dt = d.as_secs_f32().clamp(0.01, 0.5); }
             match traffic_turn(carried.is_none(), carried_traffic, since) {
                 TrafficTurn::Place => {}
-                TrafficTurn::No => step = Carry::Leave,
+                TrafficTurn::No => {
+                    note_carry_stat(|st| st.cap_full = st.cap_full.saturating_add(1));
+                    step = Carry::Leave;
+                }
                 TrafficTurn::Wait => {
-                    if let Some(i) = known { all[i].seen = now; }
+                    if let (Some(i), Some(mut c)) = (known, carried) {
+                        c.stale_since = stale_since;
+                        all[i].carried = Some(c);
+                        all[i].seen = now;
+                    }
                     drop(all);
+                    maybe_log_carry_stats(now, carried_traffic);
                     p.far_since = None;
                     p.ambient_burst = None;
                     p.doing = "carried: the game is not moving it";
@@ -7267,17 +7605,58 @@ fn steer_vehicle(m: &Mod, place: Option<&mut bool>, p: &mut Puppet, veh: Guid, s
                 }
             }
         }
+        let place_dest = if traffic && step == Carry::Place {
+            let pos = smooth_traffic_step(
+                [observed_at.x, observed_at.y, observed_at.z],
+                [target.x, target.y, target.z],
+                owner_mps,
+                step_dt,
+            );
+            Vector3::new(pos[0], pos[1], pos[2])
+        } else {
+            target
+        };
         // Never onto another car or someone: what is within a car's width of
-        // the place but this car and who is in it.
-        if step == Carry::Place && !place_clear(m, veh, driver, target) { step = Carry::Leave; }
+        // the destination but this car and who is in it. A single blocked spot
+        // skips this placement instead of abandoning carrying.
+        let blocked = step == Carry::Place && !if traffic {
+            path_clear_for_car(m, veh, driver, observed_at, place_dest)
+        } else {
+            place_clear(m, veh, driver, place_dest)
+        };
+        if blocked {
+            note_carry_stat(|st| st.blocked = st.blocked.saturating_add(1));
+            if let (Some(i), Some(mut c)) = (known, carried) {
+                c.stale_since = stale_since;
+                if traffic { c.placed = Some(now); }
+                all[i].carried = Some(c);
+                all[i].seen = now;
+                drop(all);
+                maybe_log_carry_stats(now, carried_traffic);
+                p.far_since = None;
+                p.ambient_burst = None;
+                p.doing = "carried: placement blocked, waiting";
+                return;
+            }
+            step = Carry::Leave;
+        }
         match step {
             Carry::Leave => {
                 if let (Some(i), Some(c)) = (known, carried) {
+                    let why = carry_end_reason(off, owner_mps, fresh_owner, may_without_fresh, read_mps);
+                    if why == "stale_owner" {
+                        note_carry_stat(|st| st.stale_drop = st.stale_drop.saturating_add(1));
+                    }
                     all[i] = Carrying { car: veh, carried: None, ended: Some(now), seen: now };
-                    crate::stats::event(format!("ev=vehicle_carry_end src={source} car={car_id} secs={:.1} read_mps={:.1} owner_mps={owner_mps:.1} away_m={:.0}",
+                    let remaining = carried_traffic.saturating_sub(usize::from(c.traffic));
+                    drop(all);
+                    maybe_log_carry_stats(now, remaining);
+                    crate::stats::event(format!("ev=vehicle_carry_end src={source} car={car_id} why={why} secs={:.1} read_mps={:.1} owner_mps={owner_mps:.1} away_m={:.0}",
                         now.saturating_duration_since(c.since).as_secs_f32(), read_mps.unwrap_or(-1.0), off.unwrap_or(-1.0)));
-                } else if let Some(i) = known {
-                    all[i].seen = now;
+                } else {
+                    if let Some(i) = known { all[i].seen = now; }
+                    drop(all);
+                    maybe_log_carry_stats(now, carried_traffic);
                 }
             }
             Carry::Place | Carry::Ask => {
@@ -7287,14 +7666,21 @@ fn steer_vehicle(m: &Mod, place: Option<&mut bool>, p: &mut Puppet, veh: Guid, s
                     let again = ended.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(1500));
                     crate::stats::event(format!("ev=vehicle_carry src={source} car={car_id} err_m={error:.1} owner_mps={owner_mps:.1} away_m={:.0} held={}",
                         off.unwrap_or(-1.0), u8::from(again)));
-                    Carried { since: now, asked: now, hold: again.then(|| now + Duration::from_secs(3)), traffic, placed: None }
+                    Carried { since: now, asked: now, hold: again.then(|| now + Duration::from_secs(3)), traffic, placed: None, stale_since: None }
                 });
+                c.stale_since = stale_since;
                 if step == Carry::Ask { c.asked = now; } else { c.placed = Some(now); }
+                let next_count = carried_traffic + usize::from(carried.is_none() && traffic);
                 let entry = Carrying { car: veh, carried: Some(c), ended, seen: now };
                 match known { Some(i) => all[i] = entry, None => all.push(entry) }
                 drop(all);
+                maybe_log_carry_stats(now, next_count);
                 if step == Carry::Place {
-                    world::set_coords(m, veh, target);
+                    if traffic {
+                        world::set_coords_no_offset(m, veh, place_dest);
+                    } else {
+                        world::set_coords(m, veh, place_dest);
+                    }
                     // Rotation before velocity: writing it can zero the velocity.
                     world::set_rotation(m, veh, Vector3::new(s.pitch, s.roll, s.heading));
                 }
@@ -7321,7 +7707,9 @@ fn steer_vehicle(m: &Mod, place: Option<&mut bool>, p: &mut Puppet, veh: Guid, s
         p.window.snapped();
         crate::stats::event(format!("ev=vehicle_recover src={source} car={car_id} why=frozen_far err_m={error:.1} rtt_ms={:.0}", p.last_rtt_ms));
         world::set_coords(m, veh, target);
+        // Rotation before velocity: writing it can zero the velocity.
         world::set_rotation(m, veh, Vector3::new(s.pitch, s.roll, s.heading));
+        world::set_velocity(m, veh, Vector3::new(s.velocity[0], s.velocity[1], s.velocity[2]));
         p.doing = "frozen far away, put in place";
         return;
     }
@@ -7334,6 +7722,7 @@ fn steer_vehicle(m: &Mod, place: Option<&mut bool>, p: &mut Puppet, veh: Guid, s
         if p.yields == 0 { m.log(&format!("puppet: vehicle {why}")); }
         p.yields += 1;
         p.ambient_burst = None;
+        p.close_smooth_active = false;
         crate::drive::release(m, veh, crate::drive::may_leave_parked(local_driver));
         world::set_velocity(m, veh, Vector3::new(0.0, 0.0, 0.0));
         p.doing = why;
@@ -7377,15 +7766,85 @@ fn steer_vehicle(m: &Mod, place: Option<&mut bool>, p: &mut Puppet, veh: Guid, s
         p.road_woken = Some(now);
         m.call(larp_mod_api::natives::SET_VEHICLE_FORWARD_SPEED, &larp_mod_api::Args::new().guid(veh).float(push));
     }
+    // Close-range (30..60 m) fallback for stuck moving traffic/NPC copies:
+    // runs after the `someone_ahead` stop check above so a player ahead always
+    // stops the copy. Tries a clear-path forward push first, then a bounded
+    // smooth move if still stuck past 1 s.
+    let close_ambient = matches!(source, "ambient_shared" | "npc_copy");
+    let close_owner_mps = s.speed.abs().max(s.velocity[0].hypot(s.velocity[1]));
+    let close_read_mps = measured.map(|r| r.x.hypot(r.y));
+    let close_every = if p.close_smooth_active { TRAFFIC_PLACE_EVERY } else { CLOSE_FALLBACK_EVERY };
+    let close_cooldown = p.close_fallback_at.is_none_or(|t| now.saturating_duration_since(t) >= close_every);
+    if !close_ambient || protect || !grounded || close_owner_mps < 1.5
+        || close_read_mps.is_some_and(|r| r >= CLOSE_FALLBACK_READ_MPS)
+        || distance.is_none_or(|d| !(CLOSE_FALLBACK_MIN_M..CLOSE_FALLBACK_MAX_M).contains(&d))
+        || far < 1.5
+        || crate::drive::braking(s) == Some(true)
+    {
+        p.close_smooth_active = false;
+    }
+    if close_fallback_due(
+        close_ambient,
+        protect,
+        fresh_owner,
+        grounded,
+        distance,
+        far,
+        close_owner_mps,
+        close_read_mps,
+        still_for,
+        close_cooldown,
+        crate::drive::braking(s),
+        p.close_smooth_active,
+    ) && !retired(veh) && !crate::tp::busy()
+        && p.road_born.is_some_and(|(_, t)| now.saturating_duration_since(t) >= Duration::from_secs(1))
+    {
+        let step_dt = p.close_fallback_at
+            .map_or(TRAFFIC_PLACE_EVERY.as_secs_f32(), |t| now.saturating_duration_since(t).as_secs_f32().clamp(0.1, 0.5));
+        p.close_fallback_at = Some(now);
+        if may_release_handbrake(source, driver.is_some(), protect, fresh_owner, s.speed, crate::drive::braking(s)) {
+            crate::drive::forget_brake(veh);
+            m.call(larp_mod_api::natives::SET_VEHICLE_HANDBRAKE, &larp_mod_api::Args::new().guid(veh).bool(false));
+        }
+        let read_mps = measured.map_or(-1.0, |r| r.x.hypot(r.y));
+        if p.ambient_burst.is_none()
+            && !p.close_smooth_active
+            && traffic_push(m, veh, driver, observed_at, target, s, read_mps).is_ok()
+        {
+            p.ambient_burst = Some(TrafficBurst { guid: veh, start: now, last: now, origin: observed_at, gap: error, attempts: 1 });
+            note_carry_stat(|st| st.close_push = st.close_push.saturating_add(1));
+        } else if p.close_smooth_active || still_for >= Duration::from_secs(1) {
+            let pos = smooth_traffic_step(
+                [observed_at.x, observed_at.y, observed_at.z],
+                [target.x, target.y, target.z],
+                close_owner_mps,
+                step_dt,
+            );
+            let dest = Vector3::new(pos[0], pos[1], pos[2]);
+            if path_clear_for_car(m, veh, driver, observed_at, dest)
+                && !someone_ahead(m, v, observed_at, driver)
+            {
+                p.close_smooth_active = true;
+                world::set_coords_no_offset(m, veh, dest);
+                world::set_rotation(m, veh, Vector3::new(s.pitch, s.roll, s.heading));
+                world::set_velocity(m, veh, Vector3::new(s.velocity[0], s.velocity[1], s.velocity[2]));
+                note_carry_stat(|st| st.close_smooth = st.close_smooth.saturating_add(1));
+                p.far_since = None;
+                p.ambient_burst = None;
+                p.doing = "close stuck copy nudged smoothly";
+                return;
+            }
+            p.close_smooth_active = false;
+            note_carry_stat(|st| st.blocked = st.blocked.saturating_add(1));
+        }
+    }
     // Real control-component inputs on Road/Bike copies when sent; else steer bias + handbrake.
     let guessed = wheel_angle(&mut p.steering, s, Instant::now());
     crate::drive::apply_controls(m, veh, s, guessed, HEADING_DEAD_BAND, fresh_owner, local_driver);
-    // An empty moving ambient copy carries no driver inputs; explicitly release
-    // the handbrake once (edge-tracked) so the engine's unoccupied parking brake
-    // does not hold it back.
-    if source == "ambient_shared" && driver.is_none() && !protect && fresh_owner && s.speed > 1.0
-        && crate::drive::braking(s).is_none_or(|braking| !braking)
-    {
+    // Moving ambient and NPC copies carry no player inputs; explicitly release
+    // the handbrake once (edge-tracked) so the engine's parking brake does not
+    // hold them back.
+    if may_release_handbrake(source, driver.is_some(), protect, fresh_owner, s.speed, crate::drive::braking(s)) {
         crate::drive::apply_brake(m, veh, Some(false));
     }
     // A parked car that is where it should be is left alone.
@@ -7445,7 +7904,7 @@ fn steer_vehicle(m: &Mod, place: Option<&mut bool>, p: &mut Puppet, veh: Guid, s
             if active & 2 != 0 && m.call(n::SET_ENTITY_DYNAMIC, &Args::new().guid(veh).bool(true)).is_some() { released |= 2; }
             if active & 4 != 0 && crate::drive::braking(s).is_none_or(|braking| !braking)
                 && m.call(n::STOP_BRINGING_VEHICLE_TO_HALT, &args).is_some() { released |= 4; }
-            if driver.is_none() && crate::drive::braking(s).is_none_or(|braking| !braking) {
+            if (driver.is_none() || npc_copy) && crate::drive::braking(s).is_none_or(|braking| !braking) {
                 crate::drive::forget_brake(veh);
                 if m.call(n::SET_VEHICLE_HANDBRAKE, &Args::new().guid(veh).bool(false)).is_some() { released |= 8; }
             }

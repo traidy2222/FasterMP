@@ -55,27 +55,90 @@ pub fn runner() -> &'static str {
     }
 }
 
-pub fn event(line: String) {
-    // One kind a second at most: a stuck crowd of cars sent 35 `ev=freed` in 4 s.
-    static LAST: Mutex<Vec<(String, Instant, u32)>> = Mutex::new(Vec::new());
-    let kind = line.split(' ').next().unwrap_or("").to_owned();
-    let mut line = line;
-    {
-        let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
-        match last.iter_mut().find(|(k, _, _)| *k == kind) {
-            Some((_, at, skipped)) if at.elapsed() < Duration::from_secs(1) => {
-                *skipped += 1;
-                return;
+const EVENT_KEY_EVERY: Duration = Duration::from_secs(1);
+const EVENT_STALE: Duration = Duration::from_secs(30);
+const EVENT_MAX_KEYS: usize = 256;
+const EVENT_LINE_MAX: usize = 390;
+
+/// Rate-limit key for an `ev=` line: `(ev=..., car=...)` when a car id is
+/// present so different cars do not hide each other's events; otherwise `ev=...`.
+fn event_key(line: &str) -> String {
+    let mut parts = line.split(' ');
+    let kind = parts.next().unwrap_or("");
+    if let Some(car) = parts.find(|p| p.starts_with("car=")) {
+        format!("{kind} {car}")
+    } else {
+        kind.to_owned()
+    }
+}
+
+/// Trims `line` to at most `max_len` bytes on a space boundary when possible.
+fn cap_event_line(mut line: String, max_len: usize) -> String {
+    if line.len() <= max_len {
+        return line;
+    }
+    let mut end = max_len;
+    while !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    let cut = line[..end].rfind(' ').unwrap_or(end);
+    line.truncate(cut);
+    line
+}
+
+#[derive(Default)]
+struct EventLimiter {
+    entries: Vec<(String, Instant, u32)>,
+}
+
+impl EventLimiter {
+    fn allow(&mut self, line: String, now: Instant) -> Option<String> {
+        let key = event_key(&line);
+        if self.entries.len() >= EVENT_MAX_KEYS {
+            self.entries.retain(|(_, at, _)| now.saturating_duration_since(*at) < EVENT_STALE);
+        }
+        let mut out = line;
+        match self.entries.iter_mut().find(|(k, _, _)| *k == key) {
+            Some((_, at, skipped)) if now.saturating_duration_since(*at) < EVENT_KEY_EVERY => {
+                *skipped = skipped.saturating_add(1);
+                return None;
             }
             Some((_, at, skipped)) => {
                 if *skipped > 0 {
-                    line = format!("{line} skipped={skipped}");
+                    out = format!("{out} skipped={skipped}");
                 }
-                (*at, *skipped) = (Instant::now(), 0);
+                (*at, *skipped) = (now, 0);
             }
-            None => last.push((kind, Instant::now(), 0)),
+            None => {
+                if self.entries.len() >= EVENT_MAX_KEYS {
+                    // Replace the oldest entry so the table stays bounded.
+                    if let Some((idx, _)) = self.entries.iter().enumerate()
+                        .min_by_key(|(_, (_, at, _))| *at)
+                    {
+                        self.entries[idx] = (key, now, 0);
+                    }
+                } else {
+                    self.entries.push((key, now, 0));
+                }
+            }
         }
+        Some(cap_event_line(out, EVENT_LINE_MAX))
     }
+}
+
+#[cfg(test)]
+pub(crate) fn is_safe_event_line(line: &str) -> bool {
+    line.len() < 400
+        && line.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'=' | b'.' | b' ' | b'-'))
+}
+
+pub fn event(line: String) {
+    // At most one line a second per (event kind, car): a single stuck car is
+    // throttled while distinct cars remain visible in the log.
+    static LIMITER: Mutex<EventLimiter> = Mutex::new(EventLimiter { entries: Vec::new() });
+    let Some(line) = LIMITER.lock().unwrap_or_else(PoisonError::into_inner).allow(line, Instant::now()) else {
+        return;
+    };
     crate::recorder::note(format!("E {line}"));
     let mut out = OUT.lock().unwrap_or_else(PoisonError::into_inner);
     if out.len() < 48 {
@@ -172,4 +235,38 @@ fn an_offer_never_waits() {
     offer("ev=offer_test_busy".into());
     assert!(start.elapsed() < Duration::from_secs(1));
     assert!(!busy.iter().any(|l| l == "ev=offer_test_busy"));
+}
+
+#[test]
+fn event_limiter_keys_per_car_and_bounds_lines() {
+    let t = Instant::now();
+    let ms = |n| t + Duration::from_millis(n);
+    let mut lim = EventLimiter::default();
+    // Distinct cars under the same event kind both log within the same second.
+    let a = lim.allow("ev=vehicle_carry car=10 away_m=90".into(), t);
+    let b = lim.allow("ev=vehicle_carry car=11 away_m=95".into(), ms(100));
+    assert_eq!(a.as_deref(), Some("ev=vehicle_carry car=10 away_m=90"));
+    assert_eq!(b.as_deref(), Some("ev=vehicle_carry car=11 away_m=95"));
+    // Same (kind, car) within 1 s is skipped and counted on next emission.
+    assert!(lim.allow("ev=vehicle_carry car=10 away_m=92".into(), ms(500)).is_none());
+    assert!(lim.allow("ev=vehicle_carry car=10 away_m=93".into(), ms(800)).is_none());
+    let c = lim.allow("ev=vehicle_carry car=10 away_m=94".into(), ms(1000)).unwrap();
+    assert!(c.ends_with(" skipped=2") && is_safe_event_line(&c), "{c}");
+    // Events without car= still rate-limit globally by kind.
+    assert!(lim.allow("ev=carry_stats cap_full=1".into(), t).is_some());
+    assert!(lim.allow("ev=carry_stats cap_full=2".into(), ms(500)).is_none());
+    // Oversized lines are capped cleanly below 400 characters.
+    let long = format!("ev=big {}", (0..80).map(|i| format!("k{i}=1")).collect::<Vec<_>>().join(" "));
+    let capped = lim.allow(long, t).unwrap();
+    assert!(capped.len() <= EVENT_LINE_MAX && capped.len() < 400);
+}
+
+#[test]
+fn event_limiter_stays_bounded_with_many_keys() {
+    let t = Instant::now();
+    let mut lim = EventLimiter::default();
+    for i in 0..(EVENT_MAX_KEYS + 40) {
+        assert!(lim.allow(format!("ev=vehicle_carry car={i}"), t).is_some());
+    }
+    assert!(lim.entries.len() <= EVENT_MAX_KEYS);
 }
