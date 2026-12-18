@@ -43,6 +43,61 @@ struct Parked {
     remove_requested: HashMap<u32, Instant>,
     /// When the sharer's wanted level was first observed at 0 while holding vacated police cars.
     calm_since: Option<Instant>,
+    /// Diagnostics for vacated police car share attempts, grants, expirations, and skips.
+    vacated_stats: VacatedStats,
+    last_skip_log: Option<Instant>,
+}
+
+/// Lifetime and rate-limited skip counters for vacated police car sharing.
+#[derive(Default, Debug, PartialEq, Eq)]
+struct VacatedStats {
+    attempted: u32,
+    shared: u32,
+    gave_up: u32,
+    skip_unseen: u32,
+    skip_cap: u32,
+    skip_range: u32,
+    skip_room: u32,
+    skip_rate: u32,
+    skip_scan_cap: u32,
+    skip_role_leave: u32,
+}
+
+impl VacatedStats {
+    fn has_skips(&self) -> bool {
+        self.skip_unseen
+            + self.skip_cap
+            + self.skip_range
+            + self.skip_room
+            + self.skip_rate
+            + self.skip_scan_cap
+            + self.skip_role_leave
+            > 0
+    }
+
+    fn take_skip_line(&mut self) -> Option<String> {
+        if !self.has_skips() {
+            return None;
+        }
+        let line = format!(
+            "dispatch: vacated police car skipped (unseen={} cap={} range={} room={} rate={} scan_cap={} role_leave={})",
+            self.skip_unseen,
+            self.skip_cap,
+            self.skip_range,
+            self.skip_room,
+            self.skip_rate,
+            self.skip_scan_cap,
+            self.skip_role_leave,
+        );
+        self.skip_unseen = 0;
+        self.skip_cap = 0;
+        self.skip_range = 0;
+        self.skip_room = 0;
+        self.skip_rate = 0;
+        self.skip_scan_cap = 0;
+        self.skip_role_leave = 0;
+        Some(line)
+    }
 }
 
 impl Parked {
@@ -80,6 +135,8 @@ pub fn clear() {
         s.dispatch_objects.clear();
         s.remove_requested.clear();
         s.calm_since = None;
+        s.vacated_stats = VacatedStats::default();
+        s.last_skip_log = None;
     });
 }
 
@@ -221,14 +278,25 @@ pub fn scan(
         .values()
         .filter(|o| o.kind == ObjectKind::Vehicle && o.tag & PARKED_TAG != 0 && Some(o.owner) == view.id)
         .collect();
-    let (last, calm_since) = with(|s| {
-        s.pending.retain(|_, (_, at, ..)| now.saturating_duration_since(*at) < PENDING_WAIT);
+    let (last, calm_since, expired_dispatch, promoted_dispatch) = with(|s| {
+        let mut expired_dispatch = Vec::new();
+        s.pending.retain(|tag, (_, at, model, _, is_dispatch)| {
+            let keep = now.saturating_duration_since(*at) < PENDING_WAIT;
+            if !keep && *is_dispatch {
+                s.vacated_stats.gave_up += 1;
+                expired_dispatch.push((*tag, *model, s.vacated_stats.gave_up, s.vacated_stats.attempted, s.vacated_stats.shared));
+            }
+            keep
+        });
         s.remove_requested.retain(|id, at| {
             now.saturating_duration_since(*at) < REMOVE_RETRY && view.objects.contains_key(id)
         });
+        let mut promoted_dispatch = Vec::new();
         for o in &mine {
             if s.dispatch_tags.remove(&o.tag) {
                 s.dispatch_objects.insert(o.id);
+                s.vacated_stats.shared += 1;
+                promoted_dispatch.push((o.id, o.model, s.vacated_stats.shared, s.vacated_stats.attempted, s.vacated_stats.gave_up));
             }
         }
         s.dispatch_tags.retain(|tag| s.pending.contains_key(tag));
@@ -242,8 +310,19 @@ pub fn scan(
         } else if s.dispatch_objects.is_empty() {
             s.calm_since = None;
         }
-        (s.last_used, s.calm_since)
+        (s.last_used, s.calm_since, expired_dispatch, promoted_dispatch)
     });
+    for (tag, model, gave_up, attempted, shared) in expired_dispatch {
+        m.log(&format!(
+            "dispatch: vacated police car share gave up {model:016x} after {} s (tag={tag}, gave_up={gave_up}, attempted={attempted}, shared={shared})",
+            PENDING_WAIT.as_secs()
+        ));
+    }
+    for (id, model, shared, attempted, gave_up) in promoted_dispatch {
+        m.log(&format!(
+            "dispatch: shared vacated police car {model:016x} as object {id} (shared={shared}, attempted={attempted}, gave_up={gave_up})"
+        ));
+    }
     let player = game::player_ped(m);
     let here = player.and_then(|p| game::coords(m, p));
     let dispatch_seen = crate::npcs::dispatch::enabled() && crate::npcs::dispatch::has_seen_dispatch_cars();
@@ -367,10 +446,18 @@ pub fn scan(
                             s.dispatch_objects.len()
                                 + s.pending.values().filter(|(_, _, _, _, d)| *d).count()
                         });
-                        let follower_ok = spot_is_ours
-                            || (crate::npcs::dispatch::follower_in_range(far)
-                                && dispatch_have < larp_net::server::MAX_DISPATCH_VEHICLES_FOLLOWER);
-                        if seen(c) && added < NEW_PER_SCAN && follower_ok {
+                        let in_range = spot_is_ours || crate::npcs::dispatch::follower_in_range(far);
+                        let under_cap = spot_is_ours
+                            || dispatch_have < larp_net::server::MAX_DISPATCH_VEHICLES_FOLLOWER;
+                        if !seen(c) {
+                            with(|s| s.vacated_stats.skip_unseen += 1);
+                        } else if added >= NEW_PER_SCAN {
+                            with(|s| s.vacated_stats.skip_scan_cap += 1);
+                        } else if !in_range {
+                            with(|s| s.vacated_stats.skip_range += 1);
+                        } else if !under_cap {
+                            with(|s| s.vacated_stats.skip_cap += 1);
+                        } else {
                             // If at or above MOST, give up our farthest ordinary
                             // parked share first instead of growing the total and
                             // pushing receivers past the 80-car script cap.
@@ -409,21 +496,31 @@ pub fn scan(
                             } else {
                                 false
                             };
-                            if room_ok && (spot_is_ours || crate::npcs::dispatch::take_follower_share_token(now)) {
-                                let tag = with(|s| {
+                            if !room_ok {
+                                with(|s| s.vacated_stats.skip_room += 1);
+                            } else if !spot_is_ours && !crate::npcs::dispatch::take_follower_share_token(now) {
+                                with(|s| s.vacated_stats.skip_rate += 1);
+                            } else {
+                                let (tag, attempted, shared, gave_up) = with(|s| {
                                     s.next_tag = (s.next_tag + 1) & !PARKED_TAG;
                                     let tag = s.next_tag | PARKED_TAG;
                                     s.pending.insert(tag, (g, now, model, [c.x, c.y, c.z], true));
                                     s.dispatch_tags.insert(tag);
-                                    tag
+                                    s.vacated_stats.attempted += 1;
+                                    (tag, s.vacated_stats.attempted, s.vacated_stats.shared, s.vacated_stats.gave_up)
                                 });
                                 client.share(ObjectKind::Vehicle, model, [c.x, c.y, c.z], world::heading(m, g).unwrap_or(0.0), tag);
+                                m.log(&format!(
+                                    "dispatch: vacated police car attempt {model:016x} {far:.0} m away (tag={tag}, attempted={attempted}, shared={shared}, gave_up={gave_up})"
+                                ));
                                 have += 1;
                                 added += 1;
                             }
                         }
                     }
-                    crate::npcs::dispatch::DispatchRole::Leave => {}
+                    crate::npcs::dispatch::DispatchRole::Leave => {
+                        with(|s| s.vacated_stats.skip_role_leave += 1);
+                    }
                 }
             }
             // Never fall through to ordinary follower deletion for a tracked chase car.
@@ -457,6 +554,17 @@ pub fn scan(
         client.share(ObjectKind::Vehicle, model, [c.x, c.y, c.z], world::heading(m, g).unwrap_or(0.0), tag);
         have += 1;
         added += 1;
+    }
+    let skip_line = with(|s| {
+        if s.last_skip_log.is_some_and(|at| now.saturating_duration_since(at) < Duration::from_secs(5)) {
+            return None;
+        }
+        let line = s.vacated_stats.take_skip_line()?;
+        s.last_skip_log = Some(now);
+        Some(line)
+    });
+    if let Some(line) = skip_line {
+        m.log(&line);
     }
 }
 
@@ -697,5 +805,26 @@ mod tests {
         // Eviction picks the farthest finite ordinary parked share.
         assert_eq!(pick_evict_ordinary(&[]), None);
         assert_eq!(pick_evict_ordinary(&[(1, 30.0), (2, 180.0), (3, 95.0), (4, f32::NAN)]), Some(2));
+    }
+
+    #[test]
+    fn vacated_stats_formats_and_resets_skip_line() {
+        let mut s = VacatedStats::default();
+        assert!(!s.has_skips());
+        assert_eq!(s.take_skip_line(), None);
+        s.skip_unseen = 1;
+        s.skip_cap = 2;
+        s.skip_range = 3;
+        s.skip_room = 4;
+        s.skip_rate = 5;
+        s.skip_scan_cap = 6;
+        s.skip_role_leave = 7;
+        assert!(s.has_skips());
+        assert_eq!(
+            s.take_skip_line().as_deref(),
+            Some("dispatch: vacated police car skipped (unseen=1 cap=2 range=3 room=4 rate=5 scan_cap=6 role_leave=7)")
+        );
+        assert!(!s.has_skips());
+        assert_eq!(s.take_skip_line(), None);
     }
 }

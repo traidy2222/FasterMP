@@ -176,6 +176,7 @@ struct Npcs {
     shared: u32,
     /// Dispatched police cars/officers shared or retired as non-owner duplicates.
     dispatch_shared: u32,
+    dispatch_shared_foot: u32,
     dispatch_cleared: u32,
     coverage: Option<Coverage>,
     local_walkers: street::Scan,
@@ -1315,7 +1316,14 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
                         && (spot_is_ours || dispatch::take_follower_share_token(now))
                     {
                         share(client, g, model, c, world::heading(m, g).unwrap_or(0.0), now, true);
-                        with(|s| s.dispatch_shared += 1);
+                        let (total, foot) = with(|s| {
+                            s.dispatch_shared += 1;
+                            s.dispatch_shared_foot += 1;
+                            (s.dispatch_shared, s.dispatch_shared_foot)
+                        });
+                        m.log(&format!(
+                            "dispatch: shared police officer on foot {model:016x} {dist_to_me:.0} m away ({foot} foot, {total} total)"
+                        ));
                         new_foot += 1;
                     }
                 }
