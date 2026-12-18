@@ -69,8 +69,29 @@ def triangles_of(poly, pos):
     u, v = (drop + 1) % 3, (drop + 2) % 3  # a right-handed pair around the dropped axis
     flat = [(p[u], p[v]) for p in pts]
     sign = 1.0 if n[drop] > 0 else -1.0
+    # Edges that cross or touch (other than neighbours at their shared corner): not one polygon.
+    k = len(flat)
+
+    def side(a, b, c):
+        t = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+        return (t > 1e-12) - (t < -1e-12)
+
+    def on(a, b, c):
+        return min(a[0], b[0]) - 1e-12 <= c[0] <= max(a[0], b[0]) + 1e-12 and min(a[1], b[1]) - 1e-12 <= c[1] <= max(a[1], b[1]) + 1e-12
+
+    def meet(a, b, c, d):
+        s1, s2, s3, s4 = side(a, b, c), side(a, b, d), side(c, d, a), side(c, d, b)
+        if s1 != s2 and s3 != s4 and 0 not in (s1, s2, s3, s4):
+            return True
+        return any(sd == 0 and on(p, q, r) for sd, p, q, r in ((s1, a, b, c), (s2, a, b, d), (s3, c, d, a), (s4, c, d, b)))
+
+    for i in range(k):
+        for j in range(i + 1, k):
+            if j == i + 1 or (i == 0 and j == k - 1):
+                continue
+            if meet(flat[i], flat[(i + 1) % k], flat[j], flat[(j + 1) % k]):
+                return None
     turn = lambda a, b, c: sign * ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]))
-    k = len(poly)
     if all(turn(flat[i], flat[(i + 1) % k], flat[(i + 2) % k]) >= 0 for i in range(k)):
         return [(poly[0], poly[i], poly[i + 1]) for i in range(1, k - 1)]
     def inside(p, a, b, c):
@@ -264,6 +285,54 @@ def convert(obj_text, name, up="y", scale=1.0, keep_origin=False, flip=False):
     return text, report
 
 
+def publish(outputs, replaceable):
+    """Writes every file of `outputs` ({path: text}) or none. Each is staged beside its place
+    first. A path in `replaceable` that is there is set aside and put back if any later step
+    fails; every other path is created only if it is still not there (checked as it is made),
+    so nothing appearing since the caller looked is written over."""
+    staged, done = [], []
+    try:
+        for path, body in outputs.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(path.name + ".part")
+            with open(tmp, "x", encoding="utf-8") as f:
+                f.write(body)
+            staged.append((tmp, path))
+        for tmp, path in staged:
+            if path in replaceable:
+                old = path.with_name(path.name + ".old")
+                if path.exists():
+                    os.replace(path, old)
+                    done.append((path, old))
+                else:
+                    done.append((path, None))
+                os.replace(tmp, path)
+            else:
+                try:
+                    f = open(path, "x", encoding="utf-8")
+                except FileExistsError:
+                    raise Refused(f"{path} appeared while converting: left as it is") from None
+                done.append((path, None))
+                with f:
+                    f.write(outputs[path])
+                tmp.unlink()
+    except BaseException:
+        # Back as it was: ours taken out, set-aside files put back, staging gone.
+        for path, old in reversed(done):
+            try:
+                path.unlink(missing_ok=True)
+                if old is not None:
+                    os.replace(old, path)
+            except OSError:
+                pass
+        for tmp, _ in staged:
+            tmp.unlink(missing_ok=True)
+        raise
+    for _, old in done:
+        if old is not None:
+            old.unlink(missing_ok=True)
+
+
 def name_from(path):
     n = re.sub(r"[^a-z0-9_]+", "_", path.stem.lower()).strip("_")[:48] or "model"
     return "m_" + n[:46] if n.startswith("0x") else n
@@ -329,19 +398,9 @@ def main(argv=None):
     toml = res / "resource.toml"
     if not toml.exists():
         outputs[toml] = "\n".join(lines) + "\n"
-    # Every file whole or none: each written beside its place first, then moved in.
-    staged = []
     try:
-        for path, body in outputs.items():
-            path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_name(path.name + ".part")
-            tmp.write_text(body, encoding="utf-8")
-            staged.append((tmp, path))
-        for tmp, path in staged:
-            os.replace(tmp, path)
-    except OSError as e:
-        for tmp, _ in staged:
-            tmp.unlink(missing_ok=True)
+        publish(outputs, replaceable=set(outputs) - {toml} if o.replace else set())
+    except (Refused, OSError) as e:
         print(f"refused: {e}", file=sys.stderr)
         return 1
     if toml not in outputs:

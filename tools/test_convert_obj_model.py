@@ -1,4 +1,5 @@
 import json
+import os
 import runpy
 import tempfile
 import unittest
@@ -98,6 +99,15 @@ class Convert(unittest.TestCase):
         # Corners on a straight edge: still cut, the area kept.
         line = "v 0 0 0\nv 1 0 0\nv 2 0 0\nv 2 1 0\nv 1 1 0\nv 1 2 0\nv 0 2 0\nf 1 2 3 4 5 6 7\n"
         self.assertAlmostEqual(area(load(convert(line, "l", up="z", keep_origin=True)[0])), 3, places=4)
+        # A star drawn in one stroke turns the same way at every corner, yet crosses itself.
+        import math
+        star = [(math.cos(math.pi / 2 + k * 4 * math.pi / 5), math.sin(math.pi / 2 + k * 4 * math.pi / 5)) for k in range(5)]
+        text, report = convert("\n".join(f"v {x} {y} 0" for x, y in star) + "\nf 1 2 3 4 5\nv 5 0 0\nv 6 0 0\nv 5 1 0\nf 6 7 8\n",
+                               "s", up="z", keep_origin=True)
+        self.assertEqual((report["faces"], report["dropped_polygons"]), (1, 1))
+        # A corner visited twice (edges touching) is not one polygon either.
+        twice = "v 0 0 0\nv 2 0 0\nv 1 1 0\nv 2 2 0\nv 0 2 0\nv 1 1 0\nf 1 2 3 4 5 6\nv 5 0 0\nv 6 0 0\nv 5 1 0\nf 7 8 9\n"
+        self.assertEqual(convert(twice, "t", up="z", keep_origin=True)[1]["dropped_polygons"], 1)
         # A bow tie crosses itself: left out and counted, the rest kept.
         bow = "v 0 0 0\nv 1 1 0\nv 1 0 0\nv 0 1 0\nv 5 0 0\nv 6 0 0\nv 5 1 0\nf 1 2 3 4\nf 5 6 7\n"
         text, report = convert(bow, "b", up="z", keep_origin=True)
@@ -147,6 +157,38 @@ class Convert(unittest.TestCase):
             self.assertEqual(json.loads(model.read_text())["name"], "box")
             self.assertEqual(json.loads((res / "maps" / "box.map.json").read_text())["objects"][0]["pos"], [4, 5, 6])
             self.assertEqual(sorted(p.name for p in res.rglob("*.part")), [])
+
+    def test_a_late_failure_puts_everything_back(self):
+        from unittest import mock
+        publish = tool["publish"]
+        with tempfile.TemporaryDirectory() as d:
+            res = Path(d)
+            model, map_, toml = res / "models" / "a.model.json", res / "maps" / "a.map.json", res / "resource.toml"
+            for p, t in ((model, "old model"), (map_, "old map")):
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(t)
+            real = os.replace
+
+            def locked(src, dst):
+                if str(src).endswith("a.map.json.part"):
+                    raise PermissionError("locked")
+                return real(src, dst)
+
+            # The map's move fails after the model was replaced: both are as they were, nothing else left.
+            with mock.patch("os.replace", side_effect=locked), self.assertRaises(PermissionError):
+                publish({model: "new model", map_: "new map", toml: "t"}, replaceable={model, map_})
+            self.assertEqual((model.read_text(), map_.read_text(), toml.exists()), ("old model", "old map", False))
+            self.assertEqual(sorted(p.name for p in res.rglob("*") if p.is_file()), ["a.map.json", "a.model.json"])
+            # A file made after the caller looked is never written over, and the rest go back.
+            toml.write_text("someone's")
+            with self.assertRaises(Refused):
+                publish({model: "new model", toml: "t"}, replaceable={model})
+            self.assertEqual((model.read_text(), toml.read_text()), ("old model", "someone's"))
+            # All well: replaced, made, nothing set aside left.
+            toml.unlink()
+            publish({model: "new model", map_: "new map", toml: "t"}, replaceable={model, map_})
+            self.assertEqual((model.read_text(), map_.read_text(), toml.read_text()), ("new model", "new map", "t"))
+            self.assertEqual(sorted(p.name for p in res.rglob("*") if p.is_file()), ["a.map.json", "a.model.json", "resource.toml"])
 
 
 if __name__ == "__main__":
