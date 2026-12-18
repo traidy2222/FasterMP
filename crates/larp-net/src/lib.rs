@@ -1310,8 +1310,8 @@ mod tests {
         fn joined(&self, p: &PlayerInfo) {
             self.0.lock().unwrap().push(format!("joined {}", p.name));
         }
-        fn left(&self, p: &PlayerInfo) {
-            self.0.lock().unwrap().push(format!("left {}", p.name));
+        fn left(&self, p: &PlayerInfo, reason: &'static str) {
+            self.0.lock().unwrap().push(format!("left {} {reason}", p.name));
         }
         fn event(&self, from: u32, name: String, args: Vec<serde_json::Value>) {
             self.0.lock().unwrap().push(format!("event {from} {name} {}", serde_json::Value::Array(args)));
@@ -1420,8 +1420,20 @@ mod tests {
 
         a.close();
         std::thread::sleep(Duration::from_millis(300));
-        assert_eq!(told.0.lock().unwrap().last().map(String::as_str), Some("left alice"));
-        drop(server);
+        assert_eq!(told.0.lock().unwrap().last().map(String::as_str), Some("left alice quit"));
+
+        // Scripts hear why: kicked, or the server stopping.
+        let b = Client::connect(&server.addr.to_string(), "bob", Identity::generate().unwrap()).unwrap();
+        let ib = wait_for(&b, |v| v.id.is_some()).id.unwrap();
+        assert!(handle.kick(ib, "test"));
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(told.0.lock().unwrap().last().map(String::as_str), Some("left bob kicked"));
+        let c = Client::connect(&server.addr.to_string(), "carol", Identity::generate().unwrap()).unwrap();
+        wait_for(&c, |v| v.id.is_some());
+        let mut server = server;
+        assert!(rt.block_on(server.goodbye()));
+        assert_eq!(told.0.lock().unwrap().last().map(String::as_str), Some("left carol stopped"));
+        drop((b, c, server));
     }
 
     /// A player whose game crashed or reloaded sixm comes back with the same
@@ -1759,7 +1771,7 @@ mod tests {
         struct Graves(std::sync::Mutex<Vec<String>>);
         impl server::Scripts for Graves {
             fn joined(&self, _: &PlayerInfo) {}
-            fn left(&self, _: &PlayerInfo) {}
+            fn left(&self, _: &PlayerInfo, _: &'static str) {}
             fn event(&self, _: u32, _: String, _: Vec<serde_json::Value>) {}
             fn command(&self, _: u32, _: String) {}
             fn died(&self, player: &PlayerInfo, killer: Option<u32>, weapon: u64) {
@@ -1813,7 +1825,7 @@ mod tests {
         struct Graves(std::sync::Mutex<Vec<String>>);
         impl server::Scripts for Graves {
             fn joined(&self, _: &PlayerInfo) {}
-            fn left(&self, _: &PlayerInfo) {}
+            fn left(&self, _: &PlayerInfo, _: &'static str) {}
             fn event(&self, _: u32, _: String, _: Vec<serde_json::Value>) {}
             fn command(&self, _: u32, _: String) {}
             fn died(&self, _: &PlayerInfo, _: Option<u32>, weapon: u64) {
@@ -1929,7 +1941,7 @@ mod tests {
         struct NoBigHits(std::sync::Mutex<Vec<(u32, i32)>>);
         impl server::Scripts for NoBigHits {
             fn joined(&self, _: &PlayerInfo) {}
-            fn left(&self, _: &PlayerInfo) {}
+            fn left(&self, _: &PlayerInfo, _: &'static str) {}
             fn event(&self, _: u32, _: String, _: Vec<serde_json::Value>) {}
             fn command(&self, _: u32, _: String) {}
             fn impact(&self, from: u32, impact: Impact, verdict: tokio::sync::oneshot::Sender<bool>) {

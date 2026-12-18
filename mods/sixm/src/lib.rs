@@ -165,6 +165,7 @@ mod roam;
 mod quit;
 mod resources;
 mod god;
+mod heat;
 mod ped_flags;
 mod ped_hide;
 mod hide_nudity;
@@ -372,6 +373,8 @@ fn main(m: Mod, provider: *const ()) {
     crashfix::apply(&m);
     live_pause::start(&m);
     m.on_unload(live_pause::stop);
+    // A heat clear's walk of memory ends before the DLL goes.
+    m.on_unload(heat::stop);
     // The F8 icon fetch runs in sixm code: it ends before the DLL goes.
     m.on_unload(directory::stop_icons);
     crash_cam::start(&m);

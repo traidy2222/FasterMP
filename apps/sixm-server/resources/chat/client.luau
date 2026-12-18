@@ -143,6 +143,19 @@ local function tag_piece(tag: any): Piece?
 	return { text = tag.text .. " ", color = { c[1], c[2], c[3] }, bold = tag.bold == true }
 end
 
+-- A system line's own colour ({r, g, b}, 0-255), or nil for the usual.
+local function rgb(c: any): { number }?
+	if type(c) ~= "table" then
+		return nil
+	end
+	for i = 1, 3 do
+		if type(c[i]) ~= "number" or c[i] ~= c[i] or c[i] < 0 or c[i] > 255 then
+			return nil
+		end
+	end
+	return { c[1], c[2], c[3] }
+end
+
 -- The pieces given, leaving out those that are nil.
 local function joined(...: Piece?): { Piece }
 	local all, out = table.pack(...), {}
@@ -178,7 +191,7 @@ local function add(m)
 	elseif kind == "server" then
 		push({ { text = "server: " .. m.text, color = "warn" } })
 	else
-		system(m.text)
+		system(m.text, rgb(m.color))
 	end
 end
 net.on("chat:add", add)
@@ -319,7 +332,7 @@ local function known(): { Command }
 end
 
 -- The commands whose first value is a player: show names but insert IDs.
-local NAMED = { tp = true, w = true, whisper = true, msg = true, move = true }
+local NAMED = { tp = true, w = true, whisper = true, msg = true, move = true, kill = true }
 
 -- What Tab gives for `text` (as typed before the first Tab) after `step`
 -- more Tabs, and every match. Unchanged when nothing matches.
@@ -425,9 +438,10 @@ local function complete(text: string, step: number): (string, { string })
 	end
 	local prefix = text:sub(1, #text - #rest) .. before
 	local start = string.lower(part)
-	if travel and start:sub(1, 1) == "@" then
+	if (travel or cmd == "kill") and start:sub(1, 1) == "@" then
 		local selectors = { "@p", "@r" }
-		if before ~= "" then table.insert(selectors, "@s")
+		if cmd == "kill" then selectors = { "@s", "@a", "@p", "@r" }
+		elseif before ~= "" then table.insert(selectors, "@s")
 		elseif admin then table.insert(selectors, "@a") end
 		for _, s in selectors do
 			if s:sub(1, #start) == start then table.insert(matches, s) end
