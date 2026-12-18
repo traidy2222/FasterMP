@@ -372,11 +372,9 @@ struct Big {
     collapsed: std::sync::OnceLock<Option<Vec<u8>>>,
     /// The same, handed out of place where the stock block can't be written.
     collapsed_out: std::sync::OnceLock<Option<Grown>>,
-    /// The part's collision pieces (lod 0 only), made the first time a model asks.
-    pieces: std::sync::OnceLock<std::sync::Arc<Vec<super::collision::Piece>>>,
 }
 /// A part's triangles as corner positions.
-fn triangles_of(p: &Part) -> Vec<[[f32; 3]; 3]> {
+pub(super) fn triangles_of(p: &Part) -> Vec<[[f32; 3]; 3]> {
     p.triangles
         .iter()
         .filter_map(|t| Some(t.map(|i| p.corners.get(i as usize).map(|c| c.position)).into_iter().collect::<Option<Vec<_>>>()?.try_into().ok()?))
@@ -471,15 +469,10 @@ impl Lazy {
             .iter()
             .enumerate()
             .filter_map(|(i, b)| Some((i, b, b.corners.get().and_then(Option::as_ref)?)))
-            .filter_map(|(i, b, (g, _, _))| {
+            .filter_map(|(_, b, (g, _, _))| {
                 let mut s = super::bounds::Shape::of(g.bytes())?;
-                s.pieces = b
-                    .pieces
-                    .get_or_init(|| {
-                        let part = self.halves.get(2 * i).map(|h| &h.part).filter(|p| p.target.lod == 0);
-                        std::sync::Arc::new(part.map(|p| super::collision::pieces(&triangles_of(p))).unwrap_or_default())
-                    })
-                    .clone();
+                // Made with the part's plan, off the game's thread: nothing is built here.
+                s.pieces = b.plan.as_ref().map(|p| p.pieces.clone()).unwrap_or_default();
                 Some(s)
             })
             .collect()

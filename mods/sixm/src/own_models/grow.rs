@@ -34,6 +34,9 @@ pub(super) struct Plan {
     /// Corners and triangles of each cluster, in order.
     clusters: Vec<(usize, usize)>,
     faces: Vec<[u8; 3]>,
+    /// The part's collision boxes (lod 0 only, else none), made here with the plan, off the
+    /// game's thread ([`super::collision::pieces`]).
+    pub(super) pieces: std::sync::Arc<Vec<super::collision::Piece>>,
 }
 
 impl Plan {
@@ -208,6 +211,9 @@ pub(super) fn plan(p: &Part) -> R<Plan> {
         plan.close(first, faces);
     }
     plan.check()?;
+    if p.target.lod == 0 {
+        plan.pieces = std::sync::Arc::new(super::collision::pieces(&super::swaps::triangles_of(p)));
+    }
     Ok(plan)
 }
 

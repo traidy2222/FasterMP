@@ -201,12 +201,37 @@ fn note_place(v: usize, stock: u32) -> Option<(usize, usize)> {
     Some((v - p, t - v))
 }
 
-/// The table and planes beside the corner buffer `v` that hold `stock` corners, if exactly one
-/// place does.
+/// What ties a corner buffer to its own part and table, read live (2026-12-18, four stock
+/// models, all already in place when the hook runs): the part just before the buffer holds the
+/// buffer's address at `buffer - PART_LINK`, and the buffer holds the address `TABLE_LINK.1`
+/// bytes into its own table at `buffer + TABLE_LINK.0`. (The planes are linked only later, after
+/// the hook: no pointer to them, and no distance, is in reach when it runs.)
+const PART_LINK: usize = 0x48;
+const TABLE_LINK: (usize, usize) = (0x28, 0x20);
+
+/// The table the corner buffer `v` links to, if `v` is a part's buffer (its part links back).
+fn linked_table(v: usize) -> Option<usize> {
+    let q = |at: usize| -> Option<usize> {
+        // SAFETY: the title's writable memory, checked first.
+        writable(at, 8).then(|| unsafe { (at as *const usize).read_unaligned() })
+    };
+    (q(v.checked_sub(PART_LINK)?)? == v).then_some(())?;
+    q(v + TABLE_LINK.0)?.checked_sub(TABLE_LINK.1)
+}
+
+/// The table and planes beside the corner buffer `v` that hold `stock` corners: only at a
+/// measured place whose table is the one this part's buffer links to ([`linked_table`]), so a
+/// write is bound to this part, and only if exactly one such place has planes with this part's
+/// numbers. A table that only looks like this part's, at a place the buffer doesn't link to,
+/// leaves the part stock.
 fn locate(v: usize, stock: u32) -> Option<(usize, usize, Table)> {
+    let linked = linked_table(v);
     let mut found = None;
     for (before, after) in PLACES {
         let (Some(planes), Some(table)) = (v.checked_sub(before), v.checked_add(after)) else { continue };
+        if linked != Some(table) {
+            continue;
+        }
         let Some(t) = read_table(table, planes) else { continue };
         if t == Table::of([t.clusters, t.triangles, stock]) && t.clusters > 0 {
             if found.is_some() {
@@ -1186,12 +1211,24 @@ mod tests {
                 ((table + 12) as *mut u32).write_unaligned(4 << 8);
                 ((planes + 0x10) as *mut u32).write_unaligned(0x80 + 32);
                 ((planes + 0x60) as *mut u32).write_unaligned(0x80 + 48);
+                ((v - PART_LINK) as *mut usize).write_unaligned(v);
+                ((v + TABLE_LINK.0) as *mut usize).write_unaligned(table + TABLE_LINK.1);
             }
         };
         stock_table();
         assert_eq!(read(), Some(Table::of([1, 2, 4])));
         assert_eq!(locate(v, 4).map(|x| x.2), Some(Table::of([1, 2, 4])));
         assert!(locate(v, 5).is_none(), "another corner count: not this part's table");
+        // The same numbers, but the buffer links to a table at no measured place: not this part's.
+        // SAFETY: inside `part`.
+        unsafe { ((v + TABLE_LINK.0) as *mut usize).write_unaligned(v + 0x300) };
+        assert!(locate(v, 4).is_none(), "a matching table the buffer doesn't link to stays stock");
+        // Linked, but no part before the buffer holds it: not a part's buffer.
+        stock_table();
+        // SAFETY: inside `part`.
+        unsafe { ((v - PART_LINK) as *mut usize).write_unaligned(v + 8) };
+        assert!(locate(v, 4).is_none(), "a buffer no part links to stays stock");
+        stock_table();
         let corners = Grown::new(vec![9; 128], Half::Corners { stock: 4 });
         let id = corners.id();
         set(Some(Arc::new(Both(
