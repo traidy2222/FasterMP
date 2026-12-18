@@ -12,13 +12,15 @@ pub enum Command<'a> {
     Collision(bool),
     Slot(u64),
     Registered,
+    /// `models keys`: the models of their own keys made this session, and their shapes' state.
+    Keys,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Seconds(pub(super) u16);
 
 pub fn parse(line: &str) -> Result<Command<'_>, &'static str> {
-    const USAGE: &str = "models [status | on | off | server on|off | grow on|off | collision on|off | find <model> | watch <1..300> | slot <0x model key> | registered]";
+    const USAGE: &str = "models [status | on | off | server on|off | grow on|off | collision on|off | find <model> | watch <1..300> | slot <0x model key> | registered | keys]";
     if line.len() > 128 || line.bytes().any(|b| !b.is_ascii_graphic() && b != b' ') {
         return Err(USAGE);
     }
@@ -26,7 +28,9 @@ pub fn parse(line: &str) -> Result<Command<'_>, &'static str> {
     if words.next() != Some("models") {
         return Err(USAGE);
     }
-    match (words.next(), words.next(), words.next()) {
+    let first = words.next();
+    match (first, words.next(), words.next()) {
+        (Some("keys"), None, None) => Ok(Command::Keys),
         (None | Some("status"), None, None) => Ok(Command::Status),
         (Some("on"), None, None) => Ok(Command::Enable(true)),
         (Some("off"), None, None) => Ok(Command::Enable(false)),
@@ -143,6 +147,7 @@ mod tests {
         assert_eq!(parse("models find test_1"), Ok(Command::Find("test_1")));
         assert_eq!(parse("models watch 300"), Ok(Command::Watch(Seconds(300))));
         assert_eq!(parse("models find x"), Ok(Command::Find("x")));
+        assert_eq!(parse("models keys"), Ok(Command::Keys));
         for bad in [
             "find",
             "on now",
