@@ -20,16 +20,18 @@
 
 use std::time::{Duration, Instant};
 
-use larp_mod_api::{Mod, Vector3};
+use larp_mod_api::{Guid, Mod, Vector3};
 
 use crate::direct_car::BACKGROUND_ROOM;
 use crate::puppets::VehicleKey;
 
 /// Places of the 80 only moving copies may use. From the test logs: within
 /// 160 m of the receiving player about 5 NPC-driven and 10-15 driverless
-/// moving cars at a time; 20 covers them with a little to spare and still
-/// leaves parked copies 60 places (the test street had about 66 within
-/// 150 m: 6 under 55 m, 40 at 55-100 m, 20 at 100-150 m).
+/// moving cars at a time; 20 covers them with a little to spare. The
+/// remaining threshold of 60 (`BACKGROUND_ROOM - MOVING_RESERVE`) is a
+/// ceiling on **all** script cars (`direct_car::script_cars()` — players'
+/// cars, moving traffic copies, NPC-driven cars, and parked copies
+/// combined), not a count of parked copies alone.
 pub(crate) const MOVING_RESERVE: u32 = 20;
 /// Parked copies farther than this (m) give way first: what a player sees
 /// of a street is mostly nearer.
@@ -40,6 +42,12 @@ pub(crate) const MARGIN: f32 = 40.0;
 pub(crate) const PROTECT_NEAR: f32 = 20.0;
 /// A moving copy counts as waiting for room this long after it last asked.
 const WAIT_FRESH: Duration = Duration::from_millis(1500);
+/// Grace after a retired copy leaves `puppets::RETIRED` so the 100 ms
+/// `script_cars()` cache and engine destroy queue settle before we evict more.
+const DESTROY_SETTLE: Duration = Duration::from_millis(500);
+/// Hard upper bound on keeping an in-flight eviction record, so a handle that
+/// stays in `RETIRED` (e.g. restored when occupied) cannot wedge eviction.
+const IN_FLIGHT_MAX: Duration = Duration::from_secs(10);
 const LOG_EVERY: Duration = Duration::from_secs(15);
 
 /// What kind of background copy a car request is for.
@@ -66,6 +74,66 @@ pub(crate) struct Counters {
     pub reserve_used: u64,
     /// Last pass: cars the title counts for scripts (`None` unread).
     pub script_cars: Option<u32>,
+    /// Last pass: retired copies still waiting for deletion / settle.
+    pub in_flight: u64,
+}
+
+/// Which eviction caller is asking for scan/budget allowance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EvictCaller {
+    Traffic,
+    Moving,
+}
+
+/// Shared rolling per-window eviction budget across `make_traffic_room` and
+/// `make_moving_room` (leaving `make_room` separate for players' own cars).
+#[derive(Default)]
+struct EvictBudget {
+    used: Vec<Instant>,
+}
+
+impl EvictBudget {
+    fn remaining(&mut self, now: Instant, max_per_window: usize, window: Duration) -> usize {
+        self.used.retain(|t| now.saturating_duration_since(*t) < window);
+        max_per_window.saturating_sub(self.used.len())
+    }
+
+    fn spend(&mut self, count: usize, now: Instant) {
+        self.used.extend(std::iter::repeat_n(now, count));
+    }
+}
+
+/// An evicted copy whose script-car slot may not yet have been freed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct InFlight {
+    guid: Guid,
+    evicted_at: Instant,
+    left_retired_at: Option<Instant>,
+}
+
+fn prune_in_flight(
+    in_flight: &mut Vec<InFlight>,
+    now: Instant,
+    is_retired: impl Fn(Guid) -> bool,
+) -> usize {
+    in_flight.retain_mut(|entry| {
+        if now.saturating_duration_since(entry.evicted_at) >= IN_FLIGHT_MAX {
+            return false;
+        }
+        if is_retired(entry.guid) {
+            entry.left_retired_at = None;
+            return true;
+        }
+        let gone_at = *entry.left_retired_at.get_or_insert(now);
+        now.saturating_duration_since(gone_at) < DESTROY_SETTLE
+    });
+    in_flight.len()
+}
+
+/// Returns the waiting moving cars (nearest-first slice) not already covered
+/// by in-flight retirements.
+pub(crate) fn waiting_after_in_flight(waiting: &[f32], in_flight: usize) -> &[f32] {
+    waiting.get(in_flight..).unwrap_or(&[])
 }
 
 #[derive(Default)]
@@ -74,6 +142,11 @@ struct State {
     parked: std::collections::HashSet<u32>,
     traffic: std::collections::HashSet<u32>,
     waiting: Vec<(VehicleKey, Vector3, Instant)>,
+    in_flight: Vec<InFlight>,
+    evict_budget: EvictBudget,
+    traffic_last_scan: Option<Instant>,
+    moving_last_scan: Option<Instant>,
+    script_cars_cache: Option<(Instant, Option<u32>)>,
     counters: Counters,
     last_logged: Counters,
     last_log_at: Option<Instant>,
@@ -83,6 +156,53 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
     static STATE: std::sync::Mutex<Option<State>> = std::sync::Mutex::new(None);
     let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
     f(s.get_or_insert_with(State::default))
+}
+
+/// Clears all session state (disconnect / story transition).
+pub(crate) fn clear() {
+    with(|s| *s = State::default());
+}
+
+/// How many evictions `caller` may perform right now under the shared
+/// per-window budget and its own scan cooldown. Does not consume either.
+pub(crate) fn evict_allowance(now: Instant, caller: EvictCaller, max_per_window: usize, window: Duration) -> usize {
+    with(|s| {
+        let last = match caller {
+            EvictCaller::Traffic => s.traffic_last_scan,
+            EvictCaller::Moving => s.moving_last_scan,
+        };
+        if last.is_some_and(|t| now.saturating_duration_since(t) < window) {
+            return 0;
+        }
+        s.evict_budget.remaining(now, max_per_window, window)
+    })
+}
+
+/// Marks that `caller` completed its entering-vehicle guard and scanned at `now`.
+pub(crate) fn note_evict_scan(now: Instant, caller: EvictCaller) {
+    with(|s| match caller {
+        EvictCaller::Traffic => s.traffic_last_scan = Some(now),
+        EvictCaller::Moving => s.moving_last_scan = Some(now),
+    });
+}
+
+/// Records `guids` actually evicted and queued for retirement at `now`:
+/// spends from the shared eviction budget and tracks them as in flight.
+pub(crate) fn record_evictions(guids: &[Guid], now: Instant) {
+    if guids.is_empty() {
+        return;
+    }
+    with(|s| {
+        s.evict_budget.spend(guids.len(), now);
+        for &guid in guids {
+            s.in_flight.push(InFlight { guid, evicted_at: now, left_retired_at: None });
+        }
+    });
+}
+
+/// Number of evicted copies still waiting for deletion or destroy settle.
+pub(crate) fn in_flight_count(now: Instant) -> usize {
+    with(|s| prune_in_flight(&mut s.in_flight, now, crate::puppets::retired))
 }
 
 /// Set by each full pass of `objects::run`: whether the rule applies (we take
@@ -136,18 +256,26 @@ pub(crate) fn note_room_wait(key: VehicleKey, at: Vector3) {
     });
 }
 
-/// Whether a new parked copy may be asked for: never into the reserve, nor
-/// while a moving copy waits for room. An unread count leaves it to the
-/// title's own refusal, as [`crate::direct_car::room_for_street_cars`] does.
-pub(crate) fn parked_may_ask(script_cars: Option<u32>, moving_waiting: bool) -> bool {
-    !moving_waiting && script_cars.is_none_or(|n| n < BACKGROUND_ROOM - MOVING_RESERVE)
+/// Whether a new parked copy may be asked for: only while total script cars
+/// (all script vehicles, not just parked copies) are below 60, and never
+/// while a moving copy waits for room. When the count is unreadable while
+/// `directcars` is available, fail closed; when `directcars` is off, keep the
+/// existing fail-open fallback to the title's own refusal.
+pub(crate) fn parked_may_ask(script_cars: Option<u32>, moving_waiting: bool, direct_cars_available: bool) -> bool {
+    if moving_waiting {
+        return false;
+    }
+    match script_cars {
+        Some(n) => n < BACKGROUND_ROOM - MOVING_RESERVE,
+        None => !direct_cars_available,
+    }
 }
 
 /// [`parked_may_ask`] for now; a refusal is counted.
 pub(crate) fn parked_room_open() -> bool {
     let now = Instant::now();
     let waiting = with(|s| s.waiting.iter().any(|(.., at)| now.saturating_duration_since(*at) < WAIT_FRESH));
-    let open = parked_may_ask(script_cars_now(), waiting);
+    let open = parked_may_ask(script_cars_now(), waiting, crate::direct_car::available());
     if !open {
         with(|s| s.counters.parked_held += 1);
     }
@@ -156,22 +284,30 @@ pub(crate) fn parked_room_open() -> bool {
 
 /// The title's script-car count, read at most every 100 ms: every waiting
 /// parked copy asks every tick (as for `direct_car::room_for_street_cars`).
-fn script_cars_now() -> Option<u32> {
-    static LAST: std::sync::Mutex<Option<(Instant, Option<u32>)>> = std::sync::Mutex::new(None);
-    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    match *last {
-        Some((at, n)) if at.elapsed() < Duration::from_millis(100) => n,
-        _ => {
-            let n = crate::direct_car::script_cars();
-            *last = Some((Instant::now(), n));
-            n
-        }
+pub(crate) fn script_cars_now() -> Option<u32> {
+    let cached = with(|s| match s.script_cars_cache {
+        Some((at, n)) if at.elapsed() < Duration::from_millis(100) => Some(n),
+        _ => None,
+    });
+    if let Some(n) = cached {
+        return n;
     }
+    let n = crate::direct_car::script_cars();
+    with(|s| s.script_cars_cache = Some((Instant::now(), n)));
+    n
 }
 
 /// Places of the reserve in use with `script_cars` made.
 pub(crate) fn reserve_used(script_cars: Option<u32>) -> u32 {
     script_cars.map_or(0, |n| n.saturating_sub(BACKGROUND_ROOM - MOVING_RESERVE).min(MOVING_RESERVE))
+}
+
+/// Count of fresh moving copies waiting for room, without allocating.
+pub(crate) fn waiting_count(now: Instant) -> usize {
+    with(|s| {
+        s.waiting.retain(|(.., at)| now.saturating_duration_since(*at) < WAIT_FRESH);
+        s.waiting.len()
+    })
 }
 
 /// Distances from `here` of the moving copies waiting for room, nearest
@@ -234,17 +370,18 @@ pub(crate) fn evictions(waiting: &[f32], candidates: &[Candidate], margin: f32, 
 }
 
 /// Last pass's gauges.
-pub(crate) fn note_pass(waiting_now: usize, script_cars: Option<u32>) {
+pub(crate) fn note_pass(waiting_now: usize, script_cars: Option<u32>, in_flight: usize) {
     with(|s| {
         s.counters.waiting_now = waiting_now as u64;
         s.counters.script_cars = script_cars;
         s.counters.reserve_used = u64::from(reserve_used(script_cars));
+        s.counters.in_flight = in_flight as u64;
     });
 }
 
 pub(crate) fn summary(c: &Counters) -> String {
     format!(
-        "ev=background_room script_cars={} reserve_used={} moving_waiting={} moving_waited={} parked_held={} evicted_parked={} evicted_traffic={}",
+        "ev=background_room script_cars={} reserve_used={} moving_waiting={} moving_waited={} parked_held={} evicted_parked={} evicted_traffic={} in_flight={}",
         c.script_cars.map_or_else(|| "unread".to_owned(), |n| n.to_string()),
         c.reserve_used,
         c.waiting_now,
@@ -252,6 +389,7 @@ pub(crate) fn summary(c: &Counters) -> String {
         c.parked_held,
         c.evicted_parked,
         c.evicted_traffic,
+        c.in_flight,
     )
 }
 
@@ -292,13 +430,16 @@ mod tests {
     fn parked_copies_never_take_the_moving_reserve() {
         let limit = BACKGROUND_ROOM - MOVING_RESERVE;
         assert_eq!(limit, 60);
-        assert!(parked_may_ask(Some(limit - 1), false));
-        assert!(!parked_may_ask(Some(limit), false));
-        assert!(!parked_may_ask(Some(BACKGROUND_ROOM), false));
+        assert!(parked_may_ask(Some(limit - 1), false, true));
+        assert!(!parked_may_ask(Some(limit), false, true));
+        assert!(!parked_may_ask(Some(BACKGROUND_ROOM), false, true));
         // Nor while a moving copy waits for room, reserve or not.
-        assert!(!parked_may_ask(Some(10), true));
-        // Unread: left to the title's own refusal.
-        assert!(parked_may_ask(None, false));
+        assert!(!parked_may_ask(Some(10), true, true));
+        // Unread with directcars available: fail closed for parked copies.
+        assert!(!parked_may_ask(None, false, true));
+        // Unread with directcars off: keep fail-open fallback to the title.
+        assert!(parked_may_ask(None, false, false));
+        assert!(!parked_may_ask(None, true, false));
         assert_eq!(reserve_used(Some(limit - 5)), 0);
         assert_eq!(reserve_used(Some(limit + 7)), 7);
         assert_eq!(reserve_used(Some(100)), MOVING_RESERVE);
@@ -363,10 +504,89 @@ mod tests {
             waiting_now: u64::MAX,
             reserve_used: u64::MAX,
             script_cars: Some(u32::MAX),
+            in_flight: u64::MAX,
         };
         let line = summary(&c);
         assert!(line.len() < 400, "{line}");
         assert!(line.chars().all(|ch| ch.is_ascii_alphanumeric() || "_=. -".contains(ch)), "{line}");
+        assert!(line.contains("in_flight="));
         assert!(summary(&Counters::default()).contains("script_cars=unread"));
+    }
+
+    #[test]
+    fn shared_eviction_budget_caps_combined_rate_and_expires_after_window() {
+        let t0 = Instant::now();
+        let window = Duration::from_secs(1);
+        let mut budget = EvictBudget::default();
+        assert_eq!(budget.remaining(t0, 4, window), 4);
+        // Traffic evicts 3 at t0: moving sees only 1 left in the same tick.
+        budget.spend(3, t0);
+        assert_eq!(budget.remaining(t0, 4, window), 1);
+        // Moving evicts 1 at t0 + 400 ms: nothing left for either caller.
+        let t1 = t0 + Duration::from_millis(400);
+        budget.spend(1, t1);
+        assert_eq!(budget.remaining(t1, 4, window), 0);
+        // At t0 + 1 s, the 3 from t0 expire while the 1 from t0 + 400 ms stays.
+        let t2 = t0 + window;
+        assert_eq!(budget.remaining(t2, 4, window), 3);
+        // At t1 + 1 s, all 4 have expired.
+        assert_eq!(budget.remaining(t1 + window, 4, window), 4);
+    }
+
+    #[test]
+    fn in_flight_evictions_prevent_over_eviction_during_retire_and_settle() {
+        let g1 = Guid { low: 1, high: 0 };
+        let g2 = Guid { low: 2, high: 0 };
+        let t0 = Instant::now();
+        let mut in_flight = vec![
+            InFlight { guid: g1, evicted_at: t0, left_retired_at: None },
+            InFlight { guid: g2, evicted_at: t0, left_retired_at: None },
+        ];
+        // Both still in RETIRED at t = 1 s: both count as in flight.
+        let t1 = t0 + Duration::from_secs(1);
+        assert_eq!(prune_in_flight(&mut in_flight, t1, |_| true), 2);
+        // g1 leaves RETIRED at t = 2 s while g2 stays: g1 stays counted for DESTROY_SETTLE.
+        let t2 = t0 + Duration::from_secs(2);
+        assert_eq!(prune_in_flight(&mut in_flight, t2, |g| g == g2), 2);
+        assert_eq!(in_flight[0].left_retired_at, Some(t2));
+        // Before DESTROY_SETTLE elapses, g1 still counts.
+        assert_eq!(prune_in_flight(&mut in_flight, t2 + Duration::from_millis(400), |g| g == g2), 2);
+        // Once DESTROY_SETTLE elapses, g1 drops and only g2 remains.
+        assert_eq!(prune_in_flight(&mut in_flight, t2 + DESTROY_SETTLE, |g| g == g2), 1);
+        assert_eq!(in_flight[0].guid, g2);
+        // Even a stuck entry drops after IN_FLIGHT_MAX.
+        assert_eq!(prune_in_flight(&mut in_flight, t0 + IN_FLIGHT_MAX, |_| true), 0);
+    }
+
+    #[test]
+    fn waiting_after_in_flight_skips_nearest_waiting_cars() {
+        let waiting = [20.0, 30.0, 120.0];
+        assert_eq!(waiting_after_in_flight(&waiting, 0), &[20.0, 30.0, 120.0]);
+        assert_eq!(waiting_after_in_flight(&waiting, 2), &[120.0]);
+        assert!(waiting_after_in_flight(&waiting, 3).is_empty());
+        assert!(waiting_after_in_flight(&waiting, 5).is_empty());
+    }
+
+    #[test]
+    fn state_default_clears_session_fields() {
+        let t0 = Instant::now();
+        let mut s = State { active: true, ..State::default() };
+        s.parked.insert(1);
+        s.traffic.insert(2);
+        s.waiting.push((VehicleKey::Npc(3), Vector3::default(), t0));
+        s.in_flight.push(InFlight { guid: Guid { low: 4, high: 0 }, evicted_at: t0, left_retired_at: None });
+        s.evict_budget.spend(3, t0);
+        s.traffic_last_scan = Some(t0);
+        s.moving_last_scan = Some(t0);
+        s.script_cars_cache = Some((t0, Some(80)));
+        s.counters.evicted_parked = 5;
+        s = State::default();
+        assert!(!s.active);
+        assert!(s.parked.is_empty() && s.traffic.is_empty() && s.waiting.is_empty());
+        assert!(s.in_flight.is_empty());
+        assert_eq!(s.evict_budget.remaining(t0, 4, Duration::from_secs(1)), 4);
+        assert!(s.traffic_last_scan.is_none() && s.moving_last_scan.is_none());
+        assert!(s.script_cars_cache.is_none());
+        assert_eq!(s.counters, Counters::default());
     }
 }

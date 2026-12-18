@@ -929,6 +929,20 @@ pub fn seat_occupant(m: &Mod, vehicle: Guid, seat: i32) -> Option<Option<Guid>> 
     Some(g.is_some().then_some(g))
 }
 
+/// Returns `Some(true)` only when the vehicle's passenger seat count and every
+/// seat from `-1` (driver) through `count - 1` read cleanly as empty.
+/// Returns `Some(false)` if any seat is occupied, and `None` if any read fails.
+pub fn all_seats_empty(m: &Mod, vehicle: Guid) -> Option<bool> {
+    let count = m.call(n::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS, &Args::new().guid(vehicle))?.int();
+    let count = capped_passengers(count)?;
+    for seat in -1..count {
+        if seat_occupant(m, vehicle, seat)?.is_some() {
+            return Some(false);
+        }
+    }
+    Some(true)
+}
+
 /// `SET_VEHICLE_STEER_BIAS(vehicle, angle)`: the front wheels, radians.
 pub fn steer(m: &Mod, vehicle: Guid, angle: f32) {
     m.call(n::SET_VEHICLE_STEER_BIAS, &Args::new().guid(vehicle).float(angle));
