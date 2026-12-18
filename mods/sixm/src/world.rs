@@ -402,19 +402,66 @@ pub fn heading(m: &Mod, entity: Guid) -> Option<f32> {
     game::heading(m, entity).map(|r| r.to_degrees().rem_euclid(360.0))
 }
 
-/// `CREATE_VEHICLE(struct)`: a 60h-byte creation struct (+0 model, +20h
-/// position, +30h heading in radians, +3Ah a flag the story sets), then a
-/// u64 and a u32 (zero).
-pub fn request_vehicle(m: &Mod, model: u64, at: Vector3, heading_degrees: f32, origin: &'static str, pending: usize) -> bool {
+fn vehicle_args(model: u64, at: Vector3, heading_degrees: f32, preset: Option<u32>) -> Args {
     let mut s = Packed::new(14);
-    s.u64(0, model)
-        .u64(0x18, 0xffff_ffff_0000_0000)
+    if let Some(p) = preset {
+        // Matches 0x04AB91F0 / 0x04AB8920: +0x46 = 1 puts the preset hash at +0x00.
+        s.u64(0, u64::from(p));
+        s.u64(0x40, 1u64 << 48);
+    } else {
+        s.u64(0, model);
+    }
+    s.u64(0x18, 0xffff_ffff_0000_0000)
         .vector(0x20, at)
         .f32(0x30, heading_degrees.to_radians())
         .u64(0x38, 0xffff_ffff_0001_0000);
     s.u64(0x68, ID_BOX);
-    let args = s.onto(Args::new());
+    s.onto(Args::new())
+}
+
+/// `CREATE_VEHICLE(struct)`: a 60h-byte creation struct (+0 model, +20h
+/// position, +30h heading in radians, +3Ah a flag the story sets, +46h preset
+/// mode), then a u64 and a u32 (zero).
+pub fn request_vehicle(m: &Mod, model: u64, at: Vector3, heading_degrees: f32, origin: &'static str, pending: usize) -> bool {
+    request_vehicle_with_preset(m, model, at, heading_degrees, origin, pending, None)
+}
+
+/// As [`request_vehicle`], requesting a catalog-validated `preset` at creation
+/// time when `Some`.
+pub fn request_vehicle_with_preset(
+    m: &Mod,
+    model: u64,
+    at: Vector3,
+    heading_degrees: f32,
+    origin: &'static str,
+    pending: usize,
+    preset: Option<u32>,
+) -> bool {
+    let args = vehicle_args(model, at, heading_degrees, preset);
     crate::spawn_trace::trace(m, crate::spawn_trace::Operation::Vehicle { origin, model, pending }, || m.call(n::CREATE_VEHICLE, &args).is_some())
+}
+
+#[cfg(test)]
+mod vehicle_preset_args_tests {
+    use super::*;
+
+    #[test]
+    fn creation_preset_sets_slot_zero_and_byte_0x46_only() {
+        let at = Vector3::new(1.0, 2.0, 3.0);
+        let plain = vehicle_args(0x1122_3344_5566_7788, at, 90.0, None);
+        let named = vehicle_args(0x1122_3344_5566_7788, at, 90.0, Some(0xa508_8879));
+        let a = plain.slots();
+        let b = named.slots();
+        assert_eq!(a.len(), 14);
+        assert_eq!(b.len(), 14);
+        assert_eq!(a[0], 0x1122_3344_5566_7788);
+        assert_eq!(b[0], 0xa508_8879);
+        assert_eq!(a[8], 0);
+        assert_eq!(b[8], 1u64 << 48);
+        assert_eq!(&a[1..8], &b[1..8]);
+        assert_eq!(&a[9..], &b[9..]);
+        assert_eq!(b[13], ID_BOX);
+    }
 }
 
 /// `SET_VEHICLE_ON_GROUND_PROPERLY(vehicle, false, 0, false)` (this build's

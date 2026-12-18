@@ -499,6 +499,8 @@ struct Awaited {
     /// The title's request id when the car was asked for directly
     /// ([`crate::direct_car`]): it is handed back, not searched for.
     direct: Option<u32>,
+    /// Catalog-validated preset requested at creation time, if any.
+    preset: Option<u32>,
 }
 const MAX_REQUESTS: usize = 8;
 /// Cars asked for directly that may be on their way at once: the title's
@@ -699,7 +701,7 @@ fn asked_for(key:VehicleKey,model:u64)->bool{awaited().iter().any(|w|w.key==key 
 #[test]
 fn a_direct_request_without_a_car_is_asked_for_again() {
     let old=Instant::now()-Duration::from_secs(30);
-    let wait=|key,direct|Awaited{probe:vehicle_binding::ProbeState::new(old),key,model:77,at:Vector3::default(),since:old,before:Some(Default::default()),direct};
+    let wait=|key,direct|Awaited{probe:vehicle_binding::ProbeState::new(old),key,model:77,at:Vector3::default(),since:old,before:Some(Default::default()),direct,preset:None};
     let (direct,search)=(VehicleKey::Manual(900_001),VehicleKey::Manual(900_002));
     AWAITED.lock().unwrap_or_else(|e|e.into_inner()).extend([wait(direct,Some(5)),wait(search,None)]);
     assert!(!asked_for(direct,77));
@@ -1358,6 +1360,7 @@ struct Puppet {
     look_preset: Option<u32>,
     dressed: crate::outfit::Dressed,
     vehicle: Slot,
+    vehicle_looks: crate::vehicle_looks::RemoteVehicleLooksState,
     /// On-foot movement smoothing state (`crate::walk`).
     walk: crate::walk::WalkState,
     health: i16,
@@ -1547,7 +1550,7 @@ impl Puppet {
     }
 
     fn new() -> Self {
-        Puppet { bullet_block: None, moves: Default::default(), move_refused_at: None, caught_since: None, fought_at: None, left_since: None, blow_at: None, felled: None, aim_kept: None, seat_deferred: false, player_spawn: Default::default(), npc_spawn: Default::default(), model_swap: model_swap::ModelSwapTracker::new(), pending_swap: None, ped: Slot::None, ped_missing_since: None, look: None, look_epoch: Default::default(), look_variants: Vec::new(), look_preset:None, dressed: Default::default(), vehicle: Slot::None, lights: Default::default(), walk: Default::default(), health: 0, weapon: 0, armed_at: None, phone: None, phone_at: None, phone_checked: None, phone_remade: 0, seated_check: None, copy_renewed: None, held_since: None, boat_freed: None, seat_fails: (None, 0), boat_born: None, road_born: None, road_woken: None, rotor_at: None, doors: 0, engine: None, doing: "new", wanted: None, asked: None, error: 0.0, ticks: 0, error_sum: 0.0, error_max: 0.0, snaps: 0, vehicle_tick: None, cabin_bias: (0.0, 0.0), cabin_track: None, cabin_probe: None, cabin_write_probe: None, cabin_travel: Default::default(), last_at: None, fresh_time: None, seat_miss: None, seat_said: None, prev_target_z: None, sunk_since: None, player_floor_attempt: None, player_hard_floor_since: None, last_rtt_ms: 0.0, still_since: None, freed_at: None, ambient_wake_at: None, ambient_burst: None, yields: 0, air: crate::takeoff::PuppetAirState::new(), jumps: 0, shot_at: None, shot_seen: None, shots: Vec::new(), died_at: None, ducked_at: None, riding: None, last_ride_seat: None, ride_status:"seat unverified", base: None, dead: false, hurt: 0, ped_since: None, held: 0, fights_stopped: 0, swung_at: None, swing_queued: None, local_frame: None, aim: None, fall: Default::default(), distant:true, action: None, firing: None, owner: None, swing_retried: 0, swing_dropped: 0, fight_cleared_at: None, swings: 0, hurt_by_vehicle: false, reaction_level: None, hit_visual: None, struck_at: None, melee_reaction: false, observed: false, eligible_fall: false, stale_knockdown: None, knockdown_repair_at: None, owner_walking_now: false, owner_grounded_now: false, handback: Handback::Idle, impact: None, impacts: 0, events_open: false, aiming: None, boarding: None, occupant_relation: None, friend_check: None, shake: (None, 0.0, 0.0, 0), clock: None, motion_lead: None, steering: None, yaw_track: None, far_since: None, glide: Glide::default(), held_on: None, window: Default::default() }
+        Puppet { bullet_block: None, moves: Default::default(), move_refused_at: None, caught_since: None, fought_at: None, left_since: None, blow_at: None, felled: None, aim_kept: None, seat_deferred: false, player_spawn: Default::default(), npc_spawn: Default::default(), model_swap: model_swap::ModelSwapTracker::new(), pending_swap: None, ped: Slot::None, ped_missing_since: None, look: None, look_epoch: Default::default(), look_variants: Vec::new(), look_preset:None, dressed: Default::default(), vehicle: Slot::None, vehicle_looks: Default::default(), lights: Default::default(), walk: Default::default(), health: 0, weapon: 0, armed_at: None, phone: None, phone_at: None, phone_checked: None, phone_remade: 0, seated_check: None, copy_renewed: None, held_since: None, boat_freed: None, seat_fails: (None, 0), boat_born: None, road_born: None, road_woken: None, rotor_at: None, doors: 0, engine: None, doing: "new", wanted: None, asked: None, error: 0.0, ticks: 0, error_sum: 0.0, error_max: 0.0, snaps: 0, vehicle_tick: None, cabin_bias: (0.0, 0.0), cabin_track: None, cabin_probe: None, cabin_write_probe: None, cabin_travel: Default::default(), last_at: None, fresh_time: None, seat_miss: None, seat_said: None, prev_target_z: None, sunk_since: None, player_floor_attempt: None, player_hard_floor_since: None, last_rtt_ms: 0.0, still_since: None, freed_at: None, ambient_wake_at: None, ambient_burst: None, yields: 0, air: crate::takeoff::PuppetAirState::new(), jumps: 0, shot_at: None, shot_seen: None, shots: Vec::new(), died_at: None, ducked_at: None, riding: None, last_ride_seat: None, ride_status:"seat unverified", base: None, dead: false, hurt: 0, ped_since: None, held: 0, fights_stopped: 0, swung_at: None, swing_queued: None, local_frame: None, aim: None, fall: Default::default(), distant:true, action: None, firing: None, owner: None, swing_retried: 0, swing_dropped: 0, fight_cleared_at: None, swings: 0, hurt_by_vehicle: false, reaction_level: None, hit_visual: None, struck_at: None, melee_reaction: false, observed: false, eligible_fall: false, stale_knockdown: None, knockdown_repair_at: None, owner_walking_now: false, owner_grounded_now: false, handback: Handback::Idle, impact: None, impacts: 0, events_open: false, aiming: None, boarding: None, occupant_relation: None, friend_check: None, shake: (None, 0.0, 0.0, 0), clock: None, motion_lead: None, steering: None, yaw_track: None, far_since: None, glide: Glide::default(), held_on: None, window: Default::default() }
     }
 }
 
@@ -3323,7 +3326,7 @@ pub fn fighting_tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Gu
                 crate::combat::reacting(ped)
             });
         }
-        step(m, &mut p, &s, model, &hosts, *id, EntityRef::Player(*id), declared, confirmed_stationary(history, now), owner_fresh(history, now), latest_motion(history, &s, now), relation, contact);
+        step(m, &mut p, &s, model, &hosts, *id, EntityRef::Player(*id), declared, confirmed_stationary(history, now), owner_fresh(history, now), latest_motion(history, &s, now), relation, contact, None);
         // A death or revival can be observed before the reliable event.
         // Never feed samples from the dead body into the replacement.
         if was_alive != p.alive_for_pose() {
@@ -3827,7 +3830,7 @@ pub fn tick_npcs(m: &Mod, view: &View) -> Vec<Impact> {
             crate::vehtrace::note(*id, crate::vehtrace::Role::Npc, car, history, cursor, at, s.pos, rtt, here);
         }
         p.air.ingest_history(history);
-        step(m, &mut p, &s, model, &[], o.owner, EntityRef::Object(*id), false, confirmed_stationary(history, now), owner_fresh(history, now), latest_motion(history, &s, now).filter(|_| view.players.contains_key(&o.owner)), world::OccupantRelation::Entry, None);
+        step(m, &mut p, &s, model, &[], o.owner, EntityRef::Object(*id), false, confirmed_stationary(history, now), owner_fresh(history, now), latest_motion(history, &s, now).filter(|_| view.players.contains_key(&o.owner)), world::OccupantRelation::Entry, None, o.looks.as_ref());
         if let Some(i) = p.impact.take() {
             hits.push(i);
         }
@@ -4093,12 +4096,28 @@ fn fight(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, npc: bool, on_foot
 
 /// Moves `slot` on toward having an entity of `model` near `at`.
 pub(crate) fn drive_slot(m: &Mod, slot: &mut Slot, key: Option<VehicleKey>, model: u64, at: Vector3, heading: f32, driver: Option<Guid>, background: bool) {
+    drive_slot_with_looks(m, slot, key, model, at, heading, driver, background, None);
+}
+
+/// As [`drive_slot`], passing the server's stored [`larp_net::VehicleLooks`] so
+/// a catalog-validated preset can be requested in the creation call itself.
+pub(crate) fn drive_slot_with_looks(
+    m: &Mod,
+    slot: &mut Slot,
+    key: Option<VehicleKey>,
+    model: u64,
+    at: Vector3,
+    heading: f32,
+    driver: Option<Guid>,
+    background: bool,
+    looks: Option<&larp_net::VehicleLooks>,
+) {
     let prior = slot.guid();
-    drive_slot_with_player(m,slot,key,model,at,heading,driver,None,background);
+    drive_slot_with_player(m, slot, key, model, at, heading, driver, None, background, looks);
     // VerifyVehicle deliberately hides its handle from every teardown path.
     if let Some(old) = prior && slot.guid() != prior { crate::far_cars::forget(m, old); }
 }
-fn drive_slot_with_player(m:&Mod,slot:&mut Slot,key:Option<VehicleKey>,model:u64,at:Vector3,heading:f32,driver:Option<Guid>,mut proof:Option<(&mut PlayerSpawnProof,Option<u32>)>,background:bool){
+fn drive_slot_with_player(m:&Mod,slot:&mut Slot,key:Option<VehicleKey>,model:u64,at:Vector3,heading:f32,driver:Option<Guid>,mut proof:Option<(&mut PlayerSpawnProof,Option<u32>)>,background:bool,looks:Option<&larp_net::VehicleLooks>){
     let _freeze = crate::Freeze(m, "drive_slot", Instant::now());
     let vehicle = key.is_some();
     let story_vehicle = vehicle && !crate::story::free(m);
@@ -4250,7 +4269,21 @@ fn drive_slot_with_player(m:&Mod,slot:&mut Slot,key:Option<VehicleKey>,model:u64
                 }
                 // Asked directly, the car comes back by its request id: no
                 // pool snapshot to tell it from the cars already there.
-                let direct = if vehicle { crate::direct_car::submit(Some(key), model, [at.x, at.y, at.z], heading) } else { None };
+                let (vetted_preset, rejected_preset) = if vehicle {
+                    crate::vehicle_looks::resolve_creation_preset(model, looks)
+                } else {
+                    (None, None)
+                };
+                if let Some(bad) = rejected_preset {
+                    m.log(&format!("vehicle_looks: creation preset {bad:#x} rejected for {key:?} model={model:016x}; spawning plain"));
+                }
+                let direct_res = if vehicle {
+                    crate::direct_car::submit_with_preset(Some(key), model, [at.x, at.y, at.z], heading, vetted_preset)
+                } else {
+                    None
+                };
+                let direct = direct_res.map(|(id, _)| id);
+                let used_preset = direct_res.map_or(vetted_preset, |(_, p)| p);
                 // Refused: the title makes no car now, for CREATE_VEHICLE
                 // neither. Asked again shortly. Searched for instead, it was
                 // never found, held back every other car for up to 18 s and
@@ -4272,7 +4305,7 @@ fn drive_slot_with_player(m:&Mod,slot:&mut Slot,key:Option<VehicleKey>,model:u64
                     };
                     pool.into_iter().map(|g|(g.low,g.high)).collect()
                 };
-                awaited().push(Awaited { probe:vehicle_binding::ProbeState::new(Instant::now()),key,model,at,since:Instant::now(),before:Some(there),direct });
+                awaited().push(Awaited { probe:vehicle_binding::ProbeState::new(Instant::now()),key,model,at,since:Instant::now(),before:Some(there),direct,preset:used_preset });
                 workload(0);
                 if direct.is_some() {
                     *slot = Slot::Asked { model, at, before, since: Instant::now() };
@@ -4281,7 +4314,8 @@ fn drive_slot_with_player(m:&Mod,slot:&mut Slot,key:Option<VehicleKey>,model:u64
             }
             if !vehicle && proof.is_none() && !ped_admission::admit() {return;}
             let asked = if vehicle {
-                world::request_vehicle(m, model, at, heading, if background { "ambient" } else { "priority" }, pending)
+                let fallback_preset = key.and_then(|k| awaited().iter().find(|w| w.key == k && w.model == model).and_then(|w| w.preset));
+                world::request_vehicle_with_preset(m, model, at, heading, if background { "ambient" } else { "priority" }, pending, fallback_preset)
             } else {
                 let result=if let Some((state,preset))=proof.as_mut(){
                     if state.busy_issue {
@@ -4365,7 +4399,7 @@ fn drive_slot_with_player(m:&Mod,slot:&mut Slot,key:Option<VehicleKey>,model:u64
                         // leave a busy retry queued for an unguarded later frame.
                         let mut next=Slot::None;
                         let mut fresh=PlayerSpawnProof{busy_issue:true,retried_here:true,attempt:1,..Default::default()};
-                        drive_slot_with_player(m,&mut next,None,model,at,heading,None,Some((&mut fresh,None)),background);
+                        drive_slot_with_player(m,&mut next,None,model,at,heading,None,Some((&mut fresh,None)),background,None);
                         if matches!(next,Slot::Asked{..}) { **state=fresh; *slot=next; }
                         else if fresh.busy_issue {state.attempt=0;state.retried_here=false;}
                         return
@@ -4397,7 +4431,20 @@ fn drive_slot_with_player(m:&Mod,slot:&mut Slot,key:Option<VehicleKey>,model:u64
                     if vehicle {
                         m.call(larp_mod_api::natives::SET_ENTITY_AS_MISSION_ENTITY, &larp_mod_api::Args::new().guid(guid).bool(true).bool(true));
                         car_event(m,guid,"adopted");
-                        if let Some(key)=key{awaited().retain(|w| !(w.key==key && w.model==asked_model));key.diag(m,6);}
+                        if let Some(key) = key {
+                            let asked_preset = {
+                                let mut waits = awaited();
+                                let p = waits.iter().find(|w| w.key == key && w.model == asked_model).and_then(|w| w.preset);
+                                waits.retain(|w| !(w.key == key && w.model == asked_model));
+                                p
+                            };
+                            key.diag(m, 6);
+                            if let Some(preset) = asked_preset {
+                                let readback = crate::paint_factory::inspect_kit_and_preset(guid)
+                                    .map_or_else(|| "unread".to_owned(), |(kit, got)| format!("kit={kit:#x} preset={got:#x}"));
+                                m.log(&format!("vehicle_looks: created {key:?} model={asked_model:016x} preset={preset:#x} ({readback})"));
+                            }
+                        }
                     }
                     m.log("puppet: settled");
                     *slot = Slot::Have { guid, model: asked_model };
@@ -4692,7 +4739,7 @@ fn phone_on_copy(m: &Mod, p: &mut Puppet, ped: Guid, want: Option<i8>) {
     }
 }
 
-fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], player: u32, entity: EntityRef, pending_host: bool, authority_parked: bool, fresh_owner: bool, motion: Option<Instant>, relation: world::OccupantRelation, contact: Option<crate::pose::grapple::Contact<'_>>) {
+fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], player: u32, entity: EntityRef, pending_host: bool, authority_parked: bool, fresh_owner: bool, motion: Option<Instant>, relation: world::OccupantRelation, contact: Option<crate::pose::grapple::Contact<'_>>, vehicle_looks: Option<&larp_net::VehicleLooks>) {
     let target = v3(s.pos);
     let in_vehicle = s.flags & flags::IN_VEHICLE != 0 && s.vehicle != 0;
     let player_replica = matches!(entity, EntityRef::Player(_));
@@ -4758,7 +4805,7 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
         if player_replica {
             if !model_swap::drive_pending_without_old(m, p, model, target, s, player, relation) {
                 let proof = Some((&mut p.player_spawn,p.look_preset));
-                drive_slot_with_player(m, &mut p.ped, None, model, target, s.heading, None,proof,false);
+                drive_slot_with_player(m, &mut p.ped, None, model, target, s.heading, None, proof, false, None);
             }
         } else {
             drive_npc_ped(m, p, model, target, s.heading);
@@ -5068,11 +5115,25 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
             p.engine = None;
             p.lights.reset();
         }
-        drive_slot(m, &mut p.vehicle, Some(key), s.vehicle, target, s.heading, Some(ped), matches!(entity, EntityRef::Object(_)));
+        drive_slot_with_looks(m, &mut p.vehicle, Some(key), s.vehicle, target, s.heading, Some(ped), matches!(entity, EntityRef::Object(_)), vehicle_looks);
         let Some(veh) = p.vehicle.guid() else {
             p.doing = "vehicle spawning";
             return;
         };
+        if let EntityRef::Object(id) = entity
+            && let Some(looks) = vehicle_looks
+        {
+            let _ = crate::vehicle_looks::drive_remote(
+                m,
+                &mut p.vehicle_looks,
+                id,
+                player,
+                veh,
+                s.vehicle,
+                looks,
+                false,
+            );
+        }
         // Off its seat, it is looked at four times as often: a rider thrown
         // off here waited a second or more while the bike went on empty.
         let every = if p.seat_fails.0 == Some(veh) && p.seat_fails.1 > 0 { Duration::from_millis(250) } else { Duration::from_secs(1) };
@@ -5110,6 +5171,7 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
         p.lights.stop_horn_and_reset(m, veh);
         retire_car(m, veh);
         p.vehicle = Slot::None;
+        p.vehicle_looks = Default::default();
         p.walk.reset(m, Some(ped));
     }
     // A move request isn't proof of exit. Wait for next tick's readback.

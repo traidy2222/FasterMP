@@ -3770,7 +3770,7 @@ fn object_msg(shared: &Shared, id: u32, msg: ClientMsg) -> (String, Option<Serve
     let mut h = hub(shared);
     let result = match msg {
         ClientMsg::Spawn { kind, model, pos, heading, auto_place } => h.spawn_object(id, kind, model, pos, heading, auto_place),
-        ClientMsg::Share { kind, model, pos, heading, tag } => {
+        ClientMsg::Share { kind, model, pos, heading, tag, looks } => {
             // Reliable Share commands carry a client-generated serial, not a
             // model-based identity. A retry/replay must not allocate another
             // object, even after the first object was handed off or removed.
@@ -3798,7 +3798,11 @@ fn object_msg(shared: &Shared, id: u32, msg: ClientMsg) -> (String, Option<Serve
             }
             let oid = h.next_object;
             h.next_object += 1;
-            let object = NetObject { auto_place: false, id: oid, owner: id, kind, model, pos, heading, tag, parked_source:parked.then(||(id,h.peers[&id].street_session.unwrap_or(0))), street:None, paint_epoch: None, paint: None, owner_epoch: 0, looks: None };
+            let bits = h.peers.get(&id).map_or(0, |p| p.mod_bits);
+            let mut object = NetObject { auto_place: false, id: oid, owner: id, kind, model, pos, heading, tag, parked_source:parked.then(||(id,h.peers[&id].street_session.unwrap_or(0))), street:None, paint_epoch: None, paint: None, owner_epoch: 0, looks: None };
+            if let Some(initial) = looks {
+                let _ = object.cache_peer_looks(id, initial, bits);
+            }
             h.objects.insert(oid, object.clone());
             if let Some(peer) = h.peers.get_mut(&id) { peer.last_share[class] = Some(tag); }
             bump(&mut h.object_window.share_ok, kind);
@@ -5062,7 +5066,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                             }
                         }
                     }
-                    ClientMsg::EnrollStreet{session, request, model,pos,heading} => {
+                    ClientMsg::EnrollStreet{session, request, model,pos,heading, looks} => {
                         let mut h=hub(&shared);
                         let Some(p)=h.peers.get(&id) else {continue};
                         if p.conn.stable_id()!=conn.stable_id() || p.street_session!=Some(session) {continue}
@@ -5079,8 +5083,11 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                         h.peers.get_mut(&id).unwrap().last_enroll=request;
                         let oid=h.next_object;
                         h.next_object+=1;
-                        let object=NetObject { auto_place: false,id:oid,owner:id,kind:ObjectKind::Vehicle,model,pos,heading,tag:1,
+                        let mut object=NetObject { auto_place: false,id:oid,owner:id,kind:ObjectKind::Vehicle,model,pos,heading,tag:1,
                             parked_source:None,street:Some(receipt),paint_epoch:None,paint:None,owner_epoch:0,looks:None};
+                        if let Some(initial) = looks {
+                            let _ = object.cache_peer_looks(id, initial, negotiated);
+                        }
                         h.objects.insert(oid,object.clone());
                         // Nothing is visible to observers until the original handle has produced a real baseline.
                         let _=origin.send(ServerMsg::Object{object});

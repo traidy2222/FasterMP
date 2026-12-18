@@ -998,11 +998,28 @@ pub enum ClientMsg {
         auto_place: bool },
     /// Share an entity our game has already (an NPC of ours): it becomes a
     /// shared object, ours, whose [`NetObject::tag`] is `tag` (ours to
-    /// pick, to know it when it comes back).
-    Share { kind: ObjectKind, model: u64, pos: [f32; 3], heading: f32, tag: u32 },
+    /// pick, to know it when it comes back). Optional `looks` carries the
+    /// initial vehicle version so observers know it before creating a copy.
+    Share {
+        kind: ObjectKind,
+        model: u64,
+        pos: [f32; 3],
+        heading: f32,
+        tag: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        looks: Option<VehicleLooks>,
+    },
     /// Hand object `object` to us (we are at it, say in its driver's seat).
     Take { object: u32 },
-    EnrollStreet { session:u64, request:u32, model:u64, pos:[f32;3], heading:f32 },
+    EnrollStreet {
+        session: u64,
+        request: u32,
+        model: u64,
+        pos: [f32; 3],
+        heading: f32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        looks: Option<VehicleLooks>,
+    },
     VehiclePaint { object: u32, epoch: u64, model: u64, paint: VehiclePaint },
     VehicleLooks { object: u32, looks: VehicleLooks },
     /// Our object goes, for everyone. `culled`: our game took it away
@@ -1959,7 +1976,11 @@ pub fn reader<T: for<'de> Deserialize<'de> + Send + 'static>(
 
 fn within_looks_budget(msg: &ClientMsg, bytes: usize, bits: u32) -> bool {
     match msg {
-        ClientMsg::VehicleLooks { looks, .. } => bytes <= LOOK_BODY && looks.parts.len() <= parts_limit(bits),
+        ClientMsg::VehicleLooks { looks, .. }
+        | ClientMsg::Share { looks: Some(looks), .. }
+        | ClientMsg::EnrollStreet { looks: Some(looks), .. } => {
+            bytes <= LOOK_BODY && looks.parts.len() <= parts_limit(bits)
+        }
         _ => true,
     }
 }
@@ -3331,6 +3352,51 @@ mod vehicle_paint_tests {
         };
         assert_eq!(npc.cache_looks(4, cop_car_looks.clone()), LooksCacheResult::Updated);
         assert_eq!(npc.looks, Some(cop_car_looks.canonicalized()));
+    }
+
+    #[test]
+    fn share_and_enroll_street_looks_are_optional_and_backward_compatible() {
+        let legacy_share = r#"{"t":"share","kind":"vehicle","model":77,"pos":[1.0,2.0,3.0],"heading":90.0,"tag":1}"#;
+        let decoded: ClientMsg = serde_json::from_str(legacy_share).unwrap();
+        assert!(matches!(decoded, ClientMsg::Share { looks: None, .. }));
+        // None omits the field so older servers see the exact legacy shape.
+        assert!(!serde_json::to_string(&decoded).unwrap().contains("looks"));
+
+        let legacy_enroll = r#"{"t":"enroll_street","session":5,"request":1,"model":77,"pos":[1.0,2.0,3.0],"heading":0.0}"#;
+        let decoded_enroll: ClientMsg = serde_json::from_str(legacy_enroll).unwrap();
+        assert!(matches!(decoded_enroll, ClientMsg::EnrollStreet { looks: None, .. }));
+        assert!(!serde_json::to_string(&decoded_enroll).unwrap().contains("looks"));
+
+        let v1 = VehicleLooks { version: 1, model: 0x9999, preset: 0xa508_8879, ..Default::default() };
+        let with_looks = ClientMsg::Share {
+            kind: ObjectKind::Ped,
+            model: 0x1111,
+            pos: [0.0; 3],
+            heading: 0.0,
+            tag: 2,
+            looks: Some(v1.clone()),
+        };
+        let wire = serde_json::to_string(&with_looks).unwrap();
+        assert_eq!(serde_json::from_str::<ClientMsg>(&wire).unwrap(), with_looks);
+        assert!(within_looks_budget(&with_looks, wire.len(), 0));
+        assert!(!within_looks_budget(&with_looks, LOOK_BODY + 1, crate::world::LARGE_LOOKS));
+
+        let too_many_for_old = ClientMsg::Share {
+            kind: ObjectKind::Vehicle,
+            model: 77,
+            pos: [0.0; 3],
+            heading: 0.0,
+            tag: 3,
+            looks: Some(VehicleLooks {
+                version: 1,
+                model: 77,
+                kit: 1,
+                parts: (1..=65).map(|i| (i, i + 100)).collect(),
+                ..Default::default()
+            }),
+        };
+        assert!(!within_looks_budget(&too_many_for_old, 1024, 0));
+        assert!(within_looks_budget(&too_many_for_old, 1024, crate::world::LARGE_LOOKS));
     }
 }
 #[cfg(test)]

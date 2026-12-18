@@ -131,6 +131,46 @@ mod tests {
 }
 
 
+/// Searches one of the title's shop stores (`0x0AB83EB8` items, `0x0A922F18`
+/// presets, `0x0A922F20` kits) relative to `db` (`0x0AB83EC0`) for an entry
+/// matching `key` (`+0x20`) with valid flag `+0x19 == 1`. Read-only; call under
+/// the native lock.
+fn lookup_shop_store(store: usize, db: usize, key: u32) -> Option<usize> {
+    let count = u32::from_le_bytes(bytes(store.checked_add(0x14)?)?) as usize;
+    if count == 0 || count > 1_000_000 { return None; }
+    let list = ptr(store.checked_add(0x18)?)?;
+    if bytes::<2>(store.checked_add(0x20)?)? == [1, 0] {
+        let (mut lo, mut hi) = (0, count);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let offset = u32::from_le_bytes(bytes(list.checked_add(mid.checked_mul(4)?)?)?) as usize;
+            if offset == 0 { return None; }
+            let entry = db.checked_add(offset)?;
+            let entry_key = u32::from_le_bytes(bytes(entry.checked_add(0x20)?)?);
+            match entry_key.cmp(&key) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => {
+                    return (bytes::<1>(entry.checked_add(0x19)?)? == [1]).then_some(entry);
+                }
+            }
+        }
+        None
+    } else {
+        // Unsorted store fallback matching 0x04AB9228 / 0x03815C1F; bounded.
+        if count > 65_536 { return None; }
+        for i in 0..count {
+            let offset = u32::from_le_bytes(bytes(list.checked_add(i.checked_mul(4)?)?)?) as usize;
+            if offset == 0 { continue; }
+            let entry = db.checked_add(offset)?;
+            if u32::from_le_bytes(bytes(entry.checked_add(0x20)?)?) == key {
+                return (bytes::<1>(entry.checked_add(0x19)?)? == [1]).then_some(entry);
+            }
+        }
+        None
+    }
+}
+
 /// Resolve the receiver's own catalog item to the same metadata field the
 /// vehicle slot reader compares. No opaque network bytes become pointers.
 pub(super) fn catalog_slot(item: u32) -> Option<u32> {
@@ -148,28 +188,10 @@ pub(super) fn catalog_slot(item: u32) -> Option<u32> {
         let result = (|| {
             let cat = ptr(base.checked_add(0x0ab8_3eb8)?)?;
             if bytes::<2>(cat.checked_add(0x20)?)? != [1, 0] { return None; }
-            let list = ptr(cat.checked_add(0x18)?)?;
             let db = ptr(base.checked_add(0x0ab8_3ec0)?)?;
-            let count = u32::from_le_bytes(bytes(cat.checked_add(0x14)?)?) as usize;
-            if count == 0 || count > 1_000_000 { return None; }
-            let (mut lo, mut hi) = (0, count);
-            while lo < hi {
-                let mid = lo + (hi - lo) / 2;
-                let offset = u32::from_le_bytes(bytes(list.checked_add(mid.checked_mul(4)?)?)?) as usize;
-                if offset == 0 { return None; }
-                let entry = db.checked_add(offset)?;
-                let key = u32::from_le_bytes(bytes(entry.checked_add(0x20)?)?);
-                match key.cmp(&item) {
-                    std::cmp::Ordering::Less => lo = mid + 1,
-                    std::cmp::Ordering::Greater => hi = mid,
-                    std::cmp::Ordering::Equal => {
-                        if bytes::<1>(entry.checked_add(0x19)?)? != [1] { return None; }
-                        let metadata = ptr(entry.checked_add(0x10)?)?;
-                        return Some(u32::from_le_bytes(bytes(metadata.checked_add(0x0c)?)?));
-                    }
-                }
-            }
-            None
+            let entry = lookup_shop_store(cat, db, item)?;
+            let metadata = ptr(entry.checked_add(0x10)?)?;
+            Some(u32::from_le_bytes(bytes(metadata.checked_add(0x0c)?)?))
         })();
         unlock(token);
         result
@@ -243,6 +265,71 @@ pub(super) fn preset_supported() -> bool {
         == Some([0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x78])
         && base.checked_add(0x04ab_d8e0).and_then(bytes::<8>)
             == Some([0x56, 0x48, 0x83, 0xec, 0x30, 0x48, 0x8b, 0x01])
+}
+
+/// Whether this build's vehicle-creation preset mode (`req+0x46 = 1`, `req+0x00 = preset`)
+/// and preset/kit stores (`0x0A922F18`, `0x0A922F20`, base `0x0AB83EC0`) match 1.0.2.1:
+/// - `0x04AB91F0`: resolves preset -> kit -> 64-bit model hash when `req+0x46 == 1`;
+/// - `0x04AB8C31`: copies `*(u32*)(req+0x00)` to `params+0x120` when `req+0x46 != 0`;
+/// - `0x03815CB1`: checks preset entry `+0x28` against the vehicle's 64-bit model hash.
+pub(super) fn preset_create_supported() -> bool {
+    let Some(base) = crate::pool::title() else { return false };
+    supported(base)
+        && preset_supported()
+        && base.checked_add(0x04ab_91f0).and_then(bytes::<16>)
+            == Some([0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x80, 0x7a, 0x46, 0x01, 0x75, 0x72, 0x4c, 0x8b, 0x05, 0x15])
+        && base.checked_add(0x04ab_8c31).and_then(bytes::<14>)
+            == Some([0x80, 0x7f, 0x46, 0x00, 0x74, 0x02, 0x8b, 0x17, 0x89, 0x96, 0x20, 0x01, 0x00, 0x00])
+        && base.checked_add(0x0381_5cb1).and_then(bytes::<16>)
+            == Some([0x49, 0x8b, 0x45, 0x28, 0x48, 0x8b, 0x4f, 0x20, 0x48, 0x85, 0xc9, 0x74, 0x06, 0x48, 0x8b, 0x49])
+}
+
+/// Checks whether `preset` is a valid catalog preset for `model` in the title's
+/// own preset store (`0x0A922F18`) and kit store (`0x0A922F20`).
+///
+/// Both `entry+0x28 == model` (checked by `0x03815BE0` at construction time)
+/// and `kit_meta+0x18 == model` (resolved by `0x04AB91F0` when `req+0x46 == 1`)
+/// must match so an untrusted or wrong-model preset can never spawn another
+/// model or fail validation. Read-only under the native lock; call on the game
+/// thread without holding the native lock.
+pub(super) fn preset_for_model(model: u64, preset: u32) -> bool {
+    if model == 0 || preset == 0 || preset == u32::MAX {
+        return false;
+    }
+    let Some(base) = crate::pool::title() else { return false };
+    if !preset_create_supported() {
+        return false;
+    }
+    unsafe {
+        let Some(lock_at) = base.checked_add(LOCK) else { return false };
+        let Some(unlock_at) = base.checked_add(UNLOCK) else { return false };
+        let Some(token) = base.checked_add(NATIVE_LOCK) else { return false };
+        let lock: extern "system" fn(usize) = std::mem::transmute(lock_at);
+        let unlock: extern "system" fn(usize) = std::mem::transmute(unlock_at);
+        lock(token);
+        let ok = (|| -> Option<bool> {
+            let db = ptr(base.checked_add(0x0ab8_3ec0)?)?;
+            let preset_store = ptr(base.checked_add(0x0a92_2f18)?)?;
+            let kit_store = ptr(base.checked_add(0x0a92_2f20)?)?;
+            let entry = lookup_shop_store(preset_store, db, preset)?;
+            let entry_model = u64::from_le_bytes(bytes(entry.checked_add(0x28)?)?);
+            if entry_model != model {
+                return Some(false);
+            }
+            let meta = ptr(entry.checked_add(0x10)?)?;
+            let kit_hash = u32::from_le_bytes(bytes(meta.checked_add(0x10)?)?);
+            if kit_hash == 0 {
+                return Some(false);
+            }
+            let kit_entry = lookup_shop_store(kit_store, db, kit_hash)?;
+            let kit_meta = ptr(kit_entry.checked_add(0x10)?)?;
+            let kit_model = u64::from_le_bytes(bytes(kit_meta.checked_add(0x18)?)?);
+            Some(kit_model == model)
+        })()
+        .unwrap_or(false);
+        unlock(token);
+        ok
+    }
 }
 
 struct RawModRead {
@@ -358,6 +445,55 @@ fn read_mod_comp_at(
         preset,
         count: written,
     })
+}
+
+/// Lightweight read of only `(kit, preset)` from a live road/bike vehicle's
+/// `CVehicleModComp` (no fitted-parts walk or heap allocation), used once at
+/// share/enroll time and for creation readback diagnostics.
+pub(super) fn inspect_kit_and_preset(car: Guid) -> Option<(u32, u32)> {
+    if car.low == 0 {
+        return None;
+    }
+    let base = crate::pool::title()?;
+    if !looks_supported() {
+        return None;
+    }
+    let words = GuidWords([car.low, car.high]);
+    unsafe {
+        let lock: extern "system" fn(usize) = std::mem::transmute(base.checked_add(LOCK)?);
+        let unlock: extern "system" fn(usize) = std::mem::transmute(base.checked_add(UNLOCK)?);
+        let resolve: extern "system" fn(*const GuidWords) -> usize =
+            std::mem::transmute(base.checked_add(RESOLVE)?);
+        let token = base.checked_add(NATIVE_LOCK)?;
+        lock(token);
+        let result = (|| -> Option<(u32, u32)> {
+            let entity = resolve(&words);
+            if entity < 0x10000 { return None; }
+            if bytes::<1>(entity.checked_add(OFF_ENTITY_TYPE)?)? != [2] { return None; }
+            let class_byte = bytes::<1>(entity.checked_add(OFF_VEH_CLASS_BYTE)?)?[0];
+            let veh_type = ptr(entity.checked_add(OFF_ENTITY_MODEL_INFO)?)
+                .and_then(|mi| mi.checked_add(OFF_MODEL_INFO_VEH_TYPE))
+                .and_then(bytes::<1>)
+                .map(|b| b[0]);
+            if !is_road_or_bike_raw(veh_type, Some(class_byte)) { return None; }
+            let id = u32::from_le_bytes(bytes(entity.checked_add(OFF_ENTITY_ID)?)?);
+            let stride = u32::from_le_bytes(bytes(base.checked_add(0x0abb_dfe4)?)?);
+            let map = ptr(base.checked_add(0x0abb_dff0)?)?;
+            let slot = index_in_map(id, stride)?.checked_mul(2)?;
+            let idx = u16::from_le_bytes(bytes(map.checked_add(slot)?)?);
+            if idx == u16::MAX { return None; }
+            let desc = ptr(base.checked_add(0x0abb_e000)?)?;
+            let array = ptr(desc.checked_add(0x1e0)?)?;
+            let size = usize::from_le_bytes(bytes(desc.checked_add(0x1e8)?)?);
+            if size < MOD_COMP_MIN_SIZE { return None; }
+            let comp = array.checked_add((idx as usize).checked_mul(size)?)?;
+            let kit = u32::from_le_bytes(bytes(comp.checked_add(OFF_MOD_COMP_KIT)?)?);
+            let preset = u32::from_le_bytes(bytes(comp.checked_add(OFF_MOD_COMP_PRESET)?)?);
+            Some((kit, preset))
+        })();
+        unlock(token);
+        result
+    }
 }
 
 /// Reads readiness flags and `CVehicleModComp` (kit, preset, fitted `(slot, item)`

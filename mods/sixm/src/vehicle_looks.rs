@@ -303,6 +303,13 @@ const POLICE_BASES: [(u64, u32, u32); 4] = [
     (0xe72c_8698_3fef_4c16, 0x5542_604e, 0x25a2_17e7), // Lowline
 ];
 
+fn police_base_for(model: u64, kit: u32) -> Option<u32> {
+    POLICE_BASES
+        .iter()
+        .find(|&&(m, k, _)| m == model && k == kit)
+        .map(|&(_, _, base)| base)
+}
+
 fn base_preset(want: &VehicleLooks, have: &VehicleLooks) -> Option<u32> {
     if wants_preset(want, have) {
         return Some(want.preset);
@@ -317,13 +324,90 @@ fn base_preset(want: &VehicleLooks, have: &VehicleLooks) -> Option<u32> {
     if names_version(want) || want.spawn_preset.is_some() {
         return None;
     }
-    let &(_, _, base) = POLICE_BASES.iter().find(|&&(model, kit, _)| {
-        want.model == model && want.kit == kit
-    })?;
+    let base = police_base_for(want.model, want.kit)?;
     if want.preset != 0 && want.preset != base {
         return None;
     }
     (base != have.preset).then_some(base)
+}
+
+/// Builds the small initial version-only [`VehicleLooks`] sent with `Share` or
+/// `EnrollStreet` so receivers know a car's version before creating their copy.
+///
+/// Uses the live preset when present, or the allowlisted base preset when a
+/// live patrol reports a recognised police `(model, kit)` with a zero preset.
+/// Leaves `kit` zero and `parts` empty (`names_version == true`) so the share
+/// stays tiny and the owner's subsequent full looks revision carries all parts.
+pub fn initial_share_looks(model: u64, kit: u32, preset: u32) -> Option<VehicleLooks> {
+    if model == 0 {
+        return None;
+    }
+    let chosen = if preset != 0 && preset != u32::MAX {
+        Some(preset)
+    } else {
+        police_base_for(model, kit)
+    }?;
+    Some(VehicleLooks {
+        version: 1,
+        model,
+        kit: 0,
+        preset: chosen,
+        parts: Vec::new(),
+        parts_complete: true,
+        extras_mask: None,
+        dirt_level: None,
+        spawn_preset: None,
+    })
+}
+
+/// Picks the candidate preset hash to request when creating a vehicle copy of
+/// `model` from the server's stored `looks`. Pure selection only: callers must
+/// verify the returned hash against this title's preset catalog for `model`
+/// (via [`vet_creation_preset`] / [`resolve_creation_preset`]) before passing
+/// it to vehicle creation.
+pub fn creation_preset(model: u64, looks: Option<&VehicleLooks>) -> Option<u32> {
+    if model == 0 {
+        return None;
+    }
+    let want = looks?;
+    if want.version == 0 || (want.model != 0 && want.model != model) {
+        return None;
+    }
+    let valid = |p: u32| p != 0 && p != u32::MAX;
+    if valid(want.preset) {
+        return Some(want.preset);
+    }
+    if let Some(p) = want.spawn_preset.filter(|&p| valid(p)) {
+        return Some(p);
+    }
+    police_base_for(model, want.kit)
+}
+
+/// Selects and catalog-vets a creation-time preset for `model`.
+/// Returns `(vetted, rejected)`: an unknown or wrong-model preset yields
+/// `(None, Some(candidate))` so the caller creates the plain default car.
+pub fn vet_creation_preset(
+    model: u64,
+    looks: Option<&VehicleLooks>,
+    catalog_allows: impl FnOnce(u64, u32) -> bool,
+) -> (Option<u32>, Option<u32>) {
+    let Some(candidate) = creation_preset(model, looks) else {
+        return (None, None);
+    };
+    if catalog_allows(model, candidate) {
+        (Some(candidate), None)
+    } else {
+        (None, Some(candidate))
+    }
+}
+
+/// Live game wrapper around [`vet_creation_preset`] backed by the title's own
+/// preset and kit catalogs (`paint_factory::preset_for_model`).
+pub(crate) fn resolve_creation_preset(
+    model: u64,
+    looks: Option<&VehicleLooks>,
+) -> (Option<u32>, Option<u32>) {
+    vet_creation_preset(model, looks, crate::paint_factory::preset_for_model)
 }
 
 /// Items are only fitted on a copy whose kit is the sender's.
@@ -332,12 +416,20 @@ pub fn kit_matches(want: u32, have: u32) -> bool {
     want != 0 && want != u32::MAX && want == have
 }
 
+/// `true` when `want` names only a car version and the copy's live `(kit,
+/// preset)` already holds it (so no write is needed).
+fn version_already_held(model: u64, cur_kit: u32, cur_preset: u32, want: &VehicleLooks) -> bool {
+    names_version(want)
+        && (want.preset == cur_preset
+            || (cur_preset == 0 && police_base_for(model, cur_kit) == Some(want.preset)))
+}
+
 /// `true` when `have` holds all of `want` and nothing else: the same kit, every
 /// part, no extra part, and neither side truncated. The preset is compared only
 /// when it is all `want` names.
 pub fn holds_exactly(want: &VehicleLooks, have: &VehicleLooks) -> bool {
     if names_version(want) {
-        return want.preset == have.preset;
+        return version_already_held(have.model, have.kit, have.preset, want);
     }
     want.parts_complete
         && have.parts_complete
@@ -405,6 +497,24 @@ pub enum VehicleLooksApplyOutcome {
     },
     /// Attempted apply (or confirmed already converged) against the live mod component.
     Applied(VehicleLooksApplyReport),
+}
+
+/// Reads only the car's kit and preset ONCE at share/enroll time (no parts
+/// array walk) so the first `Object` announcement carries the version.
+pub(crate) fn read_initial_share_looks(m: &Mod, car: Guid, model: u64) -> Option<VehicleLooks> {
+    if !car.is_some() || model == 0 {
+        return None;
+    }
+    if crate::flight::kind(m, model) != crate::flight::Kind::Ground {
+        return None;
+    }
+    if crate::world::existence(m, car) != Some(true)
+        || crate::world::model_of(m, car) != Some(model)
+    {
+        return None;
+    }
+    let (kit, preset) = crate::paint_factory::inspect_kit_and_preset(car)?;
+    initial_share_looks(model, kit, preset)
 }
 
 /// Reads a live road/bike vehicle's kit, preset, and fitted `(slot, item)` parts.
@@ -594,6 +704,20 @@ pub(crate) fn apply_detailed(
             has_draw_handler: false,
             has_mod_comp: false,
         };
+    }
+    // Read-only fast path: a copy created with the requested version already
+    // holds it, so a version-only snapshot needs no writes and need not wait
+    // for a moving or occupied copy to stop and empty.
+    if names_version(want)
+        && let Some((cur_kit, cur_preset)) = crate::paint_factory::inspect_kit_and_preset(car)
+        && version_already_held(model, cur_kit, cur_preset, want)
+    {
+        return VehicleLooksApplyOutcome::Applied(VehicleLooksApplyReport {
+            kit: cur_kit,
+            converged: true,
+            exact: true,
+            ..VehicleLooksApplyReport::default()
+        });
     }
     let speed = m
         .call(n::GET_ENTITY_SPEED, &Args::new().guid(car))
@@ -873,6 +997,47 @@ impl LocalVehicleLooksTracker {
     /// Updates polling interval (faster while locally driven, slower otherwise).
     pub fn set_poll_interval(&mut self, interval: Duration) {
         self.poll_interval = interval;
+    }
+
+    /// Seeds the tracker with the initial version-only looks our own `Share`
+    /// or `EnrollStreet` sent once the server echoes it on our newly bound
+    /// native car. Avoids handover reconciliation on our own native car, keeps
+    /// the poll cadence so we don't do a full read immediately, and leaves
+    /// `last_sent_canon` as the version-only snapshot so the next full read
+    /// publishes all fitted parts as `v2`.
+    pub fn seed_shared(
+        &mut self,
+        object_id: u32,
+        model: u64,
+        echoed: &VehicleLooks,
+        idle: bool,
+        now: Instant,
+    ) {
+        if object_id == 0 || model == 0 || echoed.version == 0 || echoed.model != model {
+            return;
+        }
+        let mut canon = echoed.canonicalized();
+        canon.version = 0;
+        canon.spawn_preset = None;
+        canon.model = model;
+        let seen = self.versions.entry(object_id).or_insert(0);
+        *seen = (*seen).max(echoed.version);
+        let interval = if idle {
+            VEHICLE_LOOKS_IDLE_POLL_INTERVAL
+        } else {
+            VEHICLE_LOOKS_POLL_INTERVAL
+        };
+        self.poll_interval = interval;
+        self.handover = Handover::Clear;
+        self.active_object_id = Some(object_id);
+        self.active_model = model;
+        self.polled_object = Some(object_id);
+        self.last_sent_canon = Some(canon);
+        self.last_sent_wire = Some(echoed.clone());
+        self.pending_change = None;
+        self.newcomer_resend_at = None;
+        self.unconfirmed = None;
+        self.next_poll_at = Some(now + interval);
     }
 
     /// Takes in the server's stored `NetObject::looks` for an owned object whose
@@ -3379,5 +3544,132 @@ mod tests {
         assert!(take_frame_budget(true));
         assert!(take_frame_budget(true));
         assert!(!take_frame_budget(false));
+    }
+
+    #[test]
+    fn initial_share_looks_sends_live_preset_or_police_base_and_nothing_else() {
+        let live = initial_share_looks(0x1234, 0x100, 0xa508_8879).expect("live preset");
+        assert!(names_version(&live));
+        assert_eq!((live.version, live.model, live.kit, live.preset), (1, 0x1234, 0, 0xa508_8879));
+        assert!(live.parts.is_empty() && live.spawn_preset.is_none());
+
+        // Live patrol with zero preset recovers its allowlisted police base.
+        for (model, kit, base) in POLICE_BASES {
+            let patrol = initial_share_looks(model, kit, 0).expect("police base");
+            assert!(names_version(&patrol));
+            assert_eq!((patrol.version, patrol.model, patrol.kit, patrol.preset), (1, model, 0, base));
+            // Handover reconciliation treats the live zero-preset patrol as holding that version.
+            let have = VehicleLooks { model, kit, preset: 0, ..Default::default() };
+            assert!(holds_exactly(&patrol, &have));
+            let plain = VehicleLooks { model, kit: 0x42, preset: 0x10, ..Default::default() };
+            assert!(!holds_exactly(&patrol, &plain));
+        }
+
+        // Unknown zero-preset kit, sentinel preset, or zero model sends nothing.
+        assert!(initial_share_looks(0x1234, 0x9999, 0).is_none());
+        assert!(initial_share_looks(0x1234, 0x9999, u32::MAX).is_none());
+        assert!(initial_share_looks(0, 0x100, 0xa508_8879).is_none());
+    }
+
+    #[test]
+    fn creation_preset_selects_and_catalog_vets_versions_safely() {
+        let model = 0x1234u64;
+        // Old peer sending no looks -> plain car.
+        assert_eq!(vet_creation_preset(model, None, |_, _| true), (None, None));
+
+        // Version-only share or script spawn with valid preset -> used at creation.
+        let v1 = VehicleLooks { version: 1, model, preset: 0xa508_8879, ..Default::default() };
+        assert_eq!(
+            vet_creation_preset(model, Some(&v1), |m, p| m == model && p == 0xa508_8879),
+            (Some(0xa508_8879), None)
+        );
+
+        // Unknown preset or preset belonging to another model -> rejected, plain car created.
+        let bogus = VehicleLooks { version: 1, model, preset: 0xDEAD_BEEF, ..Default::default() };
+        assert_eq!(
+            vet_creation_preset(model, Some(&bogus), |m, p| m == model && p == 0xa508_8879),
+            (None, Some(0xDEAD_BEEF))
+        );
+        // Valid preset hash in catalog, but for a different model -> catalog rejects it.
+        assert_eq!(
+            vet_creation_preset(0x9999, Some(&VehicleLooks { version: 1, model: 0x9999, preset: 0xa508_8879, ..Default::default() }), |m, p| m == model && p == 0xa508_8879),
+            (None, Some(0xa508_8879))
+        );
+
+        // Looks tagged for a different model -> ignored before even asking catalog.
+        let wrong_model = VehicleLooks { version: 1, model: 0x5678, preset: 0xa508_8879, ..Default::default() };
+        assert_eq!(
+            vet_creation_preset(model, Some(&wrong_model), |_, _| panic!("must not query catalog")),
+            (None, None)
+        );
+
+        // Full look with zero preset falls back to spawn_preset or allowlisted police base.
+        let with_spawn = VehicleLooks {
+            version: 2,
+            model,
+            kit: 0x900,
+            preset: 0,
+            spawn_preset: Some(0x2f56_bea2),
+            ..Default::default()
+        };
+        assert_eq!(
+            vet_creation_preset(model, Some(&with_spawn), |_, _| true),
+            (Some(0x2f56_bea2), None)
+        );
+        let (patrol_model, patrol_kit, patrol_base) = POLICE_BASES[0];
+        let patrol_full = VehicleLooks {
+            version: 2,
+            model: patrol_model,
+            kit: patrol_kit,
+            preset: 0,
+            ..Default::default()
+        };
+        assert_eq!(
+            vet_creation_preset(patrol_model, Some(&patrol_full), |m, p| m == patrol_model && p == patrol_base),
+            (Some(patrol_base), None)
+        );
+    }
+
+    #[test]
+    fn seed_shared_skips_reconciliation_waits_its_interval_and_emits_full_v2() {
+        let t0 = Instant::now();
+        let v1 = initial_share_looks(0x1234, 0x900, 0x99).expect("v1");
+        let mut tracker = LocalVehicleLooksTracker::default();
+        tracker.seed_shared(7, 0x1234, &v1, true, t0);
+        // Server echoing our own v1 must not start handover reconciliation.
+        tracker.sync_baseline(7, 0x1234, Some(&v1));
+        assert!(!tracker.reconciling());
+        assert!(!tracker.held());
+        // Respects the idle poll interval (#460) instead of reading on the next frame.
+        assert!(!tracker.poll_due(Some(7), t0 + Duration::from_millis(16)));
+        assert!(tracker.poll_due(Some(7), t0 + VEHICLE_LOOKS_IDLE_POLL_INTERVAL));
+
+        // When the full car is read later, it debounces and emits v2 with kit and parts.
+        let full = make_looks(0x900, 0x99, vec![(LIGHTBAR_SLOT, 0xC1)]);
+        let t1 = t0 + VEHICLE_LOOKS_IDLE_POLL_INTERVAL;
+        assert!(tracker.observe(7, 0x1234, &full, t1).is_none(), "debounced first");
+        let sent = tracker
+            .observe(7, 0x1234, &full, t1 + VEHICLE_LOOKS_DEBOUNCE)
+            .expect("full v2");
+        assert_eq!((sent.version, sent.kit, sent.preset, sent.parts.len()), (2, 0x900, 0x99, 1));
+    }
+
+    #[test]
+    fn version_already_held_confirms_matching_creation_preset_without_writes() {
+        let v1 = initial_share_looks(0x1234, 0x900, 0xa508_8879).expect("v1");
+        assert!(version_already_held(0x1234, 0x900, 0xa508_8879, &v1));
+        assert!(!version_already_held(0x1234, 0x100, 0, &v1));
+        assert!(!version_already_held(0x1234, 0x900, 0x1111_2222, &v1));
+
+        // Zero-preset police base still confirms when the live copy carries that police kit.
+        let (patrol_model, patrol_kit, patrol_base) = POLICE_BASES[0];
+        let patrol_v1 = initial_share_looks(patrol_model, patrol_kit, 0).expect("patrol v1");
+        assert!(version_already_held(patrol_model, patrol_kit, patrol_base, &patrol_v1));
+        assert!(version_already_held(patrol_model, patrol_kit, 0, &patrol_v1));
+        assert!(!version_already_held(patrol_model, 0x1111, 0, &patrol_v1));
+
+        // Full snapshots with parts never bypass copy_writable.
+        let full = versioned(2, &make_looks(0x900, 0xa508_8879, vec![(LIGHTBAR_SLOT, 0xC1)]));
+        assert!(!version_already_held(0x1234, 0x900, 0xa508_8879, &full));
     }
 }

@@ -2638,6 +2638,54 @@ mod tests {
     }
 
     #[test]
+    fn shared_and_enrolled_cars_carry_initial_version_on_their_first_announcement() {
+        let (_rt, _server, addr) = serve();
+        let join = |name| Client::connect(&addr, name, Identity::generate().unwrap()).unwrap();
+        let a = join("Sharer");
+        let b = join("Watcher");
+        wait_for(&a, |v| v.players.len() == 1);
+        wait_for(&b, |v| v.players.len() == 1);
+
+        // 1. Parked police car: initial version rides on Share; client-supplied spawn_preset is stripped.
+        let parked_v1 = VehicleLooks {
+            version: 1,
+            model: 0x7777,
+            preset: 0xa508_8879,
+            spawn_preset: Some(0xa508_8879),
+            ..Default::default()
+        };
+        a.share_with_looks(ObjectKind::Vehicle, 0x7777, [5.0, 0.0, 0.0], 0.0, PARKED_TAG | 1, Some(parked_v1));
+        let parked = wait_for(&b, |v| v.objects.values().any(|o| o.tag == (PARKED_TAG | 1)))
+            .objects.values().find(|o| o.tag == (PARKED_TAG | 1)).unwrap().clone();
+        assert_eq!(parked.looks.as_ref().map(|l| (l.version, l.model, l.preset, l.spawn_preset)), Some((1, 0x7777, 0xa508_8879, None)));
+
+        // 2. Wrong-model initial looks on a Vehicle Share are ignored while the car still shares.
+        let bad_model = VehicleLooks { version: 1, model: 0x8888, preset: 0x1234, ..Default::default() };
+        a.share_with_looks(ObjectKind::Vehicle, 0x7777, [6.0, 0.0, 0.0], 0.0, PARKED_TAG | 2, Some(bad_model));
+        let plain = wait_for(&b, |v| v.objects.values().any(|o| o.tag == (PARKED_TAG | 2)))
+            .objects.values().find(|o| o.tag == (PARKED_TAG | 2)).unwrap().clone();
+        assert!(plain.looks.is_none());
+
+        // 3. Moving traffic driver Ped carries its car's model and preset on its first announcement.
+        let traffic_v1 = VehicleLooks { version: 1, model: 0x5555, preset: 0x2f56_bea2, ..Default::default() };
+        a.share_with_looks(ObjectKind::Ped, 0x1111, [10.0, 0.0, 0.0], 0.0, 5, Some(traffic_v1));
+        let npc = wait_for(&b, |v| v.objects.values().any(|o| o.kind == ObjectKind::Ped))
+            .objects.values().find(|o| o.kind == ObjectKind::Ped).unwrap().clone();
+        assert_eq!(npc.looks.as_ref().map(|l| (l.version, l.model, l.preset, l.spawn_preset)), Some((1, 0x5555, 0x2f56_bea2, None)));
+
+        // 4. Enrolled street vehicle carries its initial version when first revealed to observers.
+        let session = a.enrollment_session().unwrap();
+        let street_v1 = VehicleLooks { version: 1, model: 0x4444, preset: 0x8bde_041c, ..Default::default() };
+        a.enroll_street_with_looks(session, 1, 0x4444, [15.0, 0.0, 0.0], 0.0, Some(street_v1));
+        let street_id = wait_for(&a, |v| v.objects.values().any(|o| o.street.is_some()))
+            .objects.values().find(|o| o.street.is_some()).unwrap().id;
+        assert!(!b.view().objects.contains_key(&street_id));
+        a.send_object_state(street_id, PlayerState { seq: 1, vehicle: 0x4444, pos: [15.0, 0.0, 0.0], ..Default::default() });
+        let street = wait_for(&b, |v| v.objects.contains_key(&street_id)).objects[&street_id].clone();
+        assert_eq!(street.looks.as_ref().map(|l| (l.version, l.model, l.preset, l.spawn_preset)), Some((1, 0x4444, 0x8bde_041c, None)));
+    }
+
+    #[test]
     fn observer_follows_new_object_owner_even_when_its_sender_sequence_is_lower() {
         let (_rt, _server, addr) = serve();
         let join = |name| Client::connect(&addr, name, Identity::generate().unwrap()).unwrap();
