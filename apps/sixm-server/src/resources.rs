@@ -71,7 +71,7 @@ use std::sync::{Arc, RwLock};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use larp_net::server::{Handle, Scripts, Target, VOICE_RESOURCE, VoiceHow, VoicePolicy};
+use larp_net::server::{Handle, Joining, Scripts, Target, VOICE_RESOURCE, VoiceHow, VoicePolicy};
 use larp_net::{Bundle, Impact, PlayerInfo};
 use mlua::{Lua, LuaSerdeExt, Value, Variadic};
 use serde::Deserialize;
@@ -89,6 +89,7 @@ mod projection;
 mod doors;
 mod player_data;
 mod event_limits;
+mod connecting;
 
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
@@ -366,6 +367,8 @@ enum In {
         verdict: tokio::sync::oneshot::Sender<bool>,
         _queued: PlayerQueuePermit,
     },
+    /// A player is joining: the resources say whether they come in.
+    Connecting { who: Joining, verdict: connecting::Verdict },
 }
 
 struct CoalescedWanted {
@@ -386,6 +389,11 @@ struct ToThread {
 }
 
 impl Scripts for ToThread {
+    fn connecting(&self, who: Joining, verdict: connecting::Verdict) {
+        // Bounded by the server (CONNECTING_AT_ONCE). A closed thread drops
+        // the verdict, which lets the player in: nothing runs to object.
+        let _ = self.tx.send(In::Connecting { who, verdict });
+    }
     fn joined(&self, player: &PlayerInfo) {
         if player.is_guest() { self.player_queue.charges().guests.insert(player.id); }
         let _ = self.tx.send(In::Joined(player.clone()));
@@ -668,6 +676,8 @@ struct Host {
     player_data: std::rc::Rc<std::cell::RefCell<player_data::PlayerData>>,
     /// The scripts' limits on players' events (`net.limit`).
     limits: std::rc::Rc<std::cell::RefCell<event_limits::EventLimits>>,
+    /// Players joining, until the resources let them in or refuse them.
+    joins: std::rc::Rc<std::cell::RefCell<connecting::Joins>>,
     /// The last number given to a running copy of a resource.
     last_owner: u64,
 }
@@ -1090,6 +1100,7 @@ impl Host {
             refusal_log: Default::default(),
             player_data: Default::default(),
             limits: Default::default(),
+            joins: Default::default(),
             last_owner: 0,
         }
     }
@@ -1162,6 +1173,7 @@ impl Host {
                 }
             }
             self.do_later();
+            self.joins.borrow_mut().sweep();
             self.send_player_data();
             self.sample_places();
             self.projection.tick(&self.handle,&self.world);
@@ -1366,6 +1378,7 @@ impl Host {
             In::Impact { from, impact, verdict, .. } => {
                 let _ = verdict.send(self.impact(from, &impact));
             }
+            In::Connecting { who, verdict } => self.connecting(who, verdict),
         }
         self.do_later();
     }
@@ -1461,6 +1474,30 @@ impl Host {
                 why.to_owned()
             }
         })
+    }
+
+    /// Asks the resources about a joining player (`player_connecting`): the
+    /// first `return false, why` refuses them; `connecting.hold` makes them
+    /// wait for that resource's `connecting.done`.
+    fn connecting(&self, who: Joining, verdict: connecting::Verdict) {
+        let n = self.joins.borrow_mut().open(verdict);
+        let p = serde_json::json!({ "join": n, "name": who.name, "key": who.key, "fluxer": who.fluxer });
+        let mut refused = None;
+        for (rname, r) in &self.running {
+            if !r.vm.handles("player_connecting") {
+                continue;
+            }
+            let (why, errors) = r.vm.refusal("player_connecting", std::slice::from_ref(&p));
+            for e in errors {
+                (self.log)(format!("[{rname}] error: {e}"));
+            }
+            if let Some(why) = why {
+                (self.log)(format!("[{rname}] refused {:?} joining", refusal_text(&who.name, 32)));
+                refused = Some(why);
+                break;
+            }
+        }
+        self.joins.borrow_mut().asked(n, refused);
     }
 
     fn fire_all(&self, event: &str, args: &[Json]) {
@@ -1571,6 +1608,8 @@ impl Host {
                 r.vm.fire("resource_stopping", &[]);
                 // After its last callback, which may still set a limit.
                 self.limits.borrow_mut().stopped(r.owner);
+                // Nobody waits on a resource that is gone.
+                self.joins.borrow_mut().stopped(name);
                 r.db.stop();
                 if r.has_client {
                     self.handle.stop_resource(name);
@@ -1736,6 +1775,27 @@ impl Host {
     /// The server's functions for a resource's scripts.
     fn api(&self, vm: &Vm, instance: Arc<()>, owner: u64) -> Result<(), String> {
         doors::bind(vm, self.doors.clone(), self.handle.world().empty_world)?;
+        {
+            // The join number: `p.join` of `player_connecting`, or that table.
+            fn join_of(v: &Value) -> mlua::Result<u32> {
+                let n = match v {
+                    Value::Table(t) => t.raw_get::<Value>("join")?,
+                    other => other.clone(),
+                };
+                match n {
+                    Value::Integer(n) => u32::try_from(n).ok(),
+                    Value::Number(n) if n.fract() == 0.0 && (0.0..=u32::MAX as f64).contains(&n) => Some(n as u32),
+                    _ => None,
+                }
+                .ok_or_else(|| mlua::Error::runtime("a joining player (from player_connecting) is needed"))
+            }
+            let (joins, me) = (self.joins.clone(), vm.name().to_owned());
+            vm.function("connecting", "hold", move |_, p: Value| Ok(joins.borrow_mut().hold(join_of(&p)?, &me)))?;
+            let (joins, me) = (self.joins.clone(), vm.name().to_owned());
+            vm.function("connecting", "done", move |_, (p, why): (Value, Option<String>)| {
+                Ok(joins.borrow_mut().done(join_of(&p)?, &me, why))
+            })?;
+        }
         if vm.name() == VOICE_RESOURCE {
             let h = self.handle.clone();
             vm.function("voice", "set_mode", move |_, (id, mode): (u32, u8)| {

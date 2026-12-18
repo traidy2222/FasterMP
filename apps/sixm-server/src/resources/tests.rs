@@ -3597,3 +3597,95 @@ fn a_private_player_data_key_reaches_only_its_owner() {
     drop(r);
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// Resources decide who comes in: a native one with `player_connecting`
+/// (refusing, or holding until `connecting.done`), and a FiveM one with
+/// `playerConnecting` (CancelEvent and deferrals), together on one server.
+#[test]
+fn resources_decide_who_comes_in() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let options = ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), max_players: 8, ..Default::default() };
+    let server = rt.block_on(start(options, |_| {})).unwrap();
+    let dir = std::env::temp_dir().join(format!("sixm-connecting-{}-{}", std::process::id(), server.addr.port()));
+    let _ = std::fs::remove_dir_all(&dir);
+    for d in ["gate", "fxgate"] {
+        std::fs::create_dir_all(dir.join(d)).unwrap();
+    }
+    std::fs::write(dir.join("gate/resource.toml"), r#"server_scripts = ["server.luau"]"#).unwrap();
+    std::fs::write(
+        dir.join("gate/server.luau"),
+        r#"on("player_connecting", function(p)
+            if p.name == "mallory" then return false, "not on the list" end
+            if p.name == "bob" then
+                connecting.hold(p)
+                set_timeout(300, function() connecting.done(p) end)
+            end
+        end)"#,
+    )
+    .unwrap();
+    std::fs::write(dir.join("fxgate/fxmanifest.lua"), "fx_version 'cerulean'\ngame 'gta5'\nserver_script 'server.lua'").unwrap();
+    std::fs::write(
+        dir.join("fxgate/server.lua"),
+        r#"AddEventHandler('playerConnecting', function(name, setKickReason, deferrals)
+            local src = source
+            print('connecting ' .. name .. ' ' .. #GetPlayerIdentifiers(src) .. ' ' .. tostring(GetPlayerName(src)) .. ' ' .. tostring(src > 65535))
+            if name == 'eve' then setKickReason('eve is banned'); CancelEvent(); return end
+            if name == 'carol' then
+                deferrals.defer()
+                Wait(200)
+                deferrals.done('carol must wait for tomorrow')
+            elseif name == 'dave' then
+                deferrals.defer()
+                Wait(200)
+                deferrals.done()
+            end
+        end)
+        AddEventHandler('playerJoining', function(old)
+            print('joining ' .. GetPlayerName(source) .. ' was ' .. tostring(tonumber(old) > 65535))
+        end)"#,
+    )
+    .unwrap();
+    let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let l = lines.clone();
+    let host = Resources::start(&server, dir.clone(), Admins::default(), move |line| l.lock().unwrap().push(line));
+    let addr = server.addr.to_string();
+    let join = |name: &str| Client::connect(&addr, name, Identity::generate().unwrap()).unwrap();
+    let outcome = |c: &Client| {
+        let until = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < until {
+            for e in c.events() {
+                if let Event::Refused(why) = e {
+                    return Err(why);
+                }
+            }
+            if c.view().id.is_some() {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Err("no answer".into())
+    };
+    let alice = join("alice");
+    assert_eq!(outcome(&alice), Ok(()));
+    let mallory = join("mallory");
+    assert_eq!(outcome(&mallory), Err("not on the list".into()));
+    let bob = join("bob");
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(bob.view().id.is_none(), "bob is held");
+    assert_eq!(outcome(&bob), Ok(()));
+    let eve = join("eve");
+    assert_eq!(outcome(&eve), Err("eve is banned".into()));
+    let carol = join("carol");
+    assert_eq!(outcome(&carol), Err("carol must wait for tomorrow".into()));
+    let dave = join("dave");
+    assert_eq!(outcome(&dave), Ok(()));
+    assert_eq!(server.players().len(), 3);
+    std::thread::sleep(Duration::from_millis(200));
+    let said = lines.lock().unwrap().join("\n");
+    assert!(said.contains("connecting alice 1 alice true"), "{said}");
+    assert!(said.contains("joining dave was true"), "{said}");
+    assert!(said.contains("[gate] refused \"mallory\" joining"), "{said}");
+    drop((alice, mallory, bob, eve, carol, dave));
+    drop(host);
+    let _ = std::fs::remove_dir_all(dir);
+}

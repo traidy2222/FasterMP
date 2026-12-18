@@ -786,7 +786,12 @@ if SIDE_SERVER then
         local p = sixm_players()[i + 1]
         return if p then tostring(p.id) else nil
     end
+    -- Players joining, not in yet (`playerConnecting`), by the `source` they
+    -- have until then: as FiveM's, above 0xFFFF.
+    local JOINING, joining = 0x10000, {}
     local function who(id)
+        local j = joining[tonumber(id) or -1]
+        if j then return j.p end
         local n = player_id(id)
         return if n then sixm_player(n) else nil
     end
@@ -797,7 +802,8 @@ if SIDE_SERVER then
     function GetPlayerIdentifiers(id)
         local p = who(id)
         if not p then return {} end
-        local out = { "license:" .. p.key }
+        -- A guest who is joining has no proven key yet.
+        local out = if p.key then { "license:" .. p.key } else {}
         -- A player signed in with Fluxer also has their account id, as `player(id).fluxer.id`
         -- gives it: the form `ban` takes. Only digits, as there.
         local account = p.fluxer
@@ -894,7 +900,62 @@ if SIDE_SERVER then
     function SetGameType() end
     function SetMapName() end
 
-    sixm_on("player_joined", function(p) run("playerJoining", p.id, tostring(p.id)) end)
+    -- FiveM's `playerConnecting(name, setKickReason, deferrals)`, from sixm's
+    -- `player_connecting`: CancelEvent, or `deferrals.done(why)`, refuses them.
+    local sixm_connecting = connecting
+    if sixm_connecting then
+        sixm_on("player_connecting", function(c)
+            if not handlers.playerConnecting then return end
+            local now = sixm_now()
+            -- The server gives up on a join after 5 minutes.
+            for src, j in joining do
+                if now - j.at > 300 then joining[src] = nil end
+            end
+            local src = JOINING + c.join
+            local p = { name = c.name, key = c.key, fluxer = if c.fluxer then { id = c.fluxer } else nil }
+            joining[src] = { p = p, at = now }
+            local reason, held, finished, refused = nil, false, false, nil
+            local deferrals = {}
+            function deferrals.defer()
+                if not held and not finished then held = sixm_connecting.hold(c) end
+            end
+            -- The joining game shows no words or cards from the server yet.
+            function deferrals.update() end
+            function deferrals.presentCard() end
+            function deferrals.handover() end
+            function deferrals.done(why)
+                if finished then return end
+                finished = true
+                why = if why ~= nil and why ~= false then tostring(why) else nil
+                if held then sixm_connecting.done(c, why) else refused = why end
+                if why then joining[src] = nil end
+            end
+            local outer = cancelled
+            cancelled = false
+            run("playerConnecting", src, c.name, function(r) reason = tostring(r) end, deferrals)
+            local cancel = cancelled
+            cancelled = outer
+            if cancel then
+                if held then sixm_connecting.done(c, reason or "Connection rejected") end
+                joining[src] = nil
+                return false, reason or "Connection rejected"
+            end
+            if refused then return false, refused end
+            if not held then joining[src] = nil end
+            return nil
+        end)
+    end
+    sixm_on("player_joined", function(p)
+        -- `oldID` is the `source` they had while joining.
+        local old = p.id
+        for src, j in joining do
+            if j.p.key ~= nil and j.p.key == p.key then
+                old, joining[src] = src, nil
+                break
+            end
+        end
+        run("playerJoining", p.id, tostring(old))
+    end)
     -- Why they went, in the words FiveM's scripts look for.
     local DROPPED = { quit = "Exiting", crashed = "Game crashed", timeout = "Timed out", kicked = "Kicked",
         stopped = "Server shutting down" }
