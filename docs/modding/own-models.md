@@ -86,7 +86,7 @@ A model file is the list entry from step 2 plus your shape, as JSON:
 
 - `corners` holds each corner's position and unit normal. `low`/`high` is the stock part's box (from `models watch`); corners may go outside it (the part then goes in grown). `faces` lists
   three corner numbers per triangle.
-- Limits: up to 16 files and 16 MiB per resource (games from before this get the resource without its models when they are over 8 files or 2 MiB; its scripts and pages still run), and 64 parts per file. A part can have more
+- Limits: up to 16 files and 16 MiB per resource (games from before this get the resource without its models when they are over 8 files or 2 MiB; its scripts and pages still run, and so do its maps unless they place models by name, which would show the donors), and 64 parts per file. A part can have more
   corners and triangles than the stock part when it goes in grown (see above).
 - The server checks every file before the resource starts, and every player's game checks it
   again.

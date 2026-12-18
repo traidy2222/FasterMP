@@ -218,6 +218,7 @@ pub(super) fn load(resource: &str, dir: &Path, m: &Manifest) -> Result<(BTreeMap
             }
         }
     }
+    super::names::clear_pending(resource);
     let mut names = BTreeMap::new();
     if !named.is_empty() {
         let shapes: Vec<_> = named.iter().map(|(_, n)| (n.name.clone(), n.shape())).collect();
@@ -323,16 +324,26 @@ mod tests {
         std::fs::write(dir.join("models/small.model.json"), data()).unwrap();
         let m = Manifest { models: vec!["models/small.model.json".into()], client_scripts: vec!["client.luau".into()], ..Default::default() };
         let bundle = super::super::client_bundle("demo", &dir, &m, None, &Default::default()).unwrap();
-        assert!(super::super::legacy_bundle(&bundle, &m).is_none());
+        assert!(super::super::legacy_bundle(&bundle, &m, false).is_none());
         // Past 2 MiB of models: older games get the script and no models.
         let big = format!("{}{}", data(), " ".repeat(2_200_000));
         assert!(big.len() > 2 * 1024 * 1024);
         std::fs::write(dir.join("models/small.model.json"), &big).unwrap();
         let bundle = super::super::client_bundle("demo", &dir, &m, None, &Default::default()).unwrap();
-        let legacy = super::super::legacy_bundle(&bundle, &m).expect("a legacy bundle");
+        let legacy = super::super::legacy_bundle(&bundle, &m, false).expect("a legacy bundle");
         assert!(legacy.files.contains_key("client.luau") && !legacy.files.contains_key("models/small.model.json"));
         assert!(legacy.is_whole() && legacy.hash != bundle.hash && legacy.size() <= larp_net::proto::LEGACY_BUNDLE);
         assert!(sixm_script::content::declared(&legacy.files).map_or(true, |(maps, models)| maps.is_empty() && models.is_empty()));
+        // With a map: kept for older games, unless it places named models, whose model files
+        // they don't get (it would show the donors' stock props).
+        std::fs::create_dir_all(dir.join("maps")).unwrap();
+        std::fs::write(dir.join("maps/a.map.json"), r#"{"version":1,"objects":[{"model":"0x29d36e3922988b3d","pos":[0,0,0],"rotation":[0,0,0],"distance":150,"solid":true,"frozen":false}]}"#).unwrap();
+        let m = Manifest { maps: vec!["maps/a.map.json".into()], ..m };
+        let bundle = super::super::client_bundle("demo", &dir, &m, None, &Default::default()).unwrap();
+        let plain = super::super::legacy_bundle(&bundle, &m, false).expect("a legacy bundle");
+        assert!(plain.files.contains_key("maps/a.map.json") && !plain.files.contains_key("models/small.model.json"));
+        let named = super::super::legacy_bundle(&bundle, &m, true).expect("a legacy bundle");
+        assert!(!named.files.contains_key("maps/a.map.json") && named.files.contains_key("client.luau"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

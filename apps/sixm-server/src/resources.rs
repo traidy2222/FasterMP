@@ -716,7 +716,9 @@ fn bounded_file(resource: &Path, path: &str, remaining: usize, limit: &str) -> R
 /// ([`larp_net::proto::LEGACY_BUNDLE`], model files 2 MiB), or `None` when it is within them
 /// already. Model files go first, then map files: scripts and pages always stay, as they always
 /// fit ([`client_bundle`] keeps them within the old limit).
-fn legacy_bundle(bundle: &Bundle, manifest: &Manifest) -> Option<Bundle> {
+/// `named`: the resource's maps place named models; without their model files (taken out
+/// first) those would be stock props, so the maps go with them.
+fn legacy_bundle(bundle: &Bundle, manifest: &Manifest, named: bool) -> Option<Bundle> {
     const OLD_MODEL_BYTES: usize = 2 * 1024 * 1024;
     let models: usize = manifest.models.iter().filter_map(|p| bundle.files.get(p)).map(String::len).sum();
     if bundle.size() <= larp_net::proto::LEGACY_BUNDLE && models <= OLD_MODEL_BYTES && manifest.models.len() <= 8 {
@@ -728,7 +730,7 @@ fn legacy_bundle(bundle: &Bundle, manifest: &Manifest) -> Option<Bundle> {
         files.remove(p);
     }
     let size = |f: &BTreeMap<String, String>| f.iter().map(|(p, t)| p.len() + t.len()).sum::<usize>();
-    if size(&files) > larp_net::proto::LEGACY_BUNDLE {
+    if named || size(&files) > larp_net::proto::LEGACY_BUNDLE {
         for p in &manifest.maps {
             files.remove(p);
         }
@@ -1496,6 +1498,7 @@ impl Host {
     fn stop(&mut self, name: &str) -> String {
         match self.running.remove(name) {
             Some(r) => {
+                names::release(name);
                 self.handle.streams().remove(name);
                 if name == VOICE_RESOURCE { self.handle.set_voice_policy(None); }
                 // Not called from here on, not even by its own stopping.
@@ -1595,7 +1598,7 @@ impl Host {
             store.publish(publication)?;
             if name == VOICE_RESOURCE { self.handle.set_voice_policy(voice); }
             if has_client {
-                let legacy = legacy_bundle(&bundle, &manifest);
+                let legacy = legacy_bundle(&bundle, &manifest, names::has_named(name));
                 self.handle.start_resource_with_legacy(bundle, legacy);
             }
             Ok(Running {
@@ -1631,6 +1634,7 @@ impl Host {
                     r.manifest.client_scripts.len()
                 );
                 r.db.activate();
+                names::commit(name);
                 for (model, key) in names::given(name) {
                     self.say(format!("[{name}] model {model:?} is on donor {key:#018x} (its collision is the donor's)"));
                 }

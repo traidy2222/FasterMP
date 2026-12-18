@@ -53,16 +53,19 @@ pub(super) fn valid(name: &str) -> bool {
         && !name.starts_with("0x")
 }
 
-/// Donors handed out: key -> (resource, name). A resource's own are handed out again each time
-/// it loads, so a restart keeps them (the same free donors, in the same order).
+/// Donors of running resources: key -> (resource, name). Only a start that succeeded puts its
+/// donors here ([`commit`]) and a stop takes them out ([`release`]): checks and failed starts
+/// never use up the table.
 static TAKEN: Mutex<BTreeMap<u64, (String, String)>> = Mutex::new(BTreeMap::new());
+/// What the latest load of each resource chose (name, key), until its start succeeds.
+static PENDING: Mutex<BTreeMap<String, Vec<(String, u64)>>> = Mutex::new(BTreeMap::new());
 
 /// How far apart two boxes are: the sum of how far each face is from the other's (m).
 fn mismatch(a: ([f32; 3], [f32; 3]), b: ([f32; 3], [f32; 3])) -> f32 {
     (0..3).map(|k| (a.0[k] - b.0[k]).abs() + (a.1[k] - b.1[k]).abs()).sum()
 }
 
-/// `resource`'s named models and the donor key each is on, by name.
+/// `resource`'s named models and the donor key each is on, by name (running ones).
 pub(super) fn given(resource: &str) -> Vec<(String, u64)> {
     let taken = TAKEN.lock().unwrap_or_else(|e| e.into_inner());
     let mut v: Vec<_> = taken.iter().filter(|(_, (r, _))| r == resource).map(|(k, (_, n))| (n.clone(), *k)).collect();
@@ -70,26 +73,60 @@ pub(super) fn given(resource: &str) -> Vec<(String, u64)> {
     v
 }
 
+/// Whether the latest load of `resource` put named models on donors.
+pub(super) fn has_named(resource: &str) -> bool {
+    PENDING.lock().unwrap_or_else(|e| e.into_inner()).get(resource).is_some_and(|v| !v.is_empty())
+}
+
+/// `resource` started with its latest load: its donors are its own from now on (in place of
+/// any it had).
+pub(super) fn commit(resource: &str) {
+    let chosen = PENDING.lock().unwrap_or_else(|e| e.into_inner()).remove(resource).unwrap_or_default();
+    commit_into(&mut TAKEN.lock().unwrap_or_else(|e| e.into_inner()), resource, chosen);
+}
+fn commit_into(taken: &mut BTreeMap<u64, (String, String)>, resource: &str, chosen: Vec<(String, u64)>) {
+    taken.retain(|_, (r, _)| r != resource);
+    for (name, key) in chosen {
+        taken.insert(key, (resource.to_owned(), name));
+    }
+}
+
+/// A load of `resource` starts: what an earlier one chose no longer counts.
+pub(super) fn clear_pending(resource: &str) {
+    PENDING.lock().unwrap_or_else(|e| e.into_inner()).remove(resource);
+}
+
+/// `resource` stopped: its donors are free again.
+pub(super) fn release(resource: &str) {
+    PENDING.lock().unwrap_or_else(|e| e.into_inner()).remove(resource);
+    TAKEN.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, (r, _)| r != resource);
+}
+
 /// Donors for `resource`'s named shapes (name, box), in order: each the free donor of the
-/// nearest box. Any it had before are given back first.
+/// nearest box (its own running ones count as free, and are given back first). Nothing is
+/// taken until the start succeeds ([`commit`]).
 pub(super) fn assign(resource: &str, shapes: &[(String, ([f32; 3], [f32; 3]))]) -> Result<Vec<&'static Donor>, String> {
-    assign_from(table(), &TAKEN, resource, shapes)
+    let chosen = assign_from(table(), &TAKEN.lock().unwrap_or_else(|e| e.into_inner()), resource, shapes)?;
+    PENDING.lock().unwrap_or_else(|e| e.into_inner()).insert(
+        resource.to_owned(),
+        shapes.iter().zip(&chosen).map(|((n, _), d)| (n.clone(), d.key())).collect(),
+    );
+    Ok(chosen)
 }
 
 fn assign_from<'a>(
     table: &'a [Donor],
-    taken: &Mutex<BTreeMap<u64, (String, String)>>,
+    taken: &BTreeMap<u64, (String, String)>,
     resource: &str,
     shapes: &[(String, ([f32; 3], [f32; 3]))],
 ) -> Result<Vec<&'a Donor>, String> {
-    let mut taken = taken.lock().unwrap_or_else(|e| e.into_inner());
     let before: BTreeMap<String, u64> =
         taken.iter().filter(|(_, (r, _))| r == resource).map(|(k, (_, n))| (n.clone(), *k)).collect();
-    taken.retain(|_, (r, _)| r != resource);
+    let others = |k: u64| taken.get(&k).is_some_and(|(r, _)| r != resource);
     let mut out = Vec::new();
     let mut mine = Vec::new();
     for (name, shape) in shapes {
-        let free = |d: &&Donor| !taken.contains_key(&d.key()) && !mine.contains(&d.key());
+        let free = |d: &&Donor| !others(d.key()) && !mine.contains(&d.key());
         // The donor it had, if still free: a restart changes nothing.
         let again = before.get(name).and_then(|k| table.iter().filter(free).find(|d| d.key() == *k));
         let best = again.or_else(|| {
@@ -99,14 +136,9 @@ fn assign_from<'a>(
             })
         });
         let Some(d) = best else {
-            // Nothing handed out on a refusal.
-            for k in mine {
-                taken.remove(&k);
-            }
             return Err(format!("no free donor left for model {name:?} ({} in the table)", table.len()));
         };
         mine.push(d.key());
-        taken.insert(d.key(), (resource.to_owned(), name.clone()));
         out.push(d);
     }
     Ok(out)
@@ -133,21 +165,44 @@ mod tests {
         ([-h, -h, 0.], [h, h, 2. * h])
     }
 
+    /// A start of `r` that succeeds: chosen, then committed.
+    fn start(t: &[Donor], taken: &mut BTreeMap<u64, (String, String)>, r: &str, shapes: &[(String, ([f32; 3], [f32; 3]))]) -> Result<Vec<String>, String> {
+        let chosen = assign_from(t, taken, r, shapes)?;
+        let keys: Vec<String> = chosen.iter().map(|d| d.key.clone()).collect();
+        commit_into(taken, r, shapes.iter().zip(&chosen).map(|((n, _), d)| (n.clone(), d.key())).collect());
+        Ok(keys)
+    }
+
     #[test]
     fn the_nearest_free_box_is_given_and_kept_over_a_restart() {
         let t = test_table();
-        let taken = Mutex::new(BTreeMap::new());
-        let a = assign_from(&t, &taken, "r1", &[("bench".into(), bx(1.8)), ("post".into(), bx(0.4))]).unwrap();
-        assert_eq!((a[0].key.as_str(), a[1].key.as_str()), ("0x00000000000000b2", "0x00000000000000a1"));
+        let mut taken = BTreeMap::new();
+        let a = start(&t, &mut taken, "r1", &[("bench".into(), bx(1.8)), ("post".into(), bx(0.4))]).unwrap();
+        assert_eq!(a, ["0x00000000000000b2", "0x00000000000000a1"]);
         // Another resource gets what is left.
-        let b = assign_from(&t, &taken, "r2", &[("kiosk".into(), bx(1.9))]).unwrap();
-        assert_eq!(b[0].key, "0x00000000000000c3");
+        assert_eq!(start(&t, &mut taken, "r2", &[("kiosk".into(), bx(1.9))]).unwrap(), ["0x00000000000000c3"]);
         // A restart of r1 keeps its donors, even listed the other way round.
-        let a2 = assign_from(&t, &taken, "r1", &[("post".into(), bx(0.4)), ("bench".into(), bx(1.8))]).unwrap();
-        assert_eq!((a2[0].key.as_str(), a2[1].key.as_str()), ("0x00000000000000a1", "0x00000000000000b2"));
+        let a2 = start(&t, &mut taken, "r1", &[("post".into(), bx(0.4)), ("bench".into(), bx(1.8))]).unwrap();
+        assert_eq!(a2, ["0x00000000000000a1", "0x00000000000000b2"]);
         // None left: refused, and nothing half handed out.
-        assert!(assign_from(&t, &taken, "r3", &[("x".into(), bx(1.))]).is_err());
-        assert_eq!(taken.lock().unwrap().len(), 3);
+        assert!(start(&t, &mut taken, "r3", &[("x".into(), bx(1.))]).is_err());
+        assert_eq!(taken.len(), 3);
+    }
+
+    #[test]
+    fn checks_and_failed_starts_take_no_donor_and_a_stop_frees_them() {
+        let t = test_table();
+        let mut taken = BTreeMap::new();
+        // Any number of loads that never start (a check, a start that fails later): nothing taken.
+        for _ in 0..10 {
+            assert!(assign_from(&t, &taken, "checked", &[("a".into(), bx(1.8)), ("b".into(), bx(0.4)), ("c".into(), bx(8.))]).is_ok());
+        }
+        assert!(taken.is_empty());
+        start(&t, &mut taken, "r1", &[("a".into(), bx(1.8))]).unwrap();
+        assert_eq!(taken.len(), 1);
+        // Stopped: its donor is free again for another resource.
+        taken.retain(|_, (r, _)| r != "r1");
+        assert_eq!(start(&t, &mut taken, "r2", &[("z".into(), bx(1.8))]).unwrap(), ["0x00000000000000b2"]);
     }
 
     #[test]
@@ -168,7 +223,7 @@ mod tests {
         assert_eq!(keys.len(), table().len(), "no donor twice");
         // A prop-sized shape (the docs' knot) gets a donor near its size.
         let knot = ([-1.04, -1.21, 0.83], [1.27, 1.21, 1.77]);
-        let given = assign_from(table(), &Mutex::new(BTreeMap::new()), "built-in-table-test", &[("knot".into(), knot)]).unwrap();
+        let given = assign_from(table(), &BTreeMap::new(), "built-in-table-test", &[("knot".into(), knot)]).unwrap();
         let (lo, hi) = given[0].main_box().unwrap();
         let side = (0..3).map(|i| hi[i] - lo[i]).fold(0f32, f32::max);
         assert!((1.0..6.0).contains(&side), "the knot's donor has a largest side of {side}");
