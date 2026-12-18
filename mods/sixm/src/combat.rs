@@ -1329,11 +1329,15 @@ struct LocalWeather {
     wanted: f32,
     observed: Option<(u32,u32,f32)>,
     offset: i64,
+    /// The weather the game read right after FasterMP last set a plain
+    /// (no segment) weather, and when the guard last looked.
+    guarded: Option<(u32,u32)>,
+    guard_at: Option<Instant>,
 }
 
 impl LocalWeather {
     const EMPTY: Self = Self { key: None, canonical: None, aliases: [None; 9], applied_at: None, fallback: false, owns: false,
-        last_type: None, wanted: 0.0, observed: None, offset: 0 };
+        last_type: None, wanted: 0.0, observed: None, offset: 0, guarded: None, guard_at: None };
 
     fn release(&mut self) -> bool {
         let owned = self.owns;
@@ -1359,6 +1363,17 @@ impl LocalWeather {
         let Some(s) = w.weather_segment.filter(|s| s.from != 0 && s.to == w.weather) else {
             if self.key.is_some() || self.last_type != Some(w.weather) {
                 world::set_weather(m, w.weather);
+                self.guarded = world::weather_pair(m).map(|(a,b,_)| (a,b));
+                self.guard_at = Some(Instant::now());
+            } else if self.guard_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
+                // Weather guard: another mod changed the weather; put ours back.
+                self.guard_at = Some(Instant::now());
+                let now = world::weather_pair(m).map(|(a,b,_)| (a,b));
+                if crate::weather_guard::should_reapply(self.guarded, now, crate::weather_guard::on()) {
+                    m.log(&format!("weather guard: read {now:x?}, set {:08x} again", w.weather));
+                    world::set_weather(m, w.weather);
+                    self.guarded = world::weather_pair(m).map(|(a,b,_)| (a,b));
+                }
             }
             self.key = None;
             self.last_type = Some(w.weather);

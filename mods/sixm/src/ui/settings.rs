@@ -66,6 +66,8 @@ pub struct General<'a> {
     pub nameplates: bool,
     /// How far away, in metres.
     pub nameplate_range: u32,
+    /// The server's weather is put back when another mod changes it.
+    pub weather_guard: bool,
     /// The game is in story mode; a switch is under way.
     pub story: bool,
     pub switching: bool,
@@ -190,6 +192,8 @@ pub enum Action {
     ChatIds(bool),
     /// Swearing starred out of text chat, or not.
     ChatFilter(bool),
+    /// The server's weather kept against other mods, or not.
+    WeatherGuard(bool),
     /// Switch to story mode (`true`) or online: the last save loads.
     Mode { story: bool },
     /// Stop hearing player `id` (`mute`), or hear them again.
@@ -424,6 +428,14 @@ impl State {
                 "The names over other players' heads, and how far away they show (default {} m).",
                 crate::nameplates::DEFAULT_RANGE
             ),
+        );
+        let mut guard = g.weather_guard;
+        if ui.checkbox(&mut guard, "Keep the server's weather").changed() {
+            actions.push(Action::WeatherGuard(guard));
+        }
+        hint(
+            ui,
+            "Puts the server's weather back when another mod (a trainer or menu) changes it, so the sky doesn't flicker.",
         );
 
         group(ui, "Online", false);
@@ -1131,7 +1143,7 @@ mod tests {
             let pads = crate::keys::pad_choices();
             let on = Preferences { enabled: true, hot_mic: false, noise_suppression: true, mic: 100, output: 100 };
             let voice = Voice { now: self.voice.unwrap_or(on), defaults: on, running: true, microphone: self.microphone.clone(), microphones: Some(self.microphones.clone()) };
-            let general = General { discord: None, discord_servers: None, name: "Player", autojoin: true, updates: self.updates, build: 184, update_note: "", nameplates: true, nameplate_range: crate::nameplates::DEFAULT_RANGE, story: self.story, switching: false };
+            let general = General { discord: None, discord_servers: None, name: "Player", autojoin: true, updates: self.updates, build: 184, update_note: "", nameplates: true, nameplate_range: crate::nameplates::DEFAULT_RANGE, weather_guard: true, story: self.story, switching: false };
             let view = View { rows: &rows, pads: &pads, note: None, wheel_waiting: None, back: false, tab: std::mem::take(&mut self.tab), tab_buttons: "LB / RB", first: self.keys_first.then_some(Category::Keybinds), voice, general, step: std::mem::take(&mut self.step), accept: std::mem::take(&mut self.accept), accept_held: self.accept_held, players: self.players.as_deref(), chat_ids: self.chat_ids, chat_filter: self.chat_filter };
             let mut actions = Vec::new();
             let raw = egui::RawInput {

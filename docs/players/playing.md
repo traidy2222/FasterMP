@@ -15,6 +15,10 @@ off at first, saved, and shows at once, on lines already there too.
 To star swearing out of chat (`what the f***`, slurs as stars), turn on
 **Settings > General > Filter swear words** (also under **Players**). Only
 your screen changes: others see what was typed.
+If the sky flickers on a server because another mod (a trainer or menu) keeps
+setting the weather, leave **Settings > General > Keep the server's weather**
+on (the default): about once a second FasterMP puts the server's weather back.
+It does nothing in story mode or on servers that set no weather.
 
 Press **Backtick** to toggle the player list or use `/roster`. Find your
 friend's number. On a server with levels (the `online` game mode), each
