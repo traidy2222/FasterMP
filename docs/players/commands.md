@@ -152,6 +152,7 @@ commands you don't understand.
 | `slowtime` | none | Show whether the game's menus, scripts, the focus ability and the camera (as when you die) are kept from slowing time (on a server only) and how often they have been, for reports about slow motion. |
 | `crashcam` | none | Show whether a car crash's crash camera is kept off (on a server only) and for how many frames it has been, for reports about the camera. |
 | `fxtrace` | `start` or `stop` | For developers: records which of the game's functions are called, and with what, until `stop` (or for 3 minutes), to a file in FasterMP's folder. The game may run slower meanwhile. |
+| `spawnprobe` | `on`, `off`, or `report` | For developers: off by default; hooks candidate ambient vehicle and pedestrian creation sites read-only on the supported title build and logs hits plus once-a-second player positions to `sixm-spawnprobe-<time>.txt` in `%LOCALAPPDATA%\larp\logs`. `report` prints running totals to the console and mod log; `python tools/spawnprobe.py <file>` summarises a log. |
 | `share` | `[model [metres]]` | Request a shared vehicle, normally 6 m ahead. |
 | `drop` | `object-id` | Ask to remove a shared object; only its owner may. |
 | `vehicles` | none | Inspect parked vehicle handling. |
