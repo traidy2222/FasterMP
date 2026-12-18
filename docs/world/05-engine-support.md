@@ -16,3 +16,27 @@ Evidence grades: **Used** = FasterMP currently calls the path; not a guarantee o
 | Stable identity and authority | **FasterMP protocol, not title native:** ID/incarnation, cell/owner lease, reliable baseline/cursor, digest repair. [04](04-identity-and-ownership.md). Engine role transition is gated by the vehicle notes. | Compare two viewers' exact ID/revision sets at matched ticks; packets for old generations never bind or apply. Check migration/retry and many-subscriber budgets. |
 
 Except for the single-game read-only `spawnprobe` capture recorded in [01](01-population.md#ambient-spawn-site-probe-findings-build-195), no game, build or online-service tests were run for the static entries above. Where a query and a presentation setter both exist, verify source capture, apply, and subsequent native/render readback separately. Scope capture IDs to one world/content revision.
+
+## Diagnostic spawn refusal (`spawnrefuse`)
+
+Before multiplayer area ownership can tell non-owning clients not to spawn ambient entities in another player's area, each spawn class needs a live single-game safety check proving that synthetic refusal does not crash, wedge a subsystem, or trigger a retry storm.
+
+`spawnrefuse <class> <radius_m> [x y z]` (off by default; `spawnrefuse off`, `spawnrefuse report`) reuses the `spawnprobe` hook infrastructure plus a 10th hook at the moving-traffic realization predicate (`traffic_pred`, `title+0x54187A0`, verified against `game_scarlett_master.exe` 1.0.2.1). Decisions run lock-free on the game's worker threads (atomics only, no allocations, no locks, no natives) and fail open on unreadable memory, position `(0, 0, 0)`, unknown classes, partial hook installation, or an unsupported build. A watchdog disables refusal automatically if sustained refusal rates exceed 200/s for 3 s on leaf classes (or 10,000/s for 3 s on the per-frame `traffic_pred` scan).
+
+Selectable classes (one at a time, lowest to highest risk):
+
+- `cargen`: car-generator parked vehicles at `veh_create` + `batch_veh` `(pop=5, src=0x0A)`, returning `-1`.
+- `streamed`: streamed parked vehicles at `veh_create` `(pop=5, src=0x0C)`, returning `-1`.
+- `pavement`: pavement/scenario pedestrians at `ped_create` `(pop=3, src=0x10)`, returning `-1`.
+- `traffic`: moving traffic at `traffic_pred` (`title+0x54187A0`), gated on unrealized slots (`dword [rcx+0xC98] != 0`, position at `*(qword*)(rcx+0xC28)`), returning `AL=0` so already-realized cars are unaffected and the producer neither drains budget nor dispatches worker jobs.
+- `traffic_leaf` *(known-bad A/B only)*: moving traffic refused at leaf `veh_create` + `batch_veh` `(pop=5, src=0x0E)`; expected to trigger per-frame retry churn (up to 5 jobs/frame) and budget starvation outside the circle.
+
+### Hard never-refuse list
+
+Enforced unconditionally in code regardless of command arguments:
+
+- Roadside parked cars `(5, 0x0B)`: caller `title+0x311BCE1` does not check `-1` and wedges global state `0x8001FD4 = 3` permanently.
+- Ambient scenario peds `(5, 0x1D)`: caller `title+0x3B3B096` does not check `-1` and stalls the scenario until its 40 s timeout.
+- Script and FasterMP mod spawns (`pop == 7`), player init/respawn (`pop == 0`, including `(0, 0x21)`), and all non-ambient population types (`pop != 3 && pop != 5`).
+- Trains and elevated rail (`pop == 4` or `src == 0x16`), aircraft (`src == 0x1F`), boats (`src == 0x03`), police dispatch (`src == 0x1B`), regional vehicles (`src == 0x08`), birds/high-Z peds (`src == 0x1A`), ambient ground/mounted pairs (`src == 0x07` on leaves), and occupants of allowed vehicles (`src == 0x09/0x08/0x03/0x06`).
+- Any already-realized vehicle at `traffic_pred` (`[rcx+0xC98] == 0`), any `batch_veh` call with position `(0, 0, 0)` (trailers/attachments), and all non-refusable wrapper/gate sites (`car_gen`, `traffic_occ`, `ambient_ped`, `ped_req_wrap`, `ped_desc`, `batch_ped`).

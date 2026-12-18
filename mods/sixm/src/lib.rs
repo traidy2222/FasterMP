@@ -184,6 +184,7 @@ mod vehtrace;
 mod pvplog;
 mod street;
 mod spawn_probe;
+mod spawn_refuse;
 mod spawn_trace;
 mod walk;
 mod wanted;
@@ -288,7 +289,7 @@ pub(crate) fn is_ours(g: Guid) -> bool {
 const HELP: &str = "sixm: menu (the server browser, F8) | connect <ip> | servers | join <n> | join <host:port> <fingerprint> | site [url] | ui size [percent] | disconnect | streams [download CODE|without CODE|cancel] | name [n] | rules | players | things [watch 1..60] | anim play <dict> <clip> [flags] [ms <n>] [move]|stop|clear|state|keys (a clip on your own ped) | gamephone [status|held [log on|off]|held <#id> [put|task|create <state>|destroy]|home|grid|add <name> <words>|remove <name>|hide <app>|show <app>|log on|off|events|take <app>|give <app>] (the game phone's home screen) | gametext [status|get <label>|set <label> <words>|clear <label>] (the game's texts) | settings | voice [on|off|hotmic [on/off]|status|diag|mute <id>|unmute <id>] (hold N to talk nearby) | serverradio [on|off|status] (a server's own radio station in cars; off keeps it off) | sounds [on|off|status|volume 0..100] (sounds a server's scripts play; off keeps them off) | tp <name or #id> (also /tp in chat) | ride (H beside another player's car) | bind [menu|console|ride <key>] | ping <id>|all | resources | quit | nui [status|release] | console [open|close] (F9 in game) | execute <command line> (as a resource command, the chat's /...) | spawn [model] [ahead m] | walker [ahead m] (spawn + walk 15 m on) | car [model] [ahead m] | \
 walk <id> <x> <y> <z> [speed] | walk <id> here|ahead <m> [speed] | stop <id> | health <id> [hp] | del <id>|all | list | \
 model (the player's) | obey <id> | puppets [on|off] | record <name>|stop | find [radius] (adopt a ped) | cars [radius] (models of vehicles near) | \
-update [now] (this build; load a newer one) | nameplates [perf] (names shown, and what they cost) | story [on|off] (switch between story mode and online; your last save loads) | share [model] [ahead m] (a shared car) | models [on|off|watch seconds] | objects | npcs (the shared population) | handover [off] (NPCs your game culls go on in another game that sees them) | traffic (cars by distance, empty ones, drivers, ghost cars taken away) | ghosts [off] (take away empty cars moving near you) | doorprobe [metres] | dooropen [ratio] | iplnear [metres] | crashcam (the crash camera, kept off online) | slowtime (menus, scripts, focus and Wasted don't slow time online) | drop <id> | fights | spawnpoint [clear] | pause [status|trace] (the game's pause flags; who asked for a pause) | skycam [on|off|test|sound|clear|stop] (the sky camera for long teleports and server switches) | killcam [on|off|status|test] (the view turns to whoever killed you) | fxtrace start|stop (records the natives the game calls, for developers) | spawnprobe on|off|report (read-only probe of ambient vehicle and ped creation sites)";
+update [now] (this build; load a newer one) | nameplates [perf] (names shown, and what they cost) | story [on|off] (switch between story mode and online; your last save loads) | share [model] [ahead m] (a shared car) | models [on|off|watch seconds] | objects | npcs (the shared population) | handover [off] (NPCs your game culls go on in another game that sees them) | traffic (cars by distance, empty ones, drivers, ghost cars taken away) | ghosts [off] (take away empty cars moving near you) | doorprobe [metres] | dooropen [ratio] | iplnear [metres] | crashcam (the crash camera, kept off online) | slowtime (menus, scripts, focus and Wasted don't slow time online) | drop <id> | fights | spawnpoint [clear] | pause [status|trace] (the game's pause flags; who asked for a pause) | skycam [on|off|test|sound|clear|stop] (the sky camera for long teleports and server switches) | killcam [on|off|status|test] (the view turns to whoever killed you) | fxtrace start|stop (records the natives the game calls, for developers) | spawnprobe on|off|report (read-only probe of ambient vehicle and ped creation sites) | spawnrefuse <cargen|streamed|pavement|traffic|traffic_leaf> <radius_m> [x y z]|off|report (developer diagnostic: refuse one ambient spawn class inside a circle)";
 
 /// Every command in [`HELP`]: its name and how it is used (a command with
 /// two forms is there twice).
@@ -873,6 +874,7 @@ pub(crate) fn command(m: &Mod, line: &str) -> Result<String, String> {
         "killcam" => killer_cam::command(m, &w.collect::<Vec<_>>()),
         "fxtrace" => fx_trace::command(m, &w.collect::<Vec<_>>()),
         "spawnprobe" => spawn_probe::command(m, &w.collect::<Vec<_>>()),
+        "spawnrefuse" => spawn_probe::refuse_command(m, &w.collect::<Vec<_>>()),
         "fight" => combat::option(w.next(), w.next()),
         "pvplog" => pvplog::command(&w.collect::<Vec<_>>()),
         "puppets" => match w.next() {
