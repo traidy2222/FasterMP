@@ -105,7 +105,7 @@ const ENABLED: u32 = SHOVE
     | STREAM_SOUNDS
     | GESTURES
     | GESTURE_READY
-    | WANTED | VOICE_EFFECTS | BIG_BUNDLES | ORDERED_NPC_POSE; // MAP stays off
+    | WANTED | VOICE_EFFECTS | BIG_BUNDLES; // MAP stays off
 /// Every feature, MAP too. A new one goes here as well.
 const FEATURES: [u32; 26] = [
     ORDERED_NPC_POSE,
@@ -199,7 +199,7 @@ const _: () = {
         all |= FEATURES[i];
         i += 1;
     }
-    assert!(all == MAP | ENABLED | PATROL_RETURN | EMERGENCY_VEHICLES, "a feature missing from FEATURES");
+    assert!(all == MAP | ENABLED | PATROL_RETURN | EMERGENCY_VEHICLES | ORDERED_NPC_POSE, "a feature missing from FEATURES");
     assert!(all & CLAIMED == 0, "a feature on a bit other work has taken");
 };
 fn negotiate(local: u32, peer: Option<u32>) -> Option<u32> {
@@ -298,7 +298,7 @@ mod tests {
                     | STREAM_SOUNDS
                     | GESTURES
                     | GESTURE_READY
-                    | WANTED | VOICE_EFFECTS | BIG_BUNDLES | ORDERED_NPC_POSE
+                    | WANTED | VOICE_EFFECTS | BIG_BUNDLES
             )
         );
         assert_eq!(negotiate(ENABLED & !GRAPPLE, offer()), offer_without(GRAPPLE));
@@ -381,9 +381,16 @@ mod tests {
                     | STREAM_SOUNDS
                     | GESTURES
                     | GESTURE_READY
-                    | WANTED | VOICE_EFFECTS | BIG_BUNDLES | ORDERED_NPC_POSE
+                    | WANTED | VOICE_EFFECTS | BIG_BUNDLES
             )
         );
+    }
+    #[test]
+    fn ordered_npc_pose_is_reserved_until_relay_enables_it() {
+        assert_eq!(offer().unwrap() & ORDERED_NPC_POSE, 0);
+        assert_eq!(offer_without(0).unwrap() & ORDERED_NPC_POSE, 0);
+        assert_eq!(accepted(Some(ORDERED_NPC_POSE)), None);
+        assert_eq!(accepted(Some(ORDERED_NPC_POSE | SHOVE)), Some(SHOVE));
     }
     #[test]
     fn response_links_are_reserved_until_both_ends_can_use_them() {
