@@ -36,6 +36,11 @@ fn vm(server: bool, info: &Info) -> (Vm, Said) {
 
 /// The same, a resource of another name, found by the others in `calls`.
 fn vm_named(name: &str, server: bool, info: &Info, calls: Option<&crate::Calls>) -> (Vm, Said) {
+    vm_with(name, server, info, calls, |_, _| {})
+}
+
+/// The same, with `before` giving the VM more of the host before the layer starts.
+fn vm_with(name: &str, server: bool, info: &Info, calls: Option<&crate::Calls>, before: impl FnOnce(&Vm, &Said)) -> (Vm, Said) {
     let vm = Vm::new(
         name,
         Limits {
@@ -105,6 +110,7 @@ fn vm_named(name: &str, server: bool, info: &Info, calls: Option<&crate::Calls>)
         Ok(())
     })
     .unwrap();
+    before(&vm, &said);
     vm.enable_fivem(info).unwrap();
     (vm, said)
 }
@@ -289,6 +295,71 @@ fn closed_kvp_searches_release_their_slots() {
     let warm = scan();
     // Allow allocator noise, but not thousands of retained empty tables.
     assert!(scan() < warm + 64 * 1024);
+}
+
+/// spawnmanager's exports, as FasterMP answers them in the game: points,
+/// spawns where asked, the hold after a death, and the death callback.
+#[test]
+fn spawnmanagers_exports_are_answered_in_the_game() {
+    let (vm, said) = vm_with("radar", false, &Info::default(), None, |vm, said| {
+        let s = said.clone();
+        vm.function("", "__log", move |lua, (name, args): (String, Variadic<Value>)| {
+            s.borrow_mut().push((name, to_json(lua, args)?));
+            Ok(())
+        })
+        .unwrap();
+        vm.load(
+            "mocks",
+            r#"
+            local function log(name) return function(...) __log(name, ...) end end
+            teleport = { to = log("teleport.to") }
+            health = { revive = function(...) __log("health.revive", ...) return false end, hold = log("health.hold") }
+            dead = false
+            __fivem.game = { PlayerPedId = function() return 11 end, IsEntityDead = function() return dead end }
+            "#,
+        )
+        .unwrap();
+    });
+    vm.load_fivem(
+        "c.lua",
+        r#"
+        got = {}
+        AddEventHandler("playerSpawned", function(at) got[#got + 1] = at.x or "here" end)
+        local i = exports.spawnmanager:addSpawnPoint({ x = 1, y = 2, z = 3, heading = 90 })
+        exports.spawnmanager:spawnPlayer(i, function(at) got[#got + 1] = "done " .. at.y end)
+        exports["spawnmanager"]:spawnPlayer({ x = 4, y = 5, z = 6 })
+        exports.spawnmanager:removeSpawnPoint(i)
+        exports.spawnmanager:spawnPlayer(i)
+        exports.spawnmanager:spawnPlayer()
+        exports.spawnmanager:setAutoSpawn(false)
+        exports.spawnmanager:setAutoSpawn(true)
+        exports.spawnmanager:setAutoSpawnCallback(function() got[#got + 1] = "died" end)
+        ok, why = pcall(function() return exports.other:thing() end)
+        "#,
+    )
+    .unwrap();
+    assert!(vm.fire("tick", &[]).is_empty());
+    vm.load("t", "dead = true").unwrap();
+    assert!(vm.fire("tick", &[]).is_empty());
+    assert!(vm.fire("tick", &[]).is_empty());
+    assert!(run_for(&vm, 3).is_empty());
+    assert_eq!(vm.eval("return got").unwrap(), json!([1, "done 2", 4, "here", "died"]));
+    assert_eq!(vm.eval("return { ok, string.find(tostring(why), 'other is not running', 1, true) ~= nil }").unwrap(), json!([false, true]));
+    let exact = json!({"exact": true});
+    let logged: Vec<_> = said.borrow().iter().filter(|(x, _)| !x.contains(' ')).cloned().collect();
+    assert_eq!(
+        logged,
+        vec![
+            ("health.revive".into(), vec![json!(1), json!(2), json!(3)]),
+            ("teleport.to".into(), vec![json!(1), json!(2), json!(3), json!(false), exact.clone()]),
+            ("health.revive".into(), vec![json!(4), json!(5), json!(6)]),
+            ("teleport.to".into(), vec![json!(4), json!(5), json!(6), json!(false), exact]),
+            ("health.revive".into(), vec![]),
+            ("health.hold".into(), vec![json!(true)]),
+            ("health.hold".into(), vec![json!(false)]),
+            ("health.hold".into(), vec![json!(true)]),
+        ]
+    );
 }
 
 #[test]

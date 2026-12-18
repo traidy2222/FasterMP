@@ -733,6 +733,20 @@ With a page, native NUI limits and focus calls apply. Without one, message sends
 | `SetTextRightJustify` | `...` | Void. Formatting stub; all arguments ignored. | `SetTextRightJustify()` |
 | `SetTextJustification` | `...` | Void. Formatting stub; all arguments ignored. | `SetTextJustification()` |
 
+### spawnmanager exports
+
+FiveM's `spawnmanager` resource needs game calls FasterMP doesn't have, so in the game FasterMP answers `exports.spawnmanager:<name>(...)` itself for the names below, whether or not a resource of that name runs. Spawn points belong to the resource that adds them. A spawn's `model` is kept but not used: models are another game's here.
+
+| Export | Arguments | Result and limits |
+|---|---|---|
+| `spawnPlayer` | `spawn?, cb?` | Void. `spawn` is a point's number, a table `{x, y, z, heading?}`, or nil for a random point (none: where the player is). Revives the player there (`health.revive`), or moves one who is alive as `SetEntityCoords` does, then raises `playerSpawned` with the spawn and calls `cb(spawn)`. An unknown number prints a line and does nothing. |
+| `setAutoSpawn` | `on` | Void. Off holds the player down after a death (`health.hold(true)`) until the script spawns them. |
+| `setAutoSpawnCallback` | `fn` | Void. With spawning on, `fn()` runs once when the player dies, and the player is held down for it to spawn them. nil removes it. |
+| `forceRespawn` | none | Void. `spawnPlayer()` in a new thread. |
+| `addSpawnPoint` | `{x, y, z, heading?, model?}` | The point's number. Missing coordinates raise. |
+| `removeSpawnPoint` | `number` | Void. |
+| `loadSpawns` | `json` | Void. Adds every point in `{"spawns": [...]}`. |
+
 ### Client game queries
 
 Only with the [client game bindings](../../mods/sixm/src/fivem.rs). Use returned local handles, not server object IDs, except where a row below turns one into the other. `e` is an entity, `p` a ped, `v` a vehicle, `m` a model token. No more than 4096 entity handles at once. Missing handles generally yield zero, false or zero vectors. Check existence before interpreting a result.

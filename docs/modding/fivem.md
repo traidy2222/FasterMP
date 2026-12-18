@@ -44,6 +44,7 @@ Before you start, some scripts won't work whatever you do:
 | Commands and keys | `RegisterCommand`, `ExecuteCommand`, `RegisterKeyMapping` (keyboard) |
 | Players | `GetPlayers`, `GetPlayerName`, `GetPlayerIdentifiers` (`license:`, and `fluxer:` for a player signed in with Fluxer), `DropPlayer`, `IsPlayerAceAllowed` (true for FasterMP admins) |
 | Exports | `exports("name", fn)` and `exports.other:name(...)` between resources on the same side: server to server, and game to game. Never across the network. See `exports` in the [reference](reference.md) |
+| spawnmanager | `exports.spawnmanager:spawnPlayer`, `setAutoSpawn`, `setAutoSpawnCallback`, `forceRespawn`, `addSpawnPoint`, `removeSpawnPoint` and `loadSpawns` in the game, answered by FasterMP itself ([reference](reference.md#spawnmanager-exports)) |
 | Saved data | `SetResourceKvp` and the rest of it, `LoadResourceFile`, `SaveResourceFile` on the server |
 | Settings | `GetConvar`, `GetConvarInt`, `GetConvarFloat`, `GetConvarBool`: the host's `[convars]` (server only) and `[convars_players]` (players too) tables in `server.toml` |
 | Pages | `SendNUIMessage`, `RegisterNUICallback`, `SetNuiFocus`, jQuery |

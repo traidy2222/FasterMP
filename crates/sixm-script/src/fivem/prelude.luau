@@ -850,6 +850,90 @@ function GetPlayerName(i)
 end
 function NetworkIsSessionStarted() return sixm_me() ~= nil end
 
+-- FiveM's spawnmanager, whose exports spawn scripts call
+-- (`exports.spawnmanager:spawnPlayer(...)`). FasterMP answers them itself:
+-- the resource uses game calls sixm doesn't have, so no copy of it is asked.
+-- Spawn points are this resource's own.
+do
+    local sixm_health, sixm_teleport = health, teleport
+    local points, next_point, auto, after_death, was_dead = {}, 0, true, nil, false
+    local function hold() if sixm_health and sixm_health.hold then sixm_health.hold(not auto or after_death ~= nil) end end
+    local function point(at)
+        if raw_type(at) ~= "table" then return nil end
+        local x, y, z = tonumber(at.x), tonumber(at.y), tonumber(at.z)
+        if not (x and y and z) then return nil end
+        return { x = x, y = y, z = z, heading = tonumber(at.heading) or 0, model = at.model, skipFade = at.skipFade == true }
+    end
+    local manager = {}
+    manager.addSpawnPoint = function(at)
+        local p = point(at)
+        if not p then error("addSpawnPoint: a spawn needs x, y and z", 2) end
+        next_point += 1
+        p.idx = next_point
+        points[next_point] = p
+        return next_point
+    end
+    manager.removeSpawnPoint = function(i) points[tonumber(i) or -1] = nil end
+    manager.loadSpawns = function(text)
+        local data = json.decode(tostring(text))
+        if raw_type(data) ~= "table" or raw_type(data.spawns) ~= "table" then error("loadSpawns: no spawns in it", 2) end
+        for _, at in data.spawns do manager.addSpawnPoint(at) end
+    end
+    manager.setAutoSpawn = function(on)
+        auto = on == true
+        hold()
+    end
+    manager.setAutoSpawnCallback = function(f)
+        after_death = if raw_type(f) == "function" then f else nil
+        hold()
+    end
+    -- A point by its number, the one given, or one of the points at random;
+    -- with none, where the player is.
+    manager.spawnPlayer = function(which, done)
+        local at
+        if raw_type(which) == "table" then
+            at = point(which)
+        elseif which ~= nil then
+            at = points[tonumber(which) or -1]
+            if not at then
+                sixm_print(`spawnmanager: there is no spawn point {which}`)
+                return
+            end
+        else
+            local all = {}
+            for _, p in next, points do table.insert(all, p) end
+            at = if #all > 0 then all[math.random(#all)] else nil
+        end
+        if at then
+            if not (sixm_health and sixm_health.revive(at.x, at.y, at.z)) and sixm_teleport then
+                sixm_teleport.to(at.x, at.y, at.z, false, { exact = true })
+            end
+        elseif sixm_health then
+            sixm_health.revive()
+        end
+        at = at or {}
+        TriggerEvent("playerSpawned", at)
+        if raw_type(done) == "function" then done(at) end
+    end
+    manager.forceRespawn = function() Citizen.CreateThread(function() manager.spawnPlayer() end) end
+
+    local call = host.call
+    host.call = function(res, name, ...)
+        local f = res == "spawnmanager" and manager[name]
+        if f then return f(...) end
+        return call(res, name, ...)
+    end
+    -- The callback runs when the player dies while it is set and spawning is on.
+    sixm_on("tick", function()
+        if not (auto and after_death) then return end
+        local g = host.game
+        if not (g and g.PlayerPedId and g.IsEntityDead) then return end
+        local dead = g.IsEntityDead(g.PlayerPedId()) == true
+        if dead and not was_dead then spawn("spawnmanager", "", after_death) end
+        was_dead = dead
+    end)
+end
+
 -- Marks on entities: kept in this game only, other players don't see them yet.
 local decor, marks = {}, {}
 function DecorRegister(name, kind) decor[name] = kind end
