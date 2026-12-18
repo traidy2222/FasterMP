@@ -680,6 +680,8 @@ fn jump(m: &Mod, to: Vector3) -> Result<bool, String> {
 /// player is in any seat (a passenger leaving first must not turn it into a
 /// move of the whole car), and moves only the player once they're on foot.
 fn on_foot_only(m: &Mod, to: Vector3) -> Result<bool, String> {
+    // A trip under way holds the player and would put them back.
+    if busy() { return Err("still teleporting".into()); }
     if !exit_done(game::in_any_vehicle(m, game::player_ped(m).ok_or("no player")?)) {
         return Ok(false);
     }
