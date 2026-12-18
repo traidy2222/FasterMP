@@ -4,6 +4,7 @@
 mod commands;
 mod fit;
 mod bounds;
+mod collision;
 mod format;
 mod grow;
 mod hook;
@@ -492,13 +493,15 @@ pub(super) fn command(m: &larp_mod_api::Mod, line: &str) -> Result<String, Strin
     match cmd {
         Command::Status => {
             return Ok(format!(
-                "models {} watch={} {:?} {}{}",
+                "models {} watch={} collision={} ({} model(s)) {:?} {}{}",
                 match (&s.active, s.from_server) {
                     (Some(_), true) => "on (the server's)",
                     (Some(_), false) => "on (yours)",
                     _ => "off",
                 },
                 s.observing,
+                if collision::ON.load(Relaxed) { "on" } else { "off" },
+                collision::count(),
                 hook::counts(),
                 s.active.as_ref().map(|x| x.status()).unwrap_or_default(),
                 served(&s)
@@ -518,6 +521,10 @@ pub(super) fn command(m: &larp_mod_api::Mod, line: &str) -> Result<String, Strin
             return Ok("off for future loads".into());
         }
         Command::Find(_) => return Err("no proven name mapping; use models watch".into()),
+        Command::Collision(on) => {
+            collision::ON.store(on, Release);
+            return Ok(format!("collision from shapes {} for models not done yet", if on { "on" } else { "off" }));
+        }
         Command::Grow(on) => {
             hook::GROW_ON.store(on, Release);
             return Ok(format!(
@@ -685,6 +692,14 @@ pub(crate) fn fit_model(m: &larp_mod_api::Mod, key: u64) {
         let f = bounds::fit(base, key, &shapes);
         if f.info_grew || f.drawable_grew || f.buffer_grew {
             m.log(&format!("models: {key:016x} boxes grown before its object is made ({} grown part(s))", f.parts));
+        }
+        // Its shape made solid, before its first object (objects made before keep none).
+        if f.drawable != 0 && !f.pieces.is_empty() {
+            match collision::install(base, key, f.info, f.drawable, &f.pieces) {
+                Ok(what) => m.log(&format!("models: {key:016x} collision from its shape: {what}")),
+                Err("off" | "done") => {}
+                Err(why) => m.log(&format!("models: {key:016x} {why}")),
+            }
         }
     }
 }

@@ -22,14 +22,19 @@ Tested in the game: six kiosks along the shore showed a diamond instead, from th
   - Otherwise it is fitted into the stock part in place, as before: at most as many corners and
     triangles as the stock part, inside its box, and each triangle inside one stock cluster.
   - `models grow off` turns growing off for later loads (`models grow on` brings it back).
-- **Keeps:** the stock colours and materials, and its collision. A grown corner takes the
-  surface (colour and material) of the stock corner nearest to it. The stock shape's collision
-  stays, so your shape can't be walked through differently.
+- **Keeps:** the stock colours and materials. A grown corner takes the surface (colour and
+  material) of the stock corner nearest to it.
+- **Collision follows your shape.** A placed model has no collision of its own in the game (in the
+  stock world, props are solid through the area's map collision, which a placed object doesn't
+  have), so FasterMP makes one from your model's finest detail level before its first object is
+  placed: your triangles in a grid of small cells, merged into at most 384 boxes. Holes and gaps
+  in your shape stay open (cells of about a 24th of the shape's longest side, at least 8 cm).
+  Objects placed before that keep none. `models collision off` stops it for models not done yet;
+  `models` shows how many models have it. A model that already has collision of its own keeps it.
 - **Can't yet:** pictures. A grown part with texture planes takes each corner's from the stock
   corner nearest it (your shape shows, with the stock texture stretched over it); parts with
   other extra planes are only fitted in place. A part whose layout in the game hasn't been
-  measured yet stays stock (`models` counts these as `searched` and `unpinned`). Collision stays the stock part's, so a much larger shape can be walked
-  through where the stock one wasn't.
+  measured yet stays stock (`models` counts these as `searched` and `unpinned`).
 - **Runners:** works on any runner that runs this build of the game, not only larp. FasterMP finds
   the game by its own code, whatever the runner calls it. Nothing is changed if:
   - `models` says "the game isn't found": the runner loads it where FasterMP can't see it.
@@ -129,8 +134,8 @@ The server gives each named model a **donor**: a stock prop that free roam never
 box nearest your shape's (finest detail level), and no two models share one. It sends players an
 ordinary model file and map for it, so this works for every game, older builds too. The server
 console says which donor each model is on when the resource starts:
-`[myres] model "my_knot" is on donor 0x...`. The donor's collision stays (about your shape's
-size), and its key is what scripts see for the object. A restart of the resource keeps its
+`[myres] model "my_knot" is on donor 0x...`. The object is solid in your shape (above), and the
+donor's key is what scripts see for it. A restart of the resource keeps its
 donors. A donor a model gives up (its resource stops, or a restart drops or renames it) stays
 kept for that model until the server restarts, since players who were there may still show its
 shape: the same model of the same resource gets it back, and no other model gets it before then. The server has a table of about a hundred donors, from a few centimetres to about 95 m across
@@ -143,16 +148,15 @@ A stock model can also carry your shape on a **donor** you choose. With
 [map files](maps.md) and a model file in the same resource:
 
 1. **Pick a donor** that is rarely seen in the world (its corner and triangle counts and its box
-   don't matter when the part goes in grown; a donor of about your shape's size keeps collision
-   close). `models watch` shows each part's corner count and box.
+   don't matter when the part goes in grown). `models watch` shows each part's corner count and box.
    Every copy of the donor in the game gets your shape, so a rare one is best.
 2. **Give it your shape:** a `models/*.model.json` file for the donor's part (above).
 3. **Place it:** `objects` entries with the donor's key in a map file. Each one shows your shape.
 4. **Hide the donor's own copies** where they would stand out: `hide` entries with the donor's key.
    Hides never touch your map's own objects, so your placed ones stay.
 
-The donor's collision and colours stay. Its stock collision is solid where the stock shape was, so
-pick a donor of about the same size, or set `solid` to false for something people can walk through.
+The donor's colours stay; collision is made from your shape (above). Set `solid` to false for
+something people can walk through.
 
 All of this was tested together in the game: placed kiosks with the server's shape on them, next to
 hides of stock parts.

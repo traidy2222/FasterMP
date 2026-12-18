@@ -26,6 +26,8 @@ pub(super) struct Shape {
     pub head: Vec<u8>,
     pub low: [f32; 3],
     pub high: [f32; 3],
+    /// Its collision: convex boxes from the part's lod-0 triangles (none for other lods).
+    pub pieces: std::sync::Arc<Vec<super::collision::Piece>>,
 }
 
 impl Shape {
@@ -33,7 +35,7 @@ impl Shape {
     pub(super) fn of(block: &[u8]) -> Option<Shape> {
         let (n, _) = layout(block).ok()?;
         let (low, high) = bounds(block, n)?;
-        Some(Shape { len: block.len(), head: block.get(..128)?.to_vec(), low, high })
+        Some(Shape { len: block.len(), head: block.get(..128)?.to_vec(), low, high, pieces: Default::default() })
     }
 }
 
@@ -166,6 +168,11 @@ pub(super) struct Fitted {
     pub drawable_grew: bool,
     /// A grown part's corner buffer box grew (each time it loads).
     pub buffer_grew: bool,
+    /// The model info and drawable walked (0 if not found).
+    pub info: usize,
+    pub drawable: usize,
+    /// The collision pieces of its grown parts, each part once.
+    pub pieces: Vec<super::collision::Piece>,
 }
 
 /// Grows the boxes of model `key` around the grown parts in its drawable.
@@ -173,6 +180,8 @@ pub(super) fn fit(base: usize, key: u64, shapes: &[Shape]) -> Fitted {
     let mut out = Fitted::default();
     let Some(info) = index_of(base, key).and_then(|i| info(base, i)) else { return out };
     let Some(d) = drawable(base, info) else { return out };
+    (out.info, out.drawable) = (info, d);
+    let mut solid: Vec<&std::sync::Arc<Vec<super::collision::Piece>>> = Vec::new();
     let (mut low, mut high) = ([f32::MAX; 3], [f32::MIN; 3]);
     for level in 0..4 {
         let Some(list) = ptr(d + 0x50 + 8 * level) else { continue };
@@ -185,6 +194,10 @@ pub(super) fn fit(base: usize, key: u64, shapes: &[Shape]) -> Fitted {
                 let Some(v) = ptr(parts + 8 * j).and_then(|p| ptr(p + 8)) else { continue };
                 let Some(s) = shape_at(v, shapes) else { continue };
                 out.parts += 1;
+                if !s.pieces.is_empty() && !solid.iter().any(|p| std::sync::Arc::ptr_eq(p, &s.pieces)) {
+                    solid.push(&s.pieces);
+                    out.pieces.extend(s.pieces.iter().copied());
+                }
                 // The corner buffer's own box, min at +50 and max at +60.
                 if grow_box(v + 0x50, s.low, s.high) == Some(true) {
                     out.buffer_grew = true;
@@ -261,7 +274,7 @@ mod tests {
     #[test]
     fn a_grown_part_is_known_by_its_block() {
         let block: Vec<u8> = (0..200u8).collect();
-        let shape = Shape { len: 200, head: block[..128].to_vec(), low: [0.; 3], high: [1.; 3] };
+        let shape = Shape { len: 200, head: block[..128].to_vec(), low: [0.; 3], high: [1.; 3], pieces: Default::default() };
         // A buffer of the game's: count, stride, then where its bytes are.
         let mut buffer = [0u8; 0x20];
         buffer[8..12].copy_from_slice(&50u32.to_le_bytes());
@@ -273,7 +286,7 @@ mod tests {
         buffer[0x18..0x20].copy_from_slice(&(other.as_ptr() as usize).to_le_bytes());
         assert!(shape_at(buffer.as_ptr() as usize, &shapes).is_none());
         // Two parts grown to the same length: each buffer is known as its own, whichever is first.
-        let second = Shape { len: 200, head: other[..128].to_vec(), low: [2.; 3], high: [3.; 3] };
+        let second = Shape { len: 200, head: other[..128].to_vec(), low: [2.; 3], high: [3.; 3], pieces: Default::default() };
         let both = [shapes[0].clone(), second];
         assert_eq!(shape_at(buffer.as_ptr() as usize, &both).map(|s| s.low), Some([2.; 3]));
         buffer[0x18..0x20].copy_from_slice(&(block.as_ptr() as usize).to_le_bytes());

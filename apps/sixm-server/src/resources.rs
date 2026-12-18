@@ -1651,7 +1651,7 @@ impl Host {
                 r.db.activate();
                 names::commit(name, &r.picks);
                 for (model, key) in names::given(name) {
-                    self.say(format!("[{name}] model {model:?} is on donor {key:#018x} (its collision is the donor's)"));
+                    self.say(format!("[{name}] model {model:?} is on donor {key:#018x}"));
                 }
                 self.running.insert(name.to_owned(), r);
                 // Only now: a resource that failed to start was never callable.

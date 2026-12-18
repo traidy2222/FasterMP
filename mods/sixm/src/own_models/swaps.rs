@@ -372,7 +372,17 @@ struct Big {
     collapsed: std::sync::OnceLock<Option<Vec<u8>>>,
     /// The same, handed out of place where the stock block can't be written.
     collapsed_out: std::sync::OnceLock<Option<Grown>>,
+    /// The part's collision pieces (lod 0 only), made the first time a model asks.
+    pieces: std::sync::OnceLock<std::sync::Arc<Vec<super::collision::Piece>>>,
 }
+/// A part's triangles as corner positions.
+fn triangles_of(p: &Part) -> Vec<[[f32; 3]; 3]> {
+    p.triangles
+        .iter()
+        .filter_map(|t| Some(t.map(|i| p.corners.get(i as usize).map(|c| c.position)).into_iter().collect::<Option<Vec<_>>>()?.try_into().ok()?))
+        .collect()
+}
+
 /// Swaps that need no capture: a block of a listed length is hashed, and on a match our shape is
 /// fitted into a copy of it there and then. The corner half comes first and gives the triangle
 /// half its corner count; a triangle half seen before its corners stays stock that time.
@@ -459,8 +469,19 @@ impl Lazy {
     pub(super) fn shapes(&self) -> Vec<super::bounds::Shape> {
         self.big
             .iter()
-            .filter_map(|b| b.corners.get().and_then(Option::as_ref))
-            .filter_map(|(g, _, _)| super::bounds::Shape::of(g.bytes()))
+            .enumerate()
+            .filter_map(|(i, b)| Some((i, b, b.corners.get().and_then(Option::as_ref)?)))
+            .filter_map(|(i, b, (g, _, _))| {
+                let mut s = super::bounds::Shape::of(g.bytes())?;
+                s.pieces = b
+                    .pieces
+                    .get_or_init(|| {
+                        let part = self.halves.get(2 * i).map(|h| &h.part).filter(|p| p.target.lod == 0);
+                        std::sync::Arc::new(part.map(|p| super::collision::pieces(&triangles_of(p))).unwrap_or_default())
+                    })
+                    .clone();
+                Some(s)
+            })
             .collect()
     }
     /// The corner half grown, if the part's table holds the stock corner count and its planes.
