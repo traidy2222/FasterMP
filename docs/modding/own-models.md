@@ -184,8 +184,9 @@ the map places that model once.
 python tools/bake-map.py resources/mymap baked/ --cell 200 --drop-unused
 ```
 
-It writes the baked resource to `baked/mymap` (and `baked/mymap_2`, ... when one resource can't
-hold it all) and says how many donors it needs. Nothing is written unless all of it is made.
+`baked/` must be a new folder: it appears whole or not at all, with the baked resource in
+`baked/mymap` (and `baked/mymap_2`, ... when one resource can't hold it all), and the tool says
+how many donors it needs. A resource with links (symlinks, junctions) in it is refused.
 Put those folders in the server's resources in place of the original.
 
 - Only frozen copies are baked, turned any way (the game's own rotation order, measured live).

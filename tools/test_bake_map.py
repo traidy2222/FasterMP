@@ -1,4 +1,5 @@
 import json
+import os
 import runpy
 import tempfile
 import unittest
@@ -204,8 +205,38 @@ class ReviewPoints(unittest.TestCase):
                        ("_2", "", {"../../escape.txt": "x"})]
             with self.assertRaises(tool["Refused"]):
                 tool["write"](r, out, results)
-            self.assertEqual([p.name for p in out.iterdir()], [])
+            self.assertFalse(out.exists())
             self.assertFalse((Path(d) / "escape.txt").exists())
+            self.assertEqual([p.name for p in Path(d).iterdir() if p.name.startswith(".out")], [])
+
+    def test_a_failed_publish_leaves_nothing(self):
+        with tempfile.TemporaryDirectory() as d:
+            r = resource(d, [obj("tri", [i * 300, 0, 0]) for i in range(20)])
+            results, _ = bake(r, 200)
+            out = Path(d) / "out"
+            real = Path.rename
+            try:
+                Path.rename = lambda self, to: (_ for _ in ()).throw(OSError("disk gone"))
+                with self.assertRaises(OSError):
+                    tool["write"](r, out, results)
+            finally:
+                Path.rename = real
+            self.assertFalse(out.exists())
+            self.assertEqual([p.name for p in Path(d).iterdir() if p.name.startswith(".out")], [])
+
+    def test_links_in_the_resource_are_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            r = resource(d, [obj("tri", [0, 0, 0])])
+            outside = Path(d) / "outside.toml"
+            outside.write_text('maps = ["maps/a.map.json"]\nmodels = ["models/tri.model.json"]\n')
+            (r / "resource.toml").unlink()
+            try:
+                os.symlink(outside, r / "resource.toml")
+            except OSError:
+                self.skipTest("no symlinks here")
+            with self.assertRaises(tool["Refused"]):
+                bake(r, 200)
+            self.assertIn("models/tri", outside.read_text())
 
     def test_only_top_level_lists_change(self):
         with tempfile.TemporaryDirectory() as d:

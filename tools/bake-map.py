@@ -18,16 +18,18 @@ The named models themselves are kept, since a script may still create them by na
 --drop-unused, a named model that no unbaked placement uses and that no file of the resource
 mentions by name is left out, so it takes no donor: use it when the map is all there is.
 
-The baked resource is written to <out>/<resource>; when it needs more than one resource can hold
-(16 model files, 16 MiB of models), the rest go to <out>/<resource>_2, _3, ... each with its own
-map. Nothing is written unless every resource is made in full. Copy them into the server's
+<out> is a new folder: the baked resource is in <out>/<resource>, and when it needs more than one
+resource can hold (16 model files, 16 MiB of models), the rest are <out>/<resource>_2, _3, ...
+each with its own map. <out> appears whole or not at all. A resource with links in it is refused. Copy them into the server's
 resources folder in place of the original.
 """
 import argparse
 import json
 import math
 import re
+import os
 import shutil
+import stat
 import sys
 import tempfile
 import tomllib
@@ -172,6 +174,22 @@ def write_manifest(text, maps, models):
     return out
 
 
+def linked(p):
+    """Whether `p` is a link of any kind (symlink, junction or other reparse point)."""
+    st = os.lstat(p)
+    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0))
+
+
+def check_tree(folder):
+    """Refused if the resource, or anything in it, is a link: nothing is read or copied through one."""
+    if linked(folder):
+        raise Refused(f"{folder} is a link")
+    for root, dirs, files in os.walk(folder, followlinks=False):
+        for n in dirs + files:
+            if linked(os.path.join(root, n)):
+                raise Refused(f"{os.path.relpath(os.path.join(root, n), folder)} is a link: copy the real files in")
+
+
 def mentioned(folder, name, skip):
     """Whether any file of the resource other than its maps and models names `name`."""
     pattern = re.compile(rf"(?<![a-z0-9_]){re.escape(name)}(?![a-z0-9_])")
@@ -187,6 +205,7 @@ def mentioned(folder, name, skip):
 
 def bake(folder, cell=200.0, drop_unused=False):
     """The baked resources as [(name suffix, manifest text, {path: text})], and a report."""
+    check_tree(folder)
     text = (folder / "resource.toml").read_text(encoding="utf-8")
     manifest = tomllib.loads(text)
     model_paths = [safe_path(folder, p, "models") for p in manifest.get("models", [])]
@@ -282,29 +301,32 @@ def bake(folder, cell=200.0, drop_unused=False):
 
 
 def write(folder, out, results):
-    """Every resource made in a staging folder first; published only when all of them are."""
-    dests = [out / (folder.name + suffix) for suffix, _, _ in results]
-    for d in dests:
-        if d.exists():
-            raise Refused(f"{d} exists: pick an empty output folder")
-    out.mkdir(parents=True, exist_ok=True)
-    stage = Path(tempfile.mkdtemp(prefix=".bake-", dir=out))
+    """All the resources built in one staging folder beside `out`, then published with one rename:
+    `out` appears whole or not at all."""
+    out = Path(os.path.abspath(out))
+    if out.exists() or out.is_symlink():
+        raise Refused(f"{out} exists: name a new output folder")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    stage = Path(tempfile.mkdtemp(prefix=f".{out.name}.bake-", dir=out.parent))
     try:
-        for (suffix, mtext, files), d in zip(results, dests):
-            s = stage / d.name
+        for suffix, mtext, files in results:
+            s = stage / (folder.name + suffix)
             if suffix == "":
-                shutil.copytree(folder, s, symlinks=True, ignore=shutil.ignore_patterns("*.model.json", "*.map.json"))
+                check_tree(folder)
+                shutil.copytree(folder, s, symlinks=False, ignore=shutil.ignore_patterns("*.model.json", "*.map.json"))
+                (s / "resource.toml").unlink(missing_ok=True)
             else:
                 s.mkdir()
-            (s / "resource.toml").write_text(mtext, encoding="utf-8")
-            for p, t in files.items():
-                target = (s / p).resolve()
-                if not target.is_relative_to(s.resolve()):
-                    raise Refused(f"{p} would be written outside {d.name}")
+            check_tree(s)
+            for p, t in [("resource.toml", mtext)] + list(files.items()):
+                target = Path(os.path.abspath(s / p))
+                if not target.is_relative_to(s) or target == s:
+                    raise Refused(f"{p} would be written outside {s.name}")
                 target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text(t, encoding="utf-8")
-        for d in dests:
-            (stage / d.name).rename(d)
+                with open(target, "x", encoding="utf-8") as f:  # always a fresh file, never through a link
+                    f.write(t)
+            check_tree(s)
+        stage.rename(out)
     finally:
         shutil.rmtree(stage, ignore_errors=True)
 
