@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use larp_mod_api::{Args, Guid, Mod, game, natives as n};
 
-use super::{BASE_VARIANT, base, ped_object, put_on, variants};
+use super::{BASE_VARIANT, base, ped_object, put_on, variants, wanted_items};
 
 /// The hash the game names a category by.
 const fn joaat(name: &str) -> u32 {
@@ -196,6 +196,10 @@ const APPLIED: Duration = Duration::from_secs(1);
 /// How long a piece asked for may take to show before it's taken as never
 /// having gone on. One that shows later is still known as ours.
 const LATE: Duration = Duration::from_secs(10);
+/// How long a piece asked for, never seen, and then to be taken off is still
+/// watched for: the game may put it on after the setting went off, and then
+/// it is taken off as soon as it shows.
+const LINGER: Duration = Duration::from_secs(30);
 /// How far from this player people are looked at.
 const NEAR: f32 = 120.0;
 
@@ -246,41 +250,57 @@ fn retire(items: &mut [Lent], worn: &[(u32, u32)]) {
     }
 }
 
-/// What to ask off now: ours marked off, still on them, and not part of the
-/// outfit they had before this filter touched them.
-fn to_remove(items: &[Lent], before: &[u32], worn: &[(u32, u32)]) -> Vec<u32> {
+/// Whether `item` is the character's own: worn before this filter touched
+/// them, or in the outfit their player or script wants now (read at the
+/// moment of cleanup, so a piece chosen after it was lent is theirs).
+fn theirs(item: u32, before: &[u32], wanted: &[u32]) -> bool {
+    before.contains(&item) || wanted.contains(&item)
+}
+
+/// What to ask off now: ours marked off, still on them, and not their own.
+fn to_remove(items: &[Lent], before: &[u32], wanted: &[u32], worn: &[(u32, u32)]) -> Vec<u32> {
     items
         .iter()
-        .filter(|l| l.off && has(worn, l.item) && !before.contains(&l.item))
+        .filter(|l| l.off && has(worn, l.item) && !theirs(l.item, before, wanted))
         .map(|l| l.item)
         .collect()
 }
 
-/// Whether a piece of ours can be forgotten: read back gone after being
-/// taken off or after having been on, or never shown in [`LATE`]. A piece
-/// still on is never forgotten, so a failed removal is asked again.
+/// Whether a piece of ours can be forgotten: read back gone after having
+/// been on, or never shown in [`LATE`] ([`LINGER`] once it is to come off, so
+/// one the game puts on late is still seen and taken off). A piece still on
+/// is never forgotten, so a failed removal is asked again.
 fn forget(l: &Lent, worn: &[(u32, u32)], now: Instant) -> bool {
     if has(worn, l.item) {
         return false;
     }
-    l.off || l.seen || now.saturating_duration_since(l.asked) >= LATE
+    let waited = now.saturating_duration_since(l.asked);
+    l.seen || waited >= if l.off { LINGER } else { LATE }
 }
 
 /// Brings what this filter knows of `ped` up to what they wear: pieces seen,
 /// swapped ones retired, removals asked (again), the gone forgotten.
 fn settle(m: &Mod, ped: Guid, d: &mut Dressed, worn: &[(u32, u32)], now: Instant) {
+    let wanted = wanted_items(ped);
+    for item in settle_items(d, &wanted, worn, now) {
+        take_off(m, ped, item);
+    }
+}
+
+/// [`settle`]'s decisions: what to ask off, with what is tracked brought up
+/// to date. `wanted` is the outfit the character's player or script wants now.
+fn settle_items(d: &mut Dressed, wanted: &[u32], worn: &[(u32, u32)], now: Instant) -> Vec<u32> {
     for l in &mut d.items {
         if has(worn, l.item) {
             l.seen = true;
         }
     }
     retire(&mut d.items, worn);
-    for item in to_remove(&d.items, &d.before, worn) {
-        take_off(m, ped, item);
-    }
-    // One of theirs from before: never ours to take off, never tracked.
+    let off = to_remove(&d.items, &d.before, wanted, worn);
+    // Theirs, from before or chosen since: never ours to take off, never tracked.
     let before = d.before.clone();
-    d.items.retain(|l| !before.contains(&l.item) && !forget(l, worn, now));
+    d.items.retain(|l| !theirs(l.item, &before, wanted) && !forget(l, worn, now));
+    off
 }
 
 #[derive(Default)]
@@ -551,7 +571,8 @@ pub(crate) fn undo(m: &Mod) -> bool {
             Some(worn) => settle(m, g, d, &worn, now),
             // Can't be read: ask anyway, keep it for the next call.
             None => {
-                for l in &d.items {
+                let wanted = wanted_items(g);
+                for l in d.items.iter().filter(|l| !theirs(l.item, &d.before, &wanted)) {
                     take_off(m, g, l.item);
                 }
             }
@@ -651,10 +672,10 @@ mod tests {
         }
         // 101 already gone; 102 they wore before the filter touched them.
         let worn = [(100, joaat("tshirts")), (102, joaat("shorts"))];
-        assert_eq!(to_remove(&items, &[102], &worn), vec![100]);
+        assert_eq!(to_remove(&items, &[102], &[], &worn), vec![100]);
         // Not marked off: never removed.
         items[0].off = false;
-        assert!(to_remove(&items, &[102], &worn).is_empty());
+        assert!(to_remove(&items, &[102], &[], &worn).is_empty());
     }
 
     #[test]
@@ -665,6 +686,11 @@ mod tests {
         l.off = true;
         // Removal asked but it's still on: kept, asked again.
         assert!(!forget(&l, &worn, now + LATE * 2));
+        // Never seen, to come off: still watched for a late arrival.
+        assert!(!forget(&l, &[], now));
+        assert!(!forget(&l, &[], now + LATE));
+        assert!(forget(&l, &[], now + LINGER));
+        l.seen = true;
         assert!(forget(&l, &[], now));
         // Asked for, not on yet: may still come, kept until LATE.
         let l = lent(100, true, now);
@@ -694,6 +720,54 @@ mod tests {
         let mut items = vec![old];
         retire(&mut items, &[(100, joaat("tshirts"))]);
         assert!(!items[0].off && !items[0].old);
+    }
+
+    fn dressed_in(items: Vec<Lent>) -> Dressed {
+        Dressed { items, ..Dressed::default() }
+    }
+
+    #[test]
+    fn a_piece_the_player_chose_since_is_never_taken_off() {
+        let now = Instant::now();
+        let mut d = dressed_in(vec![lent(100, true, now)]);
+        let worn = [(100, joaat("tshirts"))];
+        settle_items(&mut d, &[], &worn, now);
+        assert!(d.items[0].seen);
+        // Their player now wants the same t-shirt, then the setting goes off.
+        for l in &mut d.items {
+            l.off = true;
+        }
+        assert!(settle_items(&mut d, &[100], &worn, now).is_empty());
+        // Theirs now: no longer tracked, so a later cleanup can't take it.
+        assert!(d.items.is_empty());
+        // Not wanted: ours, taken off.
+        let mut d = dressed_in(vec![lent(100, true, now)]);
+        d.items[0].off = true;
+        assert_eq!(settle_items(&mut d, &[7], &worn, now), vec![100]);
+    }
+
+    #[test]
+    fn a_piece_that_arrives_after_turning_off_is_still_taken_off() {
+        let now = Instant::now();
+        // Asked for; the setting goes off before it shows.
+        let mut d = dressed_in(vec![lent(100, true, now)]);
+        for l in &mut d.items {
+            l.off = true;
+        }
+        let t = now + APPLIED;
+        assert!(settle_items(&mut d, &[], &[], t).is_empty());
+        assert_eq!(d.items.len(), 1, "a pending piece is kept across disabled ticks");
+        // It shows late (after LATE): taken off.
+        let worn = [(100, joaat("tshirts"))];
+        assert_eq!(settle_items(&mut d, &[], &worn, now + LATE * 2), vec![100]);
+        // Read back gone: forgotten.
+        assert!(settle_items(&mut d, &[], &[], now + LATE * 2).is_empty());
+        assert!(d.items.is_empty());
+        // One that never shows is let go after LINGER.
+        let mut d = dressed_in(vec![lent(100, true, now)]);
+        d.items[0].off = true;
+        settle_items(&mut d, &[], &[], now + LINGER);
+        assert!(d.items.is_empty());
     }
 
     #[test]

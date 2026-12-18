@@ -384,6 +384,18 @@ fn take_rejected(ped: Guid) -> usize {
         .take_rejected(ped)
 }
 
+/// What each copy of another player (or a person a script placed) is asked to
+/// wear now, as [`dress`] last got it from the network or the script: the
+/// authoritative outfit, read by the nudity cover so it never takes off a
+/// piece someone chose, even one it had lent them first.
+static WANTED: LazyLock<Mutex<std::collections::HashMap<Guid, Vec<u32>>>> = LazyLock::new(Default::default);
+
+/// The items `ped` is asked to wear now by its player or script (empty when
+/// it is nobody's copy).
+pub(crate) fn wanted_items(ped: Guid) -> Vec<u32> {
+    WANTED.lock().unwrap_or_else(|e| e.into_inner()).get(&ped).cloned().unwrap_or_default()
+}
+
 /// Cancels any pending queued clothing items for `ped` (on retire or model swap).
 pub(crate) fn cancel_ped(ped: Guid) {
     QUEUE.lock().unwrap_or_else(|e| e.into_inner()).queue.cancel_ped(ped);
@@ -713,6 +725,7 @@ pub fn dress(m: &Mod, dressed: &mut Dressed, ped: Guid, model:u64, items: &[u32]
     if dressed.ped != Some(ped) {
         if let Some(old) = dressed.ped {
             cancel_ped(old);
+            WANTED.lock().unwrap_or_else(|e| e.into_inner()).remove(&old);
         }
         let bare = dressed.hat.bare;
         dressed.clear_hat(m);
@@ -720,6 +733,7 @@ pub fn dress(m: &Mod, dressed: &mut Dressed, ped: Guid, model:u64, items: &[u32]
         *dressed = Dressed { ped: Some(ped), ready: Some(now + wait), placed: dressed.placed, ..Default::default() };
         dressed.hat.bare = bare;
     }
+    WANTED.lock().unwrap_or_else(|e| e.into_inner()).insert(ped, items.to_vec());
     let same = dressed.items == items && dressed.variants == variants;
     let verifying = dressed.hat.due(now);
     if !same {
