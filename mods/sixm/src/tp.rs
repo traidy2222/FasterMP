@@ -639,12 +639,13 @@ pub(crate) fn ask_ground(x: f32, y: f32, direct: bool, from: &str) {
 /// to exactly there, and falls from there if it is in the air.
 /// Also who asked (a resource: its stop drops it) and the character it was
 /// asked for (a new one never makes the move); cancelled with the connection.
-struct Exact { to: Vector3, since: Instant, from: String, ped: Option<Guid> }
+struct Exact { to: Vector3, since: Instant, from: String, ped: Option<Guid>, car: Option<Guid> }
 static EXACT: Mutex<Option<Exact>> = Mutex::new(None);
 
 pub fn ask_exact(m: &Mod, x: f32, y: f32, z: f32, from: &str) {
     *EXACT.lock().unwrap_or_else(PoisonError::into_inner) = Some(Exact {
         to: Vector3::new(x, y, z), since: Instant::now(), from: from.to_owned(), ped: game::player_ped(m),
+        car: game::player_ped(m).and_then(|p| world::vehicle_of(m, p)),
     });
 }
 
@@ -825,7 +826,13 @@ pub fn tick(m: &Mod) {
     }
     let exact = EXACT.lock().unwrap_or_else(PoisonError::into_inner).take();
     // Only for the character it was asked for, and not past its time.
-    let exact = exact.filter(|e| e.ped == game::player_ped(m) && e.since.elapsed() < GET_OUT);
+    // Only for the character and car it was asked in (getting out of that car
+    // is the wait; any other car cancels it), and not past its time.
+    let exact = exact.filter(|e| {
+        let ped = game::player_ped(m);
+        let car = ped.and_then(|p| world::vehicle_of(m, p));
+        e.ped == ped && (car.is_none() || car == e.car) && e.since.elapsed() < GET_OUT
+    });
     if let Some(e) = exact {
         match jump(m, e.to) {
             Ok(true) => {}
