@@ -667,7 +667,8 @@ end
 -- shared one until that resource sets the key replicated: other resources'
 -- sets don't reach it. Values, handlers' included, are copies, and a
 -- player's are forgotten when they leave.
--- `GlobalState` and entities' bags are not here yet.
+-- `GlobalState` is the same, on player 0: the server's own data, which no
+-- player has. Entities' bags are not here yet.
 do
     local sixm_data, own = player_data, me
     local handlers, cookie, kept, said = {}, 0, {}, false
@@ -691,6 +692,8 @@ do
         return cookie
     end
     function RemoveStateBagChangeHandler(c) handlers[c] = nil end
+
+    local function bag_name(id) return if id == 0 then "global" else `player:{id}` end
 
     local function read(id, key)
         if id == nil then return nil end
@@ -716,7 +719,7 @@ do
             kept[id] = kept[id] or {}
             kept[id][key] = value
         end
-        changed(`player:{id}`, key, value, replicated)
+        changed(bag_name(id), key, value, replicated)
     end
     local function bag(id)
         return setmetatable({}, {
@@ -744,9 +747,12 @@ do
         return if n then tonumber(n) else 0
     end
     function GetStateBagValue(name, key)
+        if name == "global" then return read(0, key) end
         local n = raw_type(name) == "string" and name:match("^player:(%d+)$")
         return if n then read(tonumber(n), key) else nil
     end
+    -- The server's own data: every game reads it, the server's scripts set it.
+    GlobalState = bag(0)
 
     -- The game's own player.
     LocalPlayer = if SIDE_SERVER then nil else setmetatable({}, {
@@ -761,7 +767,7 @@ do
     if not SIDE_SERVER and sixm_data then
         sixm_on("player_data", function(id, key, value)
             if kept[id] then kept[id][key] = nil end
-            changed(`player:{id}`, key, revive(value), true)
+            changed(bag_name(id), key, revive(value), true)
         end)
     end
     -- A player who leaves takes their values and their bag with them. In a

@@ -49,7 +49,7 @@ Before you start, some scripts won't work whatever you do:
 | spawnmanager | `exports.spawnmanager:spawnPlayer`, `setAutoSpawn`, `setAutoSpawnCallback`, `forceRespawn`, `addSpawnPoint`, `removeSpawnPoint` and `loadSpawns` in the game, answered by FasterMP itself ([reference](reference.md#spawnmanager-exports)) |
 | Saved data | `SetResourceKvp` and the rest of it, `LoadResourceFile`, `SaveResourceFile` on the server |
 | Settings | `GetConvar`, `GetConvarInt`, `GetConvarFloat`, `GetConvarBool`: the host's `[convars]` (server only) and `[convars_players]` (players too) tables in `server.toml` |
-| Player state bags | `Player(id).state`, `LocalPlayer.state` and `AddStateBagChangeHandler`, as FasterMP's player data: the server's replicated sets reach every game. `GlobalState` and `Entity(e).state` aren't here yet ([reference](reference.md#state-bags)) |
+| State bags | `Player(id).state`, `LocalPlayer.state`, `GlobalState` and `AddStateBagChangeHandler`, as FasterMP's player data (`GlobalState` is player 0's, the server's own): the server's replicated sets reach every game. `Entity(e).state` isn't here yet ([reference](reference.md#state-bags)) |
 | Pages | `SendNUIMessage`, `RegisterNUICallback`, `SetNuiFocus`, jQuery |
 | Text | `chat:addMessage`; `chat:addSuggestion`, `chat:removeSuggestion` and `chat:clear` for the chat box ([reference](reference.md#bundled-resource-events)); help text and notifications come as FasterMP notices |
 | Looking at the game | `GetEntityCoords`, `GetEntityHeading`, `GetEntitySpeed`, `GetEntityHealth`, `GetEntityMaxHealth`, `GetPedMaxHealth`, `GetEntityModel`, `GetVehiclePedIsIn`, `GetPedInVehicleSeat`, `IsPedInAnyVehicle`, shape tests and their like |

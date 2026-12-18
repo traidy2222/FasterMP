@@ -298,6 +298,55 @@ fn a_players_state_bag_is_their_player_data() {
     );
 }
 
+/// `GlobalState` is the server's own data, player 0's: the server's scripts
+/// set it for every game, games read it and hear its changes as bag "global".
+#[test]
+fn global_state_is_the_servers_own_data() {
+    let (server, said) = data_vm(true);
+    server
+        .load_fivem(
+            "s.lua",
+            r#"
+            heard = {}
+            AddStateBagChangeHandler("weather", "global", function(bag, key, value, _, replicated)
+                heard[#heard + 1] = { bag, key, value, replicated }
+            end)
+            GlobalState.weather = "rain"
+            GlobalState:set("open", { shops = 3 }, true)
+            got = { GlobalState.weather, GlobalState.open.shops, GetStateBagValue("global", "weather") }
+            "#,
+        )
+        .unwrap();
+    assert!(run_for(&server, 3).is_empty());
+    assert_eq!(server.eval("return got").unwrap(), json!(["rain", 3, "rain"]));
+    assert_eq!(server.eval("return heard").unwrap(), json!([["global", "weather", "rain", true]]));
+    let sets: Vec<_> = said.borrow().iter().filter(|(x, _)| x == "player_data.set").cloned().collect();
+    assert_eq!(
+        sets,
+        vec![
+            ("player_data.set".into(), vec![json!(0), json!("weather"), json!("rain")]),
+            ("player_data.set".into(), vec![json!(0), json!("open"), json!({"shops": 3})]),
+        ]
+    );
+
+    let (game, _) = data_vm(false);
+    game.load("t", "player_data.set(0, 'weather', 'rain')").unwrap();
+    game.load_fivem(
+        "c.lua",
+        r#"
+        heard = {}
+        AddStateBagChangeHandler("", "global", function(bag, key, value) heard[#heard + 1] = { bag, key, value } end)
+        before = GlobalState.weather
+        "#,
+    )
+    .unwrap();
+    game.load("t", "player_data.set(0, 'weather', 'sun')").unwrap();
+    assert!(game.fire("player_data", &[json!(0), json!("weather"), json!("sun")]).is_empty());
+    assert!(run_for(&game, 3).is_empty());
+    assert_eq!(game.eval("return { before, GlobalState.weather }").unwrap(), json!(["rain", "sun"]));
+    assert_eq!(game.eval("return heard").unwrap(), json!([["global", "weather", "sun"]]));
+}
+
 /// A game reads its own bag and the others' as the server set them, and
 /// hears the server's changes; its own sets stay in it.
 #[test]

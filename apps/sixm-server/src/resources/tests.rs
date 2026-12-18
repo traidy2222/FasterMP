@@ -3508,6 +3508,36 @@ fn player_data_in(events: &[Event]) -> (Vec<(u64, String, Json)>, Vec<u64>) {
     (sets, gone)
 }
 
+/// Player 0's data is the server's own: every game gets it, a game that
+/// joins later too, and it can't be made private.
+#[test]
+fn the_servers_own_data_reaches_every_game() {
+    let root = std::env::temp_dir().join(format!("sixm-gdata-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let dir = root.join("world");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("resource.toml"), "server_scripts = [\"server.luau\"]\n").unwrap();
+    std::fs::write(dir.join("server.luau"), r#"
+        print("set", player_data.set(0, "weather", "rain"))
+        print("private", pcall(player_data.private, 0, "weather"))
+    "#).unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let options = ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), max_players: 8, ..Default::default() };
+    let server = rt.block_on(start(options, |_| {})).unwrap();
+    let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let l = lines.clone();
+    let _r = Resources::start(&server, root.clone(), Admins::default(), move |line| l.lock().unwrap().push(line));
+    let addr = server.addr.to_string();
+    let a = Client::connect(&addr, "alice", Identity::generate().unwrap()).unwrap();
+    assert_eq!(player_data_in(&wait(&a, 400)).0, [(0, "weather".into(), json!("rain"))]);
+    let b = Client::connect(&addr, "bob", Identity::generate().unwrap()).unwrap();
+    assert_eq!(player_data_in(&wait(&b, 400)).0, [(0, "weather".into(), json!("rain"))], "a later game gets it too");
+    let said = lines.lock().unwrap().join("\n");
+    assert!(said.contains("set true") && said.contains("private false"), "{said}");
+    drop((a, b));
+    let _ = std::fs::remove_dir_all(root);
+}
+
 #[test]
 fn a_private_player_data_key_reaches_only_its_owner() {
     let root = std::env::temp_dir().join(format!("sixm-pdata-{}", std::process::id()));
