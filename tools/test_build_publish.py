@@ -13,14 +13,17 @@ the pull request:
   both only once the download is up and checked.
 - removed: with the label off or the pull request closed, the pre-release and its tag go.
 
-Every event only says which pull request to look at (`resolve`). What happens is decided
-from the pull request as it is now (`reconcile`), one run at a time per pull request
-(the workflow's lock), and checked again right before each change: a late or stale event
-can't publish a build whose label came off, nor remove one that should stay.
+It runs after a pull request's `test` run, or after `test-build-event.yml` noted a label put on
+or taken off or the pull request closed (GitHub doesn't run `pull_request_target` here). Such a
+run only says which pull request to look at (`resolve`): nothing it says is trusted. What
+happens is decided from the pull request as it is now (`reconcile`), one run at a time per pull
+request (the workflow's lock), and checked again right before each change: a late or stale
+event can't publish a build whose label came off, nor remove one that should stay.
 
-New commits of a branch in this repository are published while the label stays on. From
-a fork, only the commit that was the head when the label went on (kept in the bot's
-comment, which the author can't edit): a newer one needs the label put on again.
+New commits of a branch in this repository are published while the label stays on. From a
+fork, only a head commit that was there before the label went on: the pull request's timeline
+must show the label put on by someone who can write here after every `test` run of that commit
+began. A newer commit needs the label put on again.
 
 It runs from the default branch and never runs code from the pull request. It takes the
 three programs from the `test` run of that exact commit and repository, checks the zip
@@ -47,6 +50,9 @@ from pathlib import Path
 
 LABEL = "test-build"
 WORKFLOW_PATH = ".github/workflows/test.yml"
+EVENT_PATH = ".github/workflows/test-build-event.yml"
+# Who may approve a fork's commit by putting the label on.
+WRITERS = {"admin", "maintain", "write"}
 ARTIFACT = "test-build"
 MARK = "<!-- fastermp-test-build"
 # The artifact's zip: exactly these, at its top, each at most so many bytes unpacked.
@@ -89,47 +95,54 @@ def is_fork(pr: dict, repo: str) -> bool:
 
 
 def resolve(event: str, payload: dict) -> dict:
-    """Which pull request an event is about: `pr` (a number), `sha` (to look one up by its head),
-    or `skip`. `approve`: the commit a maintainer just labelled."""
-    if event == "pull_request_target":
-        pr = payload.get("pull_request") or {}
-        label = (payload.get("label") or {}).get("name")
-        action = payload.get("action")
-        if action in ("labeled", "unlabeled") and label != LABEL:
-            return {"skip": f"label {label}"}
-        if action not in ("labeled", "unlabeled", "closed"):
-            return {"skip": f"action {action}"}
-        approve = pr["head"]["sha"] if action == "labeled" and pr.get("state") == "open" else None
-        return {"pr": pr["number"], "approve": approve}
-    if event == "workflow_run":
-        run = payload.get("workflow_run") or {}
-        if run.get("event") != "pull_request" or run.get("path") != WORKFLOW_PATH:
-            return {"skip": "not a pull request's test run"}
-        if run.get("conclusion") != "success":
-            return {"skip": f"build {run.get('conclusion')}"}
-        prs = [p["number"] for p in run.get("pull_requests") or []]
-        if prs:
-            return {"pr": prs[0], "approve": None}
-        return {"sha": run["head_sha"], "head_repo": (run.get("head_repository") or {}).get("full_name")}
-    return {"skip": f"event {event}"}
+    """Which pull request a finished run is about: `pr` (a number), `sha` and `head_repo` (to look
+    it up by its head), or `skip`. Nothing else in the run is believed."""
+    if event != "workflow_run":
+        return {"skip": f"event {event}"}
+    run = payload.get("workflow_run") or {}
+    if run.get("event") != "pull_request" or run.get("path") not in (WORKFLOW_PATH, EVENT_PATH):
+        return {"skip": "not a pull request's test or test build event run"}
+    if run.get("path") == WORKFLOW_PATH and run.get("conclusion") != "success":
+        return {"skip": f"build {run.get('conclusion')}"}
+    if run.get("conclusion") == "skipped":
+        return {"skip": "another label"}
+    prs = [p["number"] for p in run.get("pull_requests") or []]
+    if prs:
+        return {"pr": prs[0]}
+    return {"sha": run["head_sha"], "head_repo": (run.get("head_repository") or {}).get("full_name")}
 
 
-def desired(pr: dict, approved: str | None, repo: str, run: int | None) -> tuple[str, str]:
+def label_put_on(timeline: list, can_write) -> str | None:
+    """When the `test-build` label was last put on by someone who can write here, or None."""
+    times = [e["created_at"] for e in timeline
+             if e.get("event") == "labeled" and (e.get("label") or {}).get("name") == LABEL
+             and can_write((e.get("actor") or {}).get("login"))]
+    return max(times) if times else None
+
+
+def fork_approved(labelled: str | None, runs: list, pr: dict) -> bool:
+    """A fork's head is approved when the label went on after every `test` run of that commit
+    began: it was the head a maintainer saw. Times are GitHub's own."""
+    mine = [r["created_at"] for r in runs if r.get("path") == WORKFLOW_PATH and r.get("event") == "pull_request"
+            and r.get("head_sha") == pr["head"]["sha"]]
+    return bool(labelled and mine and max(mine) < labelled)
+
+
+def desired(pr: dict, approved: bool, repo: str, run: int | None) -> tuple[str, str]:
     """What the pull request's test build should be now: `publish`, `remove` or `keep` (leave
-    what is there), and why."""
+    what is there), and why. `approved`: a fork's head was labelled (see [`fork_approved`])."""
     if pr.get("state") != "open":
         return "remove", "the pull request is closed"
     if LABEL not in {label["name"] for label in pr.get("labels", [])}:
         return "remove", f"the `{LABEL}` label is off"
-    sha = pr["head"]["sha"]
-    if is_fork(pr, repo) and approved != sha:
-        return "keep", "a fork's new commit: take the label off and put it on again to publish it"
+    if is_fork(pr, repo) and not approved:
+        return "keep", "a fork's commit newer than the label: take the label off and put it on again to publish it"
     if run is None:
         return "keep", "its build isn't finished or didn't pass yet"
-    return "publish", f"commit {sha[:7]}"
+    return "publish", f"commit {pr['head']['sha'][:7]}"
 
 
-def still(pr: dict, sha: str, approved: str | None, repo: str) -> str | None:
+def still(pr: dict, sha: str, approved: bool, repo: str) -> str | None:
     """Why `sha` must not be (or stay) published, from the pull request as it is now; None: fine."""
     what, why = desired(pr, approved, repo, 0)
     if what != "publish":
@@ -243,11 +256,6 @@ def quiet(text: str, most: int) -> str:
     return text if len(text) <= most else text[: most - 1].rstrip() + "…"
 
 
-def approved_in(comment: str | None) -> str | None:
-    m = re.search(MARK + r" approved=([0-9a-f]{40}) -->", comment or "")
-    return m.group(1) if m else None
-
-
 def fluxer_in(notes: str | None) -> str | None:
     m = re.search(r"<!-- fluxer=(\d{1,25}) -->", notes or "")
     return m.group(1) if m else None
@@ -283,9 +291,8 @@ def notes(repo: str, pr: dict, fluxer: str | None) -> str:
     ]).rstrip() + "\n"
 
 
-def comment(repo: str, n: int, sha: str | None, approved: str | None, said: str) -> str:
-    mark = f"{MARK} approved={approved} -->" if approved else f"{MARK} -->"
-    lines = [mark, "### 🧪 Test build", "", said]
+def comment(repo: str, n: int, sha: str | None, said: str) -> str:
+    lines = [f"{MARK} -->", "### 🧪 Test build", "", said]
     if sha:
         lines += ["", f"**[{asset(n)}]({download_url(repo, n)})** (commit `{sha[:7]}`): extract it, "
                   "close the game, run `test-install.bat`; `test-install.bat undo` goes back to the release. "
@@ -346,14 +353,27 @@ def say(repo: str, n: int, body: str) -> None:
         gh("api", f"repos/{repo}/issues/{n}/comments", "-f", f"body={body}")
 
 
-def approval(repo: str, n: int) -> str | None:
-    old = bot_comment(repo, n)
-    return approved_in(old and old.get("body"))
+def runs_of(repo: str, pr: dict) -> list:
+    return api(f"repos/{repo}/actions/runs?head_sha={pr['head']['sha']}&event=pull_request&per_page=50").get("workflow_runs", [])
 
 
-def build_run(repo: str, pr: dict) -> int | None:
-    runs = api(f"repos/{repo}/actions/runs?head_sha={pr['head']['sha']}&event=pull_request&status=success&per_page=20")
-    return pick_run(runs.get("workflow_runs", []), pr, repo)
+def approval(repo: str, pr: dict, runs: list) -> bool:
+    """Whether the pull request's head may be published: always for this repository's branches;
+    for a fork, when the timeline says so ([`fork_approved`])."""
+    if not is_fork(pr, repo):
+        return True
+    timeline = [e for page in json.loads(gh("api", "--paginate", "--slurp",
+                f"repos/{repo}/issues/{pr['number']}/timeline?per_page=100").stdout) for e in page]
+    known = {}
+
+    def can_write(login: str | None) -> bool:
+        if not login:
+            return False
+        if login not in known:
+            r = gh("api", f"repos/{repo}/collaborators/{login}/permission", check=False)
+            known[login] = r.returncode == 0 and json.loads(r.stdout).get("permission") in WRITERS
+        return known[login]
+    return fork_approved(label_put_on(timeline, can_write), runs, pr)
 
 
 def release(repo: str, n: int) -> dict | None:
@@ -386,14 +406,14 @@ def remove(repo: str, n: int, why: str) -> None:
         gh("release", "delete", tag(n), "--repo", repo, "--cleanup-tag", "--yes")
         print(f"removed {tag(n)}: {why}")
     if bot_comment(repo, n):
-        say(repo, n, comment(repo, n, None, None, f"Not published: {why}. Put the `{LABEL}` label on again to publish."))
+        say(repo, n, comment(repo, n, None, f"Not published: {why}. Put the `{LABEL}` label on again to publish."))
 
 
-def publish(repo: str, pr: dict, run: int, approved: str | None) -> None:
+def publish(repo: str, pr: dict, run: int, approved: bool) -> None:
     n, sha = pr["number"], pr["head"]["sha"]
     old = release(repo, n)
     if old and published_in(old.get("body")) == sha and any(a["name"] == asset(n) for a in old.get("assets", [])):
-        say(repo, n, comment(repo, n, sha, approved, "Published: testers can download it with no GitHub sign-in."))
+        say(repo, n, comment(repo, n, sha, "Published: testers can download it with no GitHub sign-in."))
         print(f"{tag(n)} is already at {sha[:7]}")
         return
     with tempfile.TemporaryDirectory() as d:
@@ -434,22 +454,23 @@ def publish(repo: str, pr: dict, run: int, approved: str | None) -> None:
             flux = to_fluxer(url, fluxer_post(repo, pr), fluxer_in(old and old.get("body")))
             text.write_text(notes(repo, pr, flux), encoding="utf-8")
             gh("release", "edit", tag(n), "--repo", repo, "--notes-file", str(text))
-    say(repo, n, comment(repo, n, sha, approved, "Published: testers can download it with no GitHub sign-in."))
+    say(repo, n, comment(repo, n, sha, "Published: testers can download it with no GitHub sign-in."))
     print(f"published {tag(n)} at {sha[:7]}")
 
 
 def reconcile(repo: str, n: int) -> None:
     pr = live(repo, n)
-    approved = approval(repo, n)
-    run = build_run(repo, pr) if pr.get("state") == "open" else None
+    runs = runs_of(repo, pr) if pr.get("state") == "open" else []
+    approved = pr.get("state") == "open" and approval(repo, pr, runs)
+    run = pick_run(runs, pr, repo)
     what, why = desired(pr, approved, repo, run)
     print(f"#{n}: {what} ({why})")
     if what == "remove":
         remove(repo, n, why)
     elif what == "publish":
         publish(repo, pr, run, approved)
-    elif bot_comment(repo, n) and not published_in((release(repo, n) or {}).get("body")):
-        say(repo, n, comment(repo, n, None, approved, f"Commit `{pr['head']['sha'][:7]}` isn't published yet: {why}."))
+    elif LABEL in {label["name"] for label in pr.get("labels", [])} and not published_in((release(repo, n) or {}).get("body")):
+        say(repo, n, comment(repo, n, None, f"Commit `{pr['head']['sha'][:7]}` isn't published yet: {why}."))
 
 
 def main(mode: str) -> int:
@@ -461,17 +482,13 @@ def main(mode: str) -> int:
     what = resolve(os.environ["GITHUB_EVENT_NAME"], payload)
     n = what.get("pr")
     if "sha" in what:
-        found = [p["number"] for p in api(f"repos/{repo}/pulls?state=open&per_page=100")
+        # A fork's run names no pull request: the one at this head, open or just closed.
+        found = [p["number"] for p in api(f"repos/{repo}/pulls?state=all&sort=updated&direction=desc&per_page=50")
                  if p["head"]["sha"] == what["sha"] and (p["head"].get("repo") or {}).get("full_name") == what["head_repo"]]
         n = found[0] if len(found) == 1 else None
     if n is None:
-        print(f"skip: {what.get('skip', 'no single open pull request at this commit')}")
+        print(f"skip: {what.get('skip', 'no single pull request at this commit')}")
         return 0
-    if what.get("approve"):
-        # A maintainer labelled this commit: kept before anything is queued, so a later event
-        # can't drop it.
-        say(repo, n, comment(repo, n, None, what["approve"], f"Commit `{what['approve'][:7]}` is approved "
-                             "for testing: it is published here once its build has passed."))
     out = os.environ.get("GITHUB_OUTPUT")
     if out:
         with open(out, "a", encoding="utf-8") as f:

@@ -19,10 +19,12 @@ Testers can try a pull request without anyone building or uploading it by hand. 
    artifact `test-build` for 7 days. Nothing is handed to anyone yet.
 2. **A maintainer puts the `test-build` label on the pull request.** Only people who can triage the
    repository can label, so nobody hands testers code that no maintainer looked at.
-3. **`.github/workflows/test-build.yml` publishes it** (`tools/test_build_publish.py`). Every event
-   (the label put on or taken off, the pull request closed, a `test` run passed) only says which pull
-   request to look at; for a label put on, it also records the commit that was approved in the bot's
-   comment. Then one job per pull request at a time (the workflow's lock) brings its test build in step
+3. **`.github/workflows/test-build.yml` publishes it** (`tools/test_build_publish.py`). It runs after
+   every finished `test` run of a pull request, and after `test-build-event.yml`, a small workflow with
+   no permissions that only notes the label put on or taken off or the pull request closed. (GitHub
+   doesn't run `pull_request_target` on this public repository, so label events reach the publisher
+   this way.) A finished run only says which pull request to look at; nothing else in it is believed.
+   Then one job per pull request at a time (the workflow's lock) brings its test build in step
    with the pull request **as it is now**, so a late or stale event can't undo a newer one:
    - labelled, open, and a passed build of its head: the pre-release `test-pr-<N>` (never marked
      latest, so no updater, launcher or website takes it) with `FasterMP-test-pr<N>.zip`, a download
@@ -35,13 +37,14 @@ Testers can try a pull request without anyone building or uploading it by hand. 
    comment on the pull request and the post in Fluxer's test-builds channel (title, **What to test**,
    link; mentions taken out) say so.
 4. **New commits.** For a branch in this repository, each new commit whose `test` run passes is
-   published while the label stays on. For a pull request from a fork, only the commit that was the head
-   when the label went on: a newer one waits until a maintainer takes the label off and puts it on again.
+   published while the label stays on. For a pull request from a fork, only a head commit a maintainer
+   saw: the pull request's timeline must show the label put on, by someone who can write to the
+   repository, after every `test` run of that commit began. A newer commit waits until a maintainer
+   takes the label off and puts it on again.
 
 ## Safety
 
-`test-build.yml` runs with this repository's token and secrets (`workflow_run` and
-`pull_request_target`), so it never checks out or runs anything from the pull request. It takes the
+`test-build.yml` runs with this repository's token and secrets (`workflow_run`), so it never checks out or runs anything from the pull request. It takes the
 script from the default branch, and the build only from a passed `test` run of the pull request's exact
 head commit from its own repository. It checks the artifact: exactly the expected entries, once each,
 plain files, each within its size unpacked, and a `build.txt` whose `pr=`, `head=` and `base=` lines

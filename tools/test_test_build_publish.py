@@ -32,68 +32,87 @@ def run(**change):
     return r
 
 
+def event(**change):
+    return run(**{"path": t.EVENT_PATH, **change})
+
+
 class Resolving(unittest.TestCase):
-    def test_the_label_put_on_names_the_pull_request_and_approves_its_head(self):
-        got = t.resolve("pull_request_target", {"action": "labeled", "label": {"name": "test-build"}, "pull_request": pr()})
-        self.assertEqual(got, {"pr": 7, "approve": SHA})
-
-    def test_label_off_and_closing_name_it_without_approving(self):
-        for payload in [{"action": "unlabeled", "label": {"name": "test-build"}, "pull_request": pr()},
-                        {"action": "closed", "pull_request": pr(state="closed")},
-                        {"action": "labeled", "label": {"name": "test-build"}, "pull_request": pr(state="closed")}]:
-            self.assertEqual(t.resolve("pull_request_target", payload), {"pr": 7, "approve": None}, payload)
-
-    def test_other_labels_and_actions_are_skipped(self):
-        for payload in [{"action": "labeled", "label": {"name": "bug"}, "pull_request": pr()},
-                        {"action": "unlabeled", "label": {"name": "bug"}, "pull_request": pr()},
-                        {"action": "synchronize", "pull_request": pr()}]:
-            self.assertIn("skip", t.resolve("pull_request_target", payload), payload)
-        self.assertIn("skip", t.resolve("push", {}))
-
     def test_a_passed_test_run_names_its_pull_request_or_its_commit(self):
-        self.assertEqual(t.resolve("workflow_run", {"workflow_run": run()}), {"pr": 7, "approve": None})
+        self.assertEqual(t.resolve("workflow_run", {"workflow_run": run()}), {"pr": 7})
         fork = run(pull_requests=[], head_repository={"full_name": "someone/FasterMP"})
         self.assertEqual(t.resolve("workflow_run", {"workflow_run": fork}), {"sha": SHA, "head_repo": "someone/FasterMP"})
         for change in [{"conclusion": "failure"}, {"event": "push"}, {"path": ".github/workflows/other.yml"}]:
             self.assertIn("skip", t.resolve("workflow_run", {"workflow_run": run(**change)}), change)
 
+    def test_a_label_or_close_event_names_its_pull_request_and_approves_nothing(self):
+        self.assertEqual(t.resolve("workflow_run", {"workflow_run": event()}), {"pr": 7})
+        self.assertEqual(t.resolve("workflow_run", {"workflow_run": event(conclusion="failure")}), {"pr": 7})
+        self.assertIn("skip", t.resolve("workflow_run", {"workflow_run": event(conclusion="skipped")}))
+
+    def test_only_finished_runs_reach_it(self):
+        for name in ["pull_request_target", "pull_request", "push"]:
+            self.assertIn("skip", t.resolve(name, {"action": "labeled", "label": {"name": "test-build"}, "pull_request": pr()}))
+
+
+class ForkApproval(unittest.TestCase):
+    def labelled(self, at, by="maintainer", name="test-build"):
+        return {"event": "labeled", "label": {"name": name}, "actor": {"login": by}, "created_at": at}
+
+    def test_the_last_label_put_on_by_a_writer_counts(self):
+        timeline = [self.labelled("2026-12-18T10:00:00Z"), self.labelled("2026-12-18T12:00:00Z", by="author"),
+                    self.labelled("2026-12-18T13:00:00Z", name="bug"), {"event": "unlabeled", "created_at": "2026-12-18T14:00:00Z"},
+                    self.labelled("2026-12-18T11:00:00Z")]
+        writes = lambda login: login == "maintainer"  # noqa: E731
+        self.assertEqual(t.label_put_on(timeline, writes), "2026-12-18T11:00:00Z")
+        self.assertIsNone(t.label_put_on([self.labelled("2026-12-18T12:00:00Z", by="author")], writes))
+        self.assertIsNone(t.label_put_on([{"event": "labeled", "label": {"name": "test-build"}, "created_at": "x"}], writes))
+
+    def test_the_head_is_approved_when_every_run_of_it_began_before_the_label(self):
+        f = pr(fork=True)
+        early = run(created_at="2026-12-18T10:00:00Z")
+        self.assertTrue(t.fork_approved("2026-12-18T11:00:00Z", [early], f))
+        self.assertFalse(t.fork_approved("2026-12-18T09:00:00Z", [early], f))
+        # Pushed again after the label (the same commit run again counts as new too).
+        self.assertFalse(t.fork_approved("2026-12-18T11:00:00Z", [early, run(created_at="2026-12-18T12:00:00Z")], f))
+        self.assertFalse(t.fork_approved(None, [early], f))
+        self.assertFalse(t.fork_approved("2026-12-18T11:00:00Z", [], f))
+        # Other workflows' runs and other commits don't count.
+        self.assertFalse(t.fork_approved("2026-12-18T11:00:00Z", [run(head_sha=NEW, created_at="2026-12-18T10:00:00Z")], f))
+        self.assertTrue(t.fork_approved("2026-12-18T11:00:00Z", [early, event(created_at="2026-12-18T12:00:00Z")], f))
+
 
 class Deciding(unittest.TestCase):
     def test_labelled_open_and_built_publishes(self):
-        self.assertEqual(t.desired(pr(), None, REPO, 5)[0], "publish")
-        self.assertEqual(t.desired(pr(fork=True), SHA, REPO, 5)[0], "publish")
+        self.assertEqual(t.desired(pr(), True, REPO, 5)[0], "publish")
+        self.assertEqual(t.desired(pr(fork=True), True, REPO, 5)[0], "publish")
 
     def test_label_off_or_closed_removes_whatever_the_event(self):
-        self.assertEqual(t.desired(pr(labels=()), SHA, REPO, 5)[0], "remove")
-        self.assertEqual(t.desired(pr(state="closed"), SHA, REPO, 5)[0], "remove")
+        self.assertEqual(t.desired(pr(labels=()), True, REPO, 5)[0], "remove")
+        self.assertEqual(t.desired(pr(state="closed"), False, REPO, 5)[0], "remove")
 
-    def test_a_forks_new_commit_or_an_unfinished_build_keeps_what_is_there(self):
-        self.assertEqual(t.desired(pr(fork=True, sha=NEW), SHA, REPO, 5)[0], "keep")
-        self.assertEqual(t.desired(pr(fork=True), None, REPO, 5)[0], "keep")
-        self.assertEqual(t.desired(pr(), None, REPO, None)[0], "keep")
+    def test_a_forks_unapproved_commit_or_an_unfinished_build_keeps_what_is_there(self):
+        self.assertEqual(t.desired(pr(fork=True), False, REPO, 5)[0], "keep")
+        self.assertEqual(t.desired(pr(), True, REPO, None)[0], "keep")
 
     def test_checked_again_right_before_a_change(self):
-        self.assertIsNone(t.still(pr(), SHA, None, REPO))
-        self.assertIn("label", t.still(pr(labels=()), SHA, None, REPO))
-        self.assertIn("closed", t.still(pr(state="closed"), SHA, None, REPO))
-        self.assertIn("moved on", t.still(pr(sha=NEW), SHA, None, REPO))
-        self.assertIn("fork", t.still(pr(fork=True, sha=NEW), NEW, SHA, REPO))
+        self.assertIsNone(t.still(pr(), SHA, True, REPO))
+        self.assertIn("label", t.still(pr(labels=()), SHA, True, REPO))
+        self.assertIn("closed", t.still(pr(state="closed"), SHA, True, REPO))
+        self.assertIn("moved on", t.still(pr(sha=NEW), SHA, True, REPO))
+        self.assertIn("fork", t.still(pr(fork=True, sha=NEW), SHA, False, REPO))
 
     def test_the_build_is_the_passed_test_run_of_that_exact_commit_and_repository(self):
         self.assertEqual(t.pick_run([run()], pr(), REPO), 5)
         self.assertEqual(t.pick_run([run(id=5, run_number=1), run(id=6, run_number=2)], pr(), REPO), 6)
         for change in [{"head_sha": NEW}, {"conclusion": "failure"}, {"path": ".github/workflows/x.yml"},
-                       {"event": "pull_request_target"}, {"head_repository": {"full_name": "someone/FasterMP"}},
+                       {"path": t.EVENT_PATH}, {"event": "pull_request_target"},
+                       {"head_repository": {"full_name": "someone/FasterMP"}},
                        {"repository": {"full_name": "someone/FasterMP"}}]:
             self.assertIsNone(t.pick_run([run(**change)], pr(), REPO), change)
         self.assertEqual(t.pick_run([run(head_repository={"full_name": "someone/FasterMP"})], pr(fork=True), REPO), 5)
 
-    def test_the_approved_commit_reads_back_from_the_comment(self):
-        body = t.comment(REPO, 7, SHA, SHA, "Published")
-        self.assertEqual(t.approved_in(body), SHA)
-        self.assertIsNone(t.approved_in(t.comment(REPO, 7, None, None, "Removed")))
-        self.assertIsNone(t.approved_in(None))
-        self.assertIn(t.download_url(REPO, 7), body)
+    def test_the_comment_links_the_download(self):
+        self.assertIn(t.download_url(REPO, 7), t.comment(REPO, 7, SHA, "Published"))
 
     def test_the_notes_keep_what_was_published_and_the_fluxer_post(self):
         notes = t.notes(REPO, pr(), "123456")

@@ -5,17 +5,16 @@ name: test build
 # pull request, and a post in Fluxer's test-builds channel. See tools/test_build_publish.py and
 # docs/dev/test-builds.md.
 #
-# Both events run in this repository with its token and secrets, so nothing from the pull request
-# is checked out or run here: the script comes from the default branch, the build is passed on as
-# a file, and the title and description are only ever text.
+# It runs with this repository's token and secrets, so nothing from the pull request is checked out
+# or run here: the script comes from the default branch, the build is passed on as a file, and the
+# title and description are only ever text.
 on:
-  # A pull request's `test` run finished: publish its build if the label is on.
+  # A pull request's `test` run finished (publish its build if the label is on), or its label was
+  # put on or taken off or it was closed (test-build-event.yml). GitHub doesn't run
+  # `pull_request_target` on this public repository, so label events come this way.
   workflow_run:
-    workflows: [test]
+    workflows: [test, test build event]
     types: [completed]
-  # The label put on (publish) or taken off, or the pull request closed (remove).
-  pull_request_target:
-    types: [labeled, unlabeled, closed]
 
 permissions:
   contents: write       # the pre-release and its tag
@@ -24,14 +23,10 @@ permissions:
   actions: read         # the build's run and artifact
 
 jobs:
-  # Which pull request the event is about (and, for a label put on, the commit it approves).
+  # Which pull request the finished run is about.
   resolve:
     # Only this repository's own runs: a fork's copy of this workflow has nothing to publish to.
-    if: >-
-      github.repository == 'traidy2222/FasterMP' && (
-        github.event_name == 'workflow_run' ||
-        github.event.action == 'closed' ||
-        github.event.label.name == 'test-build')
+    if: github.repository == 'traidy2222/FasterMP'
     runs-on: ubuntu-latest
     outputs:
       pr: ${{ steps.which.outputs.pr }}
