@@ -403,6 +403,70 @@ pub(super) fn inspect_mod_comp(car: Guid) -> Option<ModCompSnapshot> {
     })
 }
 
+fn read_version_at(base: usize, entity: usize) -> Option<(u32, u32)> {
+    if bytes::<1>(entity.checked_add(OFF_ENTITY_TYPE)?)? != [2] {
+        return None;
+    }
+    let class_byte = bytes::<1>(entity.checked_add(OFF_VEH_CLASS_BYTE)?)?[0];
+    let veh_type = ptr(entity.checked_add(OFF_ENTITY_MODEL_INFO)?)
+        .and_then(|mi| mi.checked_add(OFF_MODEL_INFO_VEH_TYPE))
+        .and_then(bytes::<1>)
+        .map(|b| b[0]);
+    if !is_road_or_bike_raw(veh_type, Some(class_byte)) {
+        return None;
+    }
+    let id = u32::from_le_bytes(bytes(entity.checked_add(OFF_ENTITY_ID)?)?);
+    let stride = u32::from_le_bytes(bytes(base.checked_add(0x0abb_dfe4)?)?);
+    let map = ptr(base.checked_add(0x0abb_dff0)?)?;
+    let slot = index_in_map(id, stride)?.checked_mul(2)?;
+    let idx = u16::from_le_bytes(bytes(map.checked_add(slot)?)?);
+    if idx == u16::MAX {
+        return None;
+    }
+    let desc = ptr(base.checked_add(0x0abb_e000)?)?;
+    let array = ptr(desc.checked_add(0x1e0)?)?;
+    let size = usize::from_le_bytes(bytes(desc.checked_add(0x1e8)?)?);
+    if size < MOD_COMP_MIN_SIZE {
+        return None;
+    }
+    let comp = array.checked_add((idx as usize).checked_mul(size)?)?;
+    let kit = u32::from_le_bytes(bytes(comp.checked_add(OFF_MOD_COMP_KIT)?)?);
+    let preset = u32::from_le_bytes(bytes(comp.checked_add(OFF_MOD_COMP_PRESET)?)?);
+    Some((preset, kit))
+}
+
+/// Cheap read-only `(preset, kit)` for a road/bike vehicle's `CVehicleModComp`,
+/// skipping the fitted parts array. Returns `None` on unsupported builds,
+/// non-road vehicles, or vehicles without a mod component.
+pub(super) fn vehicle_version(car: Guid) -> Option<(u32, u32)> {
+    if car.low == 0 {
+        return None;
+    }
+    let base = crate::pool::title()?;
+    if !looks_supported() {
+        return None;
+    }
+    let words = GuidWords([car.low, car.high]);
+    // Same native lock and Guid-by-reference resolver as `inspect_mod_comp`.
+    // Zero heap allocation, logging, or callbacks under lock.
+    unsafe {
+        let lock: extern "system" fn(usize) = std::mem::transmute(base.checked_add(LOCK)?);
+        let unlock: extern "system" fn(usize) = std::mem::transmute(base.checked_add(UNLOCK)?);
+        let resolve: extern "system" fn(*const GuidWords) -> usize =
+            std::mem::transmute(base.checked_add(RESOLVE)?);
+        let token = base.checked_add(NATIVE_LOCK)?;
+        lock(token);
+        let entity = resolve(&words);
+        let result = if entity < 0x10000 {
+            None
+        } else {
+            read_version_at(base, entity)
+        };
+        unlock(token);
+        result
+    }
+}
+
 #[cfg(test)]
 mod looks_class_tests {
     use super::is_road_or_bike_raw;
