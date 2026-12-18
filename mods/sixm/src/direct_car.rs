@@ -98,6 +98,8 @@ const MOST_SCRIPT_CARS: u32 = 100;
 /// Places the copies of traffic and parked cars leave free, for the cars
 /// players drive and spawn.
 const KEPT_FOR_PLAYERS: u32 = 20;
+/// The places copies of other games' street and parked cars may take.
+pub(crate) const BACKGROUND_ROOM: u32 = MOST_SCRIPT_CARS - KEPT_FOR_PLAYERS;
 /// The cars of scripts there are, and the creation manager, whose +0x64
 /// counts those on their way.
 const CARS_OF_SCRIPTS: usize = 0xA4A_CA50;

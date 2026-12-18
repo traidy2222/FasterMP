@@ -93,10 +93,11 @@ pub fn report(view: Option<&View>) -> String {
     with(|s| {
         let c = &s.counters;
         format!(
-            "trafficcars: switch={} negotiated={neg} owned={owned} pending={} {}",
+            "trafficcars: switch={} negotiated={neg} owned={owned} pending={} {}; {}",
             if on { "on" } else { "off" },
             s.pending.len(),
             c.summary(false),
+            crate::background_room::report(),
         )
     })
 }

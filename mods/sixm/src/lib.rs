@@ -86,6 +86,7 @@ mod noclip;
 mod arrival;
 mod npcs;
 mod traffic_vehicles;
+mod background_room;
 mod map_visibility;
 mod live_pause;
 mod nui;

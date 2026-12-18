@@ -727,8 +727,10 @@ fn workload(index:usize){WORK[index].fetch_add(1,std::sync::atomic::Ordering::Re
 /// `site` is a car read on the spot; `site_noread` no answer to the search,
 /// `site_nocoords` a car found whose place could not be read.
 /// `full`: the places left are kept for players' cars.
-const GATES:[&str;11]=["model","someone","site","own_car","one_at_a_time","budget","pool","refused","site_noread","site_nocoords","full"];
-static GATE:[std::sync::atomic::AtomicU32;11]=[const {std::sync::atomic::AtomicU32::new(0)};11];
+/// `reserve`: a parked copy held back from the places kept for moving ones
+/// (`background_room`).
+const GATES:[&str;12]=["model","someone","site","own_car","one_at_a_time","budget","pool","refused","site_noread","site_nocoords","full","reserve"];
+static GATE:[std::sync::atomic::AtomicU32;12]=[const {std::sync::atomic::AtomicU32::new(0)};12];
 fn gate(i:usize){GATE[i].fetch_add(1,std::sync::atomic::Ordering::Relaxed);}
 
 /// The shared car-request budget: (last request, last background one, a
@@ -766,6 +768,9 @@ pub(crate) fn vehicle_turn_open(key: VehicleKey, background: bool) -> bool {
     // The title makes at most 100 cars for scripts. Copies of the street's
     // once took them all, and no player's car could appear any more.
     if (background || matches!(key, VehicleKey::Npc(_))) && !crate::direct_car::room_for_street_cars() { gate(10); return false; }
+    // Parked copies leave the last places to moving ones (background_room).
+    if background && crate::background_room::class_of(key) == Some(crate::background_room::Class::Parked)
+        && !crate::background_room::parked_room_open() { gate(11); return false; }
     let pending = blocking_pending(&awaited(), crate::direct_car::available(), priority(key));
     let mut last = LAST_CAR.lock().unwrap_or_else(|e| e.into_inner());
     let waiting = last.2.is_some_and(|at| at.elapsed() < Duration::from_secs(1));
@@ -4172,7 +4177,15 @@ fn drive_slot_with_player(m:&Mod,slot:&mut Slot,key:Option<VehicleKey>,model:u64
             // there gives way. A friend's game held back every spawned car
             // for a car or a person on its spot (2026-12-11).
             // The budget first: it costs nothing, the searches below do.
-            if vehicle && let Some(key) = key && !vehicle_turn_open(key, background) { gate(5); return; }
+            if vehicle && let Some(key) = key && !vehicle_turn_open(key, background) {
+                // A moving copy turned away for want of room asks a farther
+                // ambient copy to give way (objects::make_moving_room).
+                if (background || matches!(key, VehicleKey::Npc(_))) && !crate::direct_car::room_for_street_cars() {
+                    crate::background_room::note_room_wait(key, at);
+                }
+                gate(5);
+                return;
+            }
             let overdue = vehicle && !story_vehicle && manual_overdue(key);
             if vehicle && !overdue && someone_at(m, at, 3.0, driver) { gate(1); return; }
             let site = if vehicle { world::closest_vehicle_read(m, at, 2.5, 0) } else { Some(None) };
