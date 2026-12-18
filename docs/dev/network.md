@@ -29,8 +29,8 @@ An object's zone follows its owner. The server tracks ownership; a client simula
 | Scope | Bound at this revision |
 | --- | --- |
 | Hello / ordinary reliable body | 4 KiB / 1 MiB |
-| Resource file paths plus text, per bundle | 6 MiB |
-| Inline bundle threshold / separate bundle message ceiling | 768 KiB / 12 MiB |
+| Resource file paths plus text, per bundle | 24 MiB |
+| Inline bundle threshold / separate bundle message ceiling | 768 KiB / 48 MiB |
 | Pose / voice payload constants (`MAX_POSE`, `MAX_VOICE`) | 1,100 / 400 bytes |
 | Vehicle appearance parts | 64 |
 | Per-player object, shared NPC and parked-car limits | 16, 96 and 96 respectively |

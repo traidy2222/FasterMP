@@ -9,7 +9,8 @@ const MAX_FILES: usize = sixm_script::content::MAX_MODELS;
 const MAX_BYTES: usize = sixm_script::content::MAX_MODEL_BYTES;
 const MAX_PARTS: usize = 64;
 const MAX_CORNERS: usize = 65_535;
-const MAX_FACES: usize = 131_072;
+/// What one grown part can hold in the game (16-bit cluster starts).
+const MAX_FACES: usize = 65_535;
 const MAX_STOCK: u32 = 16 * 1024 * 1024;
 
 #[derive(Deserialize)]
@@ -52,7 +53,7 @@ fn check(p: &Part) -> Result<(), &'static str> {
         return Err("low/high must be a finite box");
     }
     if !(3..=MAX_CORNERS).contains(&p.corners.len()) || !(1..=MAX_FACES).contains(&p.faces.len()) {
-        return Err("expected 3..65535 corners and 1..131072 faces");
+        return Err("expected 3..65535 corners and 1..65535 faces (what one part can hold in the game)");
     }
     for c in &p.corners {
         // Outside the stock part's box a part goes in grown, with a box of its own (the player's
@@ -114,7 +115,7 @@ pub(super) fn load(dir: &Path, m: &Manifest) -> Result<BTreeMap<String, String>,
     let mut files = BTreeMap::new();
     let mut remaining = MAX_BYTES;
     for p in &m.models {
-        let bytes = super::bounded_file(dir, p, remaining, "models exceed 2 MiB per resource")
+        let bytes = super::bounded_file(dir, p, remaining, "models exceed 16 MiB per resource")
             .map_err(|e| format!("{p}: {e}"))?;
         remaining -= bytes.len();
         let text = String::from_utf8(bytes).map_err(|e| format!("{p}: {e}"))?;

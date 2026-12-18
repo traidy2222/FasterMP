@@ -10,8 +10,8 @@ pub const INDEX: &str = ".sixm-content-v1";
 pub const MAX_MAPS: usize = 16;
 pub const MAX_MAP_BYTES: usize = 512 * 1024;
 /// Model files: at most this many and this many bytes per resource.
-pub const MAX_MODELS: usize = 8;
-pub const MAX_MODEL_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_MODELS: usize = 16;
+pub const MAX_MODEL_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]

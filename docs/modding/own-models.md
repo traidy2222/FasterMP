@@ -10,7 +10,7 @@ Tested in the game: six kiosks along the shore showed a diamond instead, from th
 
 - **Can:** change the position and the normal of every corner, and which corners make each
   triangle. A shape can have **any number of corners and triangles**, more or fewer than the
-  stock part (up to about 65,000 each per part, and the 2 MiB file limit), and **as large as you
+  stock part (up to about 65,000 each per part, and the 16 MiB limit per resource), and **as large as you
   like** (within 1000 m of the part's origin).
   - When the game's table for the part can be found, the shape goes in **grown**. FasterMP
     makes whole blocks of its own, with clusters of its own, and the game copies them into memory
@@ -83,7 +83,7 @@ A model file is the list entry from step 2 plus your shape, as JSON:
 
 - `corners` holds each corner's position and unit normal. `low`/`high` is the stock part's box (from `models watch`); corners may go outside it (the part then goes in grown). `faces` lists
   three corner numbers per triangle.
-- Limits: up to 8 files and 2 MiB per resource, and 64 parts per file. A part can have more
+- Limits: up to 16 files and 16 MiB per resource (older games: 8 files and 2 MiB, and they use no model of a resource over that), and 64 parts per file. A part can have more
   corners and triangles than the stock part when it goes in grown (see above).
 - The server checks every file before the resource starts, and every player's game checks it
   again.
