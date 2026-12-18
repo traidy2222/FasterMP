@@ -910,15 +910,6 @@ Made from FasterMP's own client functions, with their limits. The ones that chan
 | `IsWaypointActive` | none | Boolean: `waypoint()` gives a point. | `IsWaypointActive()` |
 | `GetFirstBlipInfoId` | `sprite` | For sprite 8, a handle standing for the waypoint while there is one; otherwise 0. `DoesBlipExist` and `RemoveBlip` (takes the waypoint off) know it. | `local b = GetFirstBlipInfoId(8)` |
 | `GetBlipInfoIdCoord` | `blip` | The waypoint's vector3 from `waypoint()` for its handle. Another blip that exists raises (its place isn't known here); one that doesn't gives a zero vector. | `GetBlipInfoIdCoord(GetFirstBlipInfoId(8))` |
-| `RequestModel` | `m` | Void, does nothing: a model is there when asked for. | `RequestModel(m)` |
-| `HasModelLoaded` | `m` | Always true, so a script's wait for a load ends. Whether the model exists isn't known: `IsModelValid` and `IsModelInCdimage` stay missing, and what the script does with the model is checked as usual. | `while not HasModelLoaded(m) do Wait(0) end` |
-| `SetModelAsNoLongerNeeded` | `m` | Void, does nothing. | `SetModelAsNoLongerNeeded(m)` |
-| `RequestAnimDict` | `name` | Void, does nothing. | `RequestAnimDict(name)` |
-| `HasAnimDictLoaded` | `name` | Always true. | `HasAnimDictLoaded(name)` |
-| `RemoveAnimDict` | `name` | Void, does nothing. | `RemoveAnimDict(name)` |
-| `RequestStreamedTextureDict` | `name` | Void, does nothing. | `RequestStreamedTextureDict(name)` |
-| `HasStreamedTextureDictLoaded` | `name` | Always true. | `HasStreamedTextureDictLoaded(name)` |
-| `SetStreamedTextureDictAsNoLongerNeeded` | `name` | Void, does nothing. | `SetStreamedTextureDictAsNoLongerNeeded(name)` |
 | `IsControlPressed` | `group, control` | Boolean: the key GTA V gives `control` on a keyboard by default is held (38 and 51 `E`, 166 `F5`, 172 the up arrow, ...). False for a mouse control, an unknown number, or while the chat, console or a page has the keys. | `IsControlPressed(0, 21)` |
 | `IsControlJustPressed` | `group, control` | Boolean: that key went down this frame. | `IsControlJustPressed(0, 38)` |
 | `IsControlJustReleased` | `group, control` | Boolean: that key went up, seen one frame after. | `IsControlJustReleased(0, 38)` |
@@ -927,7 +918,7 @@ Made from FasterMP's own client functions, with their limits. The ones that chan
 | `IsDisabledControlJustPressed` | `group, control` | As `IsControlJustPressed`. | `IsDisabledControlJustPressed(0, 38)` |
 | `IsDisabledControlJustReleased` | `group, control` | As `IsControlJustReleased`. | `IsDisabledControlJustReleased(0, 38)` |
 | `IsDisabledControlReleased` | `group, control` | As `IsControlReleased`. | `IsDisabledControlReleased(0, 38)` |
-| `DisableControlAction` | `group, control` | Void. `input.block` for jump (22), enter (23), attack (24, 257), aim (25), punch (140-142, 263, 264) and the weapon wheel (37), kept while the script asks every frame and given back a frame after it stops. Other controls stay on. | `DisableControlAction(0, 24, true)` |
+| `DisableControlAction` | `group, control` | Void. `input.block` for jump (22), enter (23), attack (24, 257), aim (25), punch (140-142, 263, 264) and the weapon wheel (37), kept while the script asks every frame and given back a frame after it stops. Other controls stay on. A third argument of `false` asks for nothing, so a menu can pass whether it is open. | `DisableControlAction(0, 24, true)` |
 | `EnableControlAction` | `group, control` | Void. Gives a block from `DisableControlAction` back at once. | `EnableControlAction(0, 24, true)` |
 
 ## Logical areas (native Luau server only)

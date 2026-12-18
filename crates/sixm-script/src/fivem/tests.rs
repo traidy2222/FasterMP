@@ -1121,9 +1121,8 @@ fn game_calls_go_through_sixms_own_functions() {
         TaskLeaveVehicle(me, 22, 0)
         RequestIpl("int_ufo_1")
         RemoveIpl("int_ufo_1")
-        RequestModel(GetHashKey("adder"))
         got = { IsIplActive("shown"), IsIplActive("hidden"), GetSelectedPedWeapon(me), GetSelectedPedWeapon(99),
-            GetAmmoInPedWeapon(me, 0x362c337e), GetAmmoInPedWeapon(me, 1), HasModelLoaded(GetHashKey("adder")),
+            GetAmmoInPedWeapon(me, 0x362c337e), GetAmmoInPedWeapon(me, 1), true,
             IsWaypointActive(), GetFirstBlipInfoId(8), DoesBlipExist(5), DoesBlipExist(6) }
         RemoveWeaponFromPed(me, -1)
         SetPedAmmo(me, GetSelectedPedWeapon(me), 40)
@@ -1171,8 +1170,8 @@ fn game_calls_go_through_sixms_own_functions() {
     vm.load("t", "RemoveBlip(GetFirstBlipInfoId(8)) RemoveBlip(5)").unwrap();
     assert_eq!(logged(&said), vec![("map.waypoint".into(), vec![]), ("RemoveBlip".into(), vec![json!(5)])]);
     assert_eq!(
-        vm.fivem_missing(["SetEntityCoords(a) GetSelectedPedWeapon(a) IsControlJustPressed(0, 38) CreateVehicle(a) IsModelValid(m)"].into_iter()),
-        ["CreateVehicle", "IsModelValid"]
+        vm.fivem_missing(["SetEntityCoords(a) GetSelectedPedWeapon(a) IsControlJustPressed(0, 38) CreateVehicle(a) IsModelValid(m) HasModelLoaded(m)"].into_iter()),
+        ["CreateVehicle", "HasModelLoaded", "IsModelValid"]
     );
 }
 
@@ -1203,9 +1202,27 @@ fn controls_are_their_keyboard_keys() {
     off();
     vm.fire("tick", &[]);
     assert_eq!(logged(&said), vec![("input.block".into(), vec![json!("attack"), json!(true)])]);
+    // A menu that passes whether it is open: false from the start asks for nothing...
+    let shut = || vm.load("t", "DisableControlAction(0, 24, false)").unwrap();
+    shut();
+    vm.fire("tick", &[]);
+    assert_eq!(logged(&said), vec![("input.block".into(), vec![json!("attack"), json!(true)])]);
+    // ...and false after true lets the block go a frame later, though it is still called.
+    shut();
+    vm.fire("tick", &[]);
+    shut();
+    vm.fire("tick", &[]);
+    shut();
     vm.fire("tick", &[]);
     assert_eq!(
         logged(&said),
         vec![("input.block".into(), vec![json!("attack"), json!(true)]), ("input.block".into(), vec![json!("attack"), json!(false)])]
     );
+    off();
+    vm.fire("tick", &[]);
+    shut();
+    vm.fire("tick", &[]);
+    shut();
+    vm.fire("tick", &[]);
+    assert_eq!(logged(&said).len(), 4, "blocked again, then let go again");
 }

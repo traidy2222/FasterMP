@@ -1137,16 +1137,6 @@ do
         function IsWaypointActive() return sixm_waypoint() ~= nil end
     end
 
-    -- Loading a model, an animation or a texture is the game's business here:
-    -- a script's wait for a load ends at once. Whether a model or a set of
-    -- animations exists isn't known, so IsModelValid and its kin stay missing,
-    -- and the calls that use one are checked as usual.
-    local function no() end
-    local function yes() return true end
-    RequestModel, SetModelAsNoLongerNeeded, HasModelLoaded = no, no, yes
-    RequestAnimDict, RemoveAnimDict, HasAnimDictLoaded = no, no, yes
-    RequestStreamedTextureDict, SetStreamedTextureDictAsNoLongerNeeded, HasStreamedTextureDictLoaded = no, no, yes
-
     if sixm_input then
         -- Controls: a GTA V control number stands for the key it has by default
         -- on a keyboard. A control on the mouse, or one sixm has no key for, is
@@ -1208,7 +1198,10 @@ do
             [142] = "punch", [257] = "attack", [263] = "punch", [264] = "punch", [37] = "wheel" }
         local blocked, asked = {}, {}
         if sixm_input.block then
-            function DisableControlAction(_, control)
+            -- `disable` false (a menu passing whether it is open) asks for
+            -- nothing: a block it made goes a frame later as usual.
+            function DisableControlAction(_, control, disable)
+                if disable == false then return end
                 local name = BLOCKS[tonumber(control) or -1]
                 if not name then return end
                 asked[name] = true
