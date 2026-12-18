@@ -654,6 +654,101 @@ local function player_id(id)
     return if n and n >= 0 and n <= 0xffffffff and n % 1 == 0 then n else nil
 end
 
+-- state bags --------------------------------------------------------------
+
+-- A player's state bag (`Player(id).state`, `LocalPlayer.state`) is sixm's
+-- player data. What a server script sets replicated (`state.key = v` is) goes
+-- to every game, as `player_data.set` sends it, and every resource on the
+-- server reads it. What it sets not replicated stays in this resource: no
+-- game sees it, as in FiveM. A game's own sets stay in that game.
+-- `GlobalState` and entities' bags are not here yet.
+do
+    local sixm_data, own = player_data, me
+    local handlers, cookie, kept, said = {}, 0, {}, false
+
+    local function changed(bag, key, value, replicated)
+        for _, h in table.clone(handlers) do
+            if (h.key == nil or h.key == "" or h.key == key) and (h.bag == nil or h.bag == "" or h.bag == bag) then
+                spawn("state bag change", source, h.f, bag, key, value, 0, replicated)
+            end
+        end
+    end
+    function AddStateBagChangeHandler(key, bag, f)
+        if raw_type(f) ~= "function" then error("AddStateBagChangeHandler: a function is needed", 2) end
+        cookie += 1
+        handlers[cookie] = { key = key, bag = bag, f = f }
+        return cookie
+    end
+    function RemoveStateBagChangeHandler(c) handlers[c] = nil end
+
+    local function read(id, key)
+        if id == nil then return nil end
+        local here = kept[id] and kept[id][key]
+        if here ~= nil then return here end
+        return if sixm_data then revive(sixm_data.get(id, key)) else nil
+    end
+    local function write(id, key, value, replicated)
+        if id == nil then return end
+        key = tostring(key)
+        replicated = replicated == true
+        if replicated and SIDE_SERVER and sixm_data then
+            if kept[id] then kept[id][key] = nil end
+            sixm_data.set(id, key, if value == nil then nil else clean(value))
+        else
+            if replicated and not said then
+                said = true
+                sixm_print("state bags: a game's own changes stay in that game here")
+            end
+            replicated = false
+            kept[id] = kept[id] or {}
+            kept[id][key] = value
+        end
+        changed(`player:{id}`, key, value, replicated)
+    end
+    local function bag(id)
+        return setmetatable({}, {
+            __index = function(_, key)
+                if key == "set" then
+                    return function(_, k, v, replicated) write(id, k, v, replicated) end
+                end
+                return read(id, key)
+            end,
+            __newindex = function(_, key, value) write(id, key, value, SIDE_SERVER) end,
+        })
+    end
+    local players = {}
+    function Player(id)
+        local n = player_id(id)
+        local p = n and players[n]
+        if not p then
+            p = { state = bag(n) }
+            if n then players[n] = p end
+        end
+        return p
+    end
+    function GetPlayerFromStateBagName(name)
+        local n = raw_type(name) == "string" and name:match("^player:(%d+)$")
+        return if n then tonumber(n) else 0
+    end
+    function GetStateBagValue(name, key)
+        local n = raw_type(name) == "string" and name:match("^player:(%d+)$")
+        return if n then read(tonumber(n), key) else nil
+    end
+
+    -- The game's own player.
+    LocalPlayer = if SIDE_SERVER then nil else setmetatable({}, {
+        __index = function(_, k)
+            if k ~= "state" then return nil end
+            local m = own and own()
+            return Player(if m then m.id else -1).state
+        end,
+    })
+    -- What the server's scripts set, as it reaches this game.
+    if not SIDE_SERVER and sixm_data then
+        sixm_on("player_data", function(id, key, value) changed(`player:{id}`, key, revive(value), true) end)
+    end
+end
+
 if SIDE_SERVER then
     local sixm_players, sixm_player, sixm_kick, sixm_admin = players, player, kick, is_admin
     players, player, kick = nil, nil, nil

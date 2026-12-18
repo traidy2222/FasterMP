@@ -36,6 +36,11 @@ fn vm(server: bool, info: &Info) -> (Vm, Said) {
 
 /// The same, a resource of another name, found by the others in `calls`.
 fn vm_named(name: &str, server: bool, info: &Info, calls: Option<&crate::Calls>) -> (Vm, Said) {
+    vm_with(name, server, info, calls, |_, _| {})
+}
+
+/// The same, with `before` giving the VM more of the host before the layer starts.
+fn vm_with(name: &str, server: bool, info: &Info, calls: Option<&crate::Calls>, before: impl FnOnce(&Vm, &Said)) -> (Vm, Said) {
     let vm = Vm::new(
         name,
         Limits {
@@ -105,6 +110,7 @@ fn vm_named(name: &str, server: bool, info: &Info, calls: Option<&crate::Calls>)
         Ok(())
     })
     .unwrap();
+    before(&vm, &said);
     vm.enable_fivem(info).unwrap();
     (vm, said)
 }
@@ -214,6 +220,86 @@ fn nested_events_keep_their_own_cancellation() {
         assert_eq!(vm.eval("return resumed").unwrap(), json!(true));
         vm.load_fivem("clean.lua", "assert(TriggerEvent('clean') and not WasEventCanceled())").unwrap();
     }
+}
+
+/// sixm's player data as a host keeps it, each set written down.
+const PLAYER_DATA: &str = r#"
+local store = {}
+player_data = {
+    set = function(id, k, v) __log("player_data.set", id, k, v) store[id .. "/" .. k] = v return true end,
+    get = function(id, k) return store[id .. "/" .. k] end,
+}
+"#;
+
+fn data_vm(server: bool) -> (Vm, Said) {
+    vm_with("radar", server, &Info::default(), None, |vm, said| {
+        let s = said.clone();
+        vm.function("", "__log", move |lua, (name, args): (String, Variadic<Value>)| {
+            s.borrow_mut().push((name, to_json(lua, args)?));
+            Ok(())
+        })
+        .unwrap();
+        vm.load("data", PLAYER_DATA).unwrap();
+    })
+}
+
+/// A player's state bag is their player data: replicated sets go out, the
+/// rest stay in the resource, and handlers hear both.
+#[test]
+fn a_players_state_bag_is_their_player_data() {
+    let (vm, said) = data_vm(true);
+    vm.load_fivem(
+        "s.lua",
+        r#"
+        heard = {}
+        AddStateBagChangeHandler("job", nil, function(bag, key, value, _, replicated)
+            heard[#heard + 1] = { bag, key, value, replicated, GetPlayerFromStateBagName(bag) }
+        end)
+        local other = AddStateBagChangeHandler(nil, "player:4", function() heard[#heard + 1] = "wrong" end)
+        RemoveStateBagChangeHandler(other)
+        Player(3).state.job = "police"
+        Player("3").state:set("cash", { 1, 2 }, true)
+        Player(3).state:set("secret", 5, false)
+        Player(-1).state.job = "nobody"
+        got = { Player(3).state.job, Player(3).state.cash[2], Player(3).state.secret, Player(-1).state.job == nil,
+            GetStateBagValue("player:3", "job"), GetStateBagValue("player:x", "job") == nil, GetPlayerFromStateBagName("global") }
+        "#,
+    )
+    .unwrap();
+    assert!(run_for(&vm, 3).is_empty());
+    assert_eq!(vm.eval("return got").unwrap(), json!(["police", 2, 5, true, "police", true, 0]));
+    assert_eq!(vm.eval("return heard").unwrap(), json!([["player:3", "job", "police", true, 3]]));
+    let sets: Vec<_> = said.borrow().iter().filter(|(x, _)| x == "player_data.set").cloned().collect();
+    assert_eq!(
+        sets,
+        vec![
+            ("player_data.set".into(), vec![json!(3), json!("job"), json!("police")]),
+            ("player_data.set".into(), vec![json!(3), json!("cash"), json!([1, 2])]),
+        ]
+    );
+}
+
+/// A game reads its own bag and the others' as the server set them, and
+/// hears the server's changes; its own sets stay in it.
+#[test]
+fn a_game_hears_the_servers_changes_to_state_bags() {
+    let (vm, said) = data_vm(false);
+    vm.load("t", "player_data.set(7, 'job', 'medic') player_data.set(8, 'pos', {x = 1, y = 2, z = 3})").unwrap();
+    vm.load_fivem(
+        "c.lua",
+        r#"
+        heard = {}
+        AddStateBagChangeHandler("", "", function(bag, key, value, _, replicated) heard[#heard + 1] = { bag, key, value, replicated } end)
+        LocalPlayer.state:set("mood", "calm", true)
+        got = { LocalPlayer.state.job, Player(8).state.pos.y, type(Player(8).state.pos), LocalPlayer.state.mood }
+        "#,
+    )
+    .unwrap();
+    assert!(vm.fire("player_data", &[json!(8), json!("job"), json!("taxi")]).is_empty());
+    assert!(run_for(&vm, 3).is_empty());
+    assert_eq!(vm.eval("return got").unwrap(), json!(["medic", 2, "vector3", "calm"]));
+    assert_eq!(vm.eval("return heard").unwrap(), json!([["player:7", "mood", "calm", false], ["player:8", "job", "taxi", true]]));
+    assert_eq!(said.borrow().iter().filter(|(x, _)| x == "player_data.set").count(), 2, "only the test's own sets");
 }
 
 #[test]

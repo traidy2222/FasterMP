@@ -646,6 +646,18 @@ KVP is separate from `store`. Keep the serialized map within 1 MiB. NoSync names
 | `norm` | `v` | Unit vector or unchanged zero vector. | `norm(v)` |
 | `cross` | `a, b` | 3-vector cross product; needs x,y,z. | `cross(a,b)` |
 
+### State bags
+
+A player's state bag is their [player data](#server): `Player(id).state` and `LocalPlayer.state` read and write `player_data`. A server script's replicated set (and every `state.key = value` on the server) is `player_data.set`, so every game gets it and every resource on the server reads it, within its limits (keys of 1 to 64 bytes, values JSON up to 8 KiB, 64 keys a player). A set that is not replicated stays in the resource that made it. A game's own sets stay in that game, replicated or not: they are never sent to the server. Values are copies: change a table, then set it again. In a game, `LocalPlayer.state` is the game's own player's bag, `Player(<own id>).state`. `GlobalState` and entities' bags (`Entity(e).state`) are not available yet.
+
+| Function | Arguments | Result and limits | Example |
+|---|---|---|---|
+| `Player` | `id` | `{state = bag}` for player `id` (a number or its text). A bag reads `bag.key`, writes `bag.key = value` (replicated on the server, kept in the game on a game) or `bag:set(key, value, replicated)`. An id that is no player gives a bag that reads nil and keeps nothing. | `Player(source).state.job = "police"` |
+| `AddStateBagChangeHandler` | `key, bag, fn` | Cookie. `fn(bag, key, value, 0, replicated)` runs on each set this resource makes, and in a game for every change the server's scripts make to any player's data (`player_data` event), `replicated` true. `key` and `bag` (`"player:<id>"`) filter; nil or `""` is any. The server hears only its own resource's sets. | `AddStateBagChangeHandler("job", nil, fn)` |
+| `RemoveStateBagChangeHandler` | `cookie` | Void. | `RemoveStateBagChangeHandler(c)` |
+| `GetPlayerFromStateBagName` | `bag` | The id in `"player:<id>"`, else 0. | `GetPlayerFromStateBagName(bag)` |
+| `GetStateBagValue` | `bag, key` | A player bag's value, else nil. | `GetStateBagValue("player:3", "job")` |
+
 ### Server players
 
 | Function | Arguments | Result and limits | Example |
