@@ -85,6 +85,51 @@ pub(crate) enum EvictCaller {
     Moving,
 }
 
+/// Result of checking a caller's eviction allowance without consuming budget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Allowance {
+    Count(usize),
+    /// Caller's own per-window scan cooldown has not elapsed.
+    Cooldown,
+    /// Scan cooldown elapsed, but the shared eviction budget is exhausted.
+    BudgetExhausted,
+}
+
+/// Per-interval refusal and special-eviction counts since the last logged line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RefusalCounters {
+    /// Refused because at least one seat read as occupied.
+    pub seats_occ: u64,
+    /// Refused because seat occupancy read as unreadable.
+    pub seats_unread: u64,
+    /// Refused because the copy read as attached (or towing a trailer).
+    pub attach: u64,
+    /// Refused because attachment status read as unreadable.
+    pub attach_unread: u64,
+    /// Refused because a remote occupant was inside or in the protection window.
+    pub remote_occ: u64,
+    /// Refused because the shared eviction budget was exhausted.
+    pub budget: u64,
+    /// Skipped because `in_flight` covered all waiting moving cars.
+    pub inflight: u64,
+    /// Evictions allowed through the unreadable parked-copy fallback rule.
+    pub unread_ok: u64,
+    /// Evictions performed by `make_traffic_room` (separate from `make_moving_room`).
+    pub traf_evict: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Refusal {
+    SeatsOcc,
+    SeatsUnread,
+    Attach,
+    AttachUnread,
+    RemoteOcc,
+    Budget,
+    InFlight,
+    UnreadOk,
+}
+
 /// Shared rolling per-window eviction budget across `make_traffic_room` and
 /// `make_moving_room` (leaving `make_room` separate for players' own cars).
 #[derive(Default)]
@@ -149,6 +194,8 @@ struct State {
     script_cars_cache: Option<(Instant, Option<u32>)>,
     counters: Counters,
     last_logged: Counters,
+    refusals: RefusalCounters,
+    traffic_room_evicted: u64,
     last_log_at: Option<Instant>,
 }
 
@@ -163,19 +210,66 @@ pub(crate) fn clear() {
     with(|s| *s = State::default());
 }
 
+fn evict_allowance_in(s: &mut State, now: Instant, caller: EvictCaller, max_per_window: usize, window: Duration) -> Allowance {
+    let last = match caller {
+        EvictCaller::Traffic => s.traffic_last_scan,
+        EvictCaller::Moving => s.moving_last_scan,
+    };
+    if last.is_some_and(|t| now.saturating_duration_since(t) < window) {
+        return Allowance::Cooldown;
+    }
+    let n = s.evict_budget.remaining(now, max_per_window, window);
+    if n == 0 {
+        Allowance::BudgetExhausted
+    } else {
+        Allowance::Count(n)
+    }
+}
+
 /// How many evictions `caller` may perform right now under the shared
-/// per-window budget and its own scan cooldown. Does not consume either.
-pub(crate) fn evict_allowance(now: Instant, caller: EvictCaller, max_per_window: usize, window: Duration) -> usize {
+/// per-window budget and its own scan cooldown, distinguishing cooldown from
+/// an exhausted shared budget. Does not consume either.
+pub(crate) fn evict_allowance_detail(now: Instant, caller: EvictCaller, max_per_window: usize, window: Duration) -> Allowance {
+    with(|s| evict_allowance_in(s, now, caller, max_per_window, window))
+}
+
+fn take_log_lines(s: &mut State, now: Instant) -> Option<(String, String)> {
+    let changed = s.counters != s.last_logged || s.refusals != RefusalCounters::default();
+    if !s.active || !changed || s.last_log_at.is_some_and(|t| now.saturating_duration_since(t) < LOG_EVERY) {
+        return None;
+    }
+    s.last_log_at = Some(now);
+    s.last_logged = s.counters;
+    let main = summary(&s.counters);
+    let refusals = refusals_summary(&s.refusals);
+    s.refusals = RefusalCounters::default();
+    Some((main, refusals))
+}
+
+/// Counts one eviction refusal or fallback-allowed event for the current log interval.
+pub(crate) fn note_refusal(kind: Refusal) {
+    with(|s| match kind {
+        Refusal::SeatsOcc => s.refusals.seats_occ += 1,
+        Refusal::SeatsUnread => s.refusals.seats_unread += 1,
+        Refusal::Attach => s.refusals.attach += 1,
+        Refusal::AttachUnread => s.refusals.attach_unread += 1,
+        Refusal::RemoteOcc => s.refusals.remote_occ += 1,
+        Refusal::Budget => s.refusals.budget += 1,
+        Refusal::InFlight => s.refusals.inflight += 1,
+        Refusal::UnreadOk => s.refusals.unread_ok += 1,
+    });
+}
+
+/// Records evictions performed by `make_traffic_room`, counted separately from
+/// `make_moving_room`'s `evicted_traffic`.
+pub(crate) fn note_traffic_room_evictions(count: u64) {
+    if count == 0 {
+        return;
+    }
     with(|s| {
-        let last = match caller {
-            EvictCaller::Traffic => s.traffic_last_scan,
-            EvictCaller::Moving => s.moving_last_scan,
-        };
-        if last.is_some_and(|t| now.saturating_duration_since(t) < window) {
-            return 0;
-        }
-        s.evict_budget.remaining(now, max_per_window, window)
-    })
+        s.traffic_room_evicted += count;
+        s.refusals.traf_evict += count;
+    });
 }
 
 /// Marks that `caller` completed its entering-vehicle guard and scanned at `now`.
@@ -393,25 +487,44 @@ pub(crate) fn summary(c: &Counters) -> String {
     )
 }
 
-/// One line every 15 s at most while the rule applies and something changed.
+pub(crate) fn refusals_summary(r: &RefusalCounters) -> String {
+    format!(
+        "ev=background_room_refusals seats_occ={} seats_unread={} attach={} attach_unread={} remote_occ={} budget={} inflight={} unread_ok={} traf_evict={}",
+        r.seats_occ,
+        r.seats_unread,
+        r.attach,
+        r.attach_unread,
+        r.remote_occ,
+        r.budget,
+        r.inflight,
+        r.unread_ok,
+        r.traf_evict,
+    )
+}
+
+/// One line pair every 15 s at most while the rule applies and something changed.
+/// Refusal counters are deltas since the last logged line and reset after logging.
 pub(crate) fn maybe_log(m: &Mod, now: Instant) {
-    let line = with(|s| {
-        if !s.active || s.counters == s.last_logged || s.last_log_at.is_some_and(|t| now.saturating_duration_since(t) < LOG_EVERY) {
-            return None;
-        }
-        s.last_log_at = Some(now);
-        s.last_logged = s.counters;
-        Some(summary(&s.counters))
-    });
-    if let Some(line) = line {
-        m.log(&line);
-        crate::stats::event(line);
+    let lines = with(|s| take_log_lines(s, now));
+    if let Some((main, refusals)) = lines {
+        m.log(&main);
+        crate::stats::event(main);
+        m.log(&refusals);
+        crate::stats::event(refusals);
     }
 }
 
 /// The console's view (`trafficcars` with no argument).
 pub(crate) fn report() -> String {
-    with(|s| format!("{} active={}", summary(&s.counters), u8::from(s.active)))
+    with(|s| {
+        format!(
+            "{} active={} traffic_room_evicted={}; {}",
+            summary(&s.counters),
+            u8::from(s.active),
+            s.traffic_room_evicted,
+            refusals_summary(&s.refusals),
+        )
+    })
 }
 
 #[cfg(test)]
@@ -511,6 +624,74 @@ mod tests {
         assert!(line.chars().all(|ch| ch.is_ascii_alphanumeric() || "_=. -".contains(ch)), "{line}");
         assert!(line.contains("in_flight="));
         assert!(summary(&Counters::default()).contains("script_cars=unread"));
+
+        let r = RefusalCounters {
+            seats_occ: u64::MAX,
+            seats_unread: u64::MAX,
+            attach: u64::MAX,
+            attach_unread: u64::MAX,
+            remote_occ: u64::MAX,
+            budget: u64::MAX,
+            inflight: u64::MAX,
+            unread_ok: u64::MAX,
+            traf_evict: u64::MAX,
+        };
+        let rline = refusals_summary(&r);
+        assert!(rline.len() < 400, "len={} {rline}", rline.len());
+        assert!(rline.chars().all(|ch| ch.is_ascii_alphanumeric() || "_=. -".contains(ch)), "{rline}");
+    }
+
+    #[test]
+    fn evict_allowance_distinguishes_cooldown_from_exhausted_budget() {
+        let mut s = State::default();
+        let t0 = Instant::now();
+        let window = Duration::from_secs(1);
+        assert_eq!(evict_allowance_in(&mut s, t0, EvictCaller::Moving, 4, window), Allowance::Count(4));
+        s.moving_last_scan = Some(t0);
+        // Inside Moving's own window -> Cooldown (not BudgetExhausted).
+        assert_eq!(
+            evict_allowance_in(&mut s, t0 + Duration::from_millis(500), EvictCaller::Moving, 4, window),
+            Allowance::Cooldown
+        );
+        // Exhaust shared budget via Traffic at t0 + 100 ms.
+        s.evict_budget.spend(4, t0 + Duration::from_millis(100));
+        // After Moving's cooldown expires at t0 + 1 s, budget is still exhausted for 100 ms.
+        assert_eq!(
+            evict_allowance_in(&mut s, t0 + window, EvictCaller::Moving, 4, window),
+            Allowance::BudgetExhausted
+        );
+        // After the spent slots expire at t0 + 1.1 s, budget is available again.
+        assert_eq!(
+            evict_allowance_in(&mut s, t0 + Duration::from_millis(1100), EvictCaller::Moving, 4, window),
+            Allowance::Count(4)
+        );
+    }
+
+    #[test]
+    fn refusal_counters_track_deltas_and_reset_after_logging() {
+        let t0 = Instant::now();
+        let mut s = State { active: true, ..State::default() };
+        s.refusals = RefusalCounters {
+            seats_occ: 1,
+            seats_unread: 2,
+            attach: 3,
+            attach_unread: 4,
+            remote_occ: 5,
+            budget: 6,
+            inflight: 7,
+            unread_ok: 8,
+            traf_evict: 9,
+        };
+        s.traffic_room_evicted = 9;
+        let (main, refusals) = take_log_lines(&mut s, t0).expect("should emit lines");
+        assert!(main.contains("evicted_traffic=0"), "{main}");
+        assert_eq!(
+            refusals,
+            "ev=background_room_refusals seats_occ=1 seats_unread=2 attach=3 attach_unread=4 remote_occ=5 budget=6 inflight=7 unread_ok=8 traf_evict=9"
+        );
+        assert_eq!(s.refusals, RefusalCounters::default(), "deltas reset after logging");
+        assert_eq!(s.traffic_room_evicted, 9, "cumulative count preserved");
+        assert!(take_log_lines(&mut s, t0 + LOG_EVERY).is_none(), "no change -> no repeat");
     }
 
     #[test]
@@ -580,6 +761,8 @@ mod tests {
         s.moving_last_scan = Some(t0);
         s.script_cars_cache = Some((t0, Some(80)));
         s.counters.evicted_parked = 5;
+        s.refusals.seats_unread = 3;
+        s.traffic_room_evicted = 7;
         s = State::default();
         assert!(!s.active);
         assert!(s.parked.is_empty() && s.traffic.is_empty() && s.waiting.is_empty());
@@ -588,5 +771,7 @@ mod tests {
         assert!(s.traffic_last_scan.is_none() && s.moving_last_scan.is_none());
         assert!(s.script_cars_cache.is_none());
         assert_eq!(s.counters, Counters::default());
+        assert_eq!(s.refusals, RefusalCounters::default());
+        assert_eq!(s.traffic_room_evicted, 0);
     }
 }

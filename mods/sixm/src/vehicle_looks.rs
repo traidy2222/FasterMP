@@ -303,6 +303,10 @@ const POLICE_BASES: [(u64, u32, u32); 4] = [
     (0xe72c_8698_3fef_4c16, 0x5542_604e, 0x25a2_17e7), // Lowline
 ];
 
+pub(crate) fn is_police_model(model: u64) -> bool {
+    POLICE_BASES.iter().any(|&(m, _, _)| m == model)
+}
+
 fn base_preset(want: &VehicleLooks, have: &VehicleLooks) -> Option<u32> {
     if wants_preset(want, have) {
         return Some(want.preset);
@@ -445,22 +449,7 @@ fn snapshot_to_looks(model: u64, snap: &crate::paint_factory::ModCompSnapshot) -
 
 /// `Some(true)` when every seat reads empty, `Some(false)` when one is taken.
 fn seats_empty(m: &Mod, car: Guid) -> Option<bool> {
-    let count = m
-        .call(
-            n::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS,
-            &Args::new().guid(car),
-        )
-        .map(|r| r.int())
-        .and_then(crate::world::capped_passengers)?;
-    let mut unknown = false;
-    for seat in -1..count {
-        match crate::world::seat_occupant(m, car, seat) {
-            Some(None) => {}
-            Some(Some(_)) => return Some(false),
-            None => unknown = true,
-        }
-    }
-    (!unknown).then_some(true)
+    crate::world::all_seats_empty(m, car)
 }
 
 /// The only native the siren re-assert calls on a copy. The siren pattern
