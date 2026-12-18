@@ -190,8 +190,16 @@ static READY: Mutex<Vec<Ready>> = Mutex::new(Vec::new());
 /// The latest ask (a start or a stop) per resource: a worker's result for an older one is dropped.
 static ASKS: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
 static NEXT_ASK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-/// The workers still reading: joined before the mod goes.
-static WORKERS: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(Vec::new());
+/// Resources' model files waiting for the worker: owner, the ask's number, (path, text). One per
+/// resource: a newer start replaces the one waiting.
+type Job = (String, u64, Vec<(String, String)>);
+static JOBS: Mutex<std::collections::VecDeque<Job>> = Mutex::new(std::collections::VecDeque::new());
+/// The most resources waiting at once; past it the oldest wait is dropped, said.
+const MOST_JOBS: usize = 64;
+/// The one worker, while it runs: joined before the mod goes.
+static WORKER: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
+/// A worker takes jobs: set and cleared only with [`JOBS`] held, so no job waits without one.
+static RUNNING: AtomicBool = AtomicBool::new(false);
 
 fn ask(owner: Option<&str>) -> u64 {
     let n = NEXT_ASK.fetch_add(1, AcqRel);
@@ -211,22 +219,63 @@ fn current(owner: &str, n: u64) -> bool {
     ASKS.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(o, a)| o == owner && *a == n)
 }
 
-/// What a resource's model files come to: parts with their plans, and what to log.
-fn read_served(owner: &str, files: &[(String, String)]) -> (Vec<Served>, Vec<String>) {
+/// What a resource's model files come to: parts with their plans, and what to log. None once
+/// `live` says the work is no longer wanted (asked before each file and each part).
+fn read_served(owner: &str, files: &[(String, String)], live: &dyn Fn() -> bool) -> Option<(Vec<Served>, Vec<String>)> {
     let (mut parts, mut said) = (Vec::new(), Vec::new());
     for (path, text) in files {
+        if !live() {
+            return None;
+        }
         match sent(text) {
             Ok(p) if parts.len() + p.len() <= MAX_PARTS => {
-                parts.extend(p.into_iter().map(|(part, stock)| {
+                for (part, stock) in p {
+                    if !live() {
+                        return None;
+                    }
                     let plan = grow::plan(&part);
-                    (part, stock, plan)
-                }));
+                    parts.push((part, stock, plan));
+                }
             }
             Ok(_) => said.push(format!("models: [{owner}] {path}: more than {MAX_PARTS} parts in all, left out")),
             Err(e) => said.push(format!("models: [{owner}] {path}: {e}")),
         }
     }
-    (parts, said)
+    Some((parts, said))
+}
+
+/// The worker: takes the waiting jobs one by one, skipping any a newer ask replaced, and ends
+/// when none is left (or the mod goes).
+fn work() {
+    loop {
+        let job = {
+            let mut jobs = JOBS.lock().unwrap_or_else(|e| e.into_inner());
+            let job = jobs.pop_front();
+            if job.is_none() {
+                RUNNING.store(false, Release);
+            }
+            job
+        };
+        let Some((owner, n, files)) = job else { return };
+        let live = || !UNLOADING.load(Acquire) && current(&owner, n);
+        let Some((parts, said)) = read_served(&owner, &files, &live) else { continue };
+        if UNLOADING.load(Acquire) {
+            return;
+        }
+        READY.lock().unwrap_or_else(|e| e.into_inner()).push((owner, n, parts, said));
+        BUSY.store(true, Release);
+    }
+}
+
+/// Puts a resource's models in `served`, in name order: when two resources change the same stock
+/// part, the one first by name has it, in every game alike, whatever order they started or were
+/// read in.
+fn place(served: &mut Vec<(String, Vec<Served>)>, owner: String, parts: Vec<Served>) {
+    served.retain(|(o, _)| *o != owner);
+    if !parts.is_empty() {
+        let at = served.partition_point(|(o, _)| *o < owner);
+        served.insert(at, (owner, parts));
+    }
 }
 
 /// The tick takes up what the workers read.
@@ -240,19 +289,17 @@ fn take_ready(m: &larp_mod_api::Mod, s: &mut State) {
             m.log(&l);
         }
         let had = s.served.iter().any(|(o, _)| *o == owner);
-        s.served.retain(|(o, _)| *o != owner);
         if parts.is_empty() && !had {
             continue;
         }
         if !parts.is_empty() {
             m.log(&format!("models: [{owner}] {} part(s) from the server", parts.len()));
-            s.served.push((owner, parts));
         }
+        place(&mut s.served, owner, parts);
         // Even when it can't be used now (mid mode switch, say): taken up on a later tick.
         s.stuck = false;
         DIRTY.store(true, Release);
     }
-    WORKERS.lock().unwrap_or_else(|e| e.into_inner()).retain(|h| !h.is_finished());
 }
 
 static UNLOADING: AtomicBool = AtomicBool::new(false);
@@ -442,13 +489,15 @@ pub(super) fn stop() {
     UNLOADING.store(true, Release);
     // No search thread may run in this DLL after it is gone: joined, or the DLL is pinned.
     hook::join_search();
-    // Nor a worker reading a resource's models (it ends on its own, soon).
-    for h in std::mem::take(&mut *WORKERS.lock().unwrap_or_else(|e| e.into_inner())) {
-        if let Err(h) = hook::join_within(h, std::time::Duration::from_secs(2))
-            && !hook::pin_this_dll()
-        {
-            let _ = h.join();
-        }
+    // Nor the worker reading resources' models: nothing more is taken, and what it reads now
+    // stops at the next file or part.
+    JOBS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    let worker = WORKER.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(h) = worker
+        && let Err(h) = hook::join_within(h, std::time::Duration::from_secs(2))
+        && !hook::pin_this_dll()
+    {
+        let _ = h.join();
     }
     let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
     // Calling stop directly consumes the page even on timeout. First detach
@@ -645,18 +694,37 @@ pub(crate) fn serve(m: &larp_mod_api::Mod, owner: &str, files: &[(&String, &Stri
     }
     let n = ask(Some(owner));
     let owner = owner.to_owned();
-    let files: Vec<(String, String)> = files.iter().map(|(p, t)| ((*p).clone(), (*t).clone())).collect();
-    let work = move || {
-        let (parts, said) = read_served(&owner, &files);
-        if UNLOADING.load(Acquire) {
-            return;
-        }
-        READY.lock().unwrap_or_else(|e| e.into_inner()).push((owner, n, parts, said));
+    let mut jobs = JOBS.lock().unwrap_or_else(|e| e.into_inner());
+    jobs.retain(|(o, _, _)| *o != owner);
+    if files.is_empty() {
+        // Nothing to read (most resources): done here, no copy, no thread.
+        drop(jobs);
+        READY.lock().unwrap_or_else(|e| e.into_inner()).push((owner, n, Vec::new(), Vec::new()));
         BUSY.store(true, Release);
-    };
+        return;
+    }
+    if jobs.len() >= MOST_JOBS
+        && let Some((o, _, _)) = jobs.pop_front()
+    {
+        m.log(&format!("models: [{o}] left out: more than {MOST_JOBS} resources' models waiting"));
+    }
+    jobs.push_back((owner, n, files.iter().map(|(p, t)| ((*p).clone(), (*t).clone())).collect()));
+    let start = !RUNNING.swap(true, AcqRel);
+    drop(jobs);
+    if !start {
+        return;
+    }
+    let mut worker = WORKER.lock().unwrap_or_else(|e| e.into_inner());
+    // The last worker said it's done: it ends now.
+    if let Some(h) = worker.take() {
+        let _ = h.join();
+    }
     match std::thread::Builder::new().name("sixm-models".into()).spawn(work) {
-        Ok(h) => WORKERS.lock().unwrap_or_else(|e| e.into_inner()).push(h),
-        Err(_) => m.log("models: the server's models can't be read now (no thread)"),
+        Ok(h) => *worker = Some(h),
+        Err(_) => {
+            RUNNING.store(false, Release);
+            m.log("models: the server's models can't be read now (no thread)");
+        }
     }
 }
 
@@ -684,6 +752,46 @@ mod sent_tests {
             "points":[2400,"{SHA}"],"triangles":[672,"{SHA}"],
             "corners":[[0,0,0,0,0,1],[1,0,0,0,0,1],[0,1,2,0,0,1]],"faces":[[0,1,2]]}}]}}"#)
     }
+    #[test]
+    fn a_shared_part_goes_by_name_whatever_order_the_work_ends_in() {
+        let parts = || super::sent(&data()).unwrap().into_iter().map(|(p, st)| { let plan = super::grow::plan(&p); (p, st, plan) }).collect::<Vec<_>>();
+        let order = |first: &str, second: &str| {
+            let mut served = Vec::new();
+            super::place(&mut served, first.to_owned(), parts());
+            super::place(&mut served, second.to_owned(), parts());
+            served.iter().map(|(o, _)| o.clone()).collect::<Vec<_>>()
+        };
+        // Both change the same stock part: the first in `served` has it (refresh), "alpha" here
+        // in every game, whichever worker finished first.
+        assert_eq!(order("beta", "alpha"), ["alpha", "beta"]);
+        assert_eq!(order("alpha", "beta"), ["alpha", "beta"]);
+        // Read again (restarted): still by name; nothing read takes it out.
+        let mut served = Vec::new();
+        for o in ["gamma", "alpha", "beta", "alpha"] {
+            super::place(&mut served, o.to_owned(), parts());
+        }
+        super::place(&mut served, "beta".to_owned(), Vec::new());
+        assert_eq!(served.iter().map(|(o, _)| o.as_str()).collect::<Vec<_>>(), ["alpha", "gamma"]);
+    }
+
+    #[test]
+    fn work_a_newer_ask_replaced_stops() {
+        let first = super::ask(Some("own-models-test"));
+        assert!(super::current("own-models-test", first));
+        let second = super::ask(Some("own-models-test"));
+        assert!(!super::current("own-models-test", first) && super::current("own-models-test", second));
+        let files = vec![("a.model.json".to_owned(), data()), ("b.model.json".to_owned(), data())];
+        // Replaced before it starts, or between files: nothing comes of it.
+        assert!(super::read_served("own-models-test", &files, &|| super::current("own-models-test", first)).is_none());
+        let asked = std::cell::Cell::new(0);
+        let live = || { asked.set(asked.get() + 1); asked.get() < 3 };
+        assert!(super::read_served("own-models-test", &files, &live).is_none(), "stopped at the second file");
+        assert_eq!(asked.get(), 3);
+        let (parts, said) = super::read_served("own-models-test", &files, &|| true).unwrap();
+        assert_eq!((parts.len(), said.len()), (2, 0));
+        super::ask(None);
+    }
+
     #[test]
     fn server_files_meet_the_loader_rules() {
         let parts = super::sent(&data()).unwrap();
