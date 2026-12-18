@@ -254,6 +254,17 @@ pub const IMPACT_LIMIT: Limit = Limit { burst: 30.0, every: Duration::from_milli
 const WANTED_LIMIT: Limit = Limit { burst: 10.0, every: Duration::from_millis(200) };
 const PED_KILLED_LIMIT: Limit = Limit { burst: 10.0, every: Duration::from_millis(200) };
 const SCRIPT_WANTED_LIMIT: Limit = Limit { burst: 10.0, every: Duration::from_millis(100) };
+/// Rate limit for wanted-follower police dispatch shares bypassing `follows_ambient_at`.
+const DISPATCH_SHARE_LIMIT: Limit = Limit { burst: 8.0, every: Duration::from_millis(500) };
+/// Max distance (m) from the wanted follower's fresh pose for a dispatch share.
+const DISPATCH_SHARE_RANGE: f32 = 250.0;
+/// Most dispatch police peds a wanted follower may hold via the overlap allowance
+/// (wanted level 3 spawns at most 3-4 cars x 2 officers + helicopter; higher
+/// wanted levels with 4-seat SWAT vans may need 16-20).
+const MAX_DISPATCH_PEDS_FOLLOWER: usize = 12;
+/// Most vacated police vehicles a wanted follower may hold via the overlap
+/// allowance (covers 4-5 pursuit cars at wanted level 3; higher levels may need 8-10).
+const MAX_DISPATCH_VEHICLES_FOLLOWER: usize = 6;
 const BUSTED_COOLDOWN: Duration = Duration::from_secs(2);
 const BUSTED_REACH: f32 = 50.0;
 const PED_KILLED_REACH: f32 = 150.0;
@@ -503,6 +514,7 @@ struct Peer {
     wanted_limit: Allowance,
     ped_killed_limit: Allowance,
     script_wanted_allowance: Allowance,
+    dispatch_share_limit: Allowance,
     busted_at: Option<Instant>,
     /// Server-side god mode detector.
     anticheat: anticheat::GodModeGuard,
@@ -865,6 +877,8 @@ struct Hub {
     /// Cars a server script made (`spawn_car`): no player may drop one,
     /// whoever drives it now.
     script_cars: std::collections::HashSet<u32>,
+    /// Object IDs admitted through the wanted-follower police dispatch allowance.
+    dispatch_shares: std::collections::HashSet<u32>,
     held: bool,
     /// [`ServerOptions::wanted`].
     wanted: bool,
@@ -1222,6 +1236,7 @@ impl Hub {
 
     fn remove_object(&mut self, id: u32) -> Option<NetObject> {
         self.script_cars.remove(&id);
+        self.dispatch_shares.remove(&id);
         self.grants.remove(&id);
         self.object_relays.remove(&id);
         self.script_looks.retain(|queued| *queued != id);
@@ -2877,6 +2892,7 @@ pub async fn start_with_rules(options: ServerOptions, file: Option<std::path::Pa
         console: options.console,
         discord: options.discord,
         script_cars: Default::default(),
+        dispatch_shares: Default::default(),
         wanted: wanted_enabled,
         idle: options.idle,
         compact_voice: options.compact_voice,
@@ -3728,26 +3744,87 @@ fn follows_ambient_at(h: &Hub, id: u32, at: [f32; 3]) -> bool {
         && follower.pos.zip(leader.pos).is_some_and(|(pf, pl)| follower_ambient_overlap(pf, pl, at))
 }
 
-/// Pure check for whether a follower's `Share` may bypass the ambient-overlap
-/// gate because it is a dispatched police officer for that player's own chase.
-fn wanted_dispatch_share_allowed(
-    kind: ObjectKind,
-    model: u64,
+/// Inputs for deciding whether a follower's `Share` may bypass the
+/// ambient-overlap gate because it is a dispatched police officer or vacated
+/// police vehicle for that player's own chase.
+#[derive(Clone, Copy, Debug)]
+struct DispatchShareCheck {
+    capable: bool,
+    wanted_enabled: bool,
+    cops_enabled: bool,
+    alive: bool,
     wanted: bool,
     passenger: bool,
-) -> bool {
-    kind == ObjectKind::Ped
-        && wanted
-        && !passenger
-        && crate::world::police_service_model(model)
+    near: bool,
+    kind: ObjectKind,
+    parked: bool,
+    model: u64,
+    held_of_kind: usize,
 }
 
-fn allow_wanted_dispatch_share(h: &Hub, id: u32, kind: ObjectKind, model: u64) -> bool {
-    let Some(p) = h.peers.get(&id) else { return false; };
+fn wanted_dispatch_share_allowed(c: DispatchShareCheck) -> bool {
+    if !c.capable || !c.wanted_enabled || !c.cops_enabled || !c.alive || !c.wanted || c.passenger || !c.near {
+        return false;
+    }
+    match c.kind {
+        ObjectKind::Ped => {
+            crate::world::police_service_model(c.model)
+                && c.held_of_kind < MAX_DISPATCH_PEDS_FOLLOWER
+        }
+        ObjectKind::Vehicle if c.parked => {
+            crate::world::police_vehicle_model(c.model)
+                && c.held_of_kind < MAX_DISPATCH_VEHICLES_FOLLOWER
+        }
+        _ => false,
+    }
+}
+
+fn try_admit_wanted_dispatch_share(
+    h: &mut Hub,
+    id: u32,
+    kind: ObjectKind,
+    parked: bool,
+    model: u64,
+    pos: [f32; 3],
+) -> bool {
     let now = Instant::now();
-    let wanted = p.wanted_level > 0 || p.wanted.is_some_and(|r| r.active(now));
-    let passenger = p.car.is_some_and(|(_, driving, seat, _)| !driving && seat >= 0);
-    wanted_dispatch_share_allowed(kind, model, wanted, passenger)
+    let fresh = Duration::from_secs(2);
+    let check = {
+        let Some(p) = h.peers.get(&id) else { return false; };
+        let zone_world = h.world_for_zone(p.zone, h.world_now());
+        let wanted_enabled = h.wanted_enabled_in(p.zone);
+        let cops_enabled = zone_world.cops != Some(false);
+        let wanted = p.wanted_level > 0 || p.wanted.is_some_and(|r| r.active(now));
+        let passenger = p.car.is_some_and(|(_, driving, seat, at)| !driving && seat >= 0 && at.elapsed() < fresh)
+            || (p.seat >= 0 && p.passenger_at.is_some_and(|at| at.elapsed() < fresh));
+        let near = p.raw_pose.is_some_and(|(at, stamp)| {
+            stamp.elapsed() <= fresh && dist(at, pos) <= DISPATCH_SHARE_RANGE
+        });
+        let held_of_kind = h
+            .objects
+            .values()
+            .filter(|o| o.owner == id && o.kind == kind && h.dispatch_shares.contains(&o.id))
+            .count();
+        DispatchShareCheck {
+            capable: p.mod_bits & crate::world::POLICE_DISPATCH != 0,
+            wanted_enabled,
+            cops_enabled,
+            alive: p.alive,
+            wanted,
+            passenger,
+            near,
+            kind,
+            parked,
+            model,
+            held_of_kind,
+        }
+    };
+    if !wanted_dispatch_share_allowed(check) {
+        return false;
+    }
+    h.peers
+        .get_mut(&id)
+        .is_some_and(|p| p.dispatch_share_limit.take())
 }
 
 /// Why player `id`'s `msg` is refused by `[console]`: a line for the log,
@@ -3814,17 +3891,22 @@ fn object_msg(shared: &Shared, id: u32, msg: ClientMsg) -> (String, Option<Serve
                 bump(&mut h.object_window.share_quiet_zone, kind);
                 return (String::new(), None);
             }
-            if (kind == ObjectKind::Ped || parked)
-                && follows_ambient_at(&h, id, pos)
-                && !allow_wanted_dispatch_share(&h, id, kind, model)
-            {
-                bump(&mut h.object_window.share_follower_overlap, kind);
-                return (String::new(), None);
+            let mut via_dispatch = false;
+            if (kind == ObjectKind::Ped || parked) && follows_ambient_at(&h, id, pos) {
+                if try_admit_wanted_dispatch_share(&mut h, id, kind, parked, model, pos) {
+                    via_dispatch = true;
+                } else {
+                    bump(&mut h.object_window.share_follower_overlap, kind);
+                    return (String::new(), None);
+                }
             }
             let oid = h.next_object;
             h.next_object += 1;
             let object = NetObject { auto_place: false, id: oid, owner: id, kind, model, pos, heading, tag, parked_source:parked.then(||(id,h.peers[&id].street_session.unwrap_or(0))), street:None, paint_epoch: None, paint: None, owner_epoch: 0, looks: None };
             h.objects.insert(oid, object.clone());
+            if via_dispatch {
+                h.dispatch_shares.insert(oid);
+            }
             if let Some(peer) = h.peers.get_mut(&id) { peer.last_share[class] = Some(tag); }
             bump(&mut h.object_window.share_ok, kind);
             // Shared NPCs come and go by the dozen: not logged.
@@ -3863,6 +3945,7 @@ fn object_msg(shared: &Shared, id: u32, msg: ClientMsg) -> (String, Option<Serve
             // A driver's now: kept like any car.
             o.tag &= !PARKED_TAG;
             let updated = o.clone();
+            h.dispatch_shares.remove(&object);
             bump(&mut h.object_window.transferred, updated.kind);
             (format!("object {object} taken by #{id}"), Some(ServerMsg::Object { object: updated }))
         }
@@ -4736,6 +4819,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
             wanted_limit: Allowance::new(Some(WANTED_LIMIT)),
             ped_killed_limit: Allowance::new(Some(PED_KILLED_LIMIT)),
             script_wanted_allowance: Allowance::new(Some(SCRIPT_WANTED_LIMIT)),
+            dispatch_share_limit: Allowance::new(Some(DISPATCH_SHARE_LIMIT)),
             busted_at: None,
             anticheat: anticheat::GodModeGuard::new(admitted_at),
         });
@@ -5848,6 +5932,7 @@ fn a_server_without_wanted_levels_leaves_shared_wanted_out() {
                 | crate::world::GESTURE_READY
                 | crate::world::VOICE_EFFECTS
                 | crate::world::BIG_BUNDLES
+                | crate::world::POLICE_DISPATCH
         )
     );
     assert_eq!(welcome_bits(Some(SHARED_WANTED), true, true), Some(SHARED_WANTED));
@@ -6059,19 +6144,57 @@ mod object_window_tests {
     }
 
     #[test]
-    fn wanted_non_passenger_follower_may_share_police_dispatch_peds_only() {
+    fn wanted_dispatch_share_allowance_checks_capability_zone_seat_position_models_and_caps() {
         let dispatch_cop = 0xe0d2_27a4_4387_b3e9; // s_f_x_ab_policedispatch_00
+        let tactical_cop = 0x805b_0bb8_d215_893f; // Workers|s_m_x_vc_tacticallight_00
         let swat = 0xe309_3586_4a8f_db5a; // s_m_x_aa_armoredswat_00
         let civilian = 0x32ed_cfd0_1740_03e8;
         let story_cop = 0x3544_d53f_5e91_b166;
-        let stanier = 0xbf0a_70c5_2349_c98f;
-        assert!(wanted_dispatch_share_allowed(ObjectKind::Ped, dispatch_cop, true, false));
-        assert!(wanted_dispatch_share_allowed(ObjectKind::Ped, swat, true, false));
-        assert!(!wanted_dispatch_share_allowed(ObjectKind::Ped, dispatch_cop, false, false), "unwanted follower");
-        assert!(!wanted_dispatch_share_allowed(ObjectKind::Ped, dispatch_cop, true, true), "wanted passenger follows driver");
-        assert!(!wanted_dispatch_share_allowed(ObjectKind::Ped, civilian, true, false), "ordinary ped");
-        assert!(!wanted_dispatch_share_allowed(ObjectKind::Ped, story_cop, true, false), "story cop");
-        assert!(!wanted_dispatch_share_allowed(ObjectKind::Vehicle, stanier, true, false), "parked vehicle cannot prove dispatch on wire");
+        let police_lowline = 0xe72c_8698_3fef_4c16;
+        let police_buzzard = 0x964e_35f7_7d2e_6f77;
+        let civilian_car = 0x910b_1f81_91b0_be04;
+        let base_ped = DispatchShareCheck {
+            capable: true,
+            wanted_enabled: true,
+            cops_enabled: true,
+            alive: true,
+            wanted: true,
+            passenger: false,
+            near: true,
+            kind: ObjectKind::Ped,
+            parked: false,
+            model: dispatch_cop,
+            held_of_kind: 0,
+        };
+        let base_veh = DispatchShareCheck {
+            kind: ObjectKind::Vehicle,
+            parked: true,
+            model: police_lowline,
+            ..base_ped
+        };
+        assert!(wanted_dispatch_share_allowed(base_ped));
+        assert!(wanted_dispatch_share_allowed(DispatchShareCheck { model: tactical_cop, ..base_ped }));
+        assert!(wanted_dispatch_share_allowed(DispatchShareCheck { model: swat, ..base_ped }));
+        assert!(wanted_dispatch_share_allowed(base_veh));
+        assert!(wanted_dispatch_share_allowed(DispatchShareCheck { model: police_buzzard, ..base_veh }));
+        assert!(!wanted_dispatch_share_allowed(DispatchShareCheck { capable: false, ..base_ped }), "old client without capability");
+        assert!(!wanted_dispatch_share_allowed(DispatchShareCheck { capable: false, ..base_veh }), "old client vehicle");
+        assert!(!wanted_dispatch_share_allowed(DispatchShareCheck { wanted_enabled: false, ..base_ped }), "wanted disabled in zone");
+        assert!(!wanted_dispatch_share_allowed(DispatchShareCheck { cops_enabled: false, ..base_ped }), "cops = false");
+        assert!(!wanted_dispatch_share_allowed(DispatchShareCheck { cops_enabled: false, ..base_veh }), "cops = false vehicle");
+        assert!(!wanted_dispatch_share_allowed(DispatchShareCheck { alive: false, ..base_ped }), "dead peer");
+        assert!(!wanted_dispatch_share_allowed(DispatchShareCheck { wanted: false, ..base_ped }), "unwanted follower");
+        assert!(!wanted_dispatch_share_allowed(DispatchShareCheck { passenger: true, ..base_ped }), "wanted passenger follows driver");
+        assert!(!wanted_dispatch_share_allowed(DispatchShareCheck { near: false, ..base_ped }), "share too far from peer");
+        assert!(!wanted_dispatch_share_allowed(DispatchShareCheck { near: false, ..base_veh }), "vacated car too far");
+        assert!(!wanted_dispatch_share_allowed(DispatchShareCheck { model: civilian, ..base_ped }), "ordinary ped");
+        assert!(!wanted_dispatch_share_allowed(DispatchShareCheck { model: story_cop, ..base_ped }), "story cop");
+        assert!(!wanted_dispatch_share_allowed(DispatchShareCheck { model: civilian_car, ..base_veh }), "non-police vehicle");
+        assert!(!wanted_dispatch_share_allowed(DispatchShareCheck { parked: false, ..base_veh }), "non-parked vehicle");
+        assert!(wanted_dispatch_share_allowed(DispatchShareCheck { held_of_kind: MAX_DISPATCH_PEDS_FOLLOWER - 1, ..base_ped }));
+        assert!(!wanted_dispatch_share_allowed(DispatchShareCheck { held_of_kind: MAX_DISPATCH_PEDS_FOLLOWER, ..base_ped }), "ped cap");
+        assert!(wanted_dispatch_share_allowed(DispatchShareCheck { held_of_kind: MAX_DISPATCH_VEHICLES_FOLLOWER - 1, ..base_veh }));
+        assert!(!wanted_dispatch_share_allowed(DispatchShareCheck { held_of_kind: MAX_DISPATCH_VEHICLES_FOLLOWER, ..base_veh }), "vehicle cap");
     }
 
     #[test]
@@ -6785,5 +6908,242 @@ mod wanted_policy_tests {
         assert_eq!(handle.wanted_level(ia), Some(0));
 
         drop((a, server));
+    }
+
+    #[test]
+    fn wanted_follower_dispatch_allowance_enforces_capability_cops_position_cap_and_rate_limit() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let options = ServerOptions {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            max_players: 8,
+            world: World {
+                wanted: Some(true),
+                max_wanted: Some(5),
+                ..World::default()
+            },
+            ..Default::default()
+        };
+        let server = rt.block_on(start(options, |_| {})).unwrap();
+        let addr = server.addr.to_string();
+        let handle = server.handle();
+
+        // Leader (#1), capable follower (#2), and old follower without POLICE_DISPATCH (#3).
+        let leader = Client::connect(&addr, "leader", Identity::generate().unwrap()).unwrap();
+        let follower = Client::connect(&addr, "follower", Identity::generate().unwrap()).unwrap();
+        let legacy = Client::connect_without_police_dispatch(&addr, "legacy", Identity::generate().unwrap()).unwrap();
+        let (il, ifol, ileg) = (id_of(&leader), id_of(&follower), id_of(&legacy));
+        assert_ne!(follower.view().mod_bits & crate::world::POLICE_DISPATCH, 0);
+        assert_eq!(legacy.view().mod_bits & crate::world::POLICE_DISPATCH, 0);
+
+        let spot = [100.0, 200.0, 5.0];
+        let near = [110.0, 200.0, 5.0];
+        set_pos(&leader, &handle, il, spot);
+        set_pos(&follower, &handle, ifol, [102.0, 200.0, 5.0]);
+        set_pos(&legacy, &handle, ileg, [104.0, 200.0, 5.0]);
+
+        // Put both followers under leader #1's local street source and make them wanted.
+        {
+            let mut h = hub(&server.hub);
+            let now = Instant::now();
+            for &id in &[il, ifol, ileg] {
+                let p = h.peers.get_mut(&id).unwrap();
+                p.alive = true;
+                p.population_source = Some(il);
+                p.raw_pose = Some((p.pos.unwrap(), now));
+            }
+            for &id in &[ifol, ileg] {
+                let p = h.peers.get_mut(&id).unwrap();
+                p.wanted_level = 3;
+                p.population = Some((Some(il), 0));
+            }
+        }
+
+        let cop = 0xe0d2_27a4_4387_b3e9; // s_f_x_ab_policedispatch_00
+        let tactical = 0x805b_0bb8_d215_893f; // Workers|s_m_x_vc_tacticallight_00
+        let police_car = 0xe72c_8698_3fef_4c16; // Police Lowline
+
+        // 1. Old client without POLICE_DISPATCH is refused in follower overlap.
+        assert!(
+            object_msg(
+                &server.hub,
+                ileg,
+                ClientMsg::Share { kind: ObjectKind::Ped, model: cop, pos: near, heading: 0.0, tag: 1 }
+            )
+            .1
+            .is_none(),
+            "old client without capability must be refused"
+        );
+        assert!(
+            object_msg(
+                &server.hub,
+                ileg,
+                ClientMsg::Share {
+                    kind: ObjectKind::Vehicle,
+                    model: police_car,
+                    pos: near,
+                    heading: 0.0,
+                    tag: PARKED_TAG | 1,
+                }
+            )
+            .1
+            .is_none(),
+            "old client vehicle without capability must be refused"
+        );
+
+        // 2. Position too far from follower is refused even for a capable wanted follower.
+        // Place the object inside leader's 200 m radius but > DISPATCH_SHARE_RANGE (250 m) from follower.
+        {
+            let mut h = hub(&server.hub);
+            let now = Instant::now();
+            // Leader at x=200, object at x=360 (160 m from leader -> follows_ambient_at true),
+            // follower at x=102 (258 m from object -> > DISPATCH_SHARE_RANGE).
+            h.peers.get_mut(&il).unwrap().pos = Some([200.0, 200.0, 5.0]);
+            h.peers.get_mut(&il).unwrap().raw_pose = Some(([200.0, 200.0, 5.0], now));
+        }
+        assert!(
+            object_msg(
+                &server.hub,
+                ifol,
+                ClientMsg::Share {
+                    kind: ObjectKind::Ped,
+                    model: cop,
+                    pos: [360.0, 200.0, 5.0],
+                    heading: 0.0,
+                    tag: 1,
+                }
+            )
+            .1
+            .is_none(),
+            "share beyond DISPATCH_SHARE_RANGE must be refused"
+        );
+        // Restore leader to spot.
+        {
+            let mut h = hub(&server.hub);
+            let now = Instant::now();
+            h.peers.get_mut(&il).unwrap().pos = Some(spot);
+            h.peers.get_mut(&il).unwrap().raw_pose = Some((spot, now));
+        }
+
+        // 3. cops = false refuses dispatch shares.
+        handle.set_world(|w| w.cops = Some(false));
+        assert!(
+            object_msg(
+                &server.hub,
+                ifol,
+                ClientMsg::Share { kind: ObjectKind::Ped, model: cop, pos: near, heading: 0.0, tag: 2 }
+            )
+            .1
+            .is_none(),
+            "cops = false must refuse wanted follower dispatch share"
+        );
+        handle.set_world(|w| w.cops = Some(true));
+
+        // 4. Capable wanted follower shares police ped (including Workers tactical) and vacated police vehicle.
+        assert!(
+            object_msg(
+                &server.hub,
+                ifol,
+                ClientMsg::Share { kind: ObjectKind::Ped, model: tactical, pos: near, heading: 0.0, tag: 3 }
+            )
+            .1
+            .is_some(),
+            "capable wanted follower may share tactical police ped"
+        );
+        // Fill vehicle cap (MAX_DISPATCH_VEHICLES_FOLLOWER = 6); burst is 8 so 1 ped + 6 vehicles = 7 <= 8.
+        for i in 1..=MAX_DISPATCH_VEHICLES_FOLLOWER {
+            assert!(
+                object_msg(
+                    &server.hub,
+                    ifol,
+                    ClientMsg::Share {
+                        kind: ObjectKind::Vehicle,
+                        model: police_car,
+                        pos: near,
+                        heading: 0.0,
+                        tag: PARKED_TAG | (i as u32),
+                    }
+                )
+                .1
+                .is_some(),
+                "vacated police car #{i} should be admitted"
+            );
+        }
+        // Vehicle cap exceeded -> refused (even though 1 rate-limit token remains).
+        assert!(
+            object_msg(
+                &server.hub,
+                ifol,
+                ClientMsg::Share {
+                    kind: ObjectKind::Vehicle,
+                    model: police_car,
+                    pos: near,
+                    heading: 0.0,
+                    tag: PARKED_TAG | 99,
+                }
+            )
+            .1
+            .is_none(),
+            "vehicle cap must refuse excess vacated police cars"
+        );
+        // 8th admitted share consumes the last burst token; 9th is rate-limited.
+        assert!(
+            object_msg(
+                &server.hub,
+                ifol,
+                ClientMsg::Share { kind: ObjectKind::Ped, model: cop, pos: near, heading: 0.0, tag: 4 }
+            )
+            .1
+            .is_some(),
+            "8th share in burst should succeed"
+        );
+        assert!(
+            object_msg(
+                &server.hub,
+                ifol,
+                ClientMsg::Share { kind: ObjectKind::Ped, model: cop, pos: near, heading: 0.0, tag: 5 }
+            )
+            .1
+            .is_none(),
+            "9th share in same instant must be rate-limited"
+        );
+
+        // 5. Refill allowance and verify MAX_DISPATCH_PEDS_FOLLOWER cap.
+        {
+            let mut h = hub(&server.hub);
+            h.peers.get_mut(&ifol).unwrap().dispatch_share_limit =
+                Allowance::new(Some(Limit { burst: 30.0, every: Duration::from_millis(10) }));
+        }
+        // Follower already holds 2 dispatch peds; fill up to MAX_DISPATCH_PEDS_FOLLOWER (12).
+        for i in 0..(MAX_DISPATCH_PEDS_FOLLOWER - 2) {
+            assert!(
+                object_msg(
+                    &server.hub,
+                    ifol,
+                    ClientMsg::Share {
+                        kind: ObjectKind::Ped,
+                        model: cop,
+                        pos: near,
+                        heading: 0.0,
+                        tag: 10 + i as u32,
+                    }
+                )
+                .1
+                .is_some(),
+                "dispatch ped #{} should be admitted",
+                i + 3
+            );
+        }
+        assert!(
+            object_msg(
+                &server.hub,
+                ifol,
+                ClientMsg::Share { kind: ObjectKind::Ped, model: cop, pos: near, heading: 0.0, tag: 99 }
+            )
+            .1
+            .is_none(),
+            "ped cap must refuse excess dispatch peds"
+        );
+
+        drop((leader, follower, legacy, server));
     }
 }

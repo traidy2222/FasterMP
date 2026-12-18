@@ -579,8 +579,24 @@ impl Organizers {
         self.list.iter().filter_map(|o| if let State::Here { ped, .. } = o.state { Some(ped) } else { None }).collect()
     }
 
-    pub(crate) fn contains(&self, ped: Guid) -> bool {
-        self.list.iter().any(|o| matches!(o.state, State::Here { ped: p, .. } if p == ped))
+    /// Whether `ped` is held here, veiled, orphaned, or may be an in-flight
+    /// spawn (`State::Asked` / `Orphan::Asked`) for this set.
+    pub(crate) fn claims(&self, ped: Guid, model: u64, at: Vector3) -> bool {
+        let near = |want: &Want, before: &HashSet<Guid>| {
+            want.model == model
+                && !before.contains(&ped)
+                && Vector3::new(want.at[0], want.at[1], want.at[2]).distance(at) < 8.0
+        };
+        self.veiled.contains(&ped)
+            || self.list.iter().any(|o| match &o.state {
+                State::Here { ped: p, .. } => *p == ped,
+                State::Asked { before, .. } => near(&o.want, before),
+                State::Away | State::Failed { .. } => false,
+            })
+            || self.orphans.iter().any(|o| match o {
+                Orphan::Found { ped: p, .. } => *p == ped,
+                Orphan::Asked { want, before, .. } => near(want, before),
+            })
     }
 
     /// The person for each one asked for, in the order asked: none while
@@ -1059,8 +1075,8 @@ impl Placed {
         self.others_of(None)
     }
 
-    pub(crate) fn contains(&self, ped: Guid) -> bool {
-        self.by_owner.values().any(|set| set.contains(ped))
+    pub(crate) fn claims(&self, ped: Guid, model: u64, at: Vector3) -> bool {
+        self.by_owner.values().any(|set| set.claims(ped, model, at))
     }
 
     /// What every set but `except`'s holds.

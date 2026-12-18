@@ -482,6 +482,15 @@ pub fn is_object(g: Guid) -> bool {
     objects().by_id.values().any(|l| l.slot.guid() == Some(g))
 }
 
+/// Whether `g` is bound to a shared object OR under verification
+/// (`Slot::VerifyVehicle`, which `Slot::guid()` deliberately hides).
+pub(crate) fn is_claimed(g: Guid) -> bool {
+    objects().by_id.values().any(|l| matches!(
+        l.slot,
+        Slot::Have { guid, .. } | Slot::VerifyVehicle { guid, .. } if guid == g
+    ))
+}
+
 /// Never bind a relay-rejected seat claim even if a lookup key could collide.
 pub(crate) fn cabin_track(id: u32, veh: Guid) -> Option<(f32, bool)> {
     let state = objects();

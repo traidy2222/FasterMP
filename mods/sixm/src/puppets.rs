@@ -1191,6 +1191,25 @@ pub(crate) fn pending_player_ped(g:Guid,model:u64,at:Vector3)->bool {
         || model_swap::has_pending_player_ped(p, g, model, at)
     }) || model_swap::orphan_pending_player_ped(g, model, at)
 }
+/// True if `g` may be an unbound incoming player or NPC copy (`Slot::Asked`),
+/// an unresolved NPC spawn of the same model, or an in-flight model swap.
+/// Prevents exporting or retiring a replica before its first bind probe.
+pub(crate) fn pending_ped(g: Guid, model: u64, at: Vector3) -> bool {
+    if pending_player_ped(g, model, at) {
+        return true;
+    }
+    puppets().by_object.values().any(|p| {
+        matches!(
+            p.ped,
+            Slot::Asked { model: m, at: there, before, since }
+                if m == model
+                    && since.elapsed() <= NPC_PROOF_WINDOW
+                    && before != Some(g)
+                    && !p.npc_spawn.before.contains(&g)
+                    && ped_spawn_distance(there, at).is_some_and(|(d, _)| d < FIND_RADIUS)
+        ) || p.npc_spawn.unresolved_model == Some(model)
+    })
+}
 #[cfg(test)]
 mod player_spawn_recovery_tests {
     use super::*;

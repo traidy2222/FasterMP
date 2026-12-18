@@ -130,11 +130,13 @@ pub fn scan(
     together: bool,
     quiet: bool,
     free_roam: bool,
+    dispatch_wanted_active: bool,
     ours_at: &dyn Fn(Vector3) -> bool,
     seen: &dyn Fn(Vector3) -> bool,
     covered: &dyn Fn(u64, Vector3) -> bool,
     shared_vehicle_spot: &dyn Fn(Vector3) -> bool,
-    dispatch_role_at: &dyn Fn(Vector3) -> crate::npcs::dispatch::DispatchRole,
+    dispatch_role_at: &dyn Fn(Vector3, bool) -> crate::npcs::dispatch::DispatchRole,
+    dispatch_budget: &mut crate::npcs::dispatch::DispatchBudget,
 ) {
     let last = with(|s| {
         s.pending.retain(|_, (_, at, ..)| at.elapsed() < PENDING_WAIT);
@@ -147,12 +149,14 @@ pub fn scan(
         .values()
         .filter(|o| o.kind == ObjectKind::Vehicle && o.tag & PARKED_TAG != 0 && Some(o.owner) == view.id)
         .collect();
+    let dispatch_seen = crate::npcs::dispatch::enabled() && crate::npcs::dispatch::has_seen_dispatch_cars();
     // Ours that no one needs: off the list, the car staying here.
     for &o in &mine {
         // A vacated dispatched police car re-entered by an NPC driver yields
         // back to the driver's ObjectKind::Ped stream so receivers do not draw
         // both a parked vehicle and an NPC copy vehicle on top of each other.
-        if let Some(g) = objects::seat_vehicle(o.id)
+        if dispatch_seen
+            && let Some(g) = objects::seat_vehicle(o.id)
             && crate::npcs::dispatch::is_seen_dispatch_car(g, o.model)
             && world::existence(m, g) == Some(true)
             && let Some(Some(driver)) = world::seat_occupant(m, g, -1)
@@ -211,43 +215,54 @@ pub fn scan(
         }
         let strict_follower = shared_vehicle_spot(c);
         let ours = ours_at(c);
-        if !empty_car(m, g) {
-            let Some(p) = player else { continue };
-            let vacated = world::exists(m, g)
-                && crate::npcs::dispatch::is_vacated_dispatch_car(
+        // Handle vacated police chase vehicles (both `pop6` and `pop8m`) before
+        // the ordinary parked-car cap (`MOST`) and follower exclusion so that
+        // neither a full parked cap on an owner nor `!ours` on a wanted
+        // follower leaves vacated chase cars private or deletes them.
+        if dispatch_wanted_active && dispatch_seen && crate::npcs::dispatch::is_seen_dispatch_car(g, model) {
+            if let Some(p) = player
+                && world::exists(m, g)
+                && let Some(is_pop8m) = crate::npcs::dispatch::recognize_vacated_dispatch_car(
                     m,
                     g,
                     model,
+                    c,
                     p,
                     free_roam,
                     stationary_and_unoccupied(m, g),
-                );
-            if !vacated {
-                continue;
-            }
-            match crate::npcs::dispatch::vacated_dispatch_action(dispatch_role_at(c), !strict_follower && ours) {
-                crate::npcs::dispatch::DispatchRole::Suppress => {
-                    if cleared < CLEAR_MOST {
-                        crate::npcs::delete_car(m, g);
-                        crate::npcs::dispatch::forget_car(g);
-                        cleared += 1;
+                )
+            {
+                match dispatch_role_at(c, is_pop8m) {
+                    crate::npcs::dispatch::DispatchRole::Suppress => {
+                        if dispatch_budget.spend(1) {
+                            crate::npcs::delete_car(m, g);
+                            crate::npcs::dispatch::forget_car(g);
+                            cleared += 1;
+                        }
                     }
-                }
-                crate::npcs::dispatch::DispatchRole::Share => {
-                    if seen(c) && have < MOST && added < NEW_PER_SCAN {
-                        let tag = with(|s| {
-                            s.next_tag = (s.next_tag + 1) & !PARKED_TAG;
-                            let tag = s.next_tag | PARKED_TAG;
-                            s.pending.insert(tag, (g, Instant::now(), model, [c.x, c.y, c.z]));
-                            tag
-                        });
-                        client.share(ObjectKind::Vehicle, model, [c.x, c.y, c.z], world::heading(m, g).unwrap_or(0.0), tag);
-                        have += 1;
-                        added += 1;
+                    crate::npcs::dispatch::DispatchRole::Share => {
+                        if seen(c)
+                            && have < MOST + crate::npcs::dispatch::DISPATCH_PARKED_RESERVE
+                            && added < NEW_PER_SCAN
+                        {
+                            let tag = with(|s| {
+                                s.next_tag = (s.next_tag + 1) & !PARKED_TAG;
+                                let tag = s.next_tag | PARKED_TAG;
+                                s.pending.insert(tag, (g, Instant::now(), model, [c.x, c.y, c.z]));
+                                tag
+                            });
+                            client.share(ObjectKind::Vehicle, model, [c.x, c.y, c.z], world::heading(m, g).unwrap_or(0.0), tag);
+                            have += 1;
+                            added += 1;
+                        }
                     }
+                    crate::npcs::dispatch::DispatchRole::Leave => {}
                 }
-                crate::npcs::dispatch::DispatchRole::Leave => {}
             }
+            // Never fall through to ordinary follower deletion for a tracked chase car.
+            continue;
+        }
+        if !empty_car(m, g) {
             continue;
         }
         let duplicate = covered(model, c);

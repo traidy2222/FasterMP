@@ -62,6 +62,8 @@ pub const WANTED: u32 = 1 << 24;
 /// Voice frames a server marks with how the listener hears them, over a radio or a phone
 /// channel ([`crate::proto::encode_voice_heard`]). Without it a game gets every frame plain.
 pub const VOICE_EFFECTS: u32 = 1 << 25;
+/// Wanted-follower police dispatch sharing allowance (bit 28 is reserved for another change).
+pub const POLICE_DISPATCH: u32 = 1 << 29;
 /// Bits that work not yet on main has taken, so no feature here takes one too.
 /// `1 << 20` stream models (branch feat/stream-models), `1 << 30` law tags (#505).
 const CLAIMED: u32 = 1 << 20 | 1 << 30;
@@ -103,9 +105,12 @@ const ENABLED: u32 = SHOVE
     | STREAM_SOUNDS
     | GESTURES
     | GESTURE_READY
-    | WANTED | VOICE_EFFECTS | BIG_BUNDLES; // MAP stays off
+    | WANTED
+    | VOICE_EFFECTS
+    | BIG_BUNDLES
+    | POLICE_DISPATCH; // MAP stays off
 /// Every feature, MAP too. A new one goes here as well.
-const FEATURES: [u32; 25] = [
+const FEATURES: [u32; 26] = [
     BIG_BUNDLES,
     MAP,
     SHOVE,
@@ -131,6 +136,7 @@ const FEATURES: [u32; 25] = [
     GESTURE_READY,
     WANTED,
     VOICE_EFFECTS,
+    POLICE_DISPATCH,
 ];
 
 /// The Police category also contains story characters. Only the dispatch
@@ -148,20 +154,36 @@ pub fn dispatch_model(model: u64) -> bool {
     MODELS.contains(&model)
 }
 
-fn is_police_service_name(name: &str) -> bool {
-    (name.starts_with("s_f_x_") || name.starts_with("s_m_x_"))
-        && (name.contains("police") || name.contains("swat") || name.contains("ranger"))
+fn is_police_service_entry(category: &str, name: &str) -> bool {
+    let service_prefix = name.starts_with("s_f_x_") || name.starts_with("s_m_x_");
+    if !service_prefix {
+        return false;
+    }
+    match category {
+        "Police" => name.contains("police") || name.contains("swat") || name.contains("ranger"),
+        // Tactical police/SWAT units (e.g. s_m_x_vc_tacticallight_00, observed driving
+        // Police Montagne in live chases) and coastguard units are filed under Workers.
+        "Workers" => {
+            name.contains("_tacticallight_")
+                || name.contains("_tacticalheavy_")
+                || name.contains("_coastguard")
+                || name.contains("_elitecoastguard")
+        }
+        _ => false,
+    }
 }
 
-/// Service police, SWAT and ranger ped models in the bundled list (`s_f_x_*` /
-/// `s_m_x_*`), excluding story, cutscene, dirty-cop and security-guard models.
+/// Service police, tactical/SWAT, coastguard and ranger ped models in the bundled
+/// list (`s_f_x_*` / `s_m_x_*`), excluding story, cutscene, dirty-cop and
+/// security-guard models. Shared by client recognition and server admission so
+/// both sides agree on which officers qualify.
 pub fn police_service_model(model: u64) -> bool {
     static MODELS: std::sync::LazyLock<Vec<u64>> = std::sync::LazyLock::new(|| {
         // Kerosene ped list (MIT), credited in the source file.
         include_str!("../../../apps/sixm-server/resources/peds/peds.txt").lines().filter_map(|line| {
             let (category, rest) = line.split_once('|')?;
             let (name, value) = rest.split_once('|')?;
-            if category != "Police" || !is_police_service_name(name) { return None; }
+            if !is_police_service_entry(category, name) { return None; }
             u64::from_str_radix(value, 16).ok()
         }).collect()
     });
@@ -176,7 +198,36 @@ pub fn story_police_model(model: u64) -> bool {
         include_str!("../../../apps/sixm-server/resources/peds/peds.txt").lines().filter_map(|line| {
             let (category, rest) = line.split_once('|')?;
             let (name, value) = rest.split_once('|')?;
-            if category != "Police" || is_police_service_name(name) { return None; }
+            if category != "Police" || is_police_service_entry(category, name) { return None; }
+            u64::from_str_radix(value, 16).ok()
+        }).collect()
+    });
+    MODELS.contains(&model)
+}
+
+fn is_police_vehicle_entry(category: &str, name: &str) -> bool {
+    match category {
+        "Police & Service" => !name.contains("(boat)") && !name.starts_with("Taxi "),
+        "Emergency & Military" => matches!(
+            name,
+            "polmav" | "riot" | "apc" | "brigade" | "patriot3" | "rhino" | "valkyrie" | "cargobob" | "lazer"
+        ),
+        _ => false,
+    }
+}
+
+/// Ground vehicles and aircraft used by law-enforcement / military dispatch in
+/// the bundled vehicle list (excluding boats, taxis, ambulances, fire trucks
+/// and civilian-only models). Note: some police cruisers share a chassis model
+/// hash with civilian variants, so clients still verify a live law driver
+/// before recording a vehicle as dispatch.
+pub fn police_vehicle_model(model: u64) -> bool {
+    static MODELS: std::sync::LazyLock<Vec<u64>> = std::sync::LazyLock::new(|| {
+        // Kerosene vehicle list (MIT), credited in the source file.
+        include_str!("../../../apps/sixm-server/resources/peds/vehicles.txt").lines().filter_map(|line| {
+            let (category, rest) = line.split_once('|')?;
+            let (name, value) = rest.split_once('|')?;
+            if !is_police_vehicle_entry(category, name) { return None; }
             u64::from_str_radix(value, 16).ok()
         }).collect()
     });
@@ -330,7 +381,7 @@ mod tests {
                     | STREAM_SOUNDS
                     | GESTURES
                     | GESTURE_READY
-                    | WANTED | VOICE_EFFECTS | BIG_BUNDLES
+                    | WANTED | VOICE_EFFECTS | BIG_BUNDLES | POLICE_DISPATCH
             )
         );
         assert_eq!(negotiate(ENABLED & !GRAPPLE, offer()), offer_without(GRAPPLE));
@@ -413,7 +464,7 @@ mod tests {
                     | STREAM_SOUNDS
                     | GESTURES
                     | GESTURE_READY
-                    | WANTED | VOICE_EFFECTS | BIG_BUNDLES
+                    | WANTED | VOICE_EFFECTS | BIG_BUNDLES | POLICE_DISPATCH
             )
         );
     }
@@ -441,6 +492,9 @@ mod tests {
             0xa5624d7f943bf2d0, // s_m_x_aa_parkranger_00
             0xe101f0c412d99452, // s_m_x_kc_policehelicopter_00
             0xef6b3ffb9c2fc569, // s_f_x_vb_policebike_00
+            0x805b0bb8d215893f, // Workers|s_m_x_vc_tacticallight_00 (observed driving Police Montagne)
+            0xd40a8807acd40bb6, // Workers|s_m_x_ca_tacticalheavy_00
+            0x7c1609848ca49d85, // Workers|s_m_x_aa_coastguard_00
         ] {
             assert!(police_service_model(service), "{service:016x}");
             assert!(!story_police_model(service), "{service:016x}");
@@ -456,10 +510,46 @@ mod tests {
             assert!(!police_service_model(excluded), "{excluded:016x}");
             assert!(story_police_model(excluded), "{excluded:016x}");
         }
-        for other in [0, 0x32ed_cfd0_1740_03e8, 0x682f_7549_0eda_43fb] {
+        for other in [0, 0x32ed_cfd0_1740_03e8, 0x682f_7549_0eda_43fb, 0x0f02_0235_cf8c_75c3] {
             assert!(!police_service_model(other));
             assert!(!story_police_model(other));
         }
+    }
+    #[test]
+    fn police_vehicle_models_cover_ground_and_heli_and_exclude_boats_and_ems() {
+        for pol in [
+            0xe72c_8698_3fef_4c16, // Police Lowline
+            0xab8a_9425_d879_b1c4, // Police Montagne
+            0xbf0a_70c5_2349_c98f, // Police Stanier
+            0x964e_35f7_7d2e_6f77, // Police Buzzard
+            0x58fc_7079_f9a3_0aba, // polmav
+            0x0bb9_fdef_c4bd_e3db, // Police Riot
+            0x3e44_c05a_19e2_ebbd, // Police APC
+        ] {
+            assert!(police_vehicle_model(pol), "{pol:016x}");
+        }
+        for non_pol in [
+            0,
+            0x4788_466d_317a_c90c, // Police Lurepredator (boat)
+            0xafb9_906d_03f7_6a66, // Taxi Minivan
+            0x3b06_70be_a710_2573, // ambulance
+            0x9f17_4535_f077_6a5b, // firetruk2
+            0xbd61_21ad_5672_9dc4, // stockade
+            0x910b_1f81_91b0_be04, // civilian car
+        ] {
+            assert!(!police_vehicle_model(non_pol), "{non_pol:016x}");
+        }
+    }
+    #[test]
+    fn police_dispatch_bit_needs_both_sides_and_avoids_reserved_bit_28() {
+        assert_eq!(POLICE_DISPATCH, 1 << 29);
+        assert_eq!(POLICE_DISPATCH & (1 << 28), 0);
+        let before = ENABLED & !POLICE_DISPATCH;
+        assert_eq!(accepted(Some(before)), Some(before));
+        assert_eq!(negotiate(before, offer()), Some(before));
+        assert_eq!(accepted(offer()).unwrap() & POLICE_DISPATCH, POLICE_DISPATCH);
+        assert_eq!(offer_without(POLICE_DISPATCH).unwrap() & POLICE_DISPATCH, 0);
+        assert_eq!(accepted(Some(POLICE_DISPATCH)), Some(POLICE_DISPATCH));
     }
     #[test]
     fn dispatch_and_rescue_crews_use_their_own_models() {

@@ -160,7 +160,7 @@ commands you don't understand.
 | `traffic` | none | The game's vehicles by distance (under 100 m, 100-250 m, beyond), how many are empty and moving, the drivers' population types, and ghost cars taken away. |
 | `ghosts` | `[off]` | Take away empty cars that keep moving near you (ghost cars); `off` stops it. On by default. |
 | `handover` | `[off]` | People your game drops while another player still sees them go on in that player's game; `off` removes them for everyone instead. On by default. |
-| `policedispatch` | `[off]` | Share engine-dispatched police cars (`pop8m`) from one owner per chase and clear duplicate local dispatch on other games; `off` leaves mission-entity police cars local to each game. On by default. |
+| `policedispatch` | `[on/off]` | Share a wanted player's pursuing police vehicles (ground and helicopter), officers and vacated police cars across games even when the wanted player is a population follower; `off` leaves chase sharing to the ordinary street-owner path. Off by default. |
 | `peds` | none | Inspect pedestrian handling. |
 | `riders` | none | Inspect NPC riders. |
 | `boats` | none | Show boat diagnostics. |

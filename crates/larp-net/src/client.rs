@@ -909,6 +909,26 @@ impl Client {
         )
     }
 
+    #[cfg(test)]
+    pub(crate) fn connect_without_police_dispatch(addr: &str, name: &str, identity: Identity) -> Result<Client, Error> {
+        Self::connect_by(
+            addr,
+            name,
+            identity,
+            None,
+            HelloOffer {
+                outfits: Some(true),
+                street: true,
+                build: None,
+                things: false,
+                share: false,
+                mod_v1: crate::world::offer_without(crate::world::POLICE_DISPATCH),
+            },
+            Ways::usual(),
+            None,
+        )
+    }
+
     /// A bot always asks for held items; the server decides. It plays no voice or radio and cannot accept invitations.
     pub fn connect_bot(addr:&str,name:&str,identity:Identity)->Result<Client,Error> {
         Self::connect_by(
