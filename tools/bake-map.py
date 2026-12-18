@@ -1,7 +1,7 @@
 """Bake a resource's own-model placements into a few big models, so a map with many own models
 needs only a few donors.
 
-    python tools/bake-map.py resources/mymap out/ [--cell 200] [--most-donors 39]
+    python tools/bake-map.py resources/mymap out/ [--cell 200] [--drop-unused] [--most-donors 39]
 
 Every named model takes one donor prop, and a server has only so many (39 today). A map rarely
 moves its props, so the placements of named models are merged by area: each cell of the grid
@@ -9,14 +9,19 @@ becomes one named model holding every copy in it, where and how it stands, and t
 model once. A map of 500 own props over a few hundred metres then needs a handful of donors, not
 500.
 
-What is baked: placements of this resource's named models that are frozen, turned any way. The
-rest stays as it is: stock models, movable copies, and the named models they use. Solid and non-solid copies bake apart. A cell over what one part holds
-(65,535 corners or faces) is split in four until each piece fits. Named models no placement uses
-any more are left out, so they take no donor. Only the finest detail level is baked.
+What is baked: frozen placements of this resource's named models, turned any way. The rest stays
+as it is: stock models and movable copies. Solid and walk-through copies bake apart. A group over
+what one part holds (65,535 corners or faces, every corner within 1000 m of the part's origin) is
+split along its longest side until each piece fits. Only the finest detail level is baked.
+
+The named models themselves are kept, since a script may still create them by name. With
+--drop-unused, a named model that no unbaked placement uses and that no file of the resource
+mentions by name is left out, so it takes no donor: use it when the map is all there is.
 
 The baked resource is written to <out>/<resource>; when it needs more than one resource can hold
 (16 model files, 16 MiB of models), the rest go to <out>/<resource>_2, _3, ... each with its own
-map. Copy them into the server's resources folder in place of the original.
+map. Nothing is written unless every resource is made in full. Copy them into the server's
+resources folder in place of the original.
 """
 import argparse
 import json
@@ -24,15 +29,18 @@ import math
 import re
 import shutil
 import sys
+import tempfile
 import tomllib
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 MOST_CORNERS = 65_535
 MOST_FACES = 65_535
 MOST_FILES = 16
 MOST_BYTES = 16 * 1024 * 1024
-MOST_REACH = 1000.0
+MOST_REACH = 1000.0  # a corner's distance from its part's origin, per axis (client and server)
+REACH_SLACK = 0.5    # kept clear of MOST_REACH for rounding
 NAME = re.compile(r"^[a-z0-9_]{1,48}$")
+ROOTS = {"maps": ("maps/", ".map.json"), "models": ("models/", ".model.json")}
 
 
 class Refused(Exception):
@@ -56,55 +64,85 @@ def turn(v, m):
     return tuple(m[i][0] * v[0] + m[i][1] * v[1] + m[i][2] * v[2] for i in range(3))
 
 
+def safe_path(folder, p, key):
+    """`p` from the manifest's `key`, checked to stay inside `folder` where that list belongs."""
+    root, ext = ROOTS[key]
+    pp = PurePosixPath(p.replace("\\", "/"))
+    if (pp.is_absolute() or ".." in pp.parts or not str(pp).startswith(root) or not str(pp).endswith(ext)
+            or ":" in str(pp)):
+        raise Refused(f"{key}: {p!r} is not a {root}<name>{ext} path inside the resource")
+    full = (folder / pp).resolve()
+    if not full.is_relative_to(folder.resolve()) or not full.is_file():
+        raise Refused(f"{key}: {p!r} is not a file inside the resource")
+    return str(pp)
+
+
 def finest(model):
     return min(model["parts"], key=lambda p: p.get("lod", 0))
 
 
-def bakeable(o, named):
-    return o["model"] in named and o["frozen"]
+def placed(o, shapes):
+    """Every corner of copy `o` where it stands in the world: [(position, normal)]."""
+    m = turning(o["rotation"])
+    out = []
+    for c in finest(shapes[o["model"]])["corners"]:
+        p, n = turn(c[:3], m), turn(c[3:], m)
+        out.append(([p[k] + o["pos"][k] for k in range(3)], n))
+    return out
 
 
-def merge(copies, named, anchor):
-    """One part holding every copy, placed relative to `anchor`."""
+def box(copies, world):
+    lo = [min(c[0][k] for o in copies for c in world[id(o)]) for k in range(3)]
+    hi = [max(c[0][k] for o in copies for c in world[id(o)]) for k in range(3)]
+    return lo, hi
+
+
+def fits(copies, shapes, world):
+    corners = sum(len(finest(shapes[o["model"]])["corners"]) for o in copies)
+    faces = sum(len(finest(shapes[o["model"]])["faces"]) for o in copies)
+    lo, hi = box(copies, world)
+    half = max((hi[k] - lo[k]) / 2 for k in range(3))
+    return corners <= MOST_CORNERS and faces <= MOST_FACES and half <= MOST_REACH - REACH_SLACK
+
+
+def split(copies, shapes, world):
+    """`copies` in groups that each fit one part: halved along their longest side until they do."""
+    if fits(copies, shapes, world) or len(copies) == 1:
+        return [copies]
+    lo, hi = box(copies, world)
+    axis = max(range(3), key=lambda k: hi[k] - lo[k])
+    ordered = sorted(copies, key=lambda o: o["pos"][axis])
+    half = len(ordered) // 2
+    return split(ordered[:half], shapes, world) + split(ordered[half:], shapes, world)
+
+
+def anchor_of(copies, world):
+    """The middle of the copies' box: every corner within reach of it."""
+    lo, hi = box(copies, world)
+    return [round((lo[0] + hi[0]) / 2, 3), round((lo[1] + hi[1]) / 2, 3), round((lo[2] + hi[2]) / 2, 3)]
+
+
+def merge(copies, shapes, world, anchor):
     corners, faces = [], []
     for o in copies:
-        part = finest(named[o["model"]])
-        m, pos = turning(o["rotation"]), o["pos"]
         base = len(corners)
-        for c in part["corners"]:
-            p, n = turn(c[:3], m), turn(c[3:], m)
-            corners.append([round(p[k] + pos[k] - anchor[k], 4) for k in range(3)] + [round(x, 5) for x in n])
-        faces.extend([a + base, b + base, c + base] for a, b, c in part["faces"])
+        for p, n in world[id(o)]:
+            corners.append([round(p[k] - anchor[k], 4) for k in range(3)] + [round(x, 5) for x in n])
+        faces.extend([a + base, b + base, c + base] for a, b, c in finest(shapes[o["model"]])["faces"])
     return corners, faces
 
 
-def size(copies, named):
-    corners = sum(len(finest(named[o["model"]])["corners"]) for o in copies)
-    faces = sum(len(finest(named[o["model"]])["faces"]) for o in copies)
-    return corners, faces
-
-
-def split(copies, named):
-    """`copies` in groups that each fit one part: halves in x and y until they do."""
-    corners, faces = size(copies, named)
-    if (corners <= MOST_CORNERS and faces <= MOST_FACES) or len(copies) == 1:
-        return [copies]
-    xs = sorted(o["pos"][0] for o in copies)
-    ys = sorted(o["pos"][1] for o in copies)
-    mx, my = xs[len(xs) // 2], ys[len(ys) // 2]
-    quarters = {}
-    for o in copies:
-        quarters.setdefault((o["pos"][0] >= mx, o["pos"][1] >= my), []).append(o)
-    if len(quarters) == 1:  # every copy on one spot: halve the list instead
-        half = len(copies) // 2
-        quarters = {0: copies[:half], 1: copies[half:]}
-    return [g for q in quarters.values() for g in split(q, named)]
-
-
-def anchor_of(copies):
-    lo = [min(o["pos"][k] for o in copies) for k in range(3)]
-    hi = [max(o["pos"][k] for o in copies) for k in range(3)]
-    return [round((lo[0] + hi[0]) / 2, 3), round((lo[1] + hi[1]) / 2, 3), round(lo[2], 3)]
+def check_part(name, corners, faces):
+    """What the server and the game refuse, refused here first."""
+    if not 3 <= len(corners) <= MOST_CORNERS or not 1 <= len(faces) <= MOST_FACES:
+        raise Refused(f"{name}: {len(corners)} corners, {len(faces)} faces is over one part")
+    for c in corners:
+        if any(not math.isfinite(v) or abs(v) > MOST_REACH for v in c[:3]):
+            raise Refused(f"{name}: a corner is more than {MOST_REACH:.0f} m from the part's origin")
+        if not 0.98 <= sum(v * v for v in c[3:]) <= 1.02:
+            raise Refused(f"{name}: a normal is not of unit length")
+    if any(not 0 <= i < len(corners) for f in faces for i in f):
+        raise Refused(f"{name}: a face names a corner it doesn't have")
 
 
 def reach(copies, anchor):
@@ -112,74 +150,107 @@ def reach(copies, anchor):
     return min(MOST_REACH, max(1.0, round(far, 1)))
 
 
-def read_manifest(folder):
-    text = (folder / "resource.toml").read_text(encoding="utf-8")
-    return text, tomllib.loads(text)
-
-
 def write_manifest(text, maps, models):
+    """`text` with only its top-level `maps` and `models` set; every other setting as it was."""
+    head_end = re.search(r"^\s*\[", text, re.M)
+    head, tail = (text[:head_end.start()], text[head_end.start():]) if head_end else (text, "")
     for key, values in (("maps", maps), ("models", models)):
-        line = f"{key} = [{', '.join(json.dumps(v) for v in values)}]"
-        pattern = re.compile(rf"^{key}\s*=\s*\[[^\]]*\]", re.M)
-        if pattern.search(text):
-            text = pattern.sub(lambda _: line, text, count=1) if values else pattern.sub("", text, count=1)
-        elif values:
-            text = text.rstrip("\n") + "\n" + line + "\n"
-    return re.sub(r"\n{3,}", "\n\n", text)
-
-
-def bake(folder, cell=200.0):
-    """The baked resources as [(name suffix, manifest text, {path: text})], and a report."""
-    text, manifest = read_manifest(folder)
-    named, stock = {}, {}
-    for p in manifest.get("models", []):
-        m = json.loads((folder / p).read_text(encoding="utf-8"))
-        if "name" in m:
-            named[m["name"]] = (p, m)
+        pattern = re.compile(rf"^{key}\s*=\s*\[[^\]]*\]\s*\n?", re.M)
+        line = f"{key} = [{', '.join(json.dumps(v) for v in values)}]\n" if values else ""
+        if pattern.search(head):
+            head = pattern.sub(lambda _: line, head, count=1)
         else:
-            stock[p] = (folder / p).read_text(encoding="utf-8")
-    shapes = {n: m for n, (_, m) in named.items()}
-    maps, groups, kept_names = {}, {}, set()
+            head = head.rstrip("\n") + ("\n" if head.strip() else "") + line
+    out = head + ("\n" if tail and not head.endswith("\n") else "") + tail
+    # Read back: the two lists as meant, and nothing else changed.
+    before, after = tomllib.loads(text) if text.strip() else {}, tomllib.loads(out)
+    for key, values in (("maps", maps), ("models", models)):
+        if after.get(key, []) != values:
+            raise Refused(f"resource.toml: could not set {key}")
+    if {k: v for k, v in before.items() if k not in ROOTS} != {k: v for k, v in after.items() if k not in ROOTS}:
+        raise Refused("resource.toml: other settings would change")
+    return out
+
+
+def mentioned(folder, name, skip):
+    """Whether any file of the resource other than its maps and models names `name`."""
+    pattern = re.compile(rf"(?<![a-z0-9_]){re.escape(name)}(?![a-z0-9_])")
+    for f in folder.rglob("*"):
+        if f.is_file() and f.resolve() not in skip:
+            try:
+                if pattern.search(f.read_text(encoding="utf-8", errors="ignore")):
+                    return True
+            except OSError:
+                return True
+    return False
+
+
+def bake(folder, cell=200.0, drop_unused=False):
+    """The baked resources as [(name suffix, manifest text, {path: text})], and a report."""
+    text = (folder / "resource.toml").read_text(encoding="utf-8")
+    manifest = tomllib.loads(text)
+    model_paths = [safe_path(folder, p, "models") for p in manifest.get("models", [])]
+    map_paths = [safe_path(folder, p, "maps") for p in manifest.get("maps", [])]
+    named, other_models = {}, {}
+    for p in model_paths:
+        body = (folder / p).read_text(encoding="utf-8")
+        m = json.loads(body)
+        if "name" in m:
+            named[m["name"]] = (p, m, body)
+        else:
+            other_models[p] = body
+    shapes = {n: m for n, (_, m, _) in named.items()}
+    maps, groups, used = {}, {}, set()
     baked = kept = 0
-    for p in manifest.get("maps", []):
+    for p in map_paths:
         m = json.loads((folder / p).read_text(encoding="utf-8"))
         rest = []
         for o in m.get("objects", []):
-            if bakeable(o, shapes):
+            if o["model"] in shapes and o["frozen"]:
                 key = (bool(o["solid"]), math.floor(o["pos"][0] / cell), math.floor(o["pos"][1] / cell))
                 groups.setdefault(p, {}).setdefault(key, []).append(o)
                 baked += 1
             else:
                 rest.append(o)
-                kept += o["model"] in shapes
                 if o["model"] in shapes:
-                    kept_names.add(o["model"])
+                    kept += 1
+                    used.add(o["model"])
         maps[p] = (m, rest)
+    # The named models: all kept, unless asked to drop the ones nothing can use any more.
+    skip = {(folder / p).resolve() for p in model_paths + map_paths + ["resource.toml"]}
+    keep = set(named)
+    if drop_unused:
+        keep = {n for n in named if n in used or mentioned(folder, n, skip)}
     stem = re.sub(r"[^a-z0-9_]", "_", folder.name.lower())[:30] or "map"
-    pieces = []  # (map path, model name, model text, map entry)
+    pieces = []
     for p, cells in groups.items():
         for key in sorted(cells):
-            for copies in split(cells[key], shapes):
+            world = {id(o): placed(o, shapes) for o in cells[key]}
+            for copies in split(cells[key], shapes, world):
                 name = f"{stem}_baked_{len(pieces) + 1}"
-                if not NAME.match(name):
-                    raise Refused(f"baked name {name!r} is not a model name")
-                anchor = anchor_of(copies)
-                corners, faces = merge(copies, shapes, anchor)
+                if not NAME.match(name) or name in named:
+                    raise Refused(f"baked name {name!r} is not free")
+                anchor = anchor_of(copies, world)
+                corners, faces = merge(copies, shapes, world, anchor)
+                check_part(name, corners, faces)
                 model = json.dumps({"version": 1, "name": name, "parts": [{"lod": 0, "corners": corners, "faces": faces}]},
                                    separators=(",", ":"))
                 entry = {"model": name, "pos": anchor, "rotation": [0, 0, 0], "solid": key[0], "frozen": True,
                          "distance": reach(copies, anchor)}
-                pieces.append((p, name, model, entry, len(copies)))
-    # The first resource keeps everything that isn't baked; baked pieces fill it, then more resources.
-    first_models = {p: t for p, t in stock.items()}
-    for n in sorted(kept_names):
-        first_models[named[n][0]] = (folder / named[n][0]).read_text(encoding="utf-8")
-    out = [{"models": first_models, "maps": {p: rest for p, (_, rest) in maps.items()}, "hide": {p: m.get("hide", []) for p, (m, _) in maps.items()}}]
-    for p, name, model, entry, _ in pieces:
+                pieces.append((p, name, model, entry))
+    # The first resource keeps everything not baked; baked pieces fill it, then more resources.
+    first = dict(other_models)
+    for n in sorted(keep):
+        first[named[n][0]] = named[n][2]
+    out = [{"models": first, "maps": {p: rest for p, (_, rest) in maps.items()},
+            "hide": {p: m.get("hide", []) for p, (m, _) in maps.items()}}]
+    if len(first) > MOST_FILES or sum(len(t.encode()) for t in first.values()) > MOST_BYTES:
+        raise Refused("the models kept are already over one resource (16 files, 16 MiB)")
+    for p, name, model, entry in pieces:
         path = f"models/{name}.model.json"
         r = out[-1]
-        used = sum(len(t.encode()) for t in r["models"].values())
-        if len(r["models"]) + 1 > MOST_FILES or used + len(model.encode()) > MOST_BYTES:
+        used_bytes = sum(len(t.encode()) for t in r["models"].values())
+        if len(r["models"]) + 1 > MOST_FILES or used_bytes + len(model.encode()) > MOST_BYTES:
             if len(model.encode()) > MOST_BYTES:
                 raise Refused(f"{name} alone is over 16 MiB: use a smaller --cell")
             out.append({"models": {}, "maps": {}, "hide": {}})
@@ -189,7 +260,7 @@ def bake(folder, cell=200.0):
     results = []
     for i, r in enumerate(out):
         files = dict(r["models"])
-        map_paths = []
+        listed = []
         for p, objects in r["maps"].items():
             hide = r["hide"].get(p, [])
             if not objects and not hide:
@@ -200,33 +271,42 @@ def bake(folder, cell=200.0):
             if hide:
                 body["hide"] = hide
             files[p] = json.dumps(body, indent=1)
-            map_paths.append(p)
+            listed.append(p)
         suffix = "" if i == 0 else f"_{i + 1}"
-        if i == 0:
-            mtext = write_manifest(text, map_paths, list(r["models"]))
-        else:
-            mtext = write_manifest("", map_paths, list(r["models"]))
-        results.append((suffix, mtext, files))
-    donors = len(pieces) + len(kept_names)
+        results.append((suffix, write_manifest(text if i == 0 else "", listed, list(r["models"])), files))
+    donors = len(pieces) + len(keep)
     report = {"baked copies": baked, "cells": len(pieces), "kept named copies": kept,
-              "named models kept": len(kept_names), "named models dropped": len(named) - len(kept_names),
+              "named models kept": len(keep), "named models dropped": len(named) - len(keep),
               "donors needed": donors, "resources": len(results)}
     return results, report
 
 
 def write(folder, out, results):
-    for suffix, mtext, files in results:
-        dest = out / (folder.name + suffix)
-        if dest.exists():
-            raise Refused(f"{dest} exists: pick an empty output folder")
-        if suffix == "":
-            shutil.copytree(folder, dest, ignore=shutil.ignore_patterns("*.model.json", "*.map.json"))
-        else:
-            dest.mkdir(parents=True)
-        (dest / "resource.toml").write_text(mtext, encoding="utf-8")
-        for p, t in files.items():
-            (dest / p).parent.mkdir(parents=True, exist_ok=True)
-            (dest / p).write_text(t, encoding="utf-8")
+    """Every resource made in a staging folder first; published only when all of them are."""
+    dests = [out / (folder.name + suffix) for suffix, _, _ in results]
+    for d in dests:
+        if d.exists():
+            raise Refused(f"{d} exists: pick an empty output folder")
+    out.mkdir(parents=True, exist_ok=True)
+    stage = Path(tempfile.mkdtemp(prefix=".bake-", dir=out))
+    try:
+        for (suffix, mtext, files), d in zip(results, dests):
+            s = stage / d.name
+            if suffix == "":
+                shutil.copytree(folder, s, symlinks=True, ignore=shutil.ignore_patterns("*.model.json", "*.map.json"))
+            else:
+                s.mkdir()
+            (s / "resource.toml").write_text(mtext, encoding="utf-8")
+            for p, t in files.items():
+                target = (s / p).resolve()
+                if not target.is_relative_to(s.resolve()):
+                    raise Refused(f"{p} would be written outside {d.name}")
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(t, encoding="utf-8")
+        for d in dests:
+            (stage / d.name).rename(d)
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
 
 
 def main(argv=None):
@@ -234,13 +314,15 @@ def main(argv=None):
     a.add_argument("resource", type=Path)
     a.add_argument("out", type=Path)
     a.add_argument("--cell", type=float, default=200.0, help="grid cell in metres (default 200)")
+    a.add_argument("--drop-unused", action="store_true",
+                   help="leave out named models nothing uses after baking (not for scripts that create them)")
     a.add_argument("--most-donors", type=int, default=39, help="warn above this many donors (default 39)")
     args = a.parse_args(argv)
     if not 10.0 <= args.cell <= 2000.0:
         print("--cell must be 10..2000 m", file=sys.stderr)
         return 2
     try:
-        results, report = bake(args.resource, args.cell)
+        results, report = bake(args.resource, args.cell, args.drop_unused)
         write(args.resource, args.out, results)
     except (Refused, OSError, KeyError, ValueError, tomllib.TOMLDecodeError) as e:
         print(f"refused: {e}", file=sys.stderr)
@@ -248,8 +330,9 @@ def main(argv=None):
     for k, v in report.items():
         print(f"{k}: {v}")
     if report["donors needed"] > args.most_donors:
+        hint = " or --drop-unused" if report["named models kept"] else ""
         print(f"warning: {report['donors needed']} donors needed, a server has {args.most_donors}: "
-              f"use a bigger --cell", file=sys.stderr)
+              f"use a bigger --cell{hint}", file=sys.stderr)
     return 0
 
 

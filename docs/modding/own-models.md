@@ -181,18 +181,21 @@ so each cell of a grid becomes one model holding every copy in it, where and how
 the map places that model once.
 
 ```
-python tools/bake-map.py resources/mymap baked/ --cell 200
+python tools/bake-map.py resources/mymap baked/ --cell 200 --drop-unused
 ```
 
 It writes the baked resource to `baked/mymap` (and `baked/mymap_2`, ... when one resource can't
-hold it all) and says how many donors it needs. Put those folders in the server's resources in
-place of the original.
+hold it all) and says how many donors it needs. Nothing is written unless all of it is made.
+Put those folders in the server's resources in place of the original.
 
 - Only frozen copies are baked, turned any way (the game's own rotation order, measured live).
-  Movable copies, stock models and the named models they use stay as they were.
-- Solid and walk-through copies bake apart. A cell over what one part holds (65,535 corners or
-  triangles) is split until each piece fits, so heavy models may still take a cell each.
-- A named model no placement uses after baking is left out and takes no donor.
+  Movable copies and stock models stay as they were.
+- Solid and walk-through copies bake apart. A group over what one part holds (65,535 corners or
+  triangles, every corner within 1000 m of its middle) is split along its longest side until
+  each piece fits, so heavy models or tall stacks may still take a few models.
+- The named models themselves are kept, since a script may create them by name, and each keeps
+  its donor. `--drop-unused` leaves out the ones no unbaked placement uses and no other file of
+  the resource mentions: that is what frees their donors.
 - Only the finest detail level is baked, and the whole cell shows from the farthest any copy in
   it did (up to 1000 m).
 - A bigger `--cell` means fewer donors; a smaller one, smaller models that show and load by

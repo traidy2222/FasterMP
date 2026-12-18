@@ -65,12 +65,12 @@ class Bake(unittest.TestCase):
     def test_copies_in_one_cell_become_one_model_where_they_stood(self):
         with tempfile.TemporaryDirectory() as d:
             r = resource(d, [obj("tri", [10, 10, 5]), obj("tri", [20, 10, 5], yaw=90)])
-            results, report = bake(r, 200)
+            results, report = bake(r, 200, drop_unused=True)
             self.assertEqual(report["cells"], 1)
             self.assertEqual(report["donors needed"], 1)
             self.assertEqual(report["named models dropped"], 1)
             [e] = entries(results)
-            self.assertEqual(e["pos"], [15, 10, 5])
+            self.assertEqual(e["pos"], [15, 10.5, 5])
             self.assertEqual(e["rotation"], [0, 0, 0])
             self.assertTrue(e["frozen"])
             m = model_of(results, e["model"])
@@ -80,8 +80,12 @@ class Bake(unittest.TestCase):
                 for k in range(3):
                     self.assertAlmostEqual(w[k], g[k], places=3)
             self.assertEqual(m["parts"][0]["faces"], [[0, 1, 2], [3, 4, 5]])
-            # The original named model takes no donor any more.
+            # Asked to, the original named model is left out and takes no donor.
             self.assertIsNone(model_of(results, "tri"))
+            # By default it is kept: a script may create it by name.
+            results, report = bake(r, 200)
+            self.assertIsNotNone(model_of(results, "tri"))
+            self.assertEqual(report["donors needed"], 2)
 
     def test_cells_and_solid_bake_apart(self):
         with tempfile.TemporaryDirectory() as d:
@@ -142,20 +146,79 @@ class Bake(unittest.TestCase):
             r = resource(d, [obj("tri", [0, 0, 0], distance=100), obj("tri", [100, 0, 0], distance=100)])
             results, _ = bake(r, 200)
             [e] = entries(results)
-            self.assertEqual(e["distance"], 150)
+            self.assertEqual(e["distance"], 150.5)  # the farthest copy is 50.5 m from the middle
 
     def test_main_writes_a_resource_and_keeps_other_manifest_lines(self):
         with tempfile.TemporaryDirectory() as d:
             r = resource(d, [obj("tri", [0, 0, 0])], extra='client_scripts = ["c.js"]\n')
             (r / "c.js").write_text("// keep")
             out = Path(d) / "out"
-            self.assertEqual(main([str(r), str(out)]), 0)
+            self.assertEqual(main([str(r), str(out), "--drop-unused"]), 0)
             toml = (out / "res" / "resource.toml").read_text()
             self.assertIn('client_scripts = ["c.js"]', toml)
             self.assertIn('models = ["models/res_baked_1.model.json"]', toml)
             self.assertTrue((out / "res" / "c.js").exists())
             self.assertFalse((out / "res" / "models" / "tri.model.json").exists())
             self.assertEqual(main([str(r), str(out)]), 1)  # never over an earlier result
+
+
+class ReviewPoints(unittest.TestCase):
+    def test_copies_far_apart_in_height_split_so_every_corner_is_in_reach(self):
+        with tempfile.TemporaryDirectory() as d:
+            r = resource(d, [obj("tri", [0, 0, 0]), obj("tri", [0, 0, 1200]), obj("tri", [0, 0, 2500])])
+            results, report = bake(r, 200)
+            self.assertEqual(report["cells"], 2)  # 0 and 1200 fit around their middle; 2500 can't join
+            for e in entries(results):
+                if e["model"].startswith("res_baked"):
+                    for c in model_of(results, e["model"])["parts"][0]["corners"]:
+                        self.assertLessEqual(max(abs(v) for v in c[:3]), 1000)
+
+    def test_a_group_just_inside_reach_stays_whole(self):
+        with tempfile.TemporaryDirectory() as d:
+            r = resource(d, [obj("tri", [0, 0, 0]), obj("tri", [0, 0, 1998])])
+            _, report = bake(r, 200)
+            self.assertEqual(report["cells"], 1)
+
+    def test_a_model_a_script_names_is_kept_even_when_dropping(self):
+        with tempfile.TemporaryDirectory() as d:
+            r = resource(d, [obj("tri", [0, 0, 0])])
+            (r / "client.lua").write_text('CreateObject("tri", 0, 0, 0)')
+            results, report = bake(r, 200, drop_unused=True)
+            self.assertIsNotNone(model_of(results, "tri"))
+            self.assertEqual(report["named models dropped"], 0)
+
+    def test_paths_outside_the_resource_are_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            r = resource(d, [obj("tri", [0, 0, 0])])
+            (Path(d) / "evil.model.json").write_text(json.dumps(TRI))
+            for bad in ("../evil.model.json", "models/../../evil.model.json", "/evil.model.json", "C:/evil.model.json"):
+                (r / "resource.toml").write_text(f'maps = ["maps/a.map.json"]\nmodels = [{json.dumps(bad)}]\n')
+                with self.assertRaises(tool["Refused"]):
+                    bake(r, 200)
+
+    def test_a_failure_part_way_publishes_nothing(self):
+        with tempfile.TemporaryDirectory() as d:
+            r = resource(d, [obj("tri", [0, 0, 0])])
+            out = Path(d) / "out"
+            results = [("", 'models = ["models/a.model.json"]\n', {"models/a.model.json": "{}"}),
+                       ("_2", "", {"../../escape.txt": "x"})]
+            with self.assertRaises(tool["Refused"]):
+                tool["write"](r, out, results)
+            self.assertEqual([p.name for p in out.iterdir()], [])
+            self.assertFalse((Path(d) / "escape.txt").exists())
+
+    def test_only_top_level_lists_change(self):
+        with tempfile.TemporaryDirectory() as d:
+            r = resource(d, [obj("tri", [0, 0, 0])])
+            (r / "resource.toml").write_text('name = "x"\nmaps = ["maps/a.map.json"]\nmodels = ["models/tri.model.json"]\n'
+                                             '[extra]\nmaps = ["keep me"]\n')
+            results, _ = bake(r, 200)
+            text = results[0][1]
+            got = tool["tomllib"].loads(text)
+            self.assertEqual(got["extra"], {"maps": ["keep me"]})
+            self.assertEqual(got["name"], "x")
+            self.assertIn("models/tri.model.json", got["models"])
+            self.assertTrue(any(m.startswith("models/res_baked") for m in got["models"]))
 
 
 if __name__ == "__main__":
