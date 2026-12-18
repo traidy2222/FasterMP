@@ -168,8 +168,8 @@ pub struct View {
     /// when it came: what a receiver plays back a little behind.
     pub history: HashMap<u32, std::collections::VecDeque<(PlayerState, Instant)>>,
     /// Voice frames heard and not yet taken ([`Client::take_voice`]), oldest
-    /// first: who, their count, the codec's bytes, when it came.
-    pub voice: std::collections::VecDeque<(u32, u32, std::sync::Arc<[u8]>, Instant)>,
+    /// first: who, their count, the codec's bytes, when it came, and how it is heard.
+    pub voice: std::collections::VecDeque<(u32, u32, std::sync::Arc<[u8]>, Instant, Option<crate::proto::VoiceEffect>)>,
     /// Frames of the server's radio station not yet taken: count, Opus packet, when it came.
     pub station_audio: std::collections::VecDeque<(u32, std::sync::Arc<[u8]>, Instant)>,
     /// Last twelve accepted packets (at most 13,200 payload bytes per
@@ -281,9 +281,9 @@ impl View {
         while self.station_audio.len() > 75 { self.station_audio.pop_front(); }
     }
 
-    fn heard_voice(&mut self, id: u32, seq: u32, frame: &[u8]) {
+    fn heard_voice(&mut self, id: u32, seq: u32, frame: &[u8], effect: Option<crate::proto::VoiceEffect>) {
         if !self.players.contains_key(&id) { return; }
-        self.voice.push_back((id, seq, frame.into(), Instant::now()));
+        self.voice.push_back((id, seq, frame.into(), Instant::now(), effect));
         while self.voice.len() > 512 { self.voice.pop_front(); }
     }
 
@@ -827,6 +827,27 @@ impl Client {
         )
     }
 
+    /// A game from before [`crate::world::VOICE_EFFECTS`]: it gets every voice frame plain.
+    #[cfg(test)]
+    pub(crate) fn connect_without_voice_effects(addr: &str, name: &str, identity: Identity) -> Result<Client, Error> {
+        Self::connect_by(
+            addr,
+            name,
+            identity,
+            None,
+            HelloOffer {
+                outfits: Some(true),
+                street: true,
+                build: None,
+                things: false,
+                share: false,
+                mod_v1: crate::world::offer_without(crate::world::VOICE_EFFECTS),
+            },
+            Ways::usual(),
+            None,
+        )
+    }
+
     /// A game from before [`crate::world::COMPACT_VOICE`]: a wideband one still gets each voice frame whole.
     #[cfg(test)]
     pub(crate) fn connect_without_compact_voice(addr: &str, name: &str, identity: Identity) -> Result<Client, Error> {
@@ -1047,7 +1068,7 @@ impl Client {
     }
 
     /// The voice frames that came since the last call.
-    pub fn take_voice(&self) -> Vec<(u32, u32, std::sync::Arc<[u8]>, Instant)> {
+    pub fn take_voice(&self) -> Vec<(u32, u32, std::sync::Arc<[u8]>, Instant, Option<crate::proto::VoiceEffect>)> {
         lock(&self.view).voice.drain(..).collect()
     }
 
@@ -1792,9 +1813,9 @@ async fn run(
                 if let Ok(b) = &d { crate::server::crowd_meter::note(Some(id), b); }
                 d
             } {
-                Ok(bytes) if crate::proto::decode_voice(&bytes).is_some() => {
-                    if let Some((from, seq, frame)) = crate::proto::decode_voice(&bytes) {
-                        lock(&view).heard_voice(from, seq, frame);
+                Ok(bytes) if crate::proto::decode_voice_heard(&bytes).is_some() => {
+                    if let Some((from, seq, frame, effect)) = crate::proto::decode_voice_heard(&bytes) {
+                        lock(&view).heard_voice(from, seq, frame, effect);
                     }
                 }
                 Ok(bytes) if grapple && bytes.first() == Some(&crate::grapple::TAG) => {
@@ -1931,7 +1952,7 @@ mod order_tests {
         v.clear_peer_samples(id);
         v.heard_motion(id, high, false);
         v.heard_pose(id, 81, &[1]);
-        v.heard_voice(id, 1, &[1]);
+        v.heard_voice(id, 1, &[1], None);
         assert!(v.voice.is_empty());
         assert!(v.states.is_empty() && v.poses.is_empty());
 

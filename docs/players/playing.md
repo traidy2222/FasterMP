@@ -68,6 +68,8 @@ starts it from a copy of your story instead, each time it loads, and
 
 On a voice server, close menus, keep the game in focus and **hold N**
 to speak. Release to stop. Voice and noise suppression default to on.
+Voices heard over a radio or a phone call sound like one; turn that off in
+Settings, Voice chat, **Radio and phone sound**.
 `/voice` opens the voice controls. The supplied
 [distances](../../apps/sixm-server/resources/voice/resource.toml) are
 8 m for `/voicerange whisper`, 30 m for `/voicerange normal` and 60 m
