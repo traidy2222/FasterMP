@@ -647,6 +647,7 @@ fn reconcile(m: &Mod, car: Guid, model: u64, at: Vector3, heading: f32) -> bool 
 }
 
 trait ObjectSink {
+    fn next_seq(&self) -> u32;
     fn send_state(&self, id: u32, state: PlayerState);
     fn send_paint(&self, id: u32, epoch: u64, model: u64, paint: larp_net::VehiclePaint);
     fn drive_looks(
@@ -662,6 +663,12 @@ trait ObjectSink {
 }
 
 impl ObjectSink for Client {
+    fn next_seq(&self) -> u32 {
+        let mut o = objects();
+        o.seq = o.seq.wrapping_add(1);
+        o.seq
+    }
+
     fn send_state(&self, id: u32, state: PlayerState) {
         crate::low_fps::span("car_send", || self.send_object_state(id, state));
     }
@@ -827,10 +834,7 @@ fn publish_owned_at(
             s.driver_inputs = None;
             l.granted_at = None;
         }
-        let mut o = objects();
-        o.seq = o.seq.wrapping_add(1);
-        s.seq = o.seq;
-        drop(o);
+        s.seq = sink.next_seq();
         sink.send_state(net.id, s);
         l.last_sent = Some(if on_time { sent_at(l.last_sent, now, every) } else { now });
     }
@@ -1853,16 +1857,23 @@ mod reconcile_tests {
     }
 
     struct FakeSink {
+        seq: std::cell::Cell<u32>,
         sent: RefCell<Vec<(u32, PlayerState)>>,
     }
 
     impl FakeSink {
         fn new() -> Self {
-            Self { sent: RefCell::new(Vec::new()) }
+            Self { seq: std::cell::Cell::new(0), sent: RefCell::new(Vec::new()) }
         }
     }
 
     impl ObjectSink for FakeSink {
+        fn next_seq(&self) -> u32 {
+            let next = self.seq.get().wrapping_add(1);
+            self.seq.set(next);
+            next
+        }
+
         fn send_state(&self, id: u32, state: PlayerState) {
             self.sent.borrow_mut().push((id, state));
         }
