@@ -181,7 +181,7 @@ test("copyRows agrees with the COPY script on real Redis", {
 }, async () => {
   const { COPY } = await import("../lib/store.js");
   const redis = async (cmd) => {
-    const r = await fetch(REDIS_URL, { method: "POST", headers: { Authorization: `Bearer ${REDIS_TOKEN}` }, body: JSON.stringify(cmd) });
+    const r = await fetch(REDIS_URL, { method: "POST", headers: { Authorization: `Bearer ${REDIS_TOKEN}`, "Content-Type": "application/json" }, body: JSON.stringify(cmd) });
     const { result, error } = await r.json();
     if (error) throw new Error(error);
     return result;
