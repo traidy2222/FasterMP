@@ -1331,7 +1331,7 @@ struct LocalWeather {
     offset: i64,
     /// The weather the game read right after FasterMP last set a plain
     /// (no segment) weather, and when the guard last looked.
-    guarded: Option<(u32,u32)>,
+    guarded: Option<crate::weather_guard::Target>,
     guard_at: Option<Instant>,
 }
 
@@ -1363,16 +1363,21 @@ impl LocalWeather {
         let Some(s) = w.weather_segment.filter(|s| s.from != 0 && s.to == w.weather) else {
             if self.key.is_some() || self.last_type != Some(w.weather) {
                 world::set_weather(m, w.weather);
-                self.guarded = world::weather_pair(m).map(|(a,b,_)| (a,b));
+                let mut t = crate::weather_guard::Target::new(w.weather);
+                t.read_back(world::weather_pair(m).map(|(a,b,_)| (a,b)));
+                self.guarded = Some(t);
                 self.guard_at = Some(Instant::now());
-            } else if self.guard_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
-                // Weather guard: another mod changed the weather; put ours back.
+            } else if let Some(t) = self.guarded.as_mut()
+                .filter(|t| self.guard_at.is_none_or(|at| at.elapsed() >= t.interval())) {
+                // Weather guard: another mod changed the weather, or the read
+                // after our last set failed; put the server's weather back.
                 self.guard_at = Some(Instant::now());
                 let now = world::weather_pair(m).map(|(a,b,_)| (a,b));
-                if crate::weather_guard::should_reapply(self.guarded, now, crate::weather_guard::on()) {
+                if crate::weather_guard::decide(Some(&*t), now, crate::weather_guard::on())
+                    == crate::weather_guard::Step::Reapply {
                     m.log(&format!("weather guard: read {now:x?}, set {:08x} again", w.weather));
                     world::set_weather(m, w.weather);
-                    self.guarded = world::weather_pair(m).map(|(a,b,_)| (a,b));
+                    t.read_back(world::weather_pair(m).map(|(a,b,_)| (a,b)));
                 }
             }
             self.key = None;

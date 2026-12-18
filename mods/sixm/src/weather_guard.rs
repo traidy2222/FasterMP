@@ -33,13 +33,54 @@ pub fn set_on(m: &Mod, on: bool) -> Result<String, String> {
     .into())
 }
 
-/// Whether to put the server's weather back: the guard is on, FasterMP
-/// applied a weather (`last`, the game's reading right after it did), and the
-/// game now reads another one. A reading that failed (`None`) is no reason.
-pub(crate) fn should_reapply(last: Option<(u32, u32)>, current: Option<(u32, u32)>, enabled: bool) -> bool {
-    match (enabled, last, current) {
-        (true, Some(l), Some(c)) => l != c,
-        _ => false,
+/// The weather the server asked for and FasterMP applied, with what the game
+/// read back after the last set. The target is kept even when that read
+/// failed, so the guard can still repair it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Target {
+    pub weather: u32,
+    /// The game's reading right after our last set; `None` until one worked.
+    pub seen: Option<(u32, u32)>,
+    /// Sets in a row whose read-back failed (for the retry backoff).
+    pub misses: u32,
+}
+
+impl Target {
+    pub fn new(weather: u32) -> Self {
+        Self { weather, seen: None, misses: 0 }
+    }
+
+    /// Takes the reading after a set: a good one verifies the target.
+    pub fn read_back(&mut self, read: Option<(u32, u32)>) {
+        match read {
+            Some(r) => { self.seen = Some(r); self.misses = 0; }
+            None => self.misses = self.misses.saturating_add(1),
+        }
+    }
+
+    /// How long to wait before the next check: 1 s once verified; while
+    /// the read-back is missing, 1 s doubling up to 5 s.
+    pub fn interval(&self) -> std::time::Duration {
+        let s = if self.seen.is_some() { 1 } else { (1u64 << self.misses.min(3)).min(5) };
+        std::time::Duration::from_secs(s)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Step { Wait, Reapply }
+
+/// What the guard does on a check. Off, or no server weather: wait. No
+/// verified reading of ours yet: set again and read back (a bounded retry,
+/// see `Target::interval`). Verified: set again only when the game now reads
+/// another weather; a failed reading is no reason.
+pub(crate) fn decide(target: Option<&Target>, current: Option<(u32, u32)>, enabled: bool) -> Step {
+    match (enabled, target) {
+        (true, Some(t)) => match (t.seen, current) {
+            (None, _) => Step::Reapply,
+            (Some(s), Some(c)) if s != c => Step::Reapply,
+            _ => Step::Wait,
+        },
+        _ => Step::Wait,
     }
 }
 
@@ -60,18 +101,52 @@ fn keep(dir: &std::path::Path, on: bool) -> std::io::Result<()> {
 mod tests {
     use super::*;
 
+    fn verified(r: (u32, u32)) -> Target {
+        let mut t = Target::new(7);
+        t.read_back(Some(r));
+        t
+    }
+
     #[test]
-    fn weather_guard_reapplies_only_a_changed_server_weather() {
-        let ours = Some((1, 1));
-        assert!(should_reapply(ours, Some((2, 2)), true));
-        assert!(should_reapply(ours, Some((1, 2)), true));
-        assert!(!should_reapply(ours, ours, true));
-        // Off: never.
-        assert!(!should_reapply(ours, Some((2, 2)), false));
-        // Nothing applied by FasterMP (story, no server weather): never.
-        assert!(!should_reapply(None, Some((2, 2)), true));
-        // A failed reading: never.
-        assert!(!should_reapply(ours, None, true));
+    fn weather_guard_mismatch_reapplies() {
+        let t = verified((1, 1));
+        assert_eq!(decide(Some(&t), Some((2, 2)), true), Step::Reapply);
+        assert_eq!(decide(Some(&t), Some((1, 2)), true), Step::Reapply);
+        assert_eq!(decide(Some(&t), Some((1, 1)), true), Step::Wait);
+        // A failed reading once verified: no reason.
+        assert_eq!(decide(Some(&t), None, true), Step::Wait);
+        // No server weather: never.
+        assert_eq!(decide(None, Some((2, 2)), true), Step::Wait);
+    }
+
+    #[test]
+    fn weather_guard_off_does_nothing() {
+        let t = verified((1, 1));
+        assert_eq!(decide(Some(&t), Some((2, 2)), false), Step::Wait);
+        assert_eq!(decide(Some(&Target::new(7)), None, false), Step::Wait);
+    }
+
+    #[test]
+    fn weather_guard_failed_first_read_recovers_with_the_same_server_weather() {
+        // The set's read-back failed: the target stays, unverified.
+        let mut t = Target::new(7);
+        t.read_back(None);
+        assert_eq!(t.weather, 7);
+        assert_eq!(t.interval().as_secs(), 2);
+        // Next tick (server weather unchanged): retry, and the read fails again.
+        assert_eq!(decide(Some(&t), None, true), Step::Reapply);
+        t.read_back(None);
+        assert_eq!(t.interval().as_secs(), 4);
+        t.read_back(None);
+        t.read_back(None);
+        assert_eq!(t.interval().as_secs(), 5, "backoff is bounded");
+        // A later tick retries and the read works: verified.
+        assert_eq!(decide(Some(&t), Some((3, 3)), true), Step::Reapply);
+        t.read_back(Some((1, 1)));
+        assert_eq!(t.interval().as_secs(), 1);
+        assert_eq!(decide(Some(&t), Some((1, 1)), true), Step::Wait);
+        // Another mod changes it later: repaired.
+        assert_eq!(decide(Some(&t), Some((3, 3)), true), Step::Reapply);
     }
 
     #[test]
