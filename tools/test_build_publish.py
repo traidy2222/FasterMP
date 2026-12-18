@@ -1,28 +1,36 @@
 #!/usr/bin/env python3
 """Publishes a pull request's test build (.github/workflows/test-build.yml).
 
-The `test` workflow builds every pull request and keeps the zip as the artifact
-`test-build` (see `tools/test-build/`). Nothing is handed to testers until a
-maintainer puts the `test-build` label on the pull request. Then this:
+The `test` workflow builds every pull request and keeps a zip of it as the artifact
+`test-build`. Nothing is handed to testers until a maintainer puts the `test-build`
+label on the pull request. Then this keeps one pre-release, `test-pr-<N>`, in step with
+the pull request:
 
-- makes or updates the pre-release `test-pr-<N>` (never "latest", so no updater,
-  launcher or website takes it) with the zip as `FasterMP-test-pr<N>.zip`, a link
-  that needs no GitHub sign-in and stays the same for the pull request's life;
-- says so in one comment on the pull request, edited in place;
-- posts once to Fluxer's test-builds channel (`FLUXER_WEBHOOK`, optional), and
-  edits that post when a newer commit is published.
+- published: the zip as `FasterMP-test-pr<N>.zip`, a link that needs no GitHub sign-in and
+  stays the same for the pull request's life; never "latest", so no updater, launcher or
+  website takes it. One comment on the pull request, edited in place, and one post in
+  Fluxer's test-builds channel (`FLUXER_WEBHOOK`, optional), edited for newer commits;
+  both only once the download is up and checked.
+- removed: with the label off or the pull request closed, the pre-release and its tag go.
 
-New commits of a pull request from this repository are published by themselves
-while the label stays on. From a fork, only the commit that was the head when the
-label went on: a newer one needs the label taken off and put on again. Removing
-the label or closing the pull request deletes the pre-release and its tag.
+Every event only says which pull request to look at (`resolve`). What happens is decided
+from the pull request as it is now (`reconcile`), one run at a time per pull request
+(the workflow's lock), and checked again right before each change: a late or stale event
+can't publish a build whose label came off, nor remove one that should stay.
 
-It runs from the default branch and never runs code from the pull request: the
-artifact is checked to be the zip it should be and passed on unopened otherwise.
-Everything it reads from the pull request (title, body) is treated as text.
+New commits of a branch in this repository are published while the label stays on. From
+a fork, only the commit that was the head when the label went on (kept in the bot's
+comment, which the author can't edit): a newer one needs the label put on again.
 
-  python3 tools/test_build_publish.py        # in the workflow (GITHUB_* set)
-  python3 tools/test_test_build_publish.py
+It runs from the default branch and never runs code from the pull request. It takes the
+three programs from the `test` run of that exact commit and repository, checks the zip
+(exact, unique, bounded entries; `build.txt` naming this pull request, commit and base),
+and builds the zip testers get itself, with the installer and README from the default
+branch. The title and description are only ever text.
+
+  python3 tools/test_build_publish.py resolve     # which pull request (GITHUB_OUTPUT pr=)
+  python3 tools/test_build_publish.py reconcile   # bring it in step (PR=<number>)
+  python3 tools/test_test_build_publish.py        # tests
 """
 
 from __future__ import annotations
@@ -38,16 +46,27 @@ import zipfile
 from pathlib import Path
 
 LABEL = "test-build"
-WORKFLOW = "test.yml"
+WORKFLOW_PATH = ".github/workflows/test.yml"
 ARTIFACT = "test-build"
 MARK = "<!-- fastermp-test-build"
-# The files a test build's zip holds, at its top.
-FILES = {"sixm.dll", "sixm_host.dll", "sixm-server.exe", "README.txt", "test-install.bat", "build.txt"}
-MOST_BYTES = 256 * 1024 * 1024
+# The artifact's zip: exactly these, at its top, each at most so many bytes unpacked.
+FILES = {
+    "sixm.dll": 128 << 20,
+    "sixm_host.dll": 32 << 20,
+    "sixm-server.exe": 128 << 20,
+    "README.txt": 64 << 10,
+    "test-install.bat": 64 << 10,
+    "build.txt": 4 << 10,
+}
+# What testers get from the artifact; the rest comes from the default branch.
+PROGRAMS = ("sixm.dll", "sixm_host.dll", "sixm-server.exe")
+TRUSTED = Path(__file__).resolve().parent / "test-build"
+MOST_ZIP = 256 << 20
 PURPLE = 9133302
-# Whose comment holds the approval. The pull request's author can't edit it. Another login only to
-# try this script by hand.
+# Whose comment holds the approval. The pull request's author can't edit it. Another login only
+# to try this script by hand.
 BOT = os.environ.get("TEST_BUILD_BOT") or "github-actions[bot]"
+NO_MENTION = "@" + chr(0x200B)
 
 
 def tag(pr: int) -> str:
@@ -62,50 +81,143 @@ def download_url(repo: str, pr: int) -> str:
     return f"https://github.com/{repo}/releases/download/{tag(pr)}/{asset(pr)}"
 
 
+def is_fork(pr: dict, repo: str) -> bool:
+    return (pr["head"].get("repo") or {}).get("full_name") != repo
+
+
 # ---- deciding ---------------------------------------------------------------
 
 
-def decide(event: str, payload: dict) -> dict:
-    """What an event asks for, from the payload alone: `publish` (`pr`, `sha`, and `run` when
-    a finished build is named), `remove` (`pr`), `find` (a finished build whose pull request
-    must be looked up by `sha`), or `skip` (`why`)."""
+def resolve(event: str, payload: dict) -> dict:
+    """Which pull request an event is about: `pr` (a number), `sha` (to look one up by its head),
+    or `skip`. `approve`: the commit a maintainer just labelled."""
     if event == "pull_request_target":
-        action = payload.get("action")
         pr = payload.get("pull_request") or {}
-        n = pr.get("number")
         label = (payload.get("label") or {}).get("name")
-        if action == "labeled" and label == LABEL:
-            if pr.get("state") != "open":
-                return {"do": "skip", "why": "closed"}
-            return {"do": "publish", "pr": n, "sha": pr["head"]["sha"], "approve": True}
-        if action == "unlabeled" and label == LABEL:
-            return {"do": "remove", "pr": n}
-        if action == "closed":
-            return {"do": "remove", "pr": n}
-        return {"do": "skip", "why": f"{action} {label}"}
+        action = payload.get("action")
+        if action in ("labeled", "unlabeled") and label != LABEL:
+            return {"skip": f"label {label}"}
+        if action not in ("labeled", "unlabeled", "closed"):
+            return {"skip": f"action {action}"}
+        approve = pr["head"]["sha"] if action == "labeled" and pr.get("state") == "open" else None
+        return {"pr": pr["number"], "approve": approve}
     if event == "workflow_run":
         run = payload.get("workflow_run") or {}
-        if run.get("event") != "pull_request":
-            return {"do": "skip", "why": "not a pull request's build"}
+        if run.get("event") != "pull_request" or run.get("path") != WORKFLOW_PATH:
+            return {"skip": "not a pull request's test run"}
         if run.get("conclusion") != "success":
-            return {"do": "skip", "why": f"build {run.get('conclusion')}"}
-        return {"do": "find", "sha": run["head_sha"], "run": run["id"],
-                "prs": [p["number"] for p in run.get("pull_requests") or []]}
-    return {"do": "skip", "why": f"event {event}"}
+            return {"skip": f"build {run.get('conclusion')}"}
+        prs = [p["number"] for p in run.get("pull_requests") or []]
+        if prs:
+            return {"pr": prs[0], "approve": None}
+        return {"sha": run["head_sha"], "head_repo": (run.get("head_repository") or {}).get("full_name")}
+    return {"skip": f"event {event}"}
 
 
-def may_publish(pr: dict, sha: str, approved: str | None, repo: str) -> str | None:
-    """Why `sha` of pull request `pr` must not be published now, or None when it may."""
+def desired(pr: dict, approved: str | None, repo: str, run: int | None) -> tuple[str, str]:
+    """What the pull request's test build should be now: `publish`, `remove` or `keep` (leave
+    what is there), and why."""
     if pr.get("state") != "open":
-        return "the pull request is closed"
+        return "remove", "the pull request is closed"
     if LABEL not in {label["name"] for label in pr.get("labels", [])}:
-        return f"no `{LABEL}` label"
+        return "remove", f"the `{LABEL}` label is off"
+    sha = pr["head"]["sha"]
+    if is_fork(pr, repo) and approved != sha:
+        return "keep", "a fork's new commit: take the label off and put it on again to publish it"
+    if run is None:
+        return "keep", "its build isn't finished or didn't pass yet"
+    return "publish", f"commit {sha[:7]}"
+
+
+def still(pr: dict, sha: str, approved: str | None, repo: str) -> str | None:
+    """Why `sha` must not be (or stay) published, from the pull request as it is now; None: fine."""
+    what, why = desired(pr, approved, repo, 0)
+    if what != "publish":
+        return why
     if pr["head"]["sha"] != sha:
-        return "not the pull request's head any more"
-    fork = (pr["head"].get("repo") or {}).get("full_name") != repo
-    if fork and approved != sha:
-        return "a fork's new commit: take the label off and put it on again to publish it"
+        return "the pull request has moved on"
     return None
+
+
+def pick_run(runs: list, pr: dict, repo: str) -> int | None:
+    """The newest passed `test` run of the pull request's exact head, from its own repository."""
+    head_repo = (pr["head"].get("repo") or {}).get("full_name")
+    for r in sorted(runs, key=lambda r: r.get("run_number", 0), reverse=True):
+        if (r.get("path") == WORKFLOW_PATH and r.get("event") == "pull_request"
+                and r.get("conclusion") == "success" and r.get("head_sha") == pr["head"]["sha"]
+                and (r.get("head_repository") or {}).get("full_name") == head_repo
+                and (r.get("repository") or {}).get("full_name") == repo):
+            return r["id"]
+    return None
+
+
+def build_fields(text: str) -> dict:
+    """`build.txt`'s `key=value` lines."""
+    out = {}
+    for line in text.splitlines():
+        key, eq, value = line.partition("=")
+        if eq and re.fullmatch(r"[a-z]+", key):
+            if key in out:
+                raise ValueError(f"build.txt names {key} twice")
+            out[key] = value.strip()
+    return out
+
+
+def check_zip(path: Path, pr: dict) -> dict[str, bytes]:
+    """The artifact's programs, once `path` is a test build's zip of exactly `pr`'s head on its
+    base: the expected entries once each, plain files, within their sizes. Raises otherwise."""
+    if path.stat().st_size > MOST_ZIP:
+        raise ValueError("the zip is too large")
+    with zipfile.ZipFile(path) as z:
+        infos = z.infolist()
+        names = [i.filename for i in infos]
+        if len(names) != len(set(names)) or set(names) != set(FILES):
+            raise ValueError(f"the zip holds {sorted(names)}, not {sorted(FILES)}")
+        for i in infos:
+            if i.is_dir() or (i.external_attr >> 16) & 0o170000 not in (0, 0o100000):
+                raise ValueError(f"{i.filename} isn't a plain file")
+            if i.file_size > FILES[i.filename]:
+                raise ValueError(f"{i.filename} is too large")
+        got = {}
+        for name in ["build.txt", *PROGRAMS]:
+            with z.open(name) as f:
+                data = f.read(FILES[name] + 1)
+            if len(data) > FILES[name]:
+                raise ValueError(f"{name} is too large")
+            got[name] = data
+    fields = build_fields(got.pop("build.txt").decode("utf-8-sig", "replace"))
+    want = {"pr": str(pr["number"]), "head": pr["head"]["sha"], "base": pr["base"]["ref"]}
+    for key, value in want.items():
+        if fields.get(key) != value:
+            raise ValueError(f"build.txt says {key}={fields.get(key)!r}, not {value!r}")
+    return got
+
+
+def build_txt(repo: str, pr: dict, run: int) -> str:
+    n, sha = pr["number"], pr["head"]["sha"]
+    return "\r\n".join([
+        f"FasterMP test build of pull request #{n}",
+        f"https://github.com/{repo}/pull/{n}",
+        f"Commit {sha}, merged onto {pr['base']['ref']} for this build",
+        f"Tag in the game: TEST BUILD PR #{n} · {sha[:7]}",
+        f"Built by https://github.com/{repo}/actions/runs/{run}",
+        "",
+        f"pr={n}",
+        f"head={sha}",
+        f"base={pr['base']['ref']}",
+        f"run={run}",
+    ]) + "\r\n"
+
+
+def tester_zip(path: Path, programs: dict[str, bytes], build: str, trusted: Path = TRUSTED) -> None:
+    """The zip testers get: the programs, this `build.txt`, and the default branch's installer
+    and README (never the pull request's)."""
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+        for name, data in programs.items():
+            z.writestr(name, data)
+        z.writestr("build.txt", build)
+        for name in ("README.txt", "test-install.bat"):
+            z.writestr(name, (trusted / name).read_bytes())
 
 
 def what_to_test(body: str | None) -> str:
@@ -121,14 +233,13 @@ def what_to_test(body: str | None) -> str:
             continue
         if inside:
             out.append(line)
-    text = re.sub(r"<!--.*?-->", "", "\n".join(out), flags=re.S).strip()
-    return text
+    return re.sub(r"<!--.*?-->", "", "\n".join(out), flags=re.S).strip()
 
 
 def quiet(text: str, most: int) -> str:
     """`text` for a public channel: no mentions of anyone, at most `most` characters."""
     text = re.sub(r"<(@[!&]?|#)\d+>", "", text)
-    text = text.replace("@", "@\u200b")
+    text = text.replace("@", NO_MENTION)
     return text if len(text) <= most else text[: most - 1].rstrip() + "…"
 
 
@@ -142,23 +253,14 @@ def fluxer_in(notes: str | None) -> str | None:
     return m.group(1) if m else None
 
 
-def check_zip(path: Path, pr: int, sha: str) -> None:
-    """Raises unless `path` is a test build's zip of pull request `pr` at `sha`."""
-    if path.stat().st_size > MOST_BYTES:
-        raise ValueError("the zip is too large")
-    with zipfile.ZipFile(path) as z:
-        names = set(z.namelist())
-        if names != FILES:
-            raise ValueError(f"the zip holds {sorted(names)}, not {sorted(FILES)}")
-        build = z.read("build.txt").decode("utf-8", "replace")
-    if f"#{pr}" not in build or sha not in build:
-        raise ValueError("build.txt names another pull request or commit")
+def published_in(notes: str | None) -> str | None:
+    m = re.search(r"<!-- published=([0-9a-f]{40}) -->", notes or "")
+    return m.group(1) if m else None
 
 
-def notes(repo: str, pr: dict, sha: str, fluxer: str | None) -> str:
-    n = pr["number"]
+def notes(repo: str, pr: dict, fluxer: str | None) -> str:
+    n, sha = pr["number"], pr["head"]["sha"]
     test = what_to_test(pr.get("body"))
-    fork = (pr["head"].get("repo") or {}).get("full_name") != repo
     return "\n".join([
         f"**Test build of [#{n}](https://github.com/{repo}/pull/{n}): {quiet(pr['title'], 200)}**",
         "",
@@ -167,15 +269,16 @@ def notes(repo: str, pr: dict, sha: str, fluxer: str | None) -> str:
         "",
         f"**Download:** [{asset(n)}]({download_url(repo, n)}): extract it, close the game, run "
         "`test-install.bat`. `test-install.bat undo` puts the release back. "
-        "[Tester guide](https://github.com/" + repo + "/blob/main/docs/players/test-builds.md)",
+        f"[Tester guide](https://github.com/{repo}/blob/main/docs/players/test-builds.md)",
         "",
         "**What to test**",
         "",
         quiet(test, 3000) if test else "_The pull request doesn't say: see its description._",
         "",
         ("New commits on this fork's pull request are published only when the label is put on again."
-         if fork else "Updated by itself with each new commit while the `test-build` label is on."),
+         if is_fork(pr, repo) else "Updated by itself with each new commit while the `test-build` label is on."),
         "",
+        f"<!-- published={sha} -->",
         f"<!-- fluxer={fluxer} -->" if fluxer else "",
     ]).rstrip() + "\n"
 
@@ -190,8 +293,8 @@ def comment(repo: str, n: int, sha: str | None, approved: str | None, said: str)
     return "\n".join(lines) + "\n"
 
 
-def fluxer_post(repo: str, pr: dict, sha: str) -> dict:
-    n = pr["number"]
+def fluxer_post(repo: str, pr: dict) -> dict:
+    n, sha = pr["number"], pr["head"]["sha"]
     test = what_to_test(pr.get("body"))
     return {
         "content": f"🧪 New test build: pull request #{n}. Download: <{download_url(repo, n)}>",
@@ -213,12 +316,16 @@ def fluxer_post(repo: str, pr: dict, sha: str) -> dict:
 # ---- doing ------------------------------------------------------------------
 
 
-def gh(*args: str, input: str | None = None, check: bool = True) -> subprocess.CompletedProcess:
-    return subprocess.run(["gh", *args], input=input, text=True, capture_output=True, check=check)
+def gh(*args: str, check: bool = True) -> subprocess.CompletedProcess:
+    return subprocess.run(["gh", *args], text=True, capture_output=True, check=check)
 
 
 def api(path: str, *args: str) -> object:
     return json.loads(gh("api", path, *args).stdout or "null")
+
+
+def live(repo: str, n: int) -> dict:
+    return api(f"repos/{repo}/pulls/{n}")
 
 
 def bot_comment(repo: str, n: int) -> dict | None:
@@ -231,25 +338,37 @@ def bot_comment(repo: str, n: int) -> dict | None:
 
 def say(repo: str, n: int, body: str) -> None:
     old = bot_comment(repo, n)
+    if old and old.get("body") == body:
+        return
     if old:
         gh("api", "-X", "PATCH", f"repos/{repo}/issues/comments/{old['id']}", "-f", f"body={body}")
     else:
         gh("api", f"repos/{repo}/issues/{n}/comments", "-f", f"body={body}")
 
 
-def build_run(repo: str, sha: str) -> int | None:
-    runs = api(f"repos/{repo}/actions/workflows/{WORKFLOW}/runs?head_sha={sha}&event=pull_request&status=success&per_page=5")
-    found = [r["id"] for r in runs.get("workflow_runs", [])]
-    return found[0] if found else None
+def approval(repo: str, n: int) -> str | None:
+    old = bot_comment(repo, n)
+    return approved_in(old and old.get("body"))
 
 
-def release_notes(repo: str, n: int) -> str | None:
-    r = gh("release", "view", tag(n), "--repo", repo, "--json", "body", check=False)
-    return json.loads(r.stdout)["body"] if r.returncode == 0 else None
+def build_run(repo: str, pr: dict) -> int | None:
+    runs = api(f"repos/{repo}/actions/runs?head_sha={pr['head']['sha']}&event=pull_request&status=success&per_page=20")
+    return pick_run(runs.get("workflow_runs", []), pr, repo)
+
+
+def release(repo: str, n: int) -> dict | None:
+    r = gh("release", "view", tag(n), "--repo", repo, "--json", "body,assets", check=False)
+    return json.loads(r.stdout) if r.returncode == 0 else None
+
+
+def asset_ready(repo: str, n: int, size: int) -> bool:
+    got = release(repo, n) or {}
+    return any(a["name"] == asset(n) and a.get("size") == size and a.get("state", "uploaded") == "uploaded"
+               for a in got.get("assets", []))
 
 
 def to_fluxer(url: str, payload: dict, message: str | None) -> str | None:
-    """Posts (or edits `message`); the post's id, or None when Fluxer refused."""
+    """Posts (or edits `message`); the post's id, or the old one when Fluxer refused."""
     target = f"{url}/messages/{message}" if message else f"{url}?wait=true"
     req = urllib.request.Request(target, data=json.dumps(payload).encode(), method="PATCH" if message else "POST",
                                  headers={"Content-Type": "application/json", "User-Agent": "fastermp-test-builds"})
@@ -262,82 +381,104 @@ def to_fluxer(url: str, payload: dict, message: str | None) -> str | None:
         return message
 
 
-def publish(repo: str, pr: dict, sha: str, run: int, approved: str | None) -> None:
-    n = pr["number"]
+def remove(repo: str, n: int, why: str) -> None:
+    if release(repo, n) is not None:
+        gh("release", "delete", tag(n), "--repo", repo, "--cleanup-tag", "--yes")
+        print(f"removed {tag(n)}: {why}")
+    if bot_comment(repo, n):
+        say(repo, n, comment(repo, n, None, None, f"Not published: {why}. Put the `{LABEL}` label on again to publish."))
+
+
+def publish(repo: str, pr: dict, run: int, approved: str | None) -> None:
+    n, sha = pr["number"], pr["head"]["sha"]
+    old = release(repo, n)
+    if old and published_in(old.get("body")) == sha and any(a["name"] == asset(n) for a in old.get("assets", [])):
+        say(repo, n, comment(repo, n, sha, approved, "Published: testers can download it with no GitHub sign-in."))
+        print(f"{tag(n)} is already at {sha[:7]}")
+        return
     with tempfile.TemporaryDirectory() as d:
-        gh("run", "download", str(run), "--repo", repo, "--name", ARTIFACT, "--dir", d)
-        zips = list(Path(d).glob("*.zip"))
-        if len(zips) != 1 or len(list(Path(d).iterdir())) != 1:
+        got = Path(d) / "artifact"
+        gh("run", "download", str(run), "--repo", repo, "--name", ARTIFACT, "--dir", str(got))
+        zips = list(got.iterdir())
+        if len(zips) != 1 or zips[0].suffix != ".zip" or not zips[0].is_file():
             raise ValueError("the artifact should hold one zip")
-        check_zip(zips[0], n, sha)
-        named = Path(d) / asset(n)
-        zips[0].rename(named)
-        old = release_notes(repo, n)
-        flux = fluxer_in(old)
-        url = os.environ.get("FLUXER_WEBHOOK", "").strip()
-        if url:
-            flux = to_fluxer(url, fluxer_post(repo, pr, sha), flux)
+        programs = check_zip(zips[0], pr)
+        out = Path(d) / asset(n)
+        tester_zip(out, programs, build_txt(repo, pr, run))
+        size = out.stat().st_size
+        # Right before the download goes up: still labelled, still this commit.
+        pr = live(repo, n)
+        why = still(pr, sha, approved, repo)
+        if why:
+            print(f"not published: {why}")
+            return
         text = Path(d) / "notes.md"
-        text.write_text(notes(repo, pr, sha, flux), encoding="utf-8")
+        text.write_text(notes(repo, pr, fluxer_in(old and old.get("body"))), encoding="utf-8")
         if old is None:
-            target = sha if (pr["head"].get("repo") or {}).get("full_name") == repo else pr["base"]["sha"]
-            gh("release", "create", tag(n), str(named), "--repo", repo, "--prerelease", "--latest=false",
+            target = sha if not is_fork(pr, repo) else pr["base"]["sha"]
+            gh("release", "create", tag(n), str(out), "--repo", repo, "--prerelease", "--latest=false",
                "--target", target, "--title", f"Test build: PR #{n}", "--notes-file", str(text))
         else:
-            gh("release", "upload", tag(n), str(named), "--repo", repo, "--clobber")
+            gh("release", "upload", tag(n), str(out), "--repo", repo, "--clobber")
             gh("release", "edit", tag(n), "--repo", repo, "--prerelease", "--latest=false", "--notes-file", str(text))
+        if not asset_ready(repo, n, size):
+            raise RuntimeError("the download isn't up as uploaded: nothing announced")
+        # The label may have come off while it went up: then it comes down again, unannounced.
+        pr = live(repo, n)
+        why = still(pr, sha, approved, repo)
+        if why:
+            remove(repo, n, why)
+            return
+        url = os.environ.get("FLUXER_WEBHOOK", "").strip()
+        if url:
+            flux = to_fluxer(url, fluxer_post(repo, pr), fluxer_in(old and old.get("body")))
+            text.write_text(notes(repo, pr, flux), encoding="utf-8")
+            gh("release", "edit", tag(n), "--repo", repo, "--notes-file", str(text))
     say(repo, n, comment(repo, n, sha, approved, "Published: testers can download it with no GitHub sign-in."))
     print(f"published {tag(n)} at {sha[:7]}")
 
 
-def remove(repo: str, n: int) -> None:
-    if release_notes(repo, n) is None:
-        print(f"no {tag(n)}")
-        return
-    gh("release", "delete", tag(n), "--repo", repo, "--cleanup-tag", "--yes")
-    if bot_comment(repo, n):
-        say(repo, n, comment(repo, n, None, None, "Removed: the label came off or the pull request closed. "
-                             "Put the `test-build` label on again to publish."))
-    print(f"removed {tag(n)}")
+def reconcile(repo: str, n: int) -> None:
+    pr = live(repo, n)
+    approved = approval(repo, n)
+    run = build_run(repo, pr) if pr.get("state") == "open" else None
+    what, why = desired(pr, approved, repo, run)
+    print(f"#{n}: {what} ({why})")
+    if what == "remove":
+        remove(repo, n, why)
+    elif what == "publish":
+        publish(repo, pr, run, approved)
+    elif bot_comment(repo, n) and not published_in((release(repo, n) or {}).get("body")):
+        say(repo, n, comment(repo, n, None, approved, f"Commit `{pr['head']['sha'][:7]}` isn't published yet: {why}."))
 
 
-def main() -> int:
+def main(mode: str) -> int:
     repo = os.environ["GITHUB_REPOSITORY"]
-    event = os.environ["GITHUB_EVENT_NAME"]
+    if mode == "reconcile":
+        reconcile(repo, int(os.environ["PR"]))
+        return 0
     payload = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
-    what = decide(event, payload)
-    if what["do"] == "skip":
-        print(f"skip: {what['why']}")
+    what = resolve(os.environ["GITHUB_EVENT_NAME"], payload)
+    n = what.get("pr")
+    if "sha" in what:
+        found = [p["number"] for p in api(f"repos/{repo}/pulls?state=open&per_page=100")
+                 if p["head"]["sha"] == what["sha"] and (p["head"].get("repo") or {}).get("full_name") == what["head_repo"]]
+        n = found[0] if len(found) == 1 else None
+    if n is None:
+        print(f"skip: {what.get('skip', 'no single open pull request at this commit')}")
         return 0
-    if what["do"] == "remove":
-        remove(repo, what["pr"])
-        return 0
-    if what["do"] == "find":
-        numbers = what["prs"] or [p["number"] for p in api(f"repos/{repo}/pulls?state=open&per_page=100")
-                                  if p["head"]["sha"] == what["sha"]]
-        if not numbers:
-            print("skip: no open pull request at this commit")
-            return 0
-        what = {"do": "publish", "pr": numbers[0], "sha": what["sha"], "run": what["run"], "approve": False}
-    pr = api(f"repos/{repo}/pulls/{what['pr']}")
-    n, sha = pr["number"], what["sha"]
-    old = bot_comment(repo, n)
-    approved = sha if what["approve"] else approved_in(old and old.get("body"))
-    why = may_publish(pr, sha, approved, repo)
-    if why:
-        print(f"skip: {why}")
-        if what["approve"] is False and old and "fork" in why:
-            say(repo, n, comment(repo, n, None, approved, f"Commit `{sha[:7]}` isn't published: {why}."))
-        return 0
-    run = what.get("run") or build_run(repo, sha)
-    if run is None:
-        say(repo, n, comment(repo, n, None, approved, f"Commit `{sha[:7]}` is approved for testing. Its build "
-                             "isn't finished yet: it is published here when the `test` checks pass."))
-        print("waiting for the build")
-        return 0
-    publish(repo, pr, sha, run, approved)
+    if what.get("approve"):
+        # A maintainer labelled this commit: kept before anything is queued, so a later event
+        # can't drop it.
+        say(repo, n, comment(repo, n, None, what["approve"], f"Commit `{what['approve'][:7]}` is approved "
+                             "for testing: it is published here once its build has passed."))
+    out = os.environ.get("GITHUB_OUTPUT")
+    if out:
+        with open(out, "a", encoding="utf-8") as f:
+            f.write(f"pr={n}\n")
+    print(f"pr={n}")
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1] if len(sys.argv) > 1 else "resolve"))

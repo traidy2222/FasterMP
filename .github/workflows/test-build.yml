@@ -21,14 +21,11 @@ permissions:
   contents: write       # the pre-release and its tag
   pull-requests: write  # the comment
   issues: write         # (comments go through the issues API)
-  actions: read         # the build's artifact
-
-concurrency:
-  group: test-build-${{ github.event.pull_request.number || github.event.workflow_run.head_sha }}
-  cancel-in-progress: false
+  actions: read         # the build's run and artifact
 
 jobs:
-  publish:
+  # Which pull request the event is about (and, for a label put on, the commit it approves).
+  resolve:
     # Only this repository's own runs: a fork's copy of this workflow has nothing to publish to.
     if: >-
       github.repository == 'traidy2222/FasterMP' && (
@@ -36,6 +33,8 @@ jobs:
         github.event.action == 'closed' ||
         github.event.label.name == 'test-build')
     runs-on: ubuntu-latest
+    outputs:
+      pr: ${{ steps.which.outputs.pr }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -43,8 +42,31 @@ jobs:
           persist-credentials: false
           sparse-checkout: tools/test_build_publish.py
           sparse-checkout-cone-mode: false
-      - name: Publish or remove
+      - id: which
         env:
           GH_TOKEN: ${{ github.token }}
+        run: python3 tools/test_build_publish.py resolve
+
+  # Brings that pull request's test build in step with the pull request as it is now: one run at a
+  # time per pull request, whichever event started it.
+  reconcile:
+    needs: resolve
+    if: needs.resolve.outputs.pr != ''
+    runs-on: ubuntu-latest
+    concurrency:
+      group: test-build-pr-${{ needs.resolve.outputs.pr }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+          sparse-checkout: |
+            tools/test_build_publish.py
+            tools/test-build
+          sparse-checkout-cone-mode: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ needs.resolve.outputs.pr }}
           FLUXER_WEBHOOK: ${{ secrets.FLUXER_TEST_BUILDS_WEBHOOK }}
-        run: python3 tools/test_build_publish.py
+        run: python3 tools/test_build_publish.py reconcile

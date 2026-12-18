@@ -1,7 +1,9 @@
 @echo off
 setlocal EnableExtensions DisableDelayedExpansion
-rem FasterMP test build: puts this folder's sixm.dll and sixm_host.dll in your mods folder,
-rem keeping the ones there as *.release-backup. "test-install.bat undo" puts them back.
+rem FasterMP test build: puts this folder's sixm.dll and sixm_host.dll in your mods folder, keeping
+rem the ones there as *.release-backup ("*.release-none" where there was none).
+rem "test-install.bat undo" puts them back. Both are all or nothing: a step that fails puts back
+rem what it changed, and the backups stay until the release is back whole, so it can be run again.
 rem Usage: test-install.bat [undo] ["mods folder"]   (or drop the mods folder on this file)
 
 set "HERE=%~dp0"
@@ -23,21 +25,17 @@ tasklist /fi "imagename eq larp.exe" 2>nul | find /i "larp.exe" >nul && goto :ru
 
 if /i "%MODE%"=="undo" goto :undo
 
-if not exist "%HERE%sixm.dll" (echo sixm.dll is missing next to this file: extract the whole zip first.& goto :fail)
-if not exist "%HERE%sixm_host.dll" (echo sixm_host.dll is missing next to this file: extract the whole zip first.& goto :fail)
-rem Keep the release only once: a second install must not back up a test build over it.
-rem A file the release didn't have is marked, so undo takes the test one away again.
+for %%F in (sixm.dll sixm_host.dll) do if not exist "%HERE%%%F" (echo %%F is missing next to this file: extract the whole zip first.& goto :fail)
+
+rem 1. The release, kept once: a second install must not back up a test build over it.
+for %%F in (sixm.dll sixm_host.dll) do call :keep %%F || goto :fail
+rem 2. Both new files next to the old ones first, so the swap below is two renames.
 for %%F in (sixm.dll sixm_host.dll) do (
-  if not exist "%MODS%\%%F.release-backup" if not exist "%MODS%\%%F.release-none" (
-    if exist "%MODS%\%%F" (
-      copy /y "%MODS%\%%F" "%MODS%\%%F.release-backup" >nul || (echo Couldn't back up %%F.& goto :fail)
-    ) else (
-      > "%MODS%\%%F.release-none" echo The release had no %%F here: test-install.bat undo removes the test one.
-    )
-  )
+  copy /y "%HERE%%%F" "%MODS%\%%F.test-new" >nul || (call :unstage & echo Couldn't copy %%F into the mods folder. Nothing was changed.& goto :fail)
 )
+rem 3. The swap; if the second fails, the first goes back.
 for %%F in (sixm.dll sixm_host.dll) do (
-  copy /y "%HERE%%%F" "%MODS%\%%F" >nul || (echo Couldn't copy %%F. Is the game closed? & goto :fail)
+  move /y "%MODS%\%%F.test-new" "%MODS%\%%F" >nul || (call :unstage & call :restore & echo Couldn't put %%F in place. Is the game closed? The release was put back.& goto :fail)
 )
 > "%HERE%mods-folder.txt" echo %MODS%
 echo.
@@ -52,20 +50,41 @@ if not exist "%MODS%\sixm.dll.release-backup" (
   echo Reinstall FasterMP with the launcher, or download sixm-mod-p11.zip from the latest release.
   goto :fail
 )
+call :restore || (echo Couldn't put the release back whole. Is the game closed? Nothing was lost: run this again.& goto :fail)
+rem Only now that both are back: the backups go.
 for %%F in (sixm.dll sixm_host.dll) do (
-  if exist "%MODS%\%%F.release-backup" (
-    copy /y "%MODS%\%%F.release-backup" "%MODS%\%%F" >nul || (echo Couldn't put %%F back. Is the game closed? & goto :fail)
-    del "%MODS%\%%F.release-backup"
-  )
-  if exist "%MODS%\%%F.release-none" (
-    del "%MODS%\%%F" 2>nul
-    if exist "%MODS%\%%F" (echo Couldn't remove the test %%F. Is the game closed? & goto :fail)
-    del "%MODS%\%%F.release-none"
-  )
+  del "%MODS%\%%F.release-backup" 2>nul
+  del "%MODS%\%%F.release-none" 2>nul
 )
 echo.
 echo The release is back in %MODS%. It updates itself to the newest release at the next start.
 goto :done
+
+rem Keeps %1 as it was before the first install: a copy, or a note that there was none.
+:keep
+if exist "%MODS%\%~1.release-backup" exit /b 0
+if exist "%MODS%\%~1.release-none" exit /b 0
+if exist "%MODS%\%~1" (
+  copy /y "%MODS%\%~1" "%MODS%\%~1.release-backup" >nul || (echo Couldn't back up %~1.& exit /b 1)
+) else (
+  > "%MODS%\%~1.release-none" echo The release had no %~1 here: test-install.bat undo removes the test one.
+)
+exit /b 0
+
+rem Puts both back as kept, keeping the backups; fails if either couldn't be.
+:restore
+set "BAD="
+for %%F in (sixm.dll sixm_host.dll) do (
+  if exist "%MODS%\%%F.release-backup" copy /y "%MODS%\%%F.release-backup" "%MODS%\%%F" >nul || set "BAD=1"
+  if exist "%MODS%\%%F.release-none" if exist "%MODS%\%%F" del "%MODS%\%%F" >nul 2>&1
+  if exist "%MODS%\%%F.release-none" if exist "%MODS%\%%F" set "BAD=1"
+)
+if defined BAD exit /b 1
+exit /b 0
+
+:unstage
+for %%F in (sixm.dll sixm_host.dll) do del "%MODS%\%%F.test-new" 2>nul
+exit /b 0
 
 :nofolder
 echo That isn't a mods folder with sixm.dll in it. Install FasterMP first, then run this again

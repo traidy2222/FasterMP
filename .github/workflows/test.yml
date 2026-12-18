@@ -65,6 +65,10 @@ jobs:
             "Commit $env:HEAD, merged onto $env:BASE for this build"
             "Tag in the game: TEST BUILD PR #$env:PR, commit $short"
             "Built $((Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH:mm')) UTC"
+            ""
+            "pr=$env:PR"
+            "head=$env:HEAD"
+            "base=$env:BASE"
           ) | Set-Content -Encoding utf8 "$dir/build.txt"
           Compress-Archive -Path "$dir/*" -DestinationPath "FasterMP-test-pr$env:PR-$short.zip"
       - name: Keep the test build
