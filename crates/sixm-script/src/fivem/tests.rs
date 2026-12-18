@@ -488,11 +488,14 @@ fn spawnmanagers_exports_are_answered_in_the_game() {
             teleport = { to = function(x, y, z, ...) __log("teleport.to", x, y, z, ...) at = { x, y, z } end, busy = function() return false end }
             health = { revive = function(...) __log("health.revive", ...) return false end,
                 hold = function(on) __log("health.hold", on) return ped ~= 0 end }
-            dead, ped = false, 0
+            dead, ped, gone = false, 0, false
             __fivem.game = {
                 PlayerPedId = function() return ped end,
-                IsEntityDead = function() return dead end,
-                GetEntityCoords = function() return at[1], at[2], at[3] end,
+                -- A failed read is what the game's own reads give: false, 0, zeros.
+                DoesEntityExist = function() return ped ~= 0 and not gone end,
+                IsEntityDead = function() return not gone and dead end,
+                GetEntityHealth = function() return if gone or dead then 0 else 200 end,
+                GetEntityCoords = function() if gone then return 0, 0, 0 end return at[1], at[2], at[3] end,
             }
             "#,
         )
@@ -541,6 +544,12 @@ fn spawnmanagers_exports_are_answered_in_the_game() {
     assert!(vm.fire("tick", &[]).is_empty());
     assert!(vm.fire("tick", &[]).is_empty());
     assert_eq!(vm.eval("return got").unwrap(), json!([1, "done 2", 4, "here", "died"]));
+    // A failed read between two dead samples is no new death.
+    vm.load("t", "gone = true").unwrap();
+    assert!(vm.fire("tick", &[]).is_empty());
+    vm.load("t", "gone = false").unwrap();
+    assert!(vm.fire("tick", &[]).is_empty());
+    assert_eq!(vm.eval("return #got").unwrap(), json!(5));
 
     let exact = json!({"exact": true});
     let logged: Vec<_> = said.borrow().iter().filter(|(x, _)| !x.contains(' ')).cloned().collect();
@@ -559,6 +568,20 @@ fn spawnmanagers_exports_are_answered_in_the_game() {
             ("health.hold".into(), vec![json!(true)]),
         ]
     );
+
+    // While the game's reads fail, with a ped there, a spawn isn't heard; it
+    // is once they come back. A move the game refuses is never heard.
+    vm.load("t", "dead, gone, got = false, true, {}").unwrap();
+    vm.load_fivem("f.lua", "exports.spawnmanager:spawnPlayer({ x = 7, y = 8, z = 9 })").unwrap();
+    assert!(run_for(&vm, 30).is_empty());
+    assert_eq!(vm.eval("return #got").unwrap(), json!(0), "unconfirmed: nothing heard");
+    vm.load("t", "gone = false").unwrap();
+    assert!(run_for(&vm, 30).is_empty());
+    assert_eq!(vm.eval("return got").unwrap(), json!([7]));
+    vm.load("t", "got = {} teleport.to = function() error('refused') end").unwrap();
+    vm.load_fivem("g.lua", "exports.spawnmanager:spawnPlayer({ x = 70, y = 80, z = 90 })").unwrap();
+    assert!(run_for(&vm, 30).is_empty());
+    assert_eq!(vm.eval("return #got").unwrap(), json!(0), "a refused move is no spawn");
 }
 
 #[test]

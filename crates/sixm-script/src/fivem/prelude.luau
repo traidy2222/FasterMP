@@ -1059,19 +1059,33 @@ do
         local g = host.game
         return if g and g.PlayerPedId then g.PlayerPedId() else nil
     end
-    local function is_dead()
+    -- The player's ped as the game shows it: "dead", "alive", or nil when it
+    -- can't tell (no ped, or a read that failed: the game's reads give false
+    -- and 0 then, which is never taken for life). Alive needs the ped to
+    -- exist, not be dead, and have health above 0, in one sample.
+    local function life()
         local g, ped = host.game, game_ped()
-        return ped ~= nil and ped ~= 0 and g.IsEntityDead ~= nil and g.IsEntityDead(ped) == true
+        if not (g and ped and ped ~= 0 and g.DoesEntityExist and g.IsEntityDead and g.GetEntityHealth) then return nil, nil end
+        if g.DoesEntityExist(ped) ~= true then return nil, nil end
+        if g.IsEntityDead(ped) == true then return "dead", ped end
+        local hp = tonumber(g.GetEntityHealth(ped))
+        if hp and hp > 0 then return "alive", ped end
+        return nil, nil
     end
-    -- Only a sample the game gave counts: no ped, or no way to ask, is not alive.
+    local function is_dead() return life() == "dead" end
+    -- Alive, and for a point there: coordinates read from that same ped,
+    -- finite, never the zeros of a failed read, within 5 m.
     local function alive_at(at)
-        local g, ped = host.game, game_ped()
-        if not (g and ped and ped ~= 0 and g.IsEntityDead and g.GetEntityCoords) then return false end
-        if g.IsEntityDead(ped) ~= false then return false end
+        local state, ped = life()
+        if state ~= "alive" then return false end
         if not at then return true end
+        local g = host.game
+        if not g.GetEntityCoords then return false end
         local x, y, z = g.GetEntityCoords(ped)
         x, y, z = tonumber(x), tonumber(y), tonumber(z)
         if not (x and y and z) or x ~= x or y ~= y or z ~= z then return false end
+        if x == 0 and y == 0 and z == 0 then return false end
+        if g.DoesEntityExist(ped) ~= true then return false end
         local dx, dy, dz = x - at.x, y - at.y, z - at.z
         return dx * dx + dy * dy + dz * dz < 25
     end
@@ -1184,7 +1198,11 @@ do
     sixm_on("tick", function()
         if not used then return end
         hold()
-        local dead = is_dead()
+        -- A sample the game couldn't give keeps the last one, so a failed
+        -- read between two "dead" ones is no new death.
+        local state = life()
+        if state == nil then return end
+        local dead = state == "dead"
         if dead and not was_dead and auto and after_death then spawn("spawnmanager", "", after_death) end
         was_dead = dead
     end)
