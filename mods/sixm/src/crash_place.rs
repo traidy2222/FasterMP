@@ -348,6 +348,14 @@ fn place(at: u64) -> (&'static str, u64) {
     locate(known_modules(), at)
 }
 
+#[cfg(test)]
+pub(super) fn place_for_test(at: u64) -> (&'static str, u64) {
+    if MODULES.load(Ordering::Acquire).is_null() {
+        look(None);
+    }
+    place(at)
+}
+
 fn locate(spans: &[Module], at: u64) -> (&'static str, u64) {
     if at < 0x1_0000 {
         return ("null", at);

@@ -70,6 +70,8 @@ class SpawnProbeSummaryTests(unittest.TestCase):
         report = sp.format_summary(s)
         self.assertIn("build=195", report)
         self.assertIn("dropped=3", report)
+        self.assertIn("start_tid=1001", report)
+        self.assertIn("thread that ran the mod's tick when logging started", report)
         self.assertIn("1001*", report)
         self.assertIn("skipped (1): traffic_occ(mismatch)", report)
         self.assertIn("veh_create", report)
@@ -113,6 +115,20 @@ class SpawnProbeSummaryTests(unittest.TestCase):
         self.assertEqual(s.dist3_by_site["ambient_ped"], [10.0])
         self.assertEqual(s.by_site["ambient_ped"], sp.Counts(hits=1, refused=0))
         self.assertEqual(s.total_refused, 0)
+
+    def test_start_tid_header_and_multi_thread_worker_pool_log(self) -> None:
+        raw = [
+            "0 start unix_s=1 build=195 start_tid=2002 v=2",
+            "100 hit site=veh_create tid=1001 caller=0x4a6af64 ret=1 refused=0 model=0x1 pop=5 src=0xe tag=- pos=0.00,0.00,0.00",
+            "110 hit site=veh_create tid=2002 caller=0x4a6af64 ret=2 refused=0 model=0x1 pop=5 src=0xe tag=- pos=0.00,0.00,0.00",
+            "120 hit site=ped_create tid=3003 caller=0x75ef9a ret=3 refused=0 model=0x2 pop=3 src=0x10 tag=- pos=0.00,0.00,0.00",
+        ]
+        report = sp.format_summary(sp.summarise(sp.parse_lines(raw)))
+        self.assertIn("start_tid=2002", report)
+        self.assertIn("thread that ran the mod's tick when logging started", report)
+        self.assertIn("2002*", report)
+        self.assertNotIn("1001*", report)
+        self.assertNotIn("3003*", report)
 
     def test_parse_pos_rejects_nan_and_bad_values(self) -> None:
         self.assertIsNone(sp.parse_pos("-"))

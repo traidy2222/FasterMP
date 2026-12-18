@@ -274,12 +274,12 @@ def _pct_str(num: int, den: int) -> str:
 def format_summary(s: Summary) -> str:
     lines: list[str] = []
     build = s.head.get("build", "?")
-    main_tid = s.head.get("main_tid", "?")
+    start_tid = s.head.get("start_tid") or s.head.get("main_tid", "?")
     dropped = s.stop.get("dropped", "?")
     lines.append(
         f"spawnprobe log: build={build} duration={s.duration_ms / 1000.0:.1f}s "
         f"hits={s.total_hits} refused={s.total_refused} ({_pct_str(s.total_refused, s.total_hits)}) "
-        f"dropped={dropped} main_tid={main_tid}"
+        f"dropped={dropped} start_tid={start_tid}"
     )
     if s.bad_lines:
         lines.append(f"  skipped_malformed_lines={s.bad_lines}")
@@ -303,10 +303,10 @@ def format_summary(s: Summary) -> str:
             f"{s.site_with_pos.get(site, 0):9d}"
         )
 
-    lines.append("\n== Per thread ==")
+    lines.append("\n== Per thread (* = thread that ran the mod's tick when logging started) ==")
     lines.append(f"  {'tid':10s} {'hits':>8s} {'refused':>8s}  sites")
     for tid, c in sorted(s.by_tid.items(), key=lambda kv: (-kv[1].hits, kv[0])):
-        tag = f"{tid}*" if str(tid) == main_tid else str(tid)
+        tag = f"{tid}*" if str(tid) == start_tid else str(tid)
         sites_list = ",".join(sorted(s.tid_sites.get(tid, set())))
         lines.append(f"  {tag:10s} {c.hits:8d} {c.refused:8d}  {sites_list}")
 

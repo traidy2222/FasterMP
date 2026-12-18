@@ -81,7 +81,11 @@ const DISABLE_WAIT: Duration = Duration::from_secs(2);
 const UNLOAD_WAIT: Duration = Duration::from_secs(10);
 /// Magic stamp in `StubControl` so a hot-reloaded `sixm.dll` can recognise
 /// stubs left behind by a previous instance.
-const STUB_CONTROL_MAGIC: u64 = 0x5350_574E_5052_4232; // "SPWNPRB2"
+const STUB_CONTROL_MAGIC: u64 = 0x5350_574E_5052_4233; // "SPWNPRB3"
+/// Semantic ABI version mixed into `ABI_LAYOUT_HASH` alongside struct sizes and
+/// field offsets. Bump when changing the meaning of fields or flags even if
+/// sizes and offsets stay the same.
+const ABI_LAYOUT_VERSION: u64 = 1;
 
 /// Stub stack frame sizes (`frame % 16 == 8` so `RSP` is 16-byte aligned after
 /// `sub rsp, frame`, given Win64 entry `RSP % 16 == 8`).
@@ -374,6 +378,7 @@ struct StubControl {
     on_enter: AtomicUsize,      // +0x18 (Call stubs)
     on_exit: AtomicUsize,       // +0x20 (Call stubs)
     on_enter_tail: AtomicUsize, // +0x28 (TailJump stubs)
+    layout_hash: u64,           // +0x30 (ABI fingerprint of StubControl/CallCtx/RawRecord)
 }
 
 const _: () = assert!(offset_of!(StubControl, magic) == 0x00);
@@ -382,6 +387,8 @@ const _: () = assert!(offset_of!(StubControl, in_flight) == 0x10);
 const _: () = assert!(offset_of!(StubControl, on_enter) == 0x18);
 const _: () = assert!(offset_of!(StubControl, on_exit) == 0x20);
 const _: () = assert!(offset_of!(StubControl, on_enter_tail) == 0x28);
+const _: () = assert!(offset_of!(StubControl, layout_hash) == 0x30);
+const _: () = assert!(size_of::<StubControl>() == 0x38);
 
 /// Registers and stack pointers saved by the stub for `on_enter` / `on_enter_tail`.
 #[repr(C)]
@@ -426,8 +433,80 @@ pub(crate) struct RawRecord {
     pub _pad2: u32,
 }
 
+const _: () = assert!(size_of::<RawRecord>() == 64);
 const _: () = assert!(size_of::<RawRecord>() <= 96);
+const _: () = assert!(offset_of!(RawRecord, tick_ms) == 0x00);
+const _: () = assert!(offset_of!(RawRecord, caller_rva) == 0x08);
+const _: () = assert!(offset_of!(RawRecord, direct_rva) == 0x10);
+const _: () = assert!(offset_of!(RawRecord, tid) == 0x18);
+const _: () = assert!(offset_of!(RawRecord, model) == 0x1C);
+const _: () = assert!(offset_of!(RawRecord, pop_type) == 0x20);
+const _: () = assert!(offset_of!(RawRecord, extra_tag) == 0x24);
+const _: () = assert!(offset_of!(RawRecord, ret_val) == 0x28);
+const _: () = assert!(offset_of!(RawRecord, pos) == 0x2C);
+const _: () = assert!(offset_of!(RawRecord, site) == 0x38);
+const _: () = assert!(offset_of!(RawRecord, source_tag) == 0x39);
+const _: () = assert!(offset_of!(RawRecord, flags) == 0x3A);
+const _: () = assert!(offset_of!(RawRecord, _pad2) == 0x3C);
+
 const _: () = assert!(size_of::<CallCtx>() == 48);
+const _: () = assert!(offset_of!(CallCtx, rcx) == 0x00);
+const _: () = assert!(offset_of!(CallCtx, rdx) == 0x08);
+const _: () = assert!(offset_of!(CallCtx, r8) == 0x10);
+const _: () = assert!(offset_of!(CallCtx, r9) == 0x18);
+const _: () = assert!(offset_of!(CallCtx, ret_addr) == 0x20);
+const _: () = assert!(offset_of!(CallCtx, entry_rsp) == 0x28);
+
+/// Compile-time FNV-1a fingerprint of the stub/callback ABI so a hot-reloaded
+/// DLL whose `RawRecord`, `CallCtx`, or `StubControl` layout changed will not
+/// adopt stubs from an incompatible build.
+const fn abi_layout_hash() -> u64 {
+    const ITEMS: &[usize] = &[
+        ABI_LAYOUT_VERSION as usize,
+        Site::COUNT,
+        CALL_FRAME_SIZE as usize,
+        TAIL_FRAME_SIZE as usize,
+        size_of::<StubControl>(),
+        offset_of!(StubControl, magic),
+        offset_of!(StubControl, active),
+        offset_of!(StubControl, in_flight),
+        offset_of!(StubControl, on_enter),
+        offset_of!(StubControl, on_exit),
+        offset_of!(StubControl, on_enter_tail),
+        offset_of!(StubControl, layout_hash),
+        size_of::<CallCtx>(),
+        offset_of!(CallCtx, rcx),
+        offset_of!(CallCtx, rdx),
+        offset_of!(CallCtx, r8),
+        offset_of!(CallCtx, r9),
+        offset_of!(CallCtx, ret_addr),
+        offset_of!(CallCtx, entry_rsp),
+        size_of::<RawRecord>(),
+        offset_of!(RawRecord, tick_ms),
+        offset_of!(RawRecord, caller_rva),
+        offset_of!(RawRecord, direct_rva),
+        offset_of!(RawRecord, tid),
+        offset_of!(RawRecord, model),
+        offset_of!(RawRecord, pop_type),
+        offset_of!(RawRecord, extra_tag),
+        offset_of!(RawRecord, ret_val),
+        offset_of!(RawRecord, pos),
+        offset_of!(RawRecord, site),
+        offset_of!(RawRecord, source_tag),
+        offset_of!(RawRecord, flags),
+        offset_of!(RawRecord, _pad2),
+    ];
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut i = 0;
+    while i < ITEMS.len() {
+        h ^= ITEMS[i] as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        i += 1;
+    }
+    h
+}
+
+const ABI_LAYOUT_HASH: u64 = abi_layout_hash();
 
 // ---------------------------------------------------------------------------
 // Bounded lock-free MPSC ring (Vyukov sequence-stamped slots), lazily heap-allocated
@@ -875,12 +954,15 @@ pub(crate) fn finalize_return(rec: &mut RawRecord, raw_rax: u64) {
 // ---------------------------------------------------------------------------
 
 /// Assembled stub bytes together with the framed `[frame_begin .. frame_end)`
-/// range described to `RtlAddFunctionTable`.
+/// and trampoline tail `[tramp_begin .. tramp_end)` ranges described to
+/// `RtlAddFunctionTable`.
 pub(crate) struct BuiltStub {
     pub code: Vec<u8>,
     pub frame_begin: usize,
     pub frame_end: usize,
     pub frame_size: u16,
+    pub tramp_begin: usize,
+    pub tramp_end: usize,
 }
 
 /// Builds an 8-byte Windows x64 `UNWIND_INFO` describing a `sub rsp, frame_size`
@@ -900,15 +982,80 @@ fn unwind_info_alloc_large(frame_size: u16) -> [u8; 8] {
     ]
 }
 
-fn emit_movaps_store_xmm(c: &mut Vec<u8>, reg: u8, disp: i32) {
+/// Derives 4-byte-aligned Windows x64 `UNWIND_INFO` for a trampoline tail's
+/// displaced prologue bytes. Supports non-volatile `push r64` (with or without
+/// a REX prefix) and `sub rsp, imm8` (`48 83 EC <imm8>`, positive multiple of 8).
+/// Returns `None` if `displaced` contains any instruction form this decoder
+/// cannot describe accurately.
+pub(crate) fn unwind_info_for_displaced(displaced: &[u8]) -> Option<Vec<u8>> {
+    const UWOP_PUSH_NONVOL: u8 = 0;
+    const UWOP_ALLOC_SMALL: u8 = 2;
+
+    if displaced.is_empty() || displaced.len() > u8::MAX as usize {
+        return None;
+    }
+    let mut codes: Vec<(u8, u8)> = Vec::new();
+    let mut off = 0usize;
+    while off < displaced.len() {
+        let b = displaced[off];
+        if b == 0x48 && displaced.get(off + 1..off + 3) == Some(&[0x83, 0xEC]) {
+            let imm = *displaced.get(off + 3)? as i8;
+            if imm <= 0 || imm % 8 != 0 {
+                return None;
+            }
+            let op_info = ((imm as u8) / 8) - 1; // 0..=14 fits in 4-bit OpInfo
+            off += 4;
+            codes.push((off as u8, (op_info << 4) | UWOP_ALLOC_SMALL));
+        } else if (0x50..=0x57).contains(&b) {
+            let reg = b - 0x50;
+            if !matches!(reg, 3 | 5 | 6 | 7) {
+                return None;
+            }
+            off += 1;
+            codes.push((off as u8, (reg << 4) | UWOP_PUSH_NONVOL));
+        } else if matches!(b, 0x40 | 0x41 | 0x48 | 0x49) {
+            let op = *displaced.get(off + 1)?;
+            if !(0x50..=0x57).contains(&op) {
+                return None;
+            }
+            let reg = ((b & 1) << 3) | (op - 0x50);
+            if !matches!(reg, 3 | 5 | 6 | 7 | 12..=15) {
+                return None;
+            }
+            off += 2;
+            codes.push((off as u8, (reg << 4) | UWOP_PUSH_NONVOL));
+        } else {
+            return None;
+        }
+    }
+    if codes.is_empty() || codes.len() > u8::MAX as usize {
+        return None;
+    }
+    // Windows x64 requires UNWIND_CODE entries in descending order of CodeOffset,
+    // padded to an even count of 16-bit slots so UNWIND_INFO is 4-byte aligned.
+    codes.reverse();
+    let padded_slots = codes.len() + (codes.len() & 1);
+    let mut out = Vec::with_capacity(4 + padded_slots * 2);
+    out.extend_from_slice(&[0x01, displaced.len() as u8, codes.len() as u8, 0x00]);
+    for (code_off, op) in codes {
+        out.push(code_off);
+        out.push(op);
+    }
+    if out.len() % 4 != 0 {
+        out.extend_from_slice(&[0x00, 0x00]);
+    }
+    Some(out)
+}
+
+fn emit_movups_store_xmm(c: &mut Vec<u8>, reg: u8, disp: i32) {
     assert!(reg <= 5 && disp % 16 == 0);
-    c.extend_from_slice(&[0x0F, 0x29, 0x84 | (reg << 3), 0x24]);
+    c.extend_from_slice(&[0x0F, 0x11, 0x84 | (reg << 3), 0x24]);
     c.extend_from_slice(&disp.to_le_bytes());
 }
 
-fn emit_movaps_load_xmm(c: &mut Vec<u8>, reg: u8, disp: i32) {
+fn emit_movups_load_xmm(c: &mut Vec<u8>, reg: u8, disp: i32) {
     assert!(reg <= 5 && disp % 16 == 0);
-    c.extend_from_slice(&[0x0F, 0x28, 0x84 | (reg << 3), 0x24]);
+    c.extend_from_slice(&[0x0F, 0x10, 0x84 | (reg << 3), 0x24]);
     c.extend_from_slice(&disp.to_le_bytes());
 }
 
@@ -974,9 +1121,9 @@ fn build_call_stub(
     c.extend_from_slice(&u32::from(CALL_FRAME_SIZE).to_le_bytes());
     c.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x58]); // mov [rsp+0x58], rax
 
-    // Save volatile XMM0-XMM5 across on_enter (16-byte aligned slots at +0xD0..+0x130).
+    // Save volatile XMM0-XMM5 across on_enter (unaligned moves tolerate misaligned entry RSP).
     for reg in 0..6u8 {
-        emit_movaps_store_xmm(&mut c, reg, 0xD0 + i32::from(reg) * 16);
+        emit_movups_store_xmm(&mut c, reg, 0xD0 + i32::from(reg) * 16);
     }
 
     // mov qword ptr [rsp + 0xC8], 0  (entered = 0)
@@ -1008,7 +1155,7 @@ fn build_call_stub(
 
     // Restore XMM0-XMM5 and GPR arguments before calling the original function.
     for reg in 0..6u8 {
-        emit_movaps_load_xmm(&mut c, reg, 0xD0 + i32::from(reg) * 16);
+        emit_movups_load_xmm(&mut c, reg, 0xD0 + i32::from(reg) * 16);
     }
     c.extend_from_slice(&[0x48, 0x8B, 0x4C, 0x24, 0x30]); // mov rcx, [rsp+0x30]
     c.extend_from_slice(&[0x48, 0x8B, 0x54, 0x24, 0x38]); // mov rdx, [rsp+0x38]
@@ -1034,7 +1181,7 @@ fn build_call_stub(
 
     // Save return registers RAX ([rsp+0xC0]) and XMM0 ([rsp+0xD0]) across on_exit.
     c.extend_from_slice(&[0x48, 0x89, 0x84, 0x24, 0xC0, 0x00, 0x00, 0x00]);
-    emit_movaps_store_xmm(&mut c, 0, 0xD0);
+    emit_movups_store_xmm(&mut c, 0, 0xD0);
 
     // If entered == 0, skip on_exit
     c.extend_from_slice(&[0x48, 0x83, 0xBC, 0x24, 0xC8, 0x00, 0x00, 0x00, 0x00]);
@@ -1067,7 +1214,7 @@ fn build_call_stub(
     c[jz_done] = u8::try_from(done - (jz_done + 1)).expect("short jz done");
 
     // Restore XMM0 and RAX, unwind frame, ret
-    emit_movaps_load_xmm(&mut c, 0, 0xD0);
+    emit_movups_load_xmm(&mut c, 0, 0xD0);
     c.extend_from_slice(&[0x48, 0x8B, 0x84, 0x24, 0xC0, 0x00, 0x00, 0x00]); // mov rax, [rsp+0xC0]
     c.extend_from_slice(&[0x48, 0x81, 0xC4]); // add rsp, 0x138
     c.extend_from_slice(&u32::from(CALL_FRAME_SIZE).to_le_bytes());
@@ -1083,12 +1230,15 @@ fn build_call_stub(
 
     c.extend_from_slice(displaced);
     c.extend_from_slice(&crate::entry_hook::far_jump(resume_addr));
-    assert!(c.len() <= STUB_SLOT, "call stub size {} exceeds slot {}", c.len(), STUB_SLOT);
+    let tramp_end = c.len();
+    assert!(tramp_end <= STUB_SLOT, "call stub size {tramp_end} exceeds slot {STUB_SLOT}");
     BuiltStub {
         code: c,
         frame_begin,
         frame_end,
         frame_size: CALL_FRAME_SIZE,
+        tramp_begin: tramp,
+        tramp_end,
     }
 }
 
@@ -1130,9 +1280,9 @@ fn build_tail_stub(
     c.extend_from_slice(&u32::from(TAIL_FRAME_SIZE).to_le_bytes());
     c.extend_from_slice(&[0x48, 0x89, 0x44, 0x24, 0x48]); // mov [rsp+0x48], rax
 
-    // Save volatile XMM0-XMM5 across on_enter_tail (16-byte aligned slots at +0x50..+0xB0).
+    // Save volatile XMM0-XMM5 across on_enter_tail (unaligned moves tolerate misaligned entry RSP).
     for reg in 0..6u8 {
-        emit_movaps_store_xmm(&mut c, reg, 0x50 + i32::from(reg) * 16);
+        emit_movups_store_xmm(&mut c, reg, 0x50 + i32::from(reg) * 16);
     }
 
     // Dekker enter gate: lock inc [r10+0x10]; mov rax, [r10+0x28]; test rax, rax; jz skip
@@ -1158,7 +1308,7 @@ fn build_tail_stub(
 
     // Restore XMM0-XMM5, GPRs, and unwind frame before falling into trampoline_tail.
     for reg in 0..6u8 {
-        emit_movaps_load_xmm(&mut c, reg, 0x50 + i32::from(reg) * 16);
+        emit_movups_load_xmm(&mut c, reg, 0x50 + i32::from(reg) * 16);
     }
     c.extend_from_slice(&[0x48, 0x8B, 0x4C, 0x24, 0x20]); // mov rcx, [rsp+0x20]
     c.extend_from_slice(&[0x48, 0x8B, 0x54, 0x24, 0x28]); // mov rdx, [rsp+0x28]
@@ -1175,12 +1325,15 @@ fn build_tail_stub(
 
     c.extend_from_slice(displaced);
     c.extend_from_slice(&crate::entry_hook::far_jump(resume_addr));
-    assert!(c.len() <= STUB_SLOT, "tail stub size {} exceeds slot {}", c.len(), STUB_SLOT);
+    let tramp_end = c.len();
+    assert!(tramp_end <= STUB_SLOT, "tail stub size {tramp_end} exceeds slot {STUB_SLOT}");
     BuiltStub {
         code: c,
         frame_begin,
         frame_end,
         frame_size: TAIL_FRAME_SIZE,
+        tramp_begin: tramp,
+        tramp_end,
     }
 }
 
@@ -1208,7 +1361,9 @@ pub(crate) struct Summary {
     pub total_hits: u64,
     pub total_refused: u64,
     pub dropped: u64,
-    pub main_tid: u32,
+    /// Thread that ran the mod's tick when logging started (not a permanent main thread:
+    /// the game runs ticks and spawn sites across an 8-thread worker pool).
+    pub start_tick_tid: u32,
     pub by_site: BTreeMap<Site, Counts>,
     pub by_tid: BTreeMap<u32, (u64, u16)>, // (hits, bitmask of sites hit)
     pub by_pop_src: BTreeMap<(Site, Option<u32>, Option<u8>), Counts>,
@@ -1268,10 +1423,10 @@ impl Summary {
             out.push('\n');
         }
         if !self.by_tid.is_empty() {
-            out.push_str("  threads:");
+            out.push_str("  threads (* = thread that ran the mod's tick when logging started):");
             for (tid, (hits, mask)) in &self.by_tid {
-                let main = if *tid == self.main_tid && self.main_tid != 0 { "*" } else { "" };
-                let _ = write!(out, " {tid}{main}={hits}(m={mask:02x})");
+                let start = if *tid == self.start_tick_tid && self.start_tick_tid != 0 { "*" } else { "" };
+                let _ = write!(out, " {tid}{start}={hits}(m={mask:02x})");
             }
             out.push('\n');
         }
@@ -1388,6 +1543,15 @@ impl StubPages {
             self.extra_controls.push(ctrl);
         }
     }
+
+    fn total_in_flight(&self) -> u64 {
+        let mut total = 0u64;
+        for ctrl in self.all_controls() {
+            // SAFETY: `ctrl` lives on a never-freed RW page.
+            total = total.saturating_add(unsafe { (*ctrl).in_flight.load(Ordering::SeqCst) });
+        }
+        total
+    }
 }
 
 // SAFETY: `StubPages` is only accessed under the `STATE` mutex, and its
@@ -1432,7 +1596,7 @@ impl ProbeState {
                 total_hits: 0,
                 total_refused: 0,
                 dropped: 0,
-                main_tid: 0,
+                start_tick_tid: 0,
                 by_site: BTreeMap::new(),
                 by_tid: BTreeMap::new(),
                 by_pop_src: BTreeMap::new(),
@@ -1441,7 +1605,7 @@ impl ProbeState {
         }
     }
 
-    fn open_log(&mut self, folder: &Path, wall: Duration, main_tid: u32) -> io::Result<String> {
+    fn open_log(&mut self, folder: &Path, wall: Duration, start_tick_tid: u32) -> io::Result<String> {
         std::fs::create_dir_all(folder)?;
         let stamp = wall.as_secs();
         let mut suffix = 0u32;
@@ -1459,7 +1623,7 @@ impl ProbeState {
         };
         let mut writer = BufWriter::with_capacity(64 * 1024, file);
         let head = format!(
-            "0 start unix_s={} build={} main_tid={main_tid} v=2\n",
+            "0 start unix_s={} build={} start_tid={start_tick_tid} v=2\n",
             stamp,
             crate::update::BUILD
         );
@@ -1575,18 +1739,6 @@ fn pin_this_dll() -> bool {
     }
 }
 
-/// Waits for `control.in_flight == 0`, sleeping 1 ms per iteration.
-fn wait_in_flight_zero(control: &StubControl, limit: Duration) -> bool {
-    let deadline = Instant::now() + limit;
-    while control.in_flight.load(Ordering::SeqCst) != 0 {
-        if Instant::now() >= deadline {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    true
-}
-
 /// Stops all callbacks on `controls` using Dekker SeqCst ordering and waits for
 /// `in_flight == 0`. Returns the total remaining in-flight count (0 on success).
 fn quiesce_controls(controls: &[*const StubControl], limit: Duration) -> u64 {
@@ -1613,14 +1765,26 @@ fn quiesce_controls(controls: &[*const StubControl], limit: Duration) -> u64 {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AdoptedStub {
+    slot: usize,
+    code_len: usize,
+    control: usize,
+    jump: Vec<u8>,
+}
+
 /// Recognises a `jmp rel32` at `at` that points to a stub built by this module
-/// (including from a previous DLL instance before a hot reload). Returns
-/// `(stub_slot_addr, control_addr, jump_bytes)` if verified byte-for-byte.
+/// (including from a previous DLL instance before a hot reload). Verifies the
+/// control block's magic, ABI layout fingerprint, displaced-prologue unwind
+/// support, and every byte of the stub code.
 fn recognize_existing_stub(
     at: usize,
     spec: &SiteSpec,
     resume_addr: usize,
-) -> Option<(usize, usize, Vec<u8>)> {
+) -> Option<AdoptedStub> {
+    let displaced = &spec.expected[..spec.displaced];
+    unwind_info_for_displaced(displaced)?;
+
     let mut jump = vec![0u8; spec.displaced];
     if !crate::pool::copy(at, &mut jump) {
         return None;
@@ -1640,15 +1804,21 @@ fn recognize_existing_stub(
         return None;
     }
     let mut magic_bytes = [0u8; 8];
-    if !crate::pool::copy(control_addr, &mut magic_bytes)
+    if !crate::pool::copy(control_addr + offset_of!(StubControl, magic), &mut magic_bytes)
         || u64::from_le_bytes(magic_bytes) != STUB_CONTROL_MAGIC
+    {
+        return None;
+    }
+    let mut layout_bytes = [0u8; 8];
+    if !crate::pool::copy(control_addr + offset_of!(StubControl, layout_hash), &mut layout_bytes)
+        || u64::from_le_bytes(layout_bytes) != ABI_LAYOUT_HASH
     {
         return None;
     }
     let expected = build_site_stub(
         spec.site as u8,
         control_addr,
-        &spec.expected[..spec.displaced],
+        displaced,
         resume_addr,
         spec.stub_kind,
     );
@@ -1656,7 +1826,65 @@ fn recognize_existing_stub(
     if !crate::pool::copy(slot, &mut actual) || actual != expected.code {
         return None;
     }
-    Some((slot, control_addr, jump))
+    Some(AdoptedStub {
+        slot,
+        code_len: expected.code.len(),
+        control: control_addr,
+        jump,
+    })
+}
+
+/// Registers adopted stub code with `crash_place` so a crash inside a stub
+/// left behind by a previous hot-reloaded DLL instance is labelled `spawn_probe`.
+fn register_adopted_code(reloaded: &[Option<AdoptedStub>; Site::COUNT]) {
+    if let Some(first) = reloaded[0].as_ref() {
+        let base_page = first.slot;
+        let all_on_one_page = reloaded
+            .iter()
+            .enumerate()
+            .all(|(i, a)| a.as_ref().is_some_and(|s| s.slot == base_page + i * STUB_SLOT));
+        if all_on_one_page {
+            crate::crash_place::register_code("spawn_probe", base_page, Site::COUNT * STUB_SLOT);
+            return;
+        }
+    }
+    for adopted in reloaded.iter().flatten() {
+        crate::crash_place::register_code("spawn_probe", adopted.slot, adopted.code_len);
+    }
+}
+
+/// Resolves `StubPages` for `base`: when all sites were adopted from a prior
+/// hot-reloaded instance, reuses those pages directly without allocating a
+/// fresh page; otherwise allocates fresh pages for the remaining sites.
+fn resolve_stub_pages(
+    base: usize,
+    reloaded: &[Option<AdoptedStub>; Site::COUNT],
+    allocate_fn: impl FnOnce(usize, Option<usize>) -> Result<StubPages, String>,
+) -> Result<StubPages, String> {
+    if reloaded.iter().all(Option::is_some) {
+        let first_ctrl = reloaded[0].as_ref().unwrap().control as *const StubControl;
+        let mut pages = StubPages {
+            base,
+            control: first_ctrl,
+            extra_controls: Vec::new(),
+            slots: [0usize; Site::COUNT],
+        };
+        for (i, found) in reloaded.iter().enumerate() {
+            let adopted = found.as_ref().unwrap();
+            pages.slots[i] = adopted.slot;
+            pages.note_control(adopted.control as *const StubControl);
+        }
+        register_adopted_code(reloaded);
+        return Ok(pages);
+    }
+
+    let first_reloaded_ctrl = reloaded.iter().flatten().next().map(|a| a.control);
+    let mut pages = allocate_fn(base, first_reloaded_ctrl)?;
+    for found in reloaded.iter().flatten() {
+        pages.note_control(found.control as *const StubControl);
+    }
+    register_adopted_code(reloaded);
+    Ok(pages)
 }
 
 fn allocate_pages(base: usize, existing_control: Option<usize>) -> Result<StubPages, String> {
@@ -1674,6 +1902,7 @@ fn allocate_pages(base: usize, existing_control: Option<usize>) -> Result<StubPa
         // SAFETY: freshly allocated 4096-byte RW page.
         unsafe {
             (*(data as *mut StubControl)).magic = STUB_CONTROL_MAGIC;
+            (*(data as *mut StubControl)).layout_hash = ABI_LAYOUT_HASH;
         }
         data as *const StubControl
     };
@@ -1685,39 +1914,65 @@ fn allocate_pages(base: usize, existing_control: Option<usize>) -> Result<StubPa
 
     let unwind_call_off = Site::COUNT * STUB_SLOT;
     let unwind_tail_off = unwind_call_off + 8;
-    let table_off = unwind_tail_off + 8;
-    let table_end = table_off + Site::COUNT * size_of::<IMAGE_RUNTIME_FUNCTION_ENTRY>();
-    assert!(table_end <= STUB_ALLOC_BYTES, "stub allocation overflow");
+    let mut cursor = unwind_tail_off + 8;
 
     let unwind_call = unwind_info_alloc_large(CALL_FRAME_SIZE);
     let unwind_tail = unwind_info_alloc_large(TAIL_FRAME_SIZE);
     let mut slots = [0usize; Site::COUNT];
-    let mut entries = [IMAGE_RUNTIME_FUNCTION_ENTRY::default(); Site::COUNT];
+    let mut entries: Vec<IMAGE_RUNTIME_FUNCTION_ENTRY> = Vec::with_capacity(Site::COUNT * 2);
 
     for (i, spec) in SITES.iter().enumerate() {
+        let displaced = &spec.expected[..spec.displaced];
+        let Some(tramp_unwind) = unwind_info_for_displaced(displaced) else {
+            continue;
+        };
+        assert_eq!(cursor % 4, 0);
+        assert_eq!(tramp_unwind.len() % 4, 0);
+        let tramp_unwind_off = cursor;
+        cursor += tramp_unwind.len();
+        assert!(cursor <= STUB_ALLOC_BYTES, "stub unwind overflow");
+
         let slot_off = i * STUB_SLOT;
         let slot = code_page + slot_off;
         let built = build_site_stub(
             spec.site as u8,
             control as usize,
-            &spec.expected[..spec.displaced],
+            displaced,
             base + spec.rva + spec.displaced,
             spec.stub_kind,
         );
-        // SAFETY: `slot` is inside our freshly allocated RWX region; `built.code.len() <= STUB_SLOT`.
+        // SAFETY: `slot` and `code_page + tramp_unwind_off` lie inside our freshly allocated RWX region.
         unsafe {
             std::ptr::copy_nonoverlapping(built.code.as_ptr(), slot as *mut u8, built.code.len());
+            std::ptr::copy_nonoverlapping(
+                tramp_unwind.as_ptr(),
+                (code_page + tramp_unwind_off) as *mut u8,
+                tramp_unwind.len(),
+            );
         }
         slots[i] = slot;
-        let unwind_off = match built.frame_size {
+
+        let stub_unwind_off = match built.frame_size {
             CALL_FRAME_SIZE => unwind_call_off,
             TAIL_FRAME_SIZE => unwind_tail_off,
             other => unreachable!("unexpected stub frame size {other}"),
         };
-        entries[i].BeginAddress = (slot_off + built.frame_begin) as u32;
-        entries[i].EndAddress = (slot_off + built.frame_end) as u32;
-        entries[i].Anonymous.UnwindData = unwind_off as u32;
+        let mut stub_entry = IMAGE_RUNTIME_FUNCTION_ENTRY::default();
+        stub_entry.BeginAddress = (slot_off + built.frame_begin) as u32;
+        stub_entry.EndAddress = (slot_off + built.frame_end) as u32;
+        stub_entry.Anonymous.UnwindData = stub_unwind_off as u32;
+        entries.push(stub_entry);
+
+        let mut tramp_entry = IMAGE_RUNTIME_FUNCTION_ENTRY::default();
+        tramp_entry.BeginAddress = (slot_off + built.tramp_begin) as u32;
+        tramp_entry.EndAddress = (slot_off + built.tramp_end) as u32;
+        tramp_entry.Anonymous.UnwindData = tramp_unwind_off as u32;
+        entries.push(tramp_entry);
     }
+
+    let table_off = cursor;
+    let table_end = table_off + entries.len() * size_of::<IMAGE_RUNTIME_FUNCTION_ENTRY>();
+    assert!(table_end <= STUB_ALLOC_BYTES, "stub allocation overflow");
 
     let mut old = 0u32;
     // SAFETY: write unwind metadata and RUNTIME_FUNCTION table inside our own
@@ -1743,7 +1998,9 @@ fn allocate_pages(base: usize, existing_control: Option<usize>) -> Result<StubPa
             return Err("could not protect stub code pages".into());
         }
         FlushInstructionCache(GetCurrentProcess(), code_page as *const _, STUB_ALLOC_BYTES);
-        if !RtlAddFunctionTable(table_ptr, Site::COUNT as u32, code_page as u64) {
+        if !entries.is_empty()
+            && !RtlAddFunctionTable(table_ptr, entries.len() as u32, code_page as u64)
+        {
             return Err("RtlAddFunctionTable refused stub unwind table".into());
         }
     }
@@ -1777,21 +2034,28 @@ fn replace_with_retries(
     Err(last.unwrap())
 }
 
-/// Restores `hooks` using `patch_fn(at, current_jump, original)`. Returns
-/// `(restored_count, still_stuck_hooks_with_reasons)`.
+/// Restores `hooks` using `patch_fn(at, current_jump, original)`.
+/// When `patch_fn` returns `Err(fault)` with `fault.written == true`, the
+/// original bytes were already copied back (only protection/icache cleanup
+/// failed), so the site counts as restored with a warning rather than stuck.
 fn restore_hooks_with(
     hooks: Vec<InstalledHook>,
-    mut patch_fn: impl FnMut(usize, &[u8], &[u8]) -> Result<(), &'static str>,
-) -> (usize, Vec<(InstalledHook, &'static str)>) {
+    mut patch_fn: impl FnMut(usize, &[u8], &[u8]) -> Result<(), crate::code_patch::Fault>,
+) -> (usize, Vec<(Site, &'static str)>, Vec<(InstalledHook, &'static str)>) {
     let mut restored = 0usize;
+    let mut warnings = Vec::new();
     let mut stuck = Vec::new();
     for h in hooks {
         match patch_fn(h.at, &h.jump, &h.original) {
             Ok(()) => restored += 1,
-            Err(reason) => stuck.push((h, reason)),
+            Err(fault) if fault.written => {
+                restored += 1;
+                warnings.push((h.site, fault.reason));
+            }
+            Err(fault) => stuck.push((h, fault.reason)),
         }
     }
-    (restored, stuck)
+    (restored, warnings, stuck)
 }
 
 /// Drains up to `max_records` (or all records when `None`) from `ring` into `s`.
@@ -1827,28 +2091,41 @@ fn drain_locked(s: &mut ProbeState, max_records: Option<usize>) -> Option<String
     drain_from_ring(s, ring, max_records)
 }
 
-fn verify_veh_wrappers(base: usize, m: &Mod) {
+fn verify_veh_wrappers(base: usize) -> Option<String> {
     let mut buf = [0u8; VEH_WRAP_EXPECTED.len()];
     let ok_100 = crate::pool::copy(base + VEH_WRAP_100_RVA, &mut buf) && buf == VEH_WRAP_EXPECTED;
     let ok_0b0 = crate::pool::copy(base + VEH_WRAP_0B0_RVA, &mut buf) && buf == VEH_WRAP_EXPECTED;
     VEH_WRAP_100_OK.store(ok_100, Ordering::Release);
     VEH_WRAP_0B0_OK.store(ok_0b0, Ordering::Release);
     if !ok_100 || !ok_0b0 {
-        m.log(&format!(
+        Some(format!(
             "spawnprobe: veh_create wrapper bytes did not match (0x792100={ok_100}, 0x7920b0={ok_0b0}); logging direct caller only"
-        ));
+        ))
+    } else {
+        None
     }
 }
 
 /// Starts the probe: verifies build bytes (including `VehCreate` wrappers),
 /// adopts any stubs left by a previous hot-reloaded instance, installs detours
-/// only where bytes match, opens the log file, and activates callbacks ONLY
-/// after all hooks are in place.
+/// only where bytes and unwind metadata match, opens the log file, and activates
+/// callbacks ONLY after all hooks are in place.
 fn enable(m: &Mod) -> Result<String, String> {
     if cfg!(test) {
         return Err("spawnprobe disabled in tests".into());
     }
-    let mut s = state();
+    let mut log_lines: Vec<String> = Vec::new();
+    let result = {
+        let mut s = state();
+        enable_locked(&mut s, &mut log_lines)
+    };
+    for line in &log_lines {
+        m.log(line);
+    }
+    result
+}
+
+fn enable_locked(s: &mut ProbeState, log_lines: &mut Vec<String>) -> Result<String, String> {
     if s.on {
         let hooked: Vec<Site> = s.installed.iter().map(|h| h.site).collect();
         return Ok(format!(
@@ -1859,40 +2136,37 @@ fn enable(m: &Mod) -> Result<String, String> {
         ));
     }
     let Some(base) = crate::pool::title_if_there() else {
-        m.log("spawnprobe: title image not found or another build; nothing hooked");
+        log_lines.push("spawnprobe: title image not found or another build; nothing hooked".into());
         return Err("title image not found or unsupported build".into());
     };
     let image_size = pe_image_size(base);
     TITLE_BASE.store(base, Ordering::Release);
     TITLE_SIZE.store(image_size, Ordering::Release);
-    verify_veh_wrappers(base, m);
+    if let Some(warn) = verify_veh_wrappers(base) {
+        log_lines.push(warn);
+    }
 
     // Lazily allocate the 8192-slot ring on the heap before any hook can fire.
     let ring = ring_or_init();
 
     // Scan for any stubs left in place by a previous hot-reloaded instance so
     // we can reuse their control block and re-adopt those sites cleanly.
-    let mut reloaded: [Option<(usize, usize, Vec<u8>)>; Site::COUNT] =
-        std::array::from_fn(|_| None);
-    let mut first_reloaded_ctrl = None;
+    let mut reloaded: [Option<AdoptedStub>; Site::COUNT] = std::array::from_fn(|_| None);
     for (i, spec) in SITES.iter().enumerate() {
         let at = base + spec.rva;
         let resume = at + spec.displaced;
         if let Some(found) = recognize_existing_stub(at, spec, resume) {
-            if first_reloaded_ctrl.is_none() {
-                first_reloaded_ctrl = Some(found.1);
-            }
             reloaded[i] = Some(found);
         }
     }
 
     if s.pages.as_ref().is_none_or(|p| p.base != base) {
-        s.pages = Some(allocate_pages(base, first_reloaded_ctrl)?);
-    }
-    if let Some(pages) = s.pages.as_mut() {
+        s.pages = Some(resolve_stub_pages(base, &reloaded, allocate_pages)?);
+    } else if let Some(pages) = s.pages.as_mut() {
         for found in reloaded.iter().flatten() {
-            pages.note_control(found.1 as *const StubControl);
+            pages.note_control(found.control as *const StubControl);
         }
+        register_adopted_code(&reloaded);
     }
     let (controls, slots) = {
         let pages = s.pages.as_ref().unwrap();
@@ -1908,15 +2182,15 @@ fn enable(m: &Mod) -> Result<String, String> {
     let _ = ring.take_dropped();
     s.summary = Summary::default();
     // SAFETY: `GetCurrentThreadId` and `GetTickCount64` are wait-free reads.
-    let main_tid = unsafe { GetCurrentThreadId() };
-    s.summary.main_tid = main_tid;
+    let start_tick_tid = unsafe { GetCurrentThreadId() };
+    s.summary.start_tick_tid = start_tick_tid;
     START_TICK_MS.store(unsafe { GetTickCount64() }, Ordering::Release);
     s.last_player = None;
 
     let folder = logs_dir().ok_or_else(|| "LOCALAPPDATA not set".to_owned())?;
     let wall = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
     let file_name = s
-        .open_log(&folder, wall, main_tid)
+        .open_log(&folder, wall, start_tick_tid)
         .map_err(|e| format!("could not open log: {e}"))?;
 
     let mut installed = Vec::new();
@@ -1926,86 +2200,112 @@ fn enable(m: &Mod) -> Result<String, String> {
         let at = base + spec.rva;
         let original = spec.expected[..spec.displaced].to_vec();
 
+        if unwind_info_for_displaced(&original).is_none() || slots[i] == 0 {
+            log_lines.push(format!(
+                "spawnprobe: skipped {} at title+{:#x}: unsupported displaced prologue for unwind",
+                spec.site.name(),
+                spec.rva
+            ));
+            if let Some(w) = s.write_row(&format!(
+                "0 hook site={} rva={:#x} status=skipped reason=unwind_unsupported\n",
+                spec.site.name(),
+                spec.rva
+            )) {
+                log_lines.push(w);
+            }
+            skipped.push(spec.site.name());
+            continue;
+        }
+
         if let Some(prev) = prev_stuck.iter().find(|h| h.site == spec.site && h.at == at) {
             let mut now = vec![0u8; prev.jump.len()];
             if crate::pool::copy(at, &mut now) && now == prev.jump {
-                let _ = s.write_row(&format!(
+                if let Some(w) = s.write_row(&format!(
                     "0 hook site={} rva={:#x} status=ok note=reused\n",
                     spec.site.name(),
                     spec.rva
-                ));
+                )) {
+                    log_lines.push(w);
+                }
                 installed.push(prev.clone());
                 continue;
             }
         }
-        if let Some((_slot, _ctrl, jump)) = reloaded[i].take() {
-            let _ = s.write_row(&format!(
+        if let Some(adopted) = reloaded[i].take() {
+            if let Some(w) = s.write_row(&format!(
                 "0 hook site={} rva={:#x} status=ok note=reused_after_reload\n",
                 spec.site.name(),
                 spec.rva
-            ));
+            )) {
+                log_lines.push(w);
+            }
             installed.push(InstalledHook {
                 site: spec.site,
                 at,
                 original,
-                jump,
+                jump: adopted.jump,
             });
             continue;
         }
 
         let mut got = vec![0u8; spec.expected.len()];
         if !crate::pool::copy(at, &mut got) {
-            let msg = format!(
+            log_lines.push(format!(
                 "spawnprobe: skipped {} at title+{:#x}: unreadable",
                 spec.site.name(),
                 spec.rva
-            );
-            m.log(&msg);
-            let _ = s.write_row(&format!(
+            ));
+            if let Some(w) = s.write_row(&format!(
                 "0 hook site={} rva={:#x} status=skipped reason=unreadable\n",
                 spec.site.name(),
                 spec.rva
-            ));
+            )) {
+                log_lines.push(w);
+            }
             skipped.push(spec.site.name());
             continue;
         }
         if got != spec.expected {
-            let msg = format!(
+            log_lines.push(format!(
                 "spawnprobe: skipped {} at title+{:#x}: bytes differ",
                 spec.site.name(),
                 spec.rva
-            );
-            m.log(&msg);
-            let _ = s.write_row(&format!(
+            ));
+            if let Some(w) = s.write_row(&format!(
                 "0 hook site={} rva={:#x} status=skipped reason=mismatch\n",
                 spec.site.name(),
                 spec.rva
-            ));
+            )) {
+                log_lines.push(w);
+            }
             skipped.push(spec.site.name());
             continue;
         }
         let Some(jump) = crate::entry_hook::near_jump(at, slots[i], spec.displaced) else {
-            let msg = format!(
+            log_lines.push(format!(
                 "spawnprobe: skipped {} at title+{:#x}: stub out of rel32 reach",
                 spec.site.name(),
                 spec.rva
-            );
-            m.log(&msg);
-            let _ = s.write_row(&format!(
+            ));
+            if let Some(w) = s.write_row(&format!(
                 "0 hook site={} rva={:#x} status=skipped reason=reach\n",
                 spec.site.name(),
                 spec.rva
-            ));
+            )) {
+                log_lines.push(w);
+            }
             skipped.push(spec.site.name());
             continue;
         };
         match replace_with_retries(at, &original, &jump) {
             Ok(()) => {
-                let _ = s.write_row(&format!(
+                if let Some(w) = s.write_row(&format!(
                     "0 hook site={} rva={:#x} status=ok\n",
                     spec.site.name(),
                     spec.rva
-                ));
+                )) {
+                    log_lines.push(w);
+                }
                 installed.push(InstalledHook {
                     site: spec.site,
                     at,
@@ -2015,18 +2315,19 @@ fn enable(m: &Mod) -> Result<String, String> {
             }
             Err(fault) if fault.written => {
                 // Bytes were written; track so `off`/unload restores them and report status=ok.
-                let msg = format!(
+                log_lines.push(format!(
                     "spawnprobe: hooked {} at title+{:#x} with warning: {}",
                     spec.site.name(),
                     spec.rva,
                     fault.reason
-                );
-                m.log(&msg);
-                let _ = s.write_row(&format!(
+                ));
+                if let Some(w) = s.write_row(&format!(
                     "0 hook site={} rva={:#x} status=ok note=protect_or_cache_warn\n",
                     spec.site.name(),
                     spec.rva
-                ));
+                )) {
+                    log_lines.push(w);
+                }
                 installed.push(InstalledHook {
                     site: spec.site,
                     at,
@@ -2035,36 +2336,26 @@ fn enable(m: &Mod) -> Result<String, String> {
                 });
             }
             Err(fault) => {
-                let msg = format!(
+                log_lines.push(format!(
                     "spawnprobe: skipped {} at title+{:#x}: {}",
                     spec.site.name(),
                     spec.rva,
                     fault.reason
-                );
-                m.log(&msg);
-                let _ = s.write_row(&format!(
+                ));
+                if let Some(w) = s.write_row(&format!(
                     "0 hook site={} rva={:#x} status=skipped reason=patch_failed\n",
                     spec.site.name(),
                     spec.rva
-                ));
+                )) {
+                    log_lines.push(w);
+                }
                 skipped.push(spec.site.name());
             }
         }
     }
 
     if installed.is_empty() {
-        // Wait for `in_flight == 0` before clearing callbacks (and verify zeroed).
-        for &ctrl in &controls {
-            // SAFETY: `ctrl` lives on a never-freed RW page.
-            unsafe {
-                (*ctrl).active.store(0, Ordering::SeqCst);
-                let _ = wait_in_flight_zero(&*ctrl, DISABLE_WAIT);
-                (*ctrl).on_enter.store(0, Ordering::SeqCst);
-                (*ctrl).on_exit.store(0, Ordering::SeqCst);
-                (*ctrl).on_enter_tail.store(0, Ordering::SeqCst);
-                let _ = wait_in_flight_zero(&*ctrl, DISABLE_WAIT);
-            }
-        }
+        // Controls were already quiesced above and callbacks have not been published.
         s.close_log();
         return Err("no spawn probe sites could be hooked".into());
     }
@@ -2089,7 +2380,9 @@ fn enable(m: &Mod) -> Result<String, String> {
     s.installed = installed;
     s.on = true;
     ACTIVE.store(true, Ordering::Release);
-    let _ = s.maybe_flush();
+    if let Some(w) = s.maybe_flush() {
+        log_lines.push(w);
+    }
 
     let summary = if skipped.is_empty() {
         format!(
@@ -2105,33 +2398,51 @@ fn enable(m: &Mod) -> Result<String, String> {
             skipped.join(", ")
         )
     };
-    m.log(&summary);
+    log_lines.push(summary.clone());
     Ok(summary)
 }
 
 fn disable_locked(
     s: &mut ProbeState,
     unloading: bool,
-    patch_fn: impl FnMut(usize, &[u8], &[u8]) -> Result<(), &'static str>,
+    patch_fn: impl FnMut(usize, &[u8], &[u8]) -> Result<(), crate::code_patch::Fault>,
+) -> (String, Vec<String>) {
+    let limit = if unloading { UNLOAD_WAIT } else { DISABLE_WAIT };
+    disable_locked_with(s, unloading, limit, patch_fn, pin_this_dll)
+}
+
+fn disable_locked_with(
+    s: &mut ProbeState,
+    unloading: bool,
+    wait_limit: Duration,
+    patch_fn: impl FnMut(usize, &[u8], &[u8]) -> Result<(), crate::code_patch::Fault>,
+    mut pin_fn: impl FnMut() -> bool,
 ) -> (String, Vec<String>) {
     let was_on = s.on;
-    if !was_on && s.installed.is_empty() && s.stuck_hooks.is_empty() && s.file.is_none() {
+    let has_work = was_on
+        || !s.installed.is_empty()
+        || !s.stuck_hooks.is_empty()
+        || s.file.is_some()
+        || any_in_flight(s);
+    if !has_work && !(unloading && s.pages.is_some()) {
         return ("spawnprobe already off".into(), Vec::new());
     }
 
     // 1. Dekker shutdown: zero active and callback pointers with SeqCst before
     //    observing `in_flight`. Sleep 1 ms per iteration while waiting.
+    //    On unload, always run the long wait and DLL pin fallback whenever stub
+    //    pages exist (even if an earlier `spawnprobe off` already timed out and
+    //    marked the probe off while a callback was still stalled).
     let mut log_lines: Vec<String> = Vec::new();
     if let Some(pages) = s.pages.as_ref() {
         let controls = pages.all_controls();
-        let limit = if unloading { UNLOAD_WAIT } else { DISABLE_WAIT };
-        let remaining = quiesce_controls(&controls, limit);
+        let remaining = quiesce_controls(&controls, wait_limit);
         if remaining != 0 {
             if unloading {
-                if pin_this_dll() {
+                if pin_fn() {
                     log_lines.push(format!(
                         "spawnprobe: warning: {remaining} callback(s) still in flight after {}s on unload; pinned DLL instead of freeing",
-                        limit.as_secs()
+                        wait_limit.as_secs()
                     ));
                 } else {
                     log_lines.push(format!(
@@ -2143,7 +2454,7 @@ fn disable_locked(
             } else {
                 log_lines.push(format!(
                     "spawnprobe: warning: {remaining} callback(s) still in flight after {}s",
-                    limit.as_secs()
+                    wait_limit.as_secs()
                 ));
             }
         }
@@ -2152,7 +2463,13 @@ fn disable_locked(
     // 2. Restore original entry bytes on every hooked site and retry any stuck hooks.
     let mut to_restore = std::mem::take(&mut s.installed);
     to_restore.extend(std::mem::take(&mut s.stuck_hooks));
-    let (restored, still_stuck) = restore_hooks_with(to_restore, patch_fn);
+    let (restored, restore_warnings, still_stuck) = restore_hooks_with(to_restore, patch_fn);
+    for (site, reason) in restore_warnings {
+        log_lines.push(format!(
+            "spawnprobe: restored {} with warning: {reason}",
+            site.name()
+        ));
+    }
     let left_bypassed = still_stuck.len();
     for (h, reason) in still_stuck {
         log_lines.push(format!(
@@ -2181,6 +2498,10 @@ fn disable_locked(
     }
     s.on = false;
 
+    if !has_work && log_lines.is_empty() {
+        return ("spawnprobe already off".into(), log_lines);
+    }
+
     let msg = format!(
         "spawnprobe off: restored {restored} site(s){} hits={} refused={} dropped={}",
         if left_bypassed > 0 {
@@ -2202,15 +2523,15 @@ fn disable_locked(
 fn disable(m: Option<&Mod>, unloading: bool) -> String {
     let mut s = state();
     ACTIVE.store(false, Ordering::Release);
-    let (msg, log_lines) = disable_locked(&mut s, unloading, |at, jump, orig| {
-        replace_with_retries(at, jump, orig).map_err(|f| f.reason)
-    });
+    let (msg, log_lines) = disable_locked(&mut s, unloading, replace_with_retries);
     drop(s);
     if let Some(m) = m {
         for line in &log_lines {
             m.log(line);
         }
-        m.log(&msg);
+        if !(unloading && msg == "spawnprobe already off" && log_lines.is_empty()) {
+            m.log(&msg);
+        }
     }
     msg
 }
@@ -2265,8 +2586,17 @@ pub fn tick(m: &Mod) {
     }
 }
 
+fn any_in_flight(s: &ProbeState) -> bool {
+    s.pages.as_ref().is_some_and(|p| p.total_in_flight() != 0)
+}
+
 fn stop_needed(s: &ProbeState) -> bool {
-    s.on || !s.installed.is_empty() || !s.stuck_hooks.is_empty() || s.file.is_some()
+    s.on
+        || !s.installed.is_empty()
+        || !s.stuck_hooks.is_empty()
+        || s.file.is_some()
+        || s.pages.is_some()
+        || any_in_flight(s)
 }
 
 /// Called from `m.on_unload`: disables callbacks, waits for `in_flight == 0`
@@ -2313,34 +2643,35 @@ pub fn command(m: &Mod, args: &[&str]) -> Result<String, String> {
 mod tests {
     use super::*;
     use std::sync::Arc;
-    use windows_sys::Win32::System::Diagnostics::Debug::RtlDeleteFunctionTable;
+    use windows_sys::Win32::Foundation::EXCEPTION_BREAKPOINT;
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        AddVectoredExceptionHandler, CONTEXT, EXCEPTION_POINTERS, RemoveVectoredExceptionHandler,
+        RtlDeleteFunctionTable, RtlLookupFunctionEntry, RtlVirtualUnwind, UNW_FLAG_NHANDLER,
+    };
     use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+
+    #[repr(C, align(16))]
+    struct AlignedContext(CONTEXT);
 
     #[test]
     fn site_specs_have_valid_position_independent_displaced_prefixes() {
         assert_eq!(SITES.len(), Site::COUNT);
-        assert!(Site::COUNT * STUB_SLOT + 16 + Site::COUNT * size_of::<IMAGE_RUNTIME_FUNCTION_ENTRY>() <= STUB_ALLOC_BYTES);
+        let mut total_tramp_unwind = 0usize;
         for (i, spec) in SITES.iter().enumerate() {
             assert_eq!(spec.site as usize, i);
             assert_eq!(spec.site.rva(), spec.rva);
             assert!(spec.displaced >= 5 && spec.displaced <= spec.expected.len());
-            // Verify displaced prefix consists solely of pushes and/or `sub rsp, imm8`.
-            let m = &spec.expected[..spec.displaced];
-            let mut off = 0;
-            while off < m.len() {
-                match m[off] {
-                    0x50..=0x57 => off += 1,
-                    0x41 if m.get(off + 1).is_some_and(|b| (0x50..=0x57).contains(b)) => off += 2,
-                    0x48 if m.get(off + 1..off + 3) == Some(&[0x83, 0xEC]) && off + 4 <= m.len() => off += 4,
-                    other => panic!("unexpected displaced opcode {other:#x} at {off} in {}", spec.site.name()),
-                }
-            }
-            assert_eq!(off, spec.displaced, "cut mid-instruction in {}", spec.site.name());
-            // Verify stub builds cleanly and fits inside STUB_SLOT.
+            let displaced = &spec.expected[..spec.displaced];
+            let tramp_unwind = unwind_info_for_displaced(displaced)
+                .unwrap_or_else(|| panic!("site {} displaced prologue not decodable", spec.site.name()));
+            assert_eq!(tramp_unwind.len() % 4, 0);
+            total_tramp_unwind += tramp_unwind.len();
+
+            // Verify stub builds cleanly, fits inside STUB_SLOT, and uses movups (never movaps).
             let built = build_site_stub(
                 spec.site as u8,
                 0x1_0000_2000,
-                &spec.expected[..spec.displaced],
+                displaced,
                 0x1_4000_0000 + spec.rva + spec.displaced,
                 spec.stub_kind,
             );
@@ -2351,8 +2682,38 @@ mod tests {
                 0x1_0000_2000
             );
             assert!(built.frame_begin < built.frame_end);
+            assert_eq!(built.frame_end, built.tramp_begin);
+            assert_eq!(built.tramp_end, built.code.len());
+            assert_eq!(built.tramp_end - built.tramp_begin, spec.displaced + 14);
             assert_eq!(built.frame_size % 16, 8);
+
+            // Check movups opcodes (`0F 11` store / `0F 10` load) and no movaps (`0F 29` / `0F 28`).
+            let frame_bytes = &built.code[built.frame_begin..built.frame_end];
+            assert!(
+                frame_bytes.windows(4).any(|w| w[0] == 0x0F && w[1] == 0x11 && w[3] == 0x24),
+                "missing movups store in {}",
+                spec.site.name()
+            );
+            assert!(
+                frame_bytes.windows(4).any(|w| w[0] == 0x0F && w[1] == 0x10 && w[3] == 0x24),
+                "missing movups load in {}",
+                spec.site.name()
+            );
+            assert!(
+                !frame_bytes
+                    .windows(4)
+                    .any(|w| w[0] == 0x0F && (w[1] == 0x28 || w[1] == 0x29) && w[3] == 0x24),
+                "unexpected movaps in {}",
+                spec.site.name()
+            );
         }
+        assert!(
+            Site::COUNT * STUB_SLOT
+                + 16
+                + total_tramp_unwind
+                + (2 * Site::COUNT) * size_of::<IMAGE_RUNTIME_FUNCTION_ENTRY>()
+                <= STUB_ALLOC_BYTES
+        );
         // Only PedCreate (0xC4FF40) forwards 2 stack arguments.
         assert_eq!(
             SITES[Site::PedCreate as usize].stub_kind,
@@ -2365,6 +2726,53 @@ mod tests {
             if spec.site != Site::PedCreate {
                 assert!(!matches!(spec.stub_kind, StubKind::Call { stack_args: n, .. } if n > 0));
             }
+        }
+    }
+
+    #[test]
+    fn unwind_info_for_displaced_matches_all_nine_sites_and_rejects_unsupported() {
+        let expected: [(Site, &[u8]); Site::COUNT] = [
+            // push r15; push r14; push r13
+            (Site::VehCreate, &[0x01, 0x06, 0x03, 0x00, 0x06, 0xD0, 0x04, 0xE0, 0x02, 0xF0, 0x00, 0x00]),
+            // push rsi; sub rsp, 0x30
+            (Site::CarGen, &[0x01, 0x05, 0x02, 0x00, 0x05, 0x52, 0x01, 0x60]),
+            // push r15; push r14; push r13
+            (Site::PedCreate, &[0x01, 0x06, 0x03, 0x00, 0x06, 0xD0, 0x04, 0xE0, 0x02, 0xF0, 0x00, 0x00]),
+            // push r15; push r14; push r13
+            (Site::AmbientPed, &[0x01, 0x06, 0x03, 0x00, 0x06, 0xD0, 0x04, 0xE0, 0x02, 0xF0, 0x00, 0x00]),
+            // push r15; push r14; push r13
+            (Site::PedReqWrap, &[0x01, 0x06, 0x03, 0x00, 0x06, 0xD0, 0x04, 0xE0, 0x02, 0xF0, 0x00, 0x00]),
+            // push r15; push r14; push rsi
+            (Site::PedDesc, &[0x01, 0x05, 0x03, 0x00, 0x05, 0x60, 0x04, 0xE0, 0x02, 0xF0, 0x00, 0x00]),
+            // push r15; push r14; push r12
+            (Site::TrafficOcc, &[0x01, 0x06, 0x03, 0x00, 0x06, 0xC0, 0x04, 0xE0, 0x02, 0xF0, 0x00, 0x00]),
+            // push rsi; push rdi; sub rsp, 0x28
+            (Site::BatchVeh, &[0x01, 0x06, 0x03, 0x00, 0x06, 0x42, 0x02, 0x70, 0x01, 0x60, 0x00, 0x00]),
+            // push rsi; push rdi; push rbx; sub rsp, 0x20
+            (Site::BatchPed, &[0x01, 0x07, 0x04, 0x00, 0x07, 0x32, 0x03, 0x30, 0x02, 0x70, 0x01, 0x60]),
+        ];
+        for (site, want) in expected {
+            let spec = &SITES[site as usize];
+            let got = unwind_info_for_displaced(&spec.expected[..spec.displaced]).unwrap();
+            assert_eq!(got.as_slice(), want, "site={}", site.name());
+        }
+
+        // Unsupported / invalid displaced instruction sequences must be rejected.
+        for bad in [
+            &[][..],                                     // empty
+            &[0x50],                                     // push rax (volatile)
+            &[0x54],                                     // push rsp
+            &[0x41, 0x50],                               // push r8 (volatile)
+            &[0x41],                                     // truncated REX
+            &[0x48, 0x83, 0xEC],                         // truncated sub rsp, imm8
+            &[0x48, 0x83, 0xEC, 0x00],                   // sub rsp, 0
+            &[0x48, 0x83, 0xEC, 0x04],                   // sub rsp, 4 (unaligned)
+            &[0x48, 0x83, 0xEC, 0xF8],                   // sub rsp, -8 (signed negative)
+            &[0x48, 0x81, 0xEC, 0x80, 0x00, 0x00, 0x00], // sub rsp, imm32
+            &[0x90],                                     // nop
+            &[0x48, 0x89, 0xC8],                         // mov rax, rcx
+        ] {
+            assert_eq!(unwind_info_for_displaced(bad), None, "should reject {bad:02x?}");
         }
     }
 
@@ -2474,7 +2882,7 @@ mod tests {
     #[test]
     fn summary_aggregates_all_9_sites_and_shows_log_stop_reason() {
         let mut s = Summary::default();
-        s.main_tid = 10;
+        s.start_tick_tid = 10;
         let mut r1 = RawRecord {
             tid: 10,
             caller_rva: 0x310_BB08,
@@ -2517,6 +2925,7 @@ mod tests {
         );
         assert!(report.contains("spawnprobe on: hooked=2/9 hits=3 refused=1 dropped=0 file=sixm-spawnprobe-1.txt"));
         assert!(report.contains("log_stopped: size limit reached (1024 bytes)"));
+        assert!(report.contains("thread that ran the mod's tick when logging started"));
         assert!(report.contains("10*=2(m=101)"));
     }
 
@@ -3351,6 +3760,7 @@ mod tests {
             let stub_addr = mem + 0x200;
             let ctrl = (mem + 0x1000) as *mut StubControl;
             (*ctrl).magic = STUB_CONTROL_MAGIC;
+            (*ctrl).layout_hash = ABI_LAYOUT_HASH;
 
             let resume = target + spec.displaced;
             let built = build_site_stub(
@@ -3365,18 +3775,338 @@ mod tests {
             std::ptr::copy_nonoverlapping(jmp.as_ptr(), target as *mut u8, jmp.len());
 
             let found = recognize_existing_stub(target, spec, resume);
-            assert_eq!(found, Some((stub_addr, ctrl as usize, jmp)));
+            assert_eq!(
+                found,
+                Some(AdoptedStub {
+                    slot: stub_addr,
+                    code_len: built.code.len(),
+                    control: ctrl as usize,
+                    jump: jmp,
+                })
+            );
 
             // Tampering a byte in the stub rejects recognition.
             *((stub_addr + 20) as *mut u8) ^= 0xFF;
             assert_eq!(recognize_existing_stub(target, spec, resume), None);
             *((stub_addr + 20) as *mut u8) ^= 0xFF;
 
+            // Mismatched layout hash (e.g. a build that changed RawRecord/CallCtx) rejects adoption.
+            (*ctrl).layout_hash ^= 1;
+            assert_eq!(recognize_existing_stub(target, spec, resume), None);
+            (*ctrl).layout_hash = ABI_LAYOUT_HASH;
+
             // Clearing magic rejects recognition.
             (*ctrl).magic = 0;
             assert_eq!(recognize_existing_stub(target, spec, resume), None);
 
             VirtualFree(mem as *mut _, 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn resolve_stub_pages_skips_alloc_when_all_adopted_and_registers_crash_place() {
+        let fake_page = 0x5678_0000usize;
+        let fake_ctrl = 0x5679_0000usize;
+        let all_adopted: [Option<AdoptedStub>; Site::COUNT] = std::array::from_fn(|i| {
+            Some(AdoptedStub {
+                slot: fake_page + i * STUB_SLOT,
+                code_len: 300,
+                control: fake_ctrl,
+                jump: vec![0xE9, 0, 0, 0, 0],
+            })
+        });
+
+        let pages = resolve_stub_pages(0x1_4000_0000, &all_adopted, |_, _| {
+            panic!("must not allocate a fresh page when all 9 sites were adopted");
+        })
+        .unwrap();
+        assert_eq!(pages.control as usize, fake_ctrl);
+        for i in 0..Site::COUNT {
+            assert_eq!(pages.slots[i], fake_page + i * STUB_SLOT);
+        }
+        assert_eq!(
+            crate::crash_place::place_for_test((fake_page + 2 * STUB_SLOT + 0x18) as u64),
+            ("spawn_probe", (2 * STUB_SLOT + 0x18) as u64)
+        );
+
+        // Partial adoption allocates fresh pages for the rest and still registers adopted slots.
+        let mut partial: [Option<AdoptedStub>; Site::COUNT] = std::array::from_fn(|_| None);
+        let partial_slot = 0x5680_0200usize;
+        partial[0] = Some(AdoptedStub {
+            slot: partial_slot,
+            code_len: 280,
+            control: fake_ctrl,
+            jump: vec![0xE9, 0, 0, 0, 0],
+        });
+        let mut allocated = false;
+        let pages2 = resolve_stub_pages(0x1_4000_0000, &partial, |base, existing_ctrl| {
+            allocated = true;
+            assert_eq!(existing_ctrl, Some(fake_ctrl));
+            Ok(StubPages {
+                base,
+                control: fake_ctrl as *const StubControl,
+                extra_controls: Vec::new(),
+                slots: [0x5681_0000; Site::COUNT],
+            })
+        })
+        .unwrap();
+        assert!(allocated);
+        assert_eq!(pages2.slots[0], 0x5681_0000);
+        assert_eq!(
+            crate::crash_place::place_for_test((partial_slot + 0x20) as u64),
+            ("spawn_probe", 0x20)
+        );
+    }
+
+    #[test]
+    fn stack_walk_from_breakpoint_inside_trampoline_tail_unwinds_cleanly() {
+        #[derive(Clone, Debug)]
+        struct WalkSnapshot {
+            entry_range: Option<(u32, u32)>,
+            step1_rip: u64,
+            step1_rsp: u64,
+            walked_rips: Vec<u64>,
+        }
+
+        struct BpState {
+            tid: u32,
+            bp_addr: usize,
+            orig_byte: u8,
+            snapshot: Option<WalkSnapshot>,
+        }
+
+        static BP: Mutex<BpState> = Mutex::new(BpState {
+            tid: 0,
+            bp_addr: 0,
+            orig_byte: 0,
+            snapshot: None,
+        });
+
+        unsafe extern "system" fn veh(info: *mut EXCEPTION_POINTERS) -> i32 {
+            // SAFETY: Windows passes valid exception and context pointers for this thread.
+            unsafe {
+                let rec = &*(*info).ExceptionRecord;
+                if rec.ExceptionCode != EXCEPTION_BREAKPOINT {
+                    return 0; // EXCEPTION_CONTINUE_SEARCH
+                }
+                let mut guard = BP.lock().unwrap_or_else(PoisonError::into_inner);
+                if guard.bp_addr == 0
+                    || guard.tid != GetCurrentThreadId()
+                    || rec.ExceptionAddress as usize != guard.bp_addr
+                {
+                    return 0;
+                }
+                let mut c = AlignedContext(*(*info).ContextRecord);
+                let mut image = 0u64;
+                let entry = RtlLookupFunctionEntry(c.0.Rip, &mut image, std::ptr::null_mut());
+                let entry_range = if entry.is_null() {
+                    None
+                } else {
+                    let range = ((*entry).BeginAddress, (*entry).EndAddress);
+                    let (mut data, mut frame) = (std::ptr::null_mut(), 0u64);
+                    RtlVirtualUnwind(
+                        UNW_FLAG_NHANDLER,
+                        image,
+                        c.0.Rip,
+                        entry,
+                        &mut c.0,
+                        &mut data,
+                        &mut frame,
+                        std::ptr::null_mut(),
+                    );
+                    Some(range)
+                };
+                let step1_rip = c.0.Rip;
+                let step1_rsp = c.0.Rsp;
+                let mut walked_rips = vec![step1_rip];
+
+                if entry_range.is_some() {
+                    let (mut low, mut high) = (0usize, 0usize);
+                    GetCurrentThreadStackLimits(&mut low, &mut high);
+                    for _ in 0..8 {
+                        let rsp = c.0.Rsp as usize;
+                        if c.0.Rip == 0 || rsp < low || rsp + 8 > high || rsp % 8 != 0 {
+                            break;
+                        }
+                        let mut img = 0u64;
+                        let e = RtlLookupFunctionEntry(c.0.Rip, &mut img, std::ptr::null_mut());
+                        if e.is_null() {
+                            c.0.Rip = (rsp as *const u64).read();
+                            c.0.Rsp += 8;
+                        } else {
+                            let (mut d, mut f) = (std::ptr::null_mut(), 0u64);
+                            RtlVirtualUnwind(
+                                UNW_FLAG_NHANDLER,
+                                img,
+                                c.0.Rip,
+                                e,
+                                &mut c.0,
+                                &mut d,
+                                &mut f,
+                                std::ptr::null_mut(),
+                            );
+                        }
+                        if c.0.Rip != 0 {
+                            walked_rips.push(c.0.Rip);
+                        }
+                    }
+                }
+
+                // Restore the original instruction byte so execution continues cleanly.
+                let bp_ptr = guard.bp_addr as *mut u8;
+                bp_ptr.write(guard.orig_byte);
+                FlushInstructionCache(GetCurrentProcess(), bp_ptr.cast(), 1);
+                guard.bp_addr = 0;
+                guard.snapshot = Some(WalkSnapshot {
+                    entry_range,
+                    step1_rip,
+                    step1_rsp,
+                    walked_rips,
+                });
+                -1 // EXCEPTION_CONTINUE_EXECUTION
+            }
+        }
+
+        #[inline(never)]
+        fn call_hooked(f: extern "system" fn(u32) -> u32, x: u32) -> u32 {
+            std::hint::black_box(f)(std::hint::black_box(x))
+        }
+
+        // Test both a Call stub (3 REX pushes) and a TailJump stub (3 pushes + sub rsp, 0x20)
+        // at every instruction boundary inside the trampoline tail, including at the far jump.
+        let cases: [(&str, &[u8], &[u8], &[usize], StubKind); 2] = [
+            (
+                "call_3pushes",
+                &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], // push r15; push r14; push r13
+                &[0x8D, 0x41, 0x05, 0x41, 0x5D, 0x41, 0x5E, 0x41, 0x5F, 0xC3], // lea eax, [rcx+5]; pop r13; pop r14; pop r15; ret
+                &[0, 2, 4, 6],
+                StubKind::Call {
+                    stack_args: 0,
+                    ret: ReturnKind::I32NegOneRefused,
+                },
+            ),
+            (
+                "tail_3pushes_sub",
+                &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], // push rsi; push rdi; push rbx; sub rsp, 0x20
+                &[0x8D, 0x41, 0x05, 0x48, 0x83, 0xC4, 0x20, 0x5B, 0x5F, 0x5E, 0xC3], // lea eax, [rcx+5]; add rsp, 0x20; pop rbx; pop rdi; pop rsi; ret
+                &[0, 1, 2, 3, 7],
+                StubKind::TailJump,
+            ),
+        ];
+
+        unsafe {
+            let veh_handle = AddVectoredExceptionHandler(1, Some(veh));
+            assert!(!veh_handle.is_null());
+
+            for (label, displaced, tail_body, boundaries, kind) in cases {
+                let mem = VirtualAlloc(std::ptr::null(), 0x2000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as usize;
+                assert!(mem != 0);
+                let func_off = 0x000usize;
+                let stub_off = 0x200usize;
+                let unw_stub_off = 0x600usize;
+                let unw_tramp_off = 0x610usize;
+                let tbl_off = 0x640usize;
+                let ctrl = (mem + 0x1000) as *mut StubControl;
+                (*ctrl).magic = STUB_CONTROL_MAGIC;
+                (*ctrl).layout_hash = ABI_LAYOUT_HASH;
+
+                let mut func_code = displaced.to_vec();
+                func_code.extend_from_slice(tail_body);
+                std::ptr::copy_nonoverlapping(func_code.as_ptr(), (mem + func_off) as *mut u8, func_code.len());
+
+                let built = build_site_stub(0, ctrl as usize, displaced, mem + func_off + displaced.len(), kind);
+                std::ptr::copy_nonoverlapping(built.code.as_ptr(), (mem + stub_off) as *mut u8, built.code.len());
+                let jmp = crate::entry_hook::near_jump(mem + func_off, mem + stub_off, displaced.len()).unwrap();
+                std::ptr::copy_nonoverlapping(jmp.as_ptr(), (mem + func_off) as *mut u8, jmp.len());
+
+                let unw_stub = unwind_info_alloc_large(built.frame_size);
+                let unw_tramp = unwind_info_for_displaced(displaced).unwrap();
+                std::ptr::copy_nonoverlapping(unw_stub.as_ptr(), (mem + unw_stub_off) as *mut u8, unw_stub.len());
+                std::ptr::copy_nonoverlapping(unw_tramp.as_ptr(), (mem + unw_tramp_off) as *mut u8, unw_tramp.len());
+
+                let table = (mem + tbl_off) as *mut IMAGE_RUNTIME_FUNCTION_ENTRY;
+                let mut e_stub = IMAGE_RUNTIME_FUNCTION_ENTRY::default();
+                e_stub.BeginAddress = (stub_off + built.frame_begin) as u32;
+                e_stub.EndAddress = (stub_off + built.frame_end) as u32;
+                e_stub.Anonymous.UnwindData = unw_stub_off as u32;
+                let mut e_tramp = IMAGE_RUNTIME_FUNCTION_ENTRY::default();
+                e_tramp.BeginAddress = (stub_off + built.tramp_begin) as u32;
+                e_tramp.EndAddress = (stub_off + built.tramp_end) as u32;
+                e_tramp.Anonymous.UnwindData = unw_tramp_off as u32;
+                table.add(0).write_unaligned(e_stub);
+                table.add(1).write_unaligned(e_tramp);
+
+                FlushInstructionCache(GetCurrentProcess(), mem as *const _, 0x1000);
+                assert!(RtlAddFunctionTable(table, 2, mem as u64));
+
+                // For Call stubs, activate (with null callbacks so Dekker gate passes cleanly)
+                // so execution enters the framed stub and calls trampoline_tail; for TailJump,
+                // bypass falls straight into trampoline_tail with caller's return address on stack.
+                if matches!(kind, StubKind::Call { .. }) {
+                    (*ctrl).active.store(1, Ordering::SeqCst);
+                }
+
+                let f: extern "system" fn(u32) -> u32 = std::mem::transmute(mem + func_off);
+                let tramp_addr = mem + stub_off + built.tramp_begin;
+                let mut baseline: Option<WalkSnapshot> = None;
+
+                for &off in boundaries {
+                    let bp_addr = tramp_addr + off;
+                    let orig_byte = *(bp_addr as *const u8);
+                    {
+                        let mut g = BP.lock().unwrap();
+                        g.tid = GetCurrentThreadId();
+                        g.bp_addr = bp_addr;
+                        g.orig_byte = orig_byte;
+                        g.snapshot = None;
+                    }
+                    *(bp_addr as *mut u8) = 0xCC; // int3
+                    FlushInstructionCache(GetCurrentProcess(), bp_addr as *const _, 1);
+
+                    assert_eq!(call_hooked(f, 37), 42, "{label} off={off}");
+
+                    let snap = BP
+                        .lock()
+                        .unwrap()
+                        .snapshot
+                        .take()
+                        .unwrap_or_else(|| panic!("{label} off={off}: breakpoint did not fire"));
+                    assert_eq!(
+                        snap.entry_range,
+                        Some(((stub_off + built.tramp_begin) as u32, (stub_off + built.tramp_end) as u32)),
+                        "{label} off={off}"
+                    );
+
+                    if matches!(kind, StubKind::Call { .. }) {
+                        // Step 1 must land inside the Call stub's framed section, and step 2
+                        // must unwind out of the Call stub into `call_hooked`.
+                        assert!(
+                            snap.step1_rip >= (mem + stub_off + built.frame_begin) as u64
+                                && snap.step1_rip < (mem + stub_off + built.frame_end) as u64,
+                            "{label} off={off}: step1_rip={:#x} not in stub frame",
+                            snap.step1_rip
+                        );
+                        assert!(snap.walked_rips.len() >= 2, "{label} off={off}");
+                    }
+
+                    if let Some(base) = &baseline {
+                        assert_eq!(snap.step1_rip, base.step1_rip, "{label} off={off} unwound wrong RIP");
+                        assert_eq!(snap.step1_rsp, base.step1_rsp, "{label} off={off} unwound wrong RSP");
+                        assert_eq!(
+                            snap.walked_rips.get(1),
+                            base.walked_rips.get(1),
+                            "{label} off={off} diverged on caller frame"
+                        );
+                    } else {
+                        baseline = Some(snap);
+                    }
+                }
+
+                RtlDeleteFunctionTable(table);
+                VirtualFree(mem as *mut _, 0, MEM_RELEASE);
+            }
+
+            RemoveVectoredExceptionHandler(veh_handle);
         }
     }
 
@@ -3402,7 +4132,10 @@ mod tests {
 
         let (msg1, logs1) = disable_locked(&mut s, false, |at, _, _| {
             if at == 0x1000 {
-                Err("peer is inside the patch site")
+                Err(crate::code_patch::Fault {
+                    reason: "peer is inside the patch site",
+                    written: false,
+                })
             } else {
                 Ok(())
             }
@@ -3425,6 +4158,156 @@ mod tests {
         // Third disable now reports already off.
         let (msg3, _) = disable_locked(&mut s, false, |_, _, _| panic!("should not patch"));
         assert_eq!(msg3, "spawnprobe already off");
+    }
+
+    #[test]
+    fn restore_with_written_fault_counts_as_restored_with_warning() {
+        let h1 = InstalledHook {
+            site: Site::VehCreate,
+            at: 0x1000,
+            original: vec![0x41, 0x57, 0x41, 0x56, 0x41, 0x55],
+            jump: vec![0xE9, 1, 2, 3, 4, 0x90],
+        };
+        let h2 = InstalledHook {
+            site: Site::CarGen,
+            at: 0x2000,
+            original: vec![0x56, 0x48, 0x83, 0xEC, 0x30],
+            jump: vec![0xE9, 5, 6, 7, 8],
+        };
+
+        let mut s = ProbeState::new();
+        s.on = true;
+        s.installed = vec![h1, h2.clone()];
+
+        let (msg, logs) = disable_locked(&mut s, false, |at, _, _| {
+            if at == 0x1000 {
+                Err(crate::code_patch::Fault {
+                    reason: "guard installed but code protection/cache restoration failed",
+                    written: true,
+                })
+            } else {
+                Err(crate::code_patch::Fault {
+                    reason: "peer is inside the patch site",
+                    written: false,
+                })
+            }
+        });
+        assert!(msg.contains("restored 1 site(s) (1 bypassed in never-freed stub)"), "{msg}");
+        assert!(
+            logs.iter().any(|l| l.contains("restored veh_create with warning:")),
+            "expected restore warning in {logs:?}"
+        );
+        assert!(
+            logs.iter().any(|l| l.contains("could not restore car_gen")),
+            "expected stuck warning for car_gen in {logs:?}"
+        );
+        // Only the unwritten site stays in stuck_hooks; veh_create was restored.
+        assert_eq!(s.stuck_hooks, vec![h2]);
+    }
+
+    #[test]
+    fn unload_after_timed_out_off_still_waits_and_pins_dll() {
+        let ctrl = Box::new(StubControl {
+            magic: STUB_CONTROL_MAGIC,
+            active: AtomicU64::new(1),
+            in_flight: AtomicU64::new(1),
+            on_enter: AtomicUsize::new(0x1234),
+            on_exit: AtomicUsize::new(0x5678),
+            on_enter_tail: AtomicUsize::new(0x9ABC),
+            layout_hash: ABI_LAYOUT_HASH,
+        });
+        let ctrl_ptr: *const StubControl = &*ctrl;
+
+        let h1 = InstalledHook {
+            site: Site::VehCreate,
+            at: 0x1000,
+            original: vec![0x41, 0x57, 0x41, 0x56, 0x41, 0x55],
+            jump: vec![0xE9, 1, 2, 3, 4, 0x90],
+        };
+
+        let mut s = ProbeState::new();
+        s.on = true;
+        s.installed = vec![h1];
+        s.pages = Some(StubPages {
+            base: 0x1_4000_0000,
+            control: ctrl_ptr,
+            extra_controls: Vec::new(),
+            slots: [0x1_4100_0000; Site::COUNT],
+        });
+
+        // 1. `spawnprobe off` times out while callback is stalled (in_flight == 1),
+        //    restores the hook, and marks the probe off.
+        let (msg1, logs1) = disable_locked_with(
+            &mut s,
+            false,
+            Duration::from_millis(15),
+            |_, _, _| Ok(()),
+            || panic!("must not pin DLL on normal spawnprobe off"),
+        );
+        assert!(msg1.contains("restored 1 site(s)"), "{msg1}");
+        assert!(logs1.iter().any(|l| l.contains("1 callback(s) still in flight")), "{logs1:?}");
+        assert!(!s.on);
+        assert!(s.installed.is_empty());
+        assert!(s.stuck_hooks.is_empty());
+        assert!(s.file.is_none());
+
+        // 2. Even though probe is now marked off with no hooks or file, `stop_needed`
+        //    MUST remain true because stub/control pages exist and in_flight > 0.
+        assert!(stop_needed(&s));
+
+        // 3. Unload while callback is STILL stalled runs the wait and invokes the DLL pin fallback.
+        let mut pin_calls = 0usize;
+        let (_msg2, logs2) = disable_locked_with(
+            &mut s,
+            true,
+            Duration::from_millis(20),
+            |_, _, _| panic!("no hooks left to restore"),
+            || {
+                pin_calls += 1;
+                true
+            },
+        );
+        assert_eq!(pin_calls, 1, "unload must pin DLL when callback stays in flight");
+        assert!(
+            logs2.iter().any(|l| l.contains("pinned DLL instead of freeing")),
+            "{logs2:?}"
+        );
+
+        // 4. Unload when the stalled callback finishes during the wait drains cleanly without pinning.
+        let ctrl_addr = ctrl_ptr as usize;
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                std::thread::sleep(Duration::from_millis(15));
+                // SAFETY: `ctrl` outlives this scope.
+                unsafe { (*(ctrl_addr as *const StubControl)).in_flight.store(0, Ordering::SeqCst) };
+            });
+            let (msg3, logs3) = disable_locked_with(
+                &mut s,
+                true,
+                Duration::from_secs(2),
+                |_, _, _| panic!("no hooks left to restore"),
+                || {
+                    pin_calls += 1;
+                    true
+                },
+            );
+            assert_eq!(pin_calls, 1, "must not pin when callback drains before unload timeout");
+            assert!(logs3.is_empty(), "{logs3:?}");
+            assert!(msg3.contains("restored 0 site(s)"), "{msg3}");
+        });
+
+        // 5. Even after in_flight == 0, `stop_needed` stays true whenever stub pages exist,
+        //    and a subsequent clean unload runs quiesce_controls and returns quietly.
+        assert!(stop_needed(&s));
+        let (msg4, logs4) = disable_locked_with(
+            &mut s,
+            true,
+            Duration::from_millis(20),
+            |_, _, _| panic!("no hooks left to restore"),
+            || panic!("must not pin when drained"),
+        );
+        assert_eq!(msg4, "spawnprobe already off");
+        assert!(logs4.is_empty());
     }
 
     #[test]
