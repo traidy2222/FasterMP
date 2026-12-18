@@ -41,6 +41,14 @@ const RECORD_POOL_GLOBAL: usize = 0x07BC_4FD8;
 const RECORD_POOL_ELEM_SIZE: u32 = 0x78;
 const RECORD_POOL_EMPTY: u32 = 0x1FFFE;
 const RECORD_POOL_MASK: u32 = 0x1FFFF;
+// Three component pools that track every mod-created car 1:1 (verified build 1.0.2.1).
+// All three trap with `int3` when free_head == 0x1FFFE.
+const POOL_AADE0_GLOBAL: usize = 0x099A_ADE0;
+const POOL_AADE0_ELEM_SIZE: u32 = 0xA00;
+const POOL_AB7A8_GLOBAL: usize = 0x099A_B7A8;
+const POOL_AB7A8_ELEM_SIZE: u32 = 0x1E0;
+const POOL_AADA8_GLOBAL: usize = 0x099A_ADA8;
+const POOL_AADA8_ELEM_SIZE: u32 = 0x560;
 
 // Verified code addresses and bytes.
 const SET_POP_TYPE: usize = 0x00CB_6F80;
@@ -101,6 +109,18 @@ const RECORD_POOL_SIZE_IMM: (usize, [u8; 6]) = (
     0x05B4_9FC4,
     [0x41, 0xB8, 0x78, 0x00, 0x00, 0x00],
 );
+const P_AADE0_HASH: (usize, [u8; 6]) = (0x05B0_817D, [0x41, 0xB8, 0xCF, 0xB4, 0xC9, 0x69]);
+const P_AADE0_SIZE: (usize, [u8; 6]) = (0x05B0_81C4, [0x41, 0xB8, 0x00, 0x0A, 0x00, 0x00]);
+const P_AADE0_STORE: (usize, [u8; 7]) = (0x05B0_81DC, [0x48, 0x89, 0x3D, 0xFD, 0x2B, 0xEA, 0x03]);
+const P_AADE0_TRAP: (usize, [u8; 1]) = (0x0142_1821, [0xCC]);
+const P_AB7A8_HASH: (usize, [u8; 6]) = (0x05B1_153D, [0x41, 0xB8, 0xB9, 0x1A, 0x3C, 0x34]);
+const P_AB7A8_SIZE: (usize, [u8; 6]) = (0x05B1_1584, [0x41, 0xB8, 0xE0, 0x01, 0x00, 0x00]);
+const P_AB7A8_STORE: (usize, [u8; 7]) = (0x05B1_159C, [0x48, 0x89, 0x3D, 0x05, 0xA2, 0xE9, 0x03]);
+const P_AB7A8_TRAP: (usize, [u8; 1]) = (0x011C_3EC8, [0xCC]);
+const P_AADA8_HASH: (usize, [u8; 6]) = (0x05B0_841D, [0x41, 0xB8, 0x3C, 0xBC, 0xAF, 0x15]);
+const P_AADA8_SIZE: (usize, [u8; 6]) = (0x05B0_8464, [0x41, 0xB8, 0x60, 0x05, 0x00, 0x00]);
+const P_AADA8_STORE: (usize, [u8; 7]) = (0x05B0_847C, [0x48, 0x89, 0x3D, 0x25, 0x29, 0xEA, 0x03]);
+const P_AADA8_TRAP: (usize, [u8; 1]) = (0x0133_0144, [0xCC]);
 const RESOLVE: (usize, [u8; 8]) = (
     0x00D3_5050,
     [0x56, 0x48, 0x83, 0xEC, 0x20, 0xE8, 0x76, 0x22],
@@ -127,6 +147,39 @@ const VEHICLE_POOL_MIN_FREE: u32 = 40;
 const DRAWABLES_MIN_FREE: u32 = 24;
 /// Above `direct_car::register`'s 16-free floor so new cars stay registered.
 const RECORD_POOL_MIN_FREE: u32 = 24;
+/// Safety floor for the three component pools (`0x99AADE0`, `0x99AB7A8`, `0x99AADA8`).
+/// All three trap with `int3` at 0 free.
+const COMPONENT_POOL_MIN_FREE: u32 = 24;
+const MODEL_LOAD_TIMEOUT: Duration = Duration::from_secs(10);
+
+// 24 distinct ordinary road car models from apps/sixm-server/resources/peds/vehicles.txt
+// (Kerosene, github.com/ACDevkit/Kerosene, MIT licence).
+const TRAFFIC_MODELS: &[(&str, u64)] = &[
+    ("tulip", 0x3d45_e1e6_9ec0_9232),
+    ("tulip2", 0x606b_3275_2096_2239),
+    ("buccaneer", 0x5e9e_7a5f_19dc_7a1a),
+    ("chino", 0x6b51_dde7_9631_8472),
+    ("dominator", 0x01a1_ae9a_b238_0f78),
+    ("ruiner", 0xfd75_43f3_1248_ca3a),
+    ("stallion", 0x48ae_8b3a_d2bc_f538),
+    ("akane", 0x81c1_7fd1_616d_25f4),
+    ("animus", 0xda58_f0e6_efc4_0711),
+    ("asterope2", 0x3e06_c578_06fd_ecd2),
+    ("blista2", 0x2c2a_ed8c_dc20_8c27),
+    ("buffalo", 0x4a10_7770_fe63_d53a),
+    ("cypher", 0x321b_763d_0586_6bad),
+    ("emperor", 0x8db3_b5e2_06ea_ca67),
+    ("futo", 0x4c40_15fe_b328_af2c),
+    ("intruder", 0xf859_babf_ba96_80c7),
+    ("penumbra", 0xf213_540d_1a44_a7f7),
+    ("primo", 0x334a_71c4_c0f2_e29e),
+    ("stanier", 0x7237_3068_d9e0_599e),
+    ("sugoi", 0x370b_e17e_0b6b_7ed5),
+    ("sultan", 0x17e4_7fd6_41c9_4862),
+    ("willard", 0xb30f_87fe_30ca_5ac0),
+    ("aleutian", 0x96ce_d66c_2114_14ed),
+    ("baller2", 0xac66_da55_bed1_eb5f),
+];
 const GRID_COLUMNS: usize = 10;
 const GRID_SPACING_X: f32 = 6.5;
 const GRID_SPACING_Y: f32 = 8.5;
@@ -139,7 +192,8 @@ struct GuidWords([u64; 2]);
 pub(crate) enum Cmd {
     Status,
     One,
-    Stress(u32),
+    OneNoReg,
+    Stress { count: u32, cycle_models: bool },
     Clean,
 }
 
@@ -165,6 +219,9 @@ struct CountsSnapshot {
     veh_pool: Option<PoolSlots>,
     drawables: Option<PoolSlots>,
     record_pool: Option<PoolSlots>,
+    p_aade0: Option<PoolSlots>,
+    p_ab7a8: Option<PoolSlots>,
+    p_aada8: Option<PoolSlots>,
 }
 
 impl CountsSnapshot {
@@ -178,7 +235,7 @@ impl CountsSnapshot {
             p.map_or_else(|| "?".into(), |s| format!("{}/{} (free {})", s.used, s.capacity, s.free()))
         };
         format!(
-            "pop7={} in_flight={} pop6={} prot={} veh_pool={} drawables={} record_pool={}",
+            "pop7={} in_flight={} pop6={} prot={} veh_pool={} drawables={} record_pool={} p_aade0={} p_ab7a8={} p_aada8={}",
             opt(self.pop7),
             opt(self.in_flight),
             opt(self.pop6),
@@ -186,6 +243,9 @@ impl CountsSnapshot {
             fmt_pool(self.veh_pool),
             fmt_pool(self.drawables),
             fmt_pool(self.record_pool),
+            fmt_pool(self.p_aade0),
+            fmt_pool(self.p_ab7a8),
+            fmt_pool(self.p_aada8),
         )
     }
 }
@@ -197,11 +257,17 @@ pub(crate) fn parse_command<'a>(mut args: impl Iterator<Item = &'a str>) -> Resu
     match sub {
         "status" if extra.is_none() => Ok(Cmd::Status),
         "one" if extra.is_none() => Ok(Cmd::One),
+        "one_noreg" if extra.is_none() => Ok(Cmd::OneNoReg),
         "clean" if extra.is_none() => Ok(Cmd::Clean),
         "stress" => {
-            let n_str = extra.ok_or("usage: carcount stress <1..=130>")?;
+            let n_str = extra.ok_or("usage: carcount stress <1..=130> [models]")?;
+            let cycle_models = match args.next() {
+                None => false,
+                Some("models") => true,
+                Some(_) => return Err("usage: carcount stress <1..=130> [models]".into()),
+            };
             if args.next().is_some() {
-                return Err("usage: carcount stress <1..=130>".into());
+                return Err("usage: carcount stress <1..=130> [models]".into());
             }
             let n: u32 = n_str
                 .parse()
@@ -209,9 +275,12 @@ pub(crate) fn parse_command<'a>(mut args: impl Iterator<Item = &'a str>) -> Resu
             if n == 0 || n > STRESS_MAX {
                 return Err(format!("carcount stress count must be 1..={STRESS_MAX}"));
             }
-            Ok(Cmd::Stress(n))
+            Ok(Cmd::Stress {
+                count: n,
+                cycle_models,
+            })
         }
-        _ => Err("usage: carcount status | one | stress <1..=130> | clean".into()),
+        _ => Err("usage: carcount status | one | one_noreg | stress <1..=130> [models] | clean".into()),
     }
 }
 
@@ -266,6 +335,18 @@ fn verify_code_with(check: impl Fn(usize, &[u8]) -> bool) -> Result<(), String> 
         ("record pool lea", RECORD_POOL_LEA.0, &RECORD_POOL_LEA.1),
         ("record pool inc", RECORD_POOL_INC.0, &RECORD_POOL_INC.1),
         ("record pool size", RECORD_POOL_SIZE_IMM.0, &RECORD_POOL_SIZE_IMM.1),
+        ("pool_aade0 hash", P_AADE0_HASH.0, &P_AADE0_HASH.1),
+        ("pool_aade0 size", P_AADE0_SIZE.0, &P_AADE0_SIZE.1),
+        ("pool_aade0 store", P_AADE0_STORE.0, &P_AADE0_STORE.1),
+        ("pool_aade0 trap", P_AADE0_TRAP.0, &P_AADE0_TRAP.1),
+        ("pool_ab7a8 hash", P_AB7A8_HASH.0, &P_AB7A8_HASH.1),
+        ("pool_ab7a8 size", P_AB7A8_SIZE.0, &P_AB7A8_SIZE.1),
+        ("pool_ab7a8 store", P_AB7A8_STORE.0, &P_AB7A8_STORE.1),
+        ("pool_ab7a8 trap", P_AB7A8_TRAP.0, &P_AB7A8_TRAP.1),
+        ("pool_aada8 hash", P_AADA8_HASH.0, &P_AADA8_HASH.1),
+        ("pool_aada8 size", P_AADA8_SIZE.0, &P_AADA8_SIZE.1),
+        ("pool_aada8 store", P_AADA8_STORE.0, &P_AADA8_STORE.1),
+        ("pool_aada8 trap", P_AADA8_TRAP.0, &P_AADA8_TRAP.1),
         ("entity resolve", RESOLVE.0, &RESOLVE.1),
     ];
     for &(name, rva, expected) in required {
@@ -337,7 +418,7 @@ fn can_convert_ownership(ours: Option<bool>) -> Result<(), &'static str> {
     }
 }
 
-fn parse_record_pool_header(buf: &[u8; 52]) -> Option<PoolSlots> {
+fn parse_std_pool_header(buf: &[u8; 52], expected_size: u32) -> Option<PoolSlots> {
     let word = |at: usize| u32::from_le_bytes(buf[at..at + 4].try_into().unwrap());
     let ptr_present = |at: usize| u64::from_le_bytes(buf[at..at + 8].try_into().unwrap()) >= 0x10000;
     let size = word(8);
@@ -347,7 +428,7 @@ fn parse_record_pool_header(buf: &[u8; 52]) -> Option<PoolSlots> {
     let mask = word(48);
     if !ptr_present(0)
         || !ptr_present(40)
-        || size != RECORD_POOL_ELEM_SIZE
+        || size != expected_size
         || mask != RECORD_POOL_MASK
         || capacity == 0
         || capacity > RECORD_POOL_EMPTY
@@ -360,30 +441,67 @@ fn parse_record_pool_header(buf: &[u8; 52]) -> Option<PoolSlots> {
     Some(PoolSlots { used, capacity })
 }
 
-fn stress_should_stop(
-    veh_pool: Option<PoolSlots>,
-    drawables: Option<PoolSlots>,
-    record_pool: Option<PoolSlots>,
-) -> Option<&'static str> {
-    let Some(v) = veh_pool else {
-        return Some("vehicle pool unreadable");
-    };
-    if v.free() < VEHICLE_POOL_MIN_FREE {
-        return Some("vehicle pool below safe free margin");
-    }
-    let Some(d) = drawables else {
-        return Some("drawables pool unreadable");
-    };
-    if d.free() < DRAWABLES_MIN_FREE {
-        return Some("drawables pool below safe free margin");
-    }
-    let Some(r) = record_pool else {
-        return Some("record pool unreadable");
-    };
-    if r.free() < RECORD_POOL_MIN_FREE {
-        return Some("record pool below safe free margin");
+fn parse_record_pool_header(buf: &[u8; 52]) -> Option<PoolSlots> {
+    parse_std_pool_header(buf, RECORD_POOL_ELEM_SIZE)
+}
+
+fn stress_should_stop(counts: CountsSnapshot) -> Option<&'static str> {
+    let checks: &[(Option<PoolSlots>, u32, &'static str, &'static str)] = &[
+        (
+            counts.veh_pool,
+            VEHICLE_POOL_MIN_FREE,
+            "vehicle pool unreadable",
+            "vehicle pool below safe free margin",
+        ),
+        (
+            counts.drawables,
+            DRAWABLES_MIN_FREE,
+            "drawables pool unreadable",
+            "drawables pool below safe free margin",
+        ),
+        (
+            counts.record_pool,
+            RECORD_POOL_MIN_FREE,
+            "record pool unreadable",
+            "record pool below safe free margin",
+        ),
+        (
+            counts.p_aade0,
+            COMPONENT_POOL_MIN_FREE,
+            "pool 0x99AADE0 unreadable",
+            "pool 0x99AADE0 below safe free margin",
+        ),
+        (
+            counts.p_ab7a8,
+            COMPONENT_POOL_MIN_FREE,
+            "pool 0x99AB7A8 unreadable",
+            "pool 0x99AB7A8 below safe free margin",
+        ),
+        (
+            counts.p_aada8,
+            COMPONENT_POOL_MIN_FREE,
+            "pool 0x99AADA8 unreadable",
+            "pool 0x99AADA8 below safe free margin",
+        ),
+    ];
+    for &(pool, min_free, unread_msg, low_msg) in checks {
+        let Some(s) = pool else { return Some(unread_msg) };
+        if s.free() < min_free {
+            return Some(low_msg);
+        }
     }
     None
+}
+
+fn format_startup_probe_entry(raw_ptr: Option<u64>, slots: Option<PoolSlots>) -> String {
+    match raw_ptr {
+        None => "unreadable".into(),
+        Some(0) => "null".into(),
+        Some(p) => match slots {
+            Some(s) => format!("set(0x{p:x},cap={},used={})", s.capacity, s.used),
+            None => format!("set(0x{p:x},cap=?)"),
+        },
+    }
 }
 
 fn convert_failure_stop_reason(conv: Result<(u32, u32), &str>) -> Option<&'static str> {
@@ -449,6 +567,30 @@ fn read_counts() -> CountsSnapshot {
     let veh_pool = read_vehicle_pool(base);
     let drawables = crate::crashfix::drawables_slots().map(|(used, capacity)| PoolSlots { used, capacity });
     let record_pool = read_record_pool(base);
+    let p_aade0 = read_component_pool(
+        base,
+        POOL_AADE0_GLOBAL,
+        POOL_AADE0_ELEM_SIZE,
+        &[P_AADE0_HASH, P_AADE0_SIZE],
+        P_AADE0_STORE,
+        P_AADE0_TRAP,
+    );
+    let p_ab7a8 = read_component_pool(
+        base,
+        POOL_AB7A8_GLOBAL,
+        POOL_AB7A8_ELEM_SIZE,
+        &[P_AB7A8_HASH, P_AB7A8_SIZE],
+        P_AB7A8_STORE,
+        P_AB7A8_TRAP,
+    );
+    let p_aada8 = read_component_pool(
+        base,
+        POOL_AADA8_GLOBAL,
+        POOL_AADA8_ELEM_SIZE,
+        &[P_AADA8_HASH, P_AADA8_SIZE],
+        P_AADA8_STORE,
+        P_AADA8_TRAP,
+    );
     CountsSnapshot {
         pop7,
         in_flight,
@@ -458,7 +600,80 @@ fn read_counts() -> CountsSnapshot {
         veh_pool,
         drawables,
         record_pool,
+        p_aade0,
+        p_ab7a8,
+        p_aada8,
     }
+}
+
+fn read_component_pool(
+    base: usize,
+    global_rva: usize,
+    elem_size: u32,
+    sigs6: &[(usize, [u8; 6]); 2],
+    store_sig: (usize, [u8; 7]),
+    trap_sig: (usize, [u8; 1]),
+) -> Option<PoolSlots> {
+    if !sigs6.iter().all(|(rva, s)| pool::matches_code(*rva, s))
+        || !pool::matches_code(store_sig.0, &store_sig.1)
+        || !pool::matches_code(trap_sig.0, &trap_sig.1)
+    {
+        return None;
+    }
+    let global = base.checked_add(global_rva)?;
+    let p = read_usize(global)?;
+    let mut buf = [0u8; 52];
+    if !pool::copy(p, &mut buf) || read_usize(global) != Some(p) {
+        return None;
+    }
+    parse_std_pool_header(&buf, elem_size)
+}
+
+/// Read-only, fail-closed probe of the three component pool pointers.
+/// Logs once per launch at `crashfix_apply` and once at `world_loaded`.
+pub(crate) fn probe_startup_pools(m: &Mod, base: usize, phase: &str) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static PROBED_APPLY: AtomicBool = AtomicBool::new(false);
+    static PROBED_WORLD: AtomicBool = AtomicBool::new(false);
+    let flag = match phase {
+        "crashfix_apply" => &PROBED_APPLY,
+        "world_loaded" => &PROBED_WORLD,
+        _ => return,
+    };
+    if flag.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let probe_one = |global_rva: usize, elem_size: u32, store_sig: (usize, [u8; 7]), sigs6: &[(usize, [u8; 6]); 2], trap_sig: (usize, [u8; 1])| {
+        if !sigs6.iter().all(|(rva, s)| pool::matches_code(*rva, s))
+            || !pool::matches_code(store_sig.0, &store_sig.1)
+            || !pool::matches_code(trap_sig.0, &trap_sig.1)
+        {
+            return "sig_mismatch".to_string();
+        }
+        let Some(addr) = base.checked_add(global_rva) else {
+            return "unreadable".to_string();
+        };
+        let mut raw = [0u8; 8];
+        if !pool::copy(addr, &mut raw) {
+            return "unreadable".to_string();
+        }
+        let ptr = u64::from_le_bytes(raw);
+        let slots = if ptr >= 0x10000 {
+            let mut buf = [0u8; 52];
+            pool::copy(ptr as usize, &mut buf)
+                .then(|| parse_std_pool_header(&buf, elem_size))
+                .flatten()
+        } else {
+            None
+        };
+        format_startup_probe_entry(Some(ptr), slots)
+    };
+    let aade0 = probe_one(POOL_AADE0_GLOBAL, POOL_AADE0_ELEM_SIZE, P_AADE0_STORE, &[P_AADE0_HASH, P_AADE0_SIZE], P_AADE0_TRAP);
+    let ab7a8 = probe_one(POOL_AB7A8_GLOBAL, POOL_AB7A8_ELEM_SIZE, P_AB7A8_STORE, &[P_AB7A8_HASH, P_AB7A8_SIZE], P_AB7A8_TRAP);
+    let aada8 = probe_one(POOL_AADA8_GLOBAL, POOL_AADA8_ELEM_SIZE, P_AADA8_STORE, &[P_AADA8_HASH, P_AADA8_SIZE], P_AADA8_TRAP);
+    m.log(&format!(
+        "carcount startup_probe phase={phase} p_aade0={aade0} p_ab7a8={ab7a8} p_aada8={aada8}"
+    ));
 }
 
 fn read_record_pool(base: usize) -> Option<PoolSlots> {
@@ -583,6 +798,8 @@ fn read_raw_pop(guid: Guid) -> Option<u32> {
 struct Tracker {
     pending: Vec<(u32, Instant)>,
     cars: Vec<Guid>,
+    /// Subset of `cars` created by `one_noreg` that have not yet been registered.
+    unregistered: Vec<Guid>,
 }
 
 impl Tracker {
@@ -609,19 +826,35 @@ impl Tracker {
         true
     }
 
+    fn add_unregistered(&mut self, guid: Guid) -> bool {
+        if !self.add_car(guid) {
+            return false;
+        }
+        if !self.unregistered.contains(&guid) {
+            self.unregistered.push(guid);
+        }
+        true
+    }
+
+    fn mark_registered(&mut self, guid: Guid) {
+        self.unregistered.retain(|&g| g != guid);
+    }
+
     fn owns(&self, guid: Guid) -> bool {
         self.cars.contains(&guid)
     }
 
-    fn drain_all(&mut self) -> (Vec<u32>, Vec<Guid>) {
+    fn drain_all(&mut self) -> (Vec<u32>, Vec<Guid>, Vec<Guid>) {
         let pending = self.pending.drain(..).map(|(id, _)| id).collect();
         let cars = std::mem::take(&mut self.cars);
-        (pending, cars)
+        let unreg = std::mem::take(&mut self.unregistered);
+        (pending, cars, unreg)
     }
 
     fn clear_empty(&mut self) {
         self.pending.clear();
         self.cars.clear();
+        self.unregistered.clear();
     }
 }
 
@@ -642,8 +875,29 @@ enum Job {
         asked_at: Instant,
         delete_acked: bool,
     },
+    NoregWaiting {
+        id: u32,
+        since: Instant,
+    },
+    NoregPreReg {
+        guid: Guid,
+        created_at: Instant,
+        /// 0: next tick (+1 frame), 1: +1s, 2: +5s then register
+        step: u8,
+    },
+    NoregPostReg {
+        guid: Guid,
+        reg_at: Instant,
+        /// 0: +1s, 1: +5s then convert + delete
+        step: u8,
+    },
     Stress {
         target: u32,
+        cycle_models: bool,
+        model_cursor: usize,
+        model_wait: Option<(usize, Instant)>,
+        models_skipped: u32,
+        unique_models: Vec<u64>,
         origin: Vector3,
         heading_rad: f32,
         next_idx: u32,
@@ -687,8 +941,14 @@ fn format_job_summary(job: &Job, tracker: &Tracker) -> String {
             guid, secs_logged, ..
         } => format!("one:observing {guid} {secs_logged}/60s"),
         Job::OneDeleting { guid, .. } => format!("one:deleting {guid}"),
+        Job::NoregWaiting { id, .. } => format!("one_noreg:waiting id={id}"),
+        Job::NoregPreReg { guid, step, .. } => format!("one_noreg:pre_reg {guid} step={step}"),
+        Job::NoregPostReg { guid, step, .. } => format!("one_noreg:post_reg {guid} step={step}"),
         Job::Stress {
             target,
+            cycle_models,
+            models_skipped,
+            unique_models,
             next_idx,
             created,
             converted,
@@ -700,7 +960,8 @@ fn format_job_summary(job: &Job, tracker: &Tracker) -> String {
             stopped_reason,
             ..
         } => format!(
-            "stress: {next_idx}/{target} created={created} converted={converted} convert_failed={convert_failed} failed={failed} refused={refused} timed_out={timed_out} peak_pop7={peak_pop7} in_flight={} tracked={} stopped={stopped_reason:?}",
+            "stress: {next_idx}/{target} models={cycle_models} unique_models={} models_skipped={models_skipped} created={created} converted={converted} convert_failed={convert_failed} failed={failed} refused={refused} timed_out={timed_out} peak_pop7={peak_pop7} in_flight={} tracked={} stopped={stopped_reason:?}",
+            unique_models.len(),
             tracker.pending.len(),
             tracker.cars.len()
         ),
@@ -727,7 +988,11 @@ pub(crate) fn command<'a>(m: &Mod, args: impl Iterator<Item = &'a str>) -> Resul
         }
         Cmd::Clean => Ok(cleanup(m, "clean")),
         Cmd::One => start_one(m),
-        Cmd::Stress(n) => start_stress(m, n),
+        Cmd::OneNoReg => start_one_noreg(m),
+        Cmd::Stress {
+            count,
+            cycle_models,
+        } => start_stress(m, count, cycle_models),
     }
 }
 
@@ -753,7 +1018,7 @@ fn ensure_ready_to_spawn(m: &Mod) -> Result<(), String> {
     }
     check_call_signatures()?;
     let counts = read_counts();
-    if let Some(reason) = stress_should_stop(counts.veh_pool, counts.drawables, counts.record_pool) {
+    if let Some(reason) = stress_should_stop(counts) {
         return Err(format!("refusing to start: {reason} ({})", counts.fmt_line()));
     }
     Ok(())
@@ -785,7 +1050,39 @@ fn start_one(m: &Mod) -> Result<String, String> {
     Ok(msg)
 }
 
-fn start_stress(m: &Mod, target: u32) -> Result<String, String> {
+fn start_one_noreg(m: &Mod) -> Result<String, String> {
+    ensure_ready_to_spawn(m)?;
+    if !direct_car::owner_thread_ready() {
+        return Err("owner script thread not learnt yet; wait a tick and retry".into());
+    }
+    if !with_state(|s| matches!(s.job, Job::Idle)) {
+        return Err("a carcount run is already active; run `carcount clean` first".into());
+    }
+    let player = game::player_ped(m).ok_or("no player ped")?;
+    let (at, heading) = world::ahead_of(m, player, 8.0).ok_or("no player position")?;
+    let model = world::DEFAULT_CAR;
+    if !world::load_model(m, model) {
+        return Err("model is loading; run `carcount one_noreg` again in a moment".into());
+    }
+    let before = read_counts();
+    let id = direct_car::submit(None, model, [at.x, at.y, at.z], heading)
+        .ok_or_else(|| format!("direct_car::submit refused ({})", before.fmt_line()))?;
+    with_state(|s| {
+        s.tracker.add_pending(id, Instant::now());
+        s.job = Job::NoregWaiting {
+            id,
+            since: Instant::now(),
+        };
+    });
+    let msg = format!(
+        "carcount one_noreg: submitted req={id} model={model:016x} before=[{}]",
+        before.fmt_line()
+    );
+    m.log(&msg);
+    Ok(msg)
+}
+
+fn start_stress(m: &Mod, target: u32, cycle_models: bool) -> Result<String, String> {
     ensure_ready_to_spawn(m)?;
     if !with_state(|s| matches!(s.job, Job::Idle)) {
         return Err("a carcount run is already active; run `carcount clean` first".into());
@@ -793,8 +1090,7 @@ fn start_stress(m: &Mod, target: u32) -> Result<String, String> {
     let player = game::player_ped(m).ok_or("no player ped")?;
     let origin = game::coords(m, player).ok_or("no player position")?;
     let heading_rad = game::heading(m, player).ok_or("no player heading")?;
-    let model = world::DEFAULT_CAR;
-    if !world::load_model(m, model) {
+    if !cycle_models && !world::load_model(m, world::DEFAULT_CAR) {
         return Err("model is loading; run `carcount stress` again in a moment".into());
     }
     let before = read_counts();
@@ -802,6 +1098,11 @@ fn start_stress(m: &Mod, target: u32) -> Result<String, String> {
     with_state(|s| {
         s.job = Job::Stress {
             target,
+            cycle_models,
+            model_cursor: 0,
+            model_wait: None,
+            models_skipped: 0,
+            unique_models: Vec::new(),
             origin,
             heading_rad,
             next_idx: 0,
@@ -818,7 +1119,7 @@ fn start_stress(m: &Mod, target: u32) -> Result<String, String> {
         };
     });
     let msg = format!(
-        "carcount stress: starting target={target} min_pool_free={VEHICLE_POOL_MIN_FREE} max_in_flight={MAX_IN_FLIGHT} before=[{}]",
+        "carcount stress: starting target={target} cycle_models={cycle_models} pool_floors=[veh:{VEHICLE_POOL_MIN_FREE},draw:{DRAWABLES_MIN_FREE},rec:{RECORD_POOL_MIN_FREE},comp:{COMPONENT_POOL_MIN_FREE}] max_in_flight={MAX_IN_FLIGHT} before=[{}]",
         before.fmt_line()
     );
     m.log(&msg);
@@ -828,16 +1129,16 @@ fn start_stress(m: &Mod, target: u32) -> Result<String, String> {
 /// Deletes every car created by `carcount` and abandons any in-flight requests.
 /// Never touches any car `carcount` did not create.
 pub(crate) fn cleanup(m: &Mod, reason: &str) -> String {
-    let (pending, cars, was_active) = {
+    let (pending, cars, unreg, was_active) = {
         let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
         let Some(s) = g.as_mut() else {
             return format!("carcount clean ({reason}): nothing tracked");
         };
         let active = !matches!(s.job, Job::Idle);
         s.job = Job::Idle;
-        let (p, c) = s.tracker.drain_all();
+        let (p, c, u) = s.tracker.drain_all();
         s.tracker.clear_empty();
-        (p, c, active)
+        (p, c, u, active)
     };
     if !was_active && pending.is_empty() && cars.is_empty() {
         return format!("carcount clean ({reason}): nothing tracked");
@@ -851,13 +1152,25 @@ pub(crate) fn cleanup(m: &Mod, reason: &str) -> String {
     let mut refused = 0usize;
     let mut noted_leftovers = 0usize;
     let mut not_acked = Vec::new();
+    let mut still_unreg = Vec::new();
     for g in &cars {
         if world::existence(m, *g) == Some(false) {
             direct_car::disposition(*g, "carcount_gone", true);
             already_gone += 1;
             continue;
         }
-        if world::delete(m, *g, true) {
+        let mut was_unreg = unreg.contains(g);
+        if was_unreg {
+            let reg_ok = direct_car::register_guid(*g);
+            let ours = is_ours(m, *g);
+            m.log(&format!(
+                "carcount clean ({reason}): registering unregistered guid={g} reg_ok={reg_ok} ours={ours:?}"
+            ));
+            if ours == Some(true) {
+                was_unreg = false;
+            }
+        }
+        if !was_unreg && world::delete(m, *g, true) {
             direct_car::disposition(*g, "carcount_deleted", true);
             asked += 1;
         } else {
@@ -867,13 +1180,20 @@ pub(crate) fn cleanup(m: &Mod, reason: &str) -> String {
                 noted_leftovers += 1;
             } else {
                 not_acked.push(*g);
+                if was_unreg {
+                    still_unreg.push(*g);
+                }
             }
         }
     }
     if !not_acked.is_empty() {
         with_state(|s| {
             for g in not_acked {
-                s.tracker.add_car(g);
+                if still_unreg.contains(&g) {
+                    s.tracker.add_unregistered(g);
+                } else {
+                    s.tracker.add_car(g);
+                }
             }
         });
     }
@@ -889,6 +1209,11 @@ pub(crate) fn cleanup(m: &Mod, reason: &str) -> String {
 }
 
 pub(crate) fn tick(m: &Mod) {
+    if game::player_ped(m).is_some()
+        && let Some(base) = pool::title_at_hand()
+    {
+        probe_startup_pools(m, base, "world_loaded");
+    }
     if is_state_idle() {
         return;
     }
@@ -903,14 +1228,205 @@ pub(crate) fn tick(m: &Mod) {
         Job::OneObserving { .. } => 2,
         Job::OneDeleting { .. } => 3,
         Job::Stress { .. } => 4,
+        Job::NoregWaiting { .. } => 5,
+        Job::NoregPreReg { .. } => 6,
+        Job::NoregPostReg { .. } => 7,
     });
     match phase {
         1 => tick_one_waiting(m),
         2 => tick_one_observing(m),
         3 => tick_one_deleting(m),
         4 => tick_stress(m),
+        5 => tick_noreg_waiting(m),
+        6 => tick_noreg_pre_reg(m),
+        7 => tick_noreg_post_reg(m),
         _ => {}
     }
+}
+
+fn tick_noreg_waiting(m: &Mod) {
+    let Some((id, since)) = with_state(|s| match s.job {
+        Job::NoregWaiting { id, since } => Some((id, since)),
+        _ => None,
+    }) else {
+        return;
+    };
+    match direct_car::take_unregistered(id) {
+        Some(Some(g)) => {
+            let now = Instant::now();
+            with_state(|s| {
+                s.tracker.take_pending(id);
+                s.tracker.add_unregistered(g);
+                s.job = Job::NoregPreReg {
+                    guid: g,
+                    created_at: now,
+                    step: 0,
+                };
+            });
+            let ours = is_ours(m, g);
+            let counts = read_counts();
+            m.log(&format!(
+                "carcount one_noreg: phase=created_unreg t=0 guid={g} ours={ours:?} [{}]",
+                counts.fmt_line()
+            ));
+        }
+        Some(None) => {
+            with_state(|s| {
+                s.tracker.take_pending(id);
+                s.job = Job::Idle;
+            });
+            m.log(&format!(
+                "carcount one_noreg: req={id} failed (no car) [{}]",
+                read_counts().fmt_line()
+            ));
+        }
+        None if since.elapsed() > REQUEST_TIMEOUT => {
+            direct_car::abandon(id);
+            with_state(|s| {
+                s.tracker.take_pending(id);
+                s.job = Job::Idle;
+            });
+            m.log(&format!(
+                "carcount one_noreg: req={id} timed out after {} s",
+                REQUEST_TIMEOUT.as_secs()
+            ));
+        }
+        None => {}
+    }
+}
+
+fn noreg_pre_step_due(step: u8, elapsed: Duration) -> bool {
+    match step {
+        0 => true,
+        1 => elapsed >= Duration::from_secs(1),
+        _ => elapsed >= Duration::from_secs(5),
+    }
+}
+
+fn noreg_post_step_due(step: u8, elapsed: Duration) -> bool {
+    match step {
+        0 => elapsed >= Duration::from_secs(1),
+        _ => elapsed >= Duration::from_secs(5),
+    }
+}
+
+fn tick_noreg_pre_reg(m: &Mod) {
+    let Some((guid, created_at, step)) = with_state(|s| match s.job {
+        Job::NoregPreReg {
+            guid,
+            created_at,
+            step,
+        } => Some((guid, created_at, step)),
+        _ => None,
+    }) else {
+        return;
+    };
+    let elapsed = created_at.elapsed();
+    if !noreg_pre_step_due(step, elapsed) {
+        return;
+    }
+    let label = match step {
+        0 => "+1frame",
+        1 => "+1s",
+        _ => "+5s",
+    };
+    let ours = is_ours(m, guid);
+    let counts = read_counts();
+    m.log(&format!(
+        "carcount one_noreg: phase=pre_reg step={label} elapsed_ms={} guid={guid} ours={ours:?} [{}]",
+        elapsed.as_millis(),
+        counts.fmt_line()
+    ));
+    if step < 2 {
+        with_state(|s| {
+            if let Job::NoregPreReg { step: st, .. } = &mut s.job {
+                *st = step + 1;
+            }
+        });
+        return;
+    }
+    let reg_ok = direct_car::register_guid(guid);
+    let ours_after = is_ours(m, guid);
+    let counts_after = read_counts();
+    m.log(&format!(
+        "carcount one_noreg: phase=registered t=+0 reg_ok={reg_ok} ours={ours_after:?} guid={guid} [{}]",
+        counts_after.fmt_line()
+    ));
+    if ours_after != Some(true) {
+        m.log(&format!(
+            "carcount one_noreg: register failed (leaving raw_pop=7, NEVER converting); cleaning up guid={guid}"
+        ));
+        cleanup(m, "one_noreg_reg_failed");
+        return;
+    }
+    with_state(|s| {
+        s.tracker.mark_registered(guid);
+        s.job = Job::NoregPostReg {
+            guid,
+            reg_at: Instant::now(),
+            step: 0,
+        };
+    });
+}
+
+fn tick_noreg_post_reg(m: &Mod) {
+    let Some((guid, reg_at, step)) = with_state(|s| match s.job {
+        Job::NoregPostReg { guid, reg_at, step } => Some((guid, reg_at, step)),
+        _ => None,
+    }) else {
+        return;
+    };
+    let elapsed = reg_at.elapsed();
+    if !noreg_post_step_due(step, elapsed) {
+        return;
+    }
+    let label = if step == 0 { "+1s" } else { "+5s" };
+    let ours = is_ours(m, guid);
+    let counts = read_counts();
+    m.log(&format!(
+        "carcount one_noreg: phase=post_reg step={label} elapsed_ms={} guid={guid} ours={ours:?} [{}]",
+        elapsed.as_millis(),
+        counts.fmt_line()
+    ));
+    if step == 0 {
+        with_state(|s| {
+            if let Job::NoregPostReg { step: st, .. } = &mut s.job {
+                *st = 1;
+            }
+        });
+        return;
+    }
+    if let Err(why) = can_convert_ownership(ours) {
+        m.log(&format!(
+            "carcount one_noreg: SKIPPED convert guid={guid} reason={why} (leaving raw_pop=7)"
+        ));
+    } else {
+        match convert_to_pop6(m, guid) {
+            Ok((old_p, new_p)) => m.log(&format!(
+                "carcount one_noreg: phase=converted guid={guid} raw_pop={old_p}->{new_p} [{}]",
+                read_counts().fmt_line()
+            )),
+            Err(e) => m.log(&format!(
+                "carcount one_noreg: CONVERT FAILED guid={guid} err={e} [{}]",
+                read_counts().fmt_line()
+            )),
+        }
+    }
+    let deleted = world::delete(m, guid, true);
+    if deleted {
+        direct_car::disposition(guid, "carcount_noreg_deleted", true);
+    }
+    m.log(&format!(
+        "carcount one_noreg: phase=delete_requested guid={guid} delete_asked={deleted} [{}]",
+        read_counts().fmt_line()
+    ));
+    with_state(|s| {
+        s.job = Job::OneDeleting {
+            guid,
+            asked_at: Instant::now(),
+            delete_acked: deleted,
+        };
+    });
 }
 
 fn tick_one_waiting(m: &Mod) {
@@ -1194,11 +1710,14 @@ fn tick_stress(m: &Mod) {
 
     // 2. Sample pool & counters, stop early if pool margin is low or unreadable.
     let counts = read_counts();
-    let stop_now = stress_should_stop(counts.veh_pool, counts.drawables, counts.record_pool);
-    let (target, origin, heading_rad, next_idx, last_submit, already_stopped, should_log) =
+    let stop_now = stress_should_stop(counts);
+    let (target, cycle_models, model_cursor, model_wait, origin, heading_rad, next_idx, last_submit, already_stopped, should_log) =
         with_state(|s| {
             let Job::Stress {
                 target,
+                cycle_models,
+                model_cursor,
+                model_wait,
                 origin,
                 heading_rad,
                 next_idx,
@@ -1209,7 +1728,7 @@ fn tick_stress(m: &Mod) {
                 ..
             } = &mut s.job
             else {
-                return (0, Vector3::new(0.0, 0.0, 0.0), 0.0, 0, None, Some("not_stress"), false);
+                return (0, false, 0, None, Vector3::new(0.0, 0.0, 0.0), 0.0, 0, None, Some("not_stress"), false);
             };
             if let Some(p7) = counts.pop7 {
                 *peak_pop7 = (*peak_pop7).max(p7);
@@ -1224,6 +1743,9 @@ fn tick_stress(m: &Mod) {
             }
             (
                 *target,
+                *cycle_models,
+                *model_cursor,
+                *model_wait,
                 *origin,
                 *heading_rad,
                 *next_idx,
@@ -1245,8 +1767,44 @@ fn tick_stress(m: &Mod) {
         && in_flight < MAX_IN_FLIGHT
         && last_submit.is_none_or(|t| t.elapsed() >= SUBMIT_SPACING)
     {
-        let model = world::DEFAULT_CAR;
-        if world::load_model(m, model) {
+        let (model_name, model) = if cycle_models {
+            let idx = model_cursor % TRAFFIC_MODELS.len();
+            TRAFFIC_MODELS[idx]
+        } else {
+            ("tulip", world::DEFAULT_CAR)
+        };
+        if !world::load_model(m, model) {
+            let timed_out = match model_wait {
+                Some((cur, started)) if cur == model_cursor => started.elapsed() >= MODEL_LOAD_TIMEOUT,
+                _ => {
+                    with_state(|s| {
+                        if let Job::Stress { model_wait: mw, .. } = &mut s.job {
+                            *mw = Some((model_cursor, now));
+                        }
+                    });
+                    false
+                }
+            };
+            if timed_out && cycle_models {
+                m.log(&format!(
+                    "carcount stress: model {model_name} ({model:016x}) failed to load in {} s; skipping",
+                    MODEL_LOAD_TIMEOUT.as_secs()
+                ));
+                with_state(|s| {
+                    if let Job::Stress {
+                        model_cursor: mc,
+                        model_wait: mw,
+                        models_skipped,
+                        ..
+                    } = &mut s.job
+                    {
+                        *mc += 1;
+                        *mw = None;
+                        *models_skipped += 1;
+                    }
+                });
+            }
+        } else {
             let (right, forward) = grid_offset(next_idx as usize);
             let (sin_h, cos_h) = heading_rad.sin_cos();
             // Matches world.rs heading convention: forward = (-sin h, cos h), right = (cos h, sin h).
@@ -1263,11 +1821,21 @@ fn tick_stress(m: &Mod) {
                         if let Job::Stress {
                             next_idx,
                             last_submit,
+                            model_cursor: mc,
+                            model_wait: mw,
+                            unique_models,
                             ..
                         } = &mut s.job
                         {
                             *next_idx += 1;
                             *last_submit = Some(now);
+                            *mw = None;
+                            if cycle_models {
+                                *mc += 1;
+                            }
+                            if !unique_models.contains(&model) {
+                                unique_models.push(model);
+                            }
                         }
                     });
                 }
@@ -1277,16 +1845,22 @@ fn tick_stress(m: &Mod) {
                             next_idx,
                             refused,
                             last_submit,
+                            model_cursor: mc,
+                            model_wait: mw,
                             ..
                         } = &mut s.job
                         {
                             *next_idx += 1;
                             *refused += 1;
                             *last_submit = Some(now);
+                            *mw = None;
+                            if cycle_models {
+                                *mc += 1;
+                            }
                         }
                     });
                     m.log(&format!(
-                        "carcount stress: submit REFUSED at idx={next_idx} [{}]",
+                        "carcount stress: submit REFUSED at idx={next_idx} model={model_name} [{}]",
                         read_counts().fmt_line()
                     ));
                 }
@@ -1324,10 +1898,12 @@ mod tests {
         assert_eq!(parse(""), Ok(Cmd::Status));
         assert_eq!(parse("status"), Ok(Cmd::Status));
         assert_eq!(parse("one"), Ok(Cmd::One));
+        assert_eq!(parse("one_noreg"), Ok(Cmd::OneNoReg));
         assert_eq!(parse("clean"), Ok(Cmd::Clean));
-        assert_eq!(parse("stress 1"), Ok(Cmd::Stress(1)));
-        assert_eq!(parse("stress 20"), Ok(Cmd::Stress(20)));
-        assert_eq!(parse("stress 130"), Ok(Cmd::Stress(130)));
+        assert_eq!(parse("stress 1"), Ok(Cmd::Stress { count: 1, cycle_models: false }));
+        assert_eq!(parse("stress 20"), Ok(Cmd::Stress { count: 20, cycle_models: false }));
+        assert_eq!(parse("stress 130"), Ok(Cmd::Stress { count: 130, cycle_models: false }));
+        assert_eq!(parse("stress 60 models"), Ok(Cmd::Stress { count: 60, cycle_models: true }));
 
         assert!(parse("stress").is_err());
         assert!(parse("stress 0").is_err());
@@ -1335,6 +1911,8 @@ mod tests {
         assert!(parse("stress -5").is_err());
         assert!(parse("stress abc").is_err());
         assert!(parse("stress 10 extra").is_err());
+        assert!(parse("stress 10 models extra").is_err());
+        assert!(parse("one_noreg extra").is_err());
         assert!(parse("status extra").is_err());
         assert!(parse("bogus").is_err());
     }
@@ -1364,6 +1942,12 @@ mod tests {
         assert!(verify_code_with(|rva, _| rva != RECORD_POOL_LEA.0).is_err());
         assert!(verify_code_with(|rva, _| rva != RECORD_POOL_INC.0).is_err());
         assert!(verify_code_with(|rva, _| rva != RECORD_POOL_SIZE_IMM.0).is_err());
+        assert!(verify_code_with(|rva, _| rva != P_AADE0_HASH.0).is_err());
+        assert!(verify_code_with(|rva, _| rva != P_AADE0_TRAP.0).is_err());
+        assert!(verify_code_with(|rva, _| rva != P_AB7A8_HASH.0).is_err());
+        assert!(verify_code_with(|rva, _| rva != P_AB7A8_TRAP.0).is_err());
+        assert!(verify_code_with(|rva, _| rva != P_AADA8_HASH.0).is_err());
+        assert!(verify_code_with(|rva, _| rva != P_AADA8_TRAP.0).is_err());
         assert!(verify_code_with(|rva, _| rva != RESOLVE.0).is_err());
         assert_eq!(PROT_LIST_INIT.0, 0x05EC_C183);
         assert_eq!(PROT_LIST_INIT.1[0], 0x48);
@@ -1423,24 +2007,49 @@ mod tests {
         assert_eq!(parse_vehicle_pool_header(&make(0x2_0000, 0x100, 300, 55, 0x3_0000, 0)), None);
         assert_eq!(parse_vehicle_pool_header(&make(0x2_0000, 0x100, 5000, 1, 0x3_0000, 0x1FFFF)), None);
 
-        let ok_veh = Some(PoolSlots { used: 260, capacity: 300 });
-        let ok_draw = Some(PoolSlots { used: 176, capacity: 200 });
-        let ok_rec = Some(PoolSlots { used: 76, capacity: 100 });
-        assert_eq!(stress_should_stop(ok_veh, ok_draw, ok_rec), None);
-        assert_eq!(stress_should_stop(None, ok_draw, ok_rec), Some("vehicle pool unreadable"));
+        let ok = CountsSnapshot {
+            pop7: Some(2),
+            in_flight: Some(0),
+            pop6: Some(0),
+            prot_used: Some(2),
+            prot_cap: Some(500),
+            veh_pool: Some(PoolSlots { used: 260, capacity: 300 }),
+            drawables: Some(PoolSlots { used: 176, capacity: 200 }),
+            record_pool: Some(PoolSlots { used: 76, capacity: 100 }),
+            p_aade0: Some(PoolSlots { used: 112, capacity: 136 }),
+            p_ab7a8: Some(PoolSlots { used: 205, capacity: 229 }),
+            p_aada8: Some(PoolSlots { used: 256, capacity: 280 }),
+        };
+        assert_eq!(stress_should_stop(ok), None);
+        assert_eq!(stress_should_stop(CountsSnapshot { veh_pool: None, ..ok }), Some("vehicle pool unreadable"));
         assert_eq!(
-            stress_should_stop(Some(PoolSlots { used: 261, capacity: 300 }), ok_draw, ok_rec),
+            stress_should_stop(CountsSnapshot { veh_pool: Some(PoolSlots { used: 261, capacity: 300 }), ..ok }),
             Some("vehicle pool below safe free margin")
         );
-        assert_eq!(stress_should_stop(ok_veh, None, ok_rec), Some("drawables pool unreadable"));
+        assert_eq!(stress_should_stop(CountsSnapshot { drawables: None, ..ok }), Some("drawables pool unreadable"));
         assert_eq!(
-            stress_should_stop(ok_veh, Some(PoolSlots { used: 177, capacity: 200 }), ok_rec),
+            stress_should_stop(CountsSnapshot { drawables: Some(PoolSlots { used: 177, capacity: 200 }), ..ok }),
             Some("drawables pool below safe free margin")
         );
-        assert_eq!(stress_should_stop(ok_veh, ok_draw, None), Some("record pool unreadable"));
+        assert_eq!(stress_should_stop(CountsSnapshot { record_pool: None, ..ok }), Some("record pool unreadable"));
         assert_eq!(
-            stress_should_stop(ok_veh, ok_draw, Some(PoolSlots { used: 77, capacity: 100 })),
+            stress_should_stop(CountsSnapshot { record_pool: Some(PoolSlots { used: 77, capacity: 100 }), ..ok }),
             Some("record pool below safe free margin")
+        );
+        assert_eq!(stress_should_stop(CountsSnapshot { p_aade0: None, ..ok }), Some("pool 0x99AADE0 unreadable"));
+        assert_eq!(
+            stress_should_stop(CountsSnapshot { p_aade0: Some(PoolSlots { used: 113, capacity: 136 }), ..ok }),
+            Some("pool 0x99AADE0 below safe free margin")
+        );
+        assert_eq!(stress_should_stop(CountsSnapshot { p_ab7a8: None, ..ok }), Some("pool 0x99AB7A8 unreadable"));
+        assert_eq!(
+            stress_should_stop(CountsSnapshot { p_ab7a8: Some(PoolSlots { used: 206, capacity: 229 }), ..ok }),
+            Some("pool 0x99AB7A8 below safe free margin")
+        );
+        assert_eq!(stress_should_stop(CountsSnapshot { p_aada8: None, ..ok }), Some("pool 0x99AADA8 unreadable"));
+        assert_eq!(
+            stress_should_stop(CountsSnapshot { p_aada8: Some(PoolSlots { used: 257, capacity: 280 }), ..ok }),
+            Some("pool 0x99AADA8 below safe free margin")
         );
 
         let make_rec = |items: u64, size: u32, cap: u32, used: u32, head: u32, flags: u64, mask: u32| {
@@ -1459,6 +2068,22 @@ mod tests {
             Some(PoolSlots { used: 40, capacity: 256 })
         );
         assert_eq!(
+            parse_std_pool_header(&make_rec(0x2_0000, POOL_AADE0_ELEM_SIZE, 136, 10, 5, 0x3_0000, 0x1FFFF), POOL_AADE0_ELEM_SIZE),
+            Some(PoolSlots { used: 10, capacity: 136 })
+        );
+        assert_eq!(
+            parse_std_pool_header(&make_rec(0x2_0000, POOL_AB7A8_ELEM_SIZE, 229, 10, 5, 0x3_0000, 0x1FFFF), POOL_AB7A8_ELEM_SIZE),
+            Some(PoolSlots { used: 10, capacity: 229 })
+        );
+        assert_eq!(
+            parse_std_pool_header(&make_rec(0x2_0000, POOL_AADA8_ELEM_SIZE, 280, 10, 5, 0x3_0000, 0x1FFFF), POOL_AADA8_ELEM_SIZE),
+            Some(PoolSlots { used: 10, capacity: 280 })
+        );
+        assert_eq!(
+            parse_std_pool_header(&make_rec(0x2_0000, 0x100, 136, 10, 5, 0x3_0000, 0x1FFFF), POOL_AADE0_ELEM_SIZE),
+            None
+        );
+        assert_eq!(
             parse_record_pool_header(&make_rec(0x2_0000, 0x78, 256, 256, 0x1FFFE, 0x3_0000, 0x1FFFF)),
             Some(PoolSlots { used: 256, capacity: 256 })
         );
@@ -1468,6 +2093,35 @@ mod tests {
         assert_eq!(parse_record_pool_header(&make_rec(0x2_0000, 0x78, 256, 256, 0, 0x3_0000, 0x1FFFF)), None);
         assert_eq!(parse_record_pool_header(&make_rec(0x2_0000, 0x78, 256, 40, 256, 0x3_0000, 0x1FFFF)), None);
         assert_eq!(parse_record_pool_header(&make_rec(0x2_0000, 0x78, 0, 0, 0x1FFFE, 0x3_0000, 0x1FFFF)), None);
+    }
+
+    #[test]
+    fn startup_probe_formatting_and_traffic_models_are_valid() {
+        assert_eq!(format_startup_probe_entry(None, None), "unreadable");
+        assert_eq!(format_startup_probe_entry(Some(0), None), "null");
+        assert_eq!(
+            format_startup_probe_entry(Some(0x1234_0000), Some(PoolSlots { used: 10, capacity: 136 })),
+            "set(0x12340000,cap=136,used=10)"
+        );
+        assert_eq!(
+            format_startup_probe_entry(Some(0x1234_0000), None),
+            "set(0x12340000,cap=?)"
+        );
+        assert!((20..=30).contains(&TRAFFIC_MODELS.len()));
+        let mut seen = std::collections::HashSet::new();
+        for &(name, hash) in TRAFFIC_MODELS {
+            assert!(!name.is_empty());
+            assert!(hash != 0);
+            assert!(seen.insert(hash), "duplicate model {name}");
+        }
+        assert!(noreg_pre_step_due(0, Duration::ZERO));
+        assert!(!noreg_pre_step_due(1, Duration::from_millis(500)));
+        assert!(noreg_pre_step_due(1, Duration::from_secs(1)));
+        assert!(!noreg_pre_step_due(2, Duration::from_secs(4)));
+        assert!(noreg_pre_step_due(2, Duration::from_secs(5)));
+        assert!(!noreg_post_step_due(0, Duration::from_millis(500)));
+        assert!(noreg_post_step_due(0, Duration::from_secs(1)));
+        assert!(noreg_post_step_due(1, Duration::from_secs(5)));
     }
 
     #[test]
@@ -1498,13 +2152,19 @@ mod tests {
         assert!(t.add_car(g1));
         assert!(!t.add_car(g1));
         assert!(!t.add_car(Guid::NONE));
-        assert!(t.add_car(g2));
+        assert!(t.add_unregistered(g2));
         assert!(t.owns(g1) && t.owns(g2) && !t.owns(outsider));
+        assert_eq!(t.unregistered, vec![g2]);
+        t.mark_registered(g2);
+        assert!(t.unregistered.is_empty());
+        let g3 = Guid { low: 12, high: 3 };
+        assert!(t.add_unregistered(g3));
 
-        let (p, c) = t.drain_all();
+        let (p, c, u) = t.drain_all();
         assert_eq!(p, vec![42]);
-        assert_eq!(c, vec![g1, g2]);
-        assert!(t.pending.is_empty() && t.cars.is_empty());
+        assert_eq!(c, vec![g1, g2, g3]);
+        assert_eq!(u, vec![g3]);
+        assert!(t.pending.is_empty() && t.cars.is_empty() && t.unregistered.is_empty());
         assert!(!t.owns(g1));
     }
 

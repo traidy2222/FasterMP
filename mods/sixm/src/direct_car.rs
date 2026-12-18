@@ -62,30 +62,68 @@ fn register(car: usize) -> bool {
     let tid = OWNER_THREAD.load(std::sync::atomic::Ordering::Relaxed);
     if tid == 0 || car == 0 || !crate::pool::matches_code(REGISTER, &REGISTER_BYTES)
         || !crate::pool::matches_code(THREAD_OF, &THREAD_OF_BYTES) { return false; }
+    crate::pool::with_native_lock(|base| register_locked(base, tid, car)).unwrap_or(false)
+}
+
+fn register_locked(base: usize, tid: u32, car: usize) -> bool {
+    if tid == 0 || car == 0 { return false; }
+    // SAFETY: entry bytes checked by callers; every pointer read is checked
+    // readable first; the call is what the title's own completion makes.
+    unsafe {
+        let pool_at = base + RECORD_POOL;
+        if !crate::pool::readable(pool_at, 8) { return false; }
+        let pool = (pool_at as *const usize).read();
+        if !crate::pool::readable(pool, 0x28) { return false; }
+        let capacity = ((pool + 0xC) as *const u32).read();
+        let used = ((pool + 0x10) as *const u32).read();
+        let head = ((pool + 0x20) as *const u64).read() as u32;
+        // Keep a margin: the title's own creations take from it too.
+        if head == EMPTY_LIST || used.saturating_add(16) >= capacity { return false; }
+        let thread_of: extern "system" fn(u32) -> usize = std::mem::transmute(base + THREAD_OF);
+        let thread = thread_of(tid);
+        if thread == 0 || !crate::pool::readable(thread + THREAD_STATE, 4) || !crate::pool::readable(thread + THREAD_OWNER, 8) { return false; }
+        if ((thread + THREAD_STATE) as *const u32).read() == 7 { return false; }
+        let owner = ((thread + THREAD_OWNER) as *const usize).read();
+        if owner == 0 || !crate::pool::readable(owner, 8) { return false; }
+        let f: extern "system" fn(usize, u32, u32, u64, usize, u8) = std::mem::transmute(base + REGISTER);
+        f(car, 1, 1, 0, owner, 0);
+        true
+    }
+}
+
+pub(crate) fn owner_thread_ready() -> bool {
+    OWNER_THREAD.load(std::sync::atomic::Ordering::Relaxed) != 0
+}
+
+/// Registers an already-live vehicle GUID (used by `carcount one_noreg`).
+pub(crate) fn register_guid(guid: Guid) -> bool {
+    const RESOLVE: (usize, [u8; 8]) = (0x00D3_5050, [0x56, 0x48, 0x83, 0xEC, 0x20, 0xE8, 0x76, 0x22]);
+    let tid = OWNER_THREAD.load(std::sync::atomic::Ordering::Relaxed);
+    if tid == 0 || !guid.is_some()
+        || !crate::pool::matches_code(RESOLVE.0, &RESOLVE.1)
+        || !crate::pool::matches_code(REGISTER, &REGISTER_BYTES)
+        || !crate::pool::matches_code(THREAD_OF, &THREAD_OF_BYTES)
+    {
+        return false;
+    }
+    #[repr(C, align(16))]
+    struct GuidWords([u64; 2]);
+    let words = GuidWords([guid.low, guid.high]);
     crate::pool::with_native_lock(|base| {
-        // SAFETY: entry bytes checked above; every pointer read is checked
-        // readable first; the call is what the title's own completion makes.
+        // SAFETY: RESOLVE, REGISTER, and THREAD_OF verified; game thread under native lock.
         unsafe {
-            let pool_at = base + RECORD_POOL;
-            if !crate::pool::readable(pool_at, 8) { return false; }
-            let pool = (pool_at as *const usize).read();
-            if !crate::pool::readable(pool, 0x28) { return false; }
-            let capacity = ((pool + 0xC) as *const u32).read();
-            let used = ((pool + 0x10) as *const u32).read();
-            let head = ((pool + 0x20) as *const u64).read() as u32;
-            // Keep a margin: the title's own creations take from it too.
-            if head == EMPTY_LIST || used.saturating_add(16) >= capacity { return false; }
-            let thread_of: extern "system" fn(u32) -> usize = std::mem::transmute(base + THREAD_OF);
-            let thread = thread_of(tid);
-            if thread == 0 || !crate::pool::readable(thread + THREAD_STATE, 4) || !crate::pool::readable(thread + THREAD_OWNER, 8) { return false; }
-            if ((thread + THREAD_STATE) as *const u32).read() == 7 { return false; }
-            let owner = ((thread + THREAD_OWNER) as *const usize).read();
-            if owner == 0 || !crate::pool::readable(owner, 8) { return false; }
-            let f: extern "system" fn(usize, u32, u32, u64, usize, u8) = std::mem::transmute(base + REGISTER);
-            f(car, 1, 1, 0, owner, 0);
-            true
+            let resolve: extern "system" fn(*const GuidWords) -> usize = std::mem::transmute(base + RESOLVE.0);
+            let veh = resolve(&words);
+            if veh < 0x10000 || veh % size_of::<usize>() != 0 || !crate::pool::readable(veh + 0x30, 1) {
+                return false;
+            }
+            if ((veh + 0x30) as *const u8).read() != 2 {
+                return false;
+            }
+            register_locked(base, tid, veh)
         }
-    }).unwrap_or(false)
+    })
+    .unwrap_or(false)
 }
 
 /// The queue answered "queued" (the request id is real).
@@ -516,6 +554,15 @@ fn drain() {
 /// What request `id` got: `None` still on its way, `Some(None)` no car,
 /// `Some(Some(guid))` the car, live in the pool. Taken once.
 pub(crate) fn take(id: u32, story: bool, accept: impl FnOnce(Guid) -> bool) -> Option<Option<Guid>> {
+    take_inner(id, story, true, accept)
+}
+
+/// Diagnostic-only variant that leaves the returned car unregistered.
+pub(crate) fn take_unregistered(id: u32) -> Option<Option<Guid>> {
+    take_inner(id, false, false, |_| true)
+}
+
+fn take_inner(id: u32, story: bool, do_register: bool, accept: impl FnOnce(Guid) -> bool) -> Option<Option<Guid>> {
     drain();
     let (car, _, stamp) = answers(|a| { let got = a.got.remove(&id); if got.is_some() { a.asked.remove(&id); } got })?;
     if story && !answers(|a| a.book.rows.get(&id).is_some_and(|row|
@@ -537,7 +584,7 @@ pub(crate) fn take(id: u32, story: bool, accept: impl FnOnce(Guid) -> bool) -> O
     if let Some(g) = guid {
         count(2);
         if story && !accept(g) { return Some(None); }
-        if register(car) { count(6); }
+        if do_register && register(car) { count(6); }
     } else { count(4); crate::stats::event("ev=direct_car phase=unresolved".to_string()); }
     Some(guid)
 }

@@ -120,6 +120,7 @@ pub fn apply(m: &Mod) {
     let Some(base) = crate::pool::title_if_there() else {
         return m.log("crashfix: another build of the title; no guards");
     };
+    crate::car_count::probe_startup_pools(m, base, "crashfix_apply");
     let mut entry = vec![
         0x49, 0xBC, 0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, // mov r12, 0FFFFFFFF00000000h
         0x48, 0x8B, 0x47, 0x10, // mov rax, [rdi+10h]
