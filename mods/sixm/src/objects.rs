@@ -2424,6 +2424,7 @@ mod reconcile_tests {
         heading_rad: Option<f32>,
         in_vehicle: bool,
         player_vehicle: Option<Guid>,
+        driver_seat: Option<Guid>,
         apply_updates_pose: bool,
         post_set_coords: Option<Vector3>,
         post_set_heading_rad: Option<f32>,
@@ -2492,6 +2493,11 @@ mod reconcile_tests {
                     }
                     None => false,
                 },
+                n::IS_VEHICLE_SEAT_FREE => { words[0] = u64::from(e.driver_seat.is_none()); true }
+                n::GET_PED_IN_VEHICLE_SEAT => match e.driver_seat {
+                    Some(g) => { words[0] = g.low; words[1] = g.high; true }
+                    None => false,
+                },
                 n::SET_ENTITY_VELOCITY => true,
                 n::_SET_ENTITY_COORDS_AND_HEADING_NO_OFFSET => {
                     if e.apply_updates_pose {
@@ -2530,7 +2536,9 @@ mod reconcile_tests {
     unused!(notify(_text: *const c_char, _ms: u32) -> ());
     unused!(toggle(_on: bool) -> ());
     unused!(pad(_out: *mut RawPad) -> bool);
-    unused!(data() -> *const c_char);
+    extern "C" fn data() -> *const c_char {
+        std::ptr::null()
+    }
     unused!(seconds() -> f64);
     unused!(script(_filter: ScriptStartFn, _user: *mut c_void) -> ());
     unused!(typed(_out: *mut u32, _max: u32) -> u32);
@@ -2908,5 +2916,48 @@ mod reconcile_tests {
         bind_for_test(&make(102), car);
         assert_eq!(binding_audit().0, 1);
         objects().by_id.clear();
+    }
+
+    #[test]
+    fn is_remotely_driven_protects_remote_driver_in_seat_or_view() {
+        let m = Mod::new(&API, "remote-driver-guard").unwrap();
+        let car = Guid { low: 17, high: 27 };
+        let me = Guid { low: 1, high: 1 };
+        let other_ped = Guid { low: 9, high: 9 };
+        let oid = 55;
+        let mut view = View::default();
+        view.id = Some(1);
+
+        // Empty seat and empty view: not remotely driven.
+        reset_engine(FakeEngine::default());
+        assert!(!crate::ride::is_remotely_driven(&m, &view, car, Some(oid)));
+
+        // Another ped in seat -1 protects the vehicle.
+        reset_engine(FakeEngine { driver_seat: Some(other_ped), ..Default::default() });
+        assert!(crate::ride::is_remotely_driven(&m, &view, car, Some(oid)));
+
+        // Local player in seat -1 does not count as remote unless view shows a remote driver.
+        reset_engine(FakeEngine { driver_seat: Some(me), ..Default::default() });
+        assert!(!crate::ride::is_remotely_driven(&m, &view, car, Some(oid)));
+
+        // View announcing a remote driver on `oid` protects the vehicle even if seat readback is empty.
+        reset_engine(FakeEngine::default());
+        view.players.insert(2, larp_net::PlayerInfo {
+            id: 2,
+            name: "p2".into(),
+            key: "guest:2".into(),
+            fluxer: None,
+        });
+        view.states.insert(2, (
+            PlayerState {
+                seq: 1,
+                seat: -1,
+                seat_parent: oid,
+                flags: larp_net::flags::IN_VEHICLE | larp_net::flags::DRIVER,
+                ..Default::default()
+            },
+            Instant::now(),
+        ));
+        assert!(crate::ride::is_remotely_driven(&m, &view, car, Some(oid)));
     }
 }
