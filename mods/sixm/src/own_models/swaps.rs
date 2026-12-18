@@ -552,17 +552,16 @@ impl Find for Lazy {
                     // would stretch over corners in another order. Every face a point for this
                     // load (if the block can be written), and the pair stock from now on.
                     let big = &self.big[h.pair];
-                    let ours = big.corners.get().and_then(Option::as_ref).is_some_and(|(g, _, _)| at.grown() == g.id());
-                    if !ours {
+                    let Some(corners) = big.corners.get().and_then(Option::as_ref).map(|(g, _, _)| g.id()).filter(|&c| at.grown() == c) else {
                         return Found::No;
-                    }
+                    };
                     self.failed[h.pair].store(true, Relaxed);
                     if writable {
                         return big.collapsed.get_or_init(|| points_only(b)).as_ref().map_or(Found::No, |n| Found::Write(n));
                     }
                     // Not writable: the title copies a blanked block of ours instead of its own.
                     big.collapsed_out
-                        .get_or_init(|| points_only(b).map(|n| Grown::new(n, GrownHalf::Blank)))
+                        .get_or_init(|| points_only(b).map(|n| Grown::new(n, GrownHalf::Blank { corners })))
                         .as_ref()
                         .map_or(Found::No, Found::Grow)
                 }

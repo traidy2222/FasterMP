@@ -670,7 +670,7 @@ mod tests {
         other.1.store(id, std::sync::atomic::Ordering::Relaxed);
         match ro.find(&st, false, &other) {
             Found::Grow(g) => {
-                assert!(matches!(g.half, crate::own_models::hook::Half::Blank));
+                assert!(matches!(g.half, crate::own_models::hook::Half::Blank { .. }));
                 assert_eq!(g.bytes(), &none[..], "the same blanked faces, out of place");
             }
             _ => panic!("blanked out of place"),

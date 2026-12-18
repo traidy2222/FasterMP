@@ -108,8 +108,9 @@ pub(super) enum Half {
     Triangles { stock: [u32; 3], new: [u32; 3], corners: usize, corner_len: usize },
     /// A stock-sized block of ours (every face a point), copied in place of the stock one: no
     /// table is touched, the counts stay stock. For triangles that can't go in over our corners
-    /// when the stock block can't be written either.
-    Blank,
+    /// when the stock block can't be written either. `corners`: the grown corners ([`Grown::id`])
+    /// whose pair it finishes, which it does whatever the switch says by then.
+    Blank { corners: usize },
 }
 
 impl Grown {
@@ -679,7 +680,7 @@ impl Site for At {
         let [id, _, table, planes] = LAST.with(std::cell::Cell::get);
         // Corners grown on this thread: their pair is in flight and finishes grown, whatever the
         // switch says now (it only stops new pairs, [`At::corners`]).
-        (id != 0 && GROWS.load(Ordering::Acquire)).then(|| read_table(table, planes)).flatten()
+        (id != 0).then(|| read_table(table, planes)).flatten()
     }
     fn grown(&self) -> usize {
         LAST.with(std::cell::Cell::get)[0]
@@ -715,7 +716,9 @@ fn grow(buffer: usize, stride: usize, g: &Grown) -> usize {
             });
         }
     }
-    grow_inner(buffer, stride, g, false)
+    // A blank for our corners that went in on this thread: their pair, in flight.
+    let in_flight = matches!(g.half, Half::Blank { corners } if LAST.with(std::cell::Cell::get)[0] == corners);
+    grow_inner(buffer, stride, g, in_flight)
 }
 
 /// Triangle halves refused over our corners that went in blanked ([`grow`]).
@@ -724,7 +727,8 @@ pub(super) static BLANKED: AtomicUsize = AtomicUsize::new(0);
 /// `in_flight`: the triangles of a pair whose corners went in grown, which go in whatever the
 /// switch says now.
 fn grow_inner(buffer: usize, stride: usize, g: &Grown, in_flight: bool) -> usize {
-    let on = growing() || in_flight && GROWS.load(Ordering::Acquire);
+    // A pair in flight finishes: its corners went in through a hook that was on.
+    let on = in_flight || growing();
     if !on || stride == 0 || !g.len().is_multiple_of(stride) || g.len() / stride > u32::MAX as usize {
         return 0;
     }
@@ -739,7 +743,7 @@ fn grow_inner(buffer: usize, stride: usize, g: &Grown, in_flight: bool) -> usize
                 super::bounds::grow_box(buffer + 0x50, low, high);
             }
         }
-        Half::Blank => LAST.with(|c| c.set([0; 4])),
+        Half::Blank { .. } => LAST.with(|c| c.set([0; 4])),
         Half::Triangles { stock, new, corners, corner_len } => {
             let [id, v, table, planes] = LAST.with(std::cell::Cell::get);
             if id != corners || !crate::pool::readable(v, 16) || read_table(table, planes).is_none_or(|t| t != Table::of(stock) && t != Table::of(new)) {
@@ -951,6 +955,7 @@ mod tests {
     /// One test for all of it: the hook's state is the process's.
     #[test]
     fn a_block_is_replaced_in_place_and_nothing_else() {
+        let _one = super::SWITCH_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let (at, to) = stand_in();
         let stock = || vec![7u8; 64];
         assert_eq!(load(at, &mut stock(), 0), 3007);
@@ -1144,9 +1149,34 @@ mod bounded_join {
     }
 }
 
+/// Tests that switch growing off hold this: the switch is one for the process.
+#[cfg(test)]
+pub(super) static SWITCH_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod late_refusal {
-    use super::{Grown, Half, LAST, grow};
+    use super::{GROW_ON, Grown, Half, LAST, SWITCH_TEST, grow};
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn a_blank_for_our_corners_goes_in_with_growing_off() {
+        let _one = SWITCH_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let corners = Grown::new(vec![0u8; 64], Half::Corners { stock: 4 });
+        let blank = Grown::new(vec![3u8; 24], Half::Blank { corners: corners.id() });
+        let mut buffer = [0u8; 0x20];
+        GROW_ON.store(false, Ordering::Relaxed);
+        // Corners of ours went in on this thread, then growing was switched off: the pair finishes.
+        LAST.with(|c| c.set([corners.id(), 1, 2, 3]));
+        let init = grow(buffer.as_mut_ptr() as usize, 4, &blank);
+        assert_eq!(init, blank.init.as_ptr() as usize, "an in-flight pair is never stock faces over our corners");
+        assert_eq!(LAST.with(std::cell::Cell::get), [0; 4]);
+        // Another pair's blank, or none in flight: the switch holds.
+        LAST.with(|c| c.set([corners.id() + 1, 1, 2, 3]));
+        assert_eq!(grow(buffer.as_mut_ptr() as usize, 4, &blank), 0);
+        LAST.with(|c| c.set([0; 4]));
+        assert_eq!(grow(buffer.as_mut_ptr() as usize, 4, &blank), 0);
+        GROW_ON.store(true, Ordering::Relaxed);
+    }
 
     #[test]
     fn triangles_refused_over_our_corners_go_in_as_nothing() {
