@@ -3057,6 +3057,12 @@ impl Runtime {
         for e in end_scripts(&r.vm, name) {
             say(m, &format!("[{name}] {e}"), Tone::Warn);
         }
+        let stopped = [Json::from(name)];
+        for (other, r) in &self.running {
+            for e in r.vm.fire("other_resource_stopping", &stopped) {
+                say(m, &format!("[{other}] {e}"), Tone::Warn);
+            }
+        }
         // Its Discord words go with it (after its last handlers ran).
         crate::discord::forget(name);
         // A move it asked for that has not started goes with it.
@@ -3272,9 +3278,17 @@ impl Runtime {
                 #[cfg(not(windows))]
                 let _ = models;
                 let voice = name == larp_net::server::VOICE_RESOURCE;
-                self.running.insert(name, Running { vm, hash: b.hash });
+                let started = [Json::from(name.as_str())];
+                self.running.insert(name.clone(), Running { vm, hash: b.hash });
                 if voice { VOICE_RUNNING.store(true, std::sync::atomic::Ordering::Release); }
                 self.refresh_commands();
+                for (other, r) in &self.running {
+                    if other != &name {
+                        for e in r.vm.fire("other_resource_started", &started) {
+                            say(m, &format!("[{other}] {e}"), Tone::Warn);
+                        }
+                    }
+                }
             }
             Err(e) => {
                 // A script can ask for input, map marks or animations before a

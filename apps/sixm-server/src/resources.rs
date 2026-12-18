@@ -1576,6 +1576,12 @@ impl Host {
                     self.handle.stop_resource(name);
                 }
                 self.refresh_commands();
+                let stopped = [Json::from(name)];
+                for (other, r) in &self.running {
+                    for e in r.vm.fire("other_resource_stopping", &stopped) {
+                        (self.log)(format!("[{other}] error: {e}"));
+                    }
+                }
                 format!("{name} stopped")
             }
             None => format!("{name} is not running"),
@@ -1688,6 +1694,12 @@ impl Host {
                     // After its last callback, which may still set a limit.
                     self.limits.borrow_mut().stopped(old.owner);
                     old.db.stop();
+                    let stopped = [Json::from(name)];
+                    for (other, r) in &self.running {
+                        for e in r.vm.fire("other_resource_stopping", &stopped) {
+                            (self.log)(format!("[{other}] error: {e}"));
+                        }
+                    }
                 }
                 if had_client && !r.has_client {
                     self.handle.stop_resource(name);
@@ -1712,6 +1724,14 @@ impl Host {
                 // Players already in, for a resource that greets them.
                 for e in r.vm.fire("resource_started", &[Json::from(name)]) {
                     (self.log)(format!("[{name}] error: {e}"));
+                }
+                let started = [Json::from(name)];
+                for (other, r) in &self.running {
+                    if other != name {
+                        for e in r.vm.fire("other_resource_started", &started) {
+                            (self.log)(format!("[{other}] error: {e}"));
+                        }
+                    }
                 }
                 what
             }

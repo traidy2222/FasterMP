@@ -529,14 +529,14 @@ Use `AddEventHandler`. No return expected. Start events fire in the order below,
 
 | Event | Arguments | Result and limits | Example |
 |---|---|---|---|
-| `onResourceStart` | `name` | Both, own start. | `AddEventHandler("onResourceStart", print)` |
+| `onResourceStart` | `name` | Both, own and other resources' starts (after exports are published). | `AddEventHandler("onResourceStart", print)` |
 | `onResourceStarting` | `name` | Both, after start notification. | `AddEventHandler("onResourceStarting", print)` |
-| `onServerResourceStart` | `name` | Server only. | `AddEventHandler("onServerResourceStart", print)` |
-| `onClientResourceStart` | `name` | Client only. | `AddEventHandler("onClientResourceStart", print)` |
+| `onServerResourceStart` | `name` | Server only, own and other resources' starts. | `AddEventHandler("onServerResourceStart", print)` |
+| `onClientResourceStart` | `name` | Client only, own and other resources' starts. | `AddEventHandler("onClientResourceStart", print)` |
 | `playerSpawned` | `data` | Client start, empty table, not an actual respawn detector. | `AddEventHandler("playerSpawned", fn)` |
-| `onResourceStop` | `name` | Both, own stop. | `AddEventHandler("onResourceStop", print)` |
-| `onServerResourceStop` | `name` | Server stop. | `AddEventHandler("onServerResourceStop", print)` |
-| `onClientResourceStop` | `name` | Client stop. | `AddEventHandler("onClientResourceStop", print)` |
+| `onResourceStop` | `name` | Both, own and other resources' stops/restarts (whole-server shutdown notifies only the stopping resource). | `AddEventHandler("onResourceStop", print)` |
+| `onServerResourceStop` | `name` | Server stop/restart. | `AddEventHandler("onServerResourceStop", print)` |
+| `onClientResourceStop` | `name` | Client stop/restart. | `AddEventHandler("onClientResourceStop", print)` |
 | `playerJoining` | `idText` | Server, numeric `source` and ID as text. | `AddEventHandler("playerJoining", fn)` |
 | `playerDropped` | `reason` | Server, numeric `source`. `reason` from `player_left`'s, in FiveM's words: `Exiting` (quit), `Game crashed`, `Timed out`, `Kicked`, `Server shutting down`, or `Disconnected` for anything else. | `AddEventHandler("playerDropped", fn)` |
 | `baseevents:onPlayerKilled` | `killer, data` | Server, from `player_died` when another player killed them: numeric `source` is the dead player, `killer` the other's id, `data.weaponhash` the weapon's number or 0. Their game's claim, as `player_died`'s. | `RegisterNetEvent("baseevents:onPlayerKilled", fn)` |

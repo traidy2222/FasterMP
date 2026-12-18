@@ -2919,6 +2919,97 @@ fn resources_call_each_other_while_they_run() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+#[test]
+fn fivem_resources_hear_other_resources_start_stop_and_restart() {
+    let root = std::env::temp_dir().join(format!("sixm-cross-lifecycle-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let write = |name: &str, manifest: &str, file: &str, body: &str| {
+        let dir = root.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let m = if manifest == "fxmanifest.lua" {
+            format!("fx_version 'cerulean'\ngame 'gta5'\nserver_script '{file}'\n")
+        } else {
+            format!("server_scripts = [\"{file}\"]\n")
+        };
+        std::fs::write(dir.join(manifest), m).unwrap();
+        std::fs::write(dir.join(file), body).unwrap();
+    };
+    write(
+        "alpha",
+        "fxmanifest.lua",
+        "s.lua",
+        r#"
+        local seen = {}
+        AddEventHandler("onResourceStart", function(name)
+            local note = name == "beta" and ("=" .. tostring(exports.beta:ping())) or ""
+            table.insert(seen, "start:" .. name .. note)
+        end)
+        AddEventHandler("onServerResourceStart", function(name) table.insert(seen, "srv_start:" .. name) end)
+        AddEventHandler("onResourceStop", function(name) table.insert(seen, "stop:" .. name) end)
+        AddEventHandler("onServerResourceStop", function(name) table.insert(seen, "srv_stop:" .. name) end)
+        RegisterCommand("log", function() print("LOG:" .. table.concat(seen, ",")) end)
+        "#,
+    );
+    write(
+        "beta",
+        "fxmanifest.lua",
+        "s.lua",
+        "exports('ping', function() return 42 end)",
+    );
+    write(
+        "native",
+        "resource.toml",
+        "s.luau",
+        r#"
+        local own = 0
+        on("resource_started", function() own += 1 end)
+        on("resource_stopping", function() own += 100 end)
+        register_command("native_log", function() print("NATIVE:" .. own) end)
+        "#,
+    );
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let options = ServerOptions {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        max_players: 4,
+        ..Default::default()
+    };
+    let server = rt.block_on(start(options, |_| {})).unwrap();
+    let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let l = lines.clone();
+    let r = Resources::start(&server, root.clone(), Admins::default(), move |line| {
+        l.lock().unwrap().push(line)
+    });
+    let ask = |command: &str| -> String {
+        lines.lock().unwrap().clear();
+        r.console(command);
+        lines.lock().unwrap().join("\n")
+    };
+    until("all three start", || {
+        lines
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.starts_with("native ") && l.contains("started"))
+    });
+
+    assert!(r.console("restart beta").contains("restarted"));
+    assert!(r.console("stop beta").contains("stopped"));
+    assert!(r.console("start beta").contains("started"));
+
+    let out = ask("log");
+    assert!(
+        out.contains(
+            "LOG:start:alpha,srv_start:alpha,start:beta=42,srv_start:beta,start:native,srv_start:native,stop:beta,srv_stop:beta,start:beta=42,srv_start:beta,stop:beta,srv_stop:beta,start:beta=42,srv_start:beta"
+        ),
+        "unexpected lifecycle log: {out}"
+    );
+    assert!(ask("native_log").contains("NATIVE:1"));
+
+    drop((r, server));
+    let _ = std::fs::remove_dir_all(root);
+}
+
 /// What `c` is sent until `done` says it has all it needs (or 10 s), in order: script events as
 /// (name, first argument), notices as ("notice", text). A batch is kept whole.
 fn collect(c: &Client, done: impl Fn(&[(String, serde_json::Value)]) -> bool) -> Vec<(String, serde_json::Value)> {
