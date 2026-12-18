@@ -24,6 +24,13 @@ pub(crate) fn set_never(on: bool) {
     NEVER.store(on, Ordering::Release);
 }
 
+/// The god resource stopped or the connection ended: nothing it asked for
+/// carries over, not a clear still to come nor a hold.
+pub(crate) fn cancel() {
+    CLEAR.store(false, Ordering::Release);
+    NEVER.store(false, Ordering::Release);
+}
+
 fn heat_due(last: Option<Instant>, now: Instant) -> bool {
     last.is_none_or(|at| now.duration_since(at) >= HEAT_EVERY)
 }

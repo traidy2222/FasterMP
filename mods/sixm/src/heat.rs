@@ -81,6 +81,11 @@ static SAID: Mutex<Option<String>> = Mutex::new(None);
 
 /// Starts a clear, unless one is still running.
 pub(crate) fn clear() {
+    // Off unless asked for: the walk writes the title's memory from another
+    // thread, which can't yet prove a record wasn't freed and reused meanwhile.
+    if !std::env::var("SIXM_HEAT_SCAN").is_ok_and(|v| v == "1") {
+        return;
+    }
     let mut worker = WORKER.lock().unwrap_or_else(|e| e.into_inner());
     if worker.as_ref().is_some_and(|w| !w.is_finished()) {
         return;

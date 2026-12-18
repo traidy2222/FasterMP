@@ -2457,7 +2457,7 @@ pub fn stop_all(m: &Mod) {
         rt.shared.borrow_mut().ped_asks.clear();
         rt.ped_flags.clear(m);
         rt.god.clear_all(m);
-        crate::wanted::set_never(false);
+        crate::wanted::cancel();
         crate::car_tune::clear(m);
         crate::map_objects::clear(m);
         crate::map_parts::clear(m);
@@ -2935,7 +2935,7 @@ impl Runtime {
             crate::race::set_lock(None);
         }
         if name == "car-tools" { s.car_tool = None; s.repair = None; }
-        if name == crate::god::RESOURCE { s.god = None; self.god.clear(m); crate::wanted::set_never(false); }
+        if name == crate::god::RESOURCE { s.god = None; self.god.clear(m); crate::wanted::cancel(); }
         // What it asked of the character is given back by the next tick.
         s.ped_asks.forget(name);
         // Its notices go with it: one asked for a long time (a tip held

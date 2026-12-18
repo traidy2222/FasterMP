@@ -322,7 +322,7 @@ fn clearwanted_is_for_admins_and_says_what_the_game_could_do() {
     );
     assert_eq!(
         cleared(&vm, 1, &[json!(true)]),
-        json!(["Your wanted level and heat are cleared."])
+        json!(["Clearing your wanted level: the police back off in a moment."])
     );
     assert_eq!(
         cleared(&vm, 1, &[json!(false)]),

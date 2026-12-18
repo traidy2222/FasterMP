@@ -98,7 +98,7 @@ end, {restricted=true, help="Clears your own wanted level and heat", usage="/cle
 net.on("wanted:cleared", function(src, ok, why)
 	if not player(src) or not is_admin(src) then return end
 	if ok == true then
-		say(src, "Your wanted level and heat are cleared.")
+		say(src, "Clearing your wanted level: the police back off in a moment.")
 	elseif why == "old" then
 		say(src, "Your game can't clear your wanted level: update FasterMP.")
 	else
