@@ -152,10 +152,14 @@ pub(crate) fn commit(ready: Ready) -> Result<Hooked, String> {
 
 /// The entries as they were; then time for calls already in ours to leave.
 pub(crate) fn restore(hooked: &Hooked) {
+    restore_entries(hooked);
+    std::thread::sleep(std::time::Duration::from_millis(200));
+}
+
+pub(crate) fn restore_entries(hooked: &Hooked) {
     for (at, bytes) in &hooked.restore {
         crate::pool::patch(*at, bytes);
     }
-    std::thread::sleep(std::time::Duration::from_millis(200));
 }
 
 #[cfg(test)]

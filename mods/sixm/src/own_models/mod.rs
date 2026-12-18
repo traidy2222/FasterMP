@@ -9,6 +9,10 @@ mod format;
 mod grow;
 mod hook;
 mod keys;
+
+pub(crate) fn keyed_model_support() -> bool {
+    keys::supported()
+}
 mod slots;
 mod swaps;
 mod watch;

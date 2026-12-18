@@ -567,6 +567,11 @@ impl Lazy {
         Some(out)
     }
 }
+fn prefer_slot<T: Copy>(mut matches: impl Iterator<Item = T> + Clone, slot: Option<(u8, u32)>, slot_of: impl Fn(T) -> Option<(u8, u32)>) -> Option<T> {
+    slot.and_then(|s| matches.clone().find(|&h| slot_of(h) == Some(s)))
+        .or_else(|| matches.find(|&h| slot_of(h).is_none()))
+}
+
 impl Find for Lazy {
     fn wants(&self, len: usize) -> bool {
         self.halves.iter().any(|h| h.key.len as usize == len)
@@ -578,10 +583,8 @@ impl Find for Lazy {
         let sha = super::watch::digest(b);
         // A slot's own model wins; else a stock part changed wherever it loads. The template of
         // keyed models stays stock outside their slots.
-        let placing = std::cell::OnceCell::new();
-        let Some(h) = self.halves.iter().filter(|h| h.key.len as usize == b.len() && h.key.sha256 == sha).find(|h| {
-            h.slot.is_none_or(|s| *placing.get_or_init(super::slots::loading) == Some(s))
-        }) else {
+        let matches = self.halves.iter().filter(|h| h.key.len as usize == b.len() && h.key.sha256 == sha);
+        let Some(h) = prefer_slot(matches, super::slots::loading(), |h| h.slot) else {
             return Found::No;
         };
         h.seen.fetch_add(1, Relaxed);
@@ -778,6 +781,14 @@ mod tests {
         assert!(w(s.find(&t, true, &Nowhere)).is_some());
         s.disable();
         assert!(w(s.find(&t, true, &Nowhere)).is_none());
+    }
+
+    #[test]
+    fn exact_slot_wins_even_if_stock_was_first() {
+        let halves = [None, Some((2, 6)), Some((1, 6))];
+        assert_eq!(prefer_slot(halves.iter(), Some((1, 6)), |&s| s), Some(&Some((1, 6))));
+        assert_eq!(prefer_slot(halves.iter(), Some((2, 7)), |&s| s), Some(&None));
+        assert_eq!(prefer_slot(halves[1..].iter(), None, |&s| s), None);
     }
 
     #[test]

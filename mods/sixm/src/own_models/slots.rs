@@ -27,6 +27,21 @@ static HOOKS: [Entry; 3] = [
 const KINDS: [u8; 3] = [DRAWABLE, FRAGMENT, DICTIONARY];
 
 static TRAMPOLINES: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+struct Flight<'a>(&'a AtomicUsize);
+impl<'a> Flight<'a> {
+    fn enter(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, Ordering::AcqRel);
+        Self(count)
+    }
+}
+impl Drop for Flight<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 static HOOKED: AtomicBool = AtomicBool::new(false);
 static UNDO: Mutex<Option<Hooked>> = Mutex::new(None);
 /// Places seen, per kind.
@@ -46,6 +61,7 @@ pub(super) fn loading() -> Option<(u8, u32)> {
 type Place = extern "system" fn(usize, u32, usize) -> usize;
 
 fn run(i: usize, store: usize, slot: u32, resource: usize) -> usize {
+    let _flight = Flight::enter(&IN_FLIGHT);
     PLACED[i].fetch_add(1, Ordering::Relaxed);
     let at = TRAMPOLINES[i].load(Ordering::Acquire);
     // SAFETY: the trampoline runs the title's own entry, made before the hook went in.
@@ -70,7 +86,12 @@ extern "system" fn on_dictionary(store: usize, slot: u32, resource: usize) -> us
 pub(super) fn hook(base: usize) -> Result<(), String> {
     let mut undo = UNDO.lock().unwrap_or_else(|e| e.into_inner());
     if undo.is_some() {
-        return Ok(());
+        return if HOOKED.load(Ordering::Acquire) { Ok(()) } else { Err("slot hooks are shutting down".into()) };
+    }
+    // An entry jump and the first instruction in run are not atomic.
+    // Pin up front so a late arrival is safe even after a successful drain.
+    if !super::hook::pin_this_dll() {
+        return Err("the slot hook module could not be retained".into());
     }
     let ons = [on_drawable as *const () as usize, on_fragment as *const () as usize, on_dictionary as *const () as usize];
     let list: Vec<(&Entry, usize)> = HOOKS.iter().zip(ons).collect();
@@ -85,9 +106,18 @@ pub(super) fn hook(base: usize) -> Result<(), String> {
 
 /// Takes the hooks out (on unload).
 pub(super) fn unhook() {
-    if let Some(h) = UNDO.lock().unwrap_or_else(|e| e.into_inner()).take() {
-        HOOKED.store(false, Ordering::Release);
-        entry_hook::restore(&h);
+    let mut undo = UNDO.lock().unwrap_or_else(|e| e.into_inner());
+    HOOKED.store(false, Ordering::Release);
+    let end = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    while IN_FLIGHT.load(Ordering::Acquire) != 0 {
+        if std::time::Instant::now() >= end {
+            // Leave the installed, process-pinned forwarding path alone.
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    if let Some(h) = undo.take() {
+        entry_hook::restore_entries(&h);
     }
 }
 
@@ -185,6 +215,19 @@ fn info_in_store(base: usize, key: u64) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn in_flight_counts_nested_calls_until_both_return() {
+        let count = AtomicUsize::new(0);
+        let first = Flight::enter(&count);
+        {
+            let _second = Flight::enter(&count);
+            assert_eq!(count.load(Ordering::Acquire), 2);
+        }
+        assert_eq!(count.load(Ordering::Acquire), 1);
+        drop(first);
+        assert_eq!(count.load(Ordering::Acquire), 0);
+    }
 
     #[test]
     fn the_entries_can_move() {

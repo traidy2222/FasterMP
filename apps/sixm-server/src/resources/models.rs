@@ -389,6 +389,31 @@ mod tests {
     }
 
     #[test]
+    fn small_keyed_bundle_strips_only_keyed_content_for_an_unkeyed_client() {
+        let (owned, stock, map, empty) = ("models/owned.model.json", "models/stock.model.json", "maps/a.map.json", "maps/b.map.json");
+        let key = "0x5a5a000000000001";
+        let files = BTreeMap::from([
+            (owned.into(), format!(r#"{{"key":"{key}","like":"0x0000000000000002"}}"#)),
+            (stock.into(), "{}".into()),
+            ("client.luau".into(), "".into()),
+            (map.into(), format!(r#"{{"version":1,"objects":[{{"model":"{key}"}},{{"model":"0x0000000000000002"}}]}}"#)),
+            (empty.into(), format!(r#"{{"version":1,"hide":[{{"model":"{key}"}}]}}"#)),
+        ]);
+        let m = Manifest { models: vec![owned.into(), stock.into()], maps: vec![map.into(), empty.into()], ..Default::default() };
+        let full = larp_net::proto::Bundle::new("demo", vec!["client.luau".into()], files);
+        assert!(super::super::legacy_bundle(&full, &m, true).is_none());
+        let fallback = super::super::keyless_bundle(&full, &m).unwrap();
+        let (maps, models) = sixm_script::content::declared(&fallback.files).unwrap();
+        assert_eq!(maps.len(), 1);
+        assert_eq!(models.len(), 1);
+        assert!(!fallback.files.contains_key(owned) && !fallback.files.contains_key(empty));
+        assert!(fallback.files.contains_key(stock) && fallback.files.contains_key("client.luau"));
+        let map: serde_json::Value = serde_json::from_str(&fallback.files[map]).unwrap();
+        assert_eq!(map["objects"].as_array().unwrap().len(), 1);
+        assert_eq!(map["objects"][0]["model"], "0x0000000000000002");
+    }
+
+    #[test]
     fn a_named_model_is_its_donors_model() {
         let text = r#"{"version":1,"name":"my_bench","parts":[
             {"corners":[[0,0,0,0,0,1],[1.5,0,0,0,0,1],[0,1.5,3,0,0,1]],"faces":[[0,1,2]]}]}"#;
