@@ -667,6 +667,17 @@ fn invoking_resource_and_resource_state_track_cross_resource_exports() {
             assert(GetInvokingResource() == 'mid')
             error('self boom')
         end)
+        exports('thread_now', function()
+            local outer_before = GetInvokingResource()
+            local inside_thread, self_in_thread, deeper_in_thread
+            Citizen.CreateThreadNow(function()
+                inside_thread = GetInvokingResource()
+                self_in_thread = exports.mid:reentered()
+                deeper_in_thread = exports.core:who()
+            end)
+            local outer_after = GetInvokingResource()
+            return outer_before, inside_thread == nil, self_in_thread, deeper_in_thread, outer_after
+        end)
         exports('bounce', function() return GetInvokingResource(), exports.core:who(), GetInvokingResource() end)
         "#,
     );
@@ -729,6 +740,12 @@ fn invoking_resource_and_resource_state_track_cross_resource_exports() {
     assert_eq!(
         app.eval("return { exports.mid:bounce() }").unwrap(),
         json!(["app", "mid", "app"])
+    );
+    // An unrelated coroutine started immediately via CreateThreadNow inside a
+    // cross-resource export must not inherit the outer cross-resource caller.
+    assert_eq!(
+        app.eval("return { exports.mid:thread_now() }").unwrap(),
+        json!(["app", true, "mid", "mid", "app"])
     );
     // Self-export that waits keeps its caller context only on its own coroutine.
     app.eval(

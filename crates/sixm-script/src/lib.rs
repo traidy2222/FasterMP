@@ -835,8 +835,8 @@ struct CallsState {
     running: RefCell<std::collections::BTreeMap<String, std::rc::Weak<Vm>>>,
     /// Calls between resources now waiting for their answer.
     depth: Cell<u32>,
-    /// Active cross-resource `(caller, callee)` stack for `GetInvokingResource()`.
-    invokers: RefCell<Vec<(String, String)>>,
+    /// Active cross-resource `(caller, callee, callee_thread)` stack for `GetInvokingResource()`.
+    invokers: RefCell<Vec<(String, String, usize)>>,
 }
 
 /// One call's place in [`CallsState::depth`], given back however it ends.
@@ -848,7 +848,7 @@ impl Drop for InCall<'_> {
     }
 }
 
-struct InInvoker<'a>(&'a RefCell<Vec<(String, String)>>);
+struct InInvoker<'a>(&'a RefCell<Vec<(String, String, usize)>>);
 
 impl Drop for InInvoker<'_> {
     fn drop(&mut self) {
@@ -880,14 +880,14 @@ impl Calls {
             .is_some()
     }
 
-    /// The resource currently calling into `callee` via an export, and the
-    /// current cross-resource call stack depth.
-    pub fn invoker_for(&self, callee: &str) -> (Option<String>, u32) {
+    /// The resource currently calling into `callee` on `thread` via an export,
+    /// and the current cross-resource call stack depth.
+    pub fn invoker_for(&self, callee: &str, thread: usize) -> (Option<String>, u32) {
         let stack = self.0.invokers.borrow();
         let caller = stack
             .last()
-            .filter(|(_, target)| target == callee)
-            .map(|(from, _)| from.clone());
+            .filter(|(_, target, target_thread)| target == callee && *target_thread == thread)
+            .map(|(from, _, _)| from.clone());
         (caller, stack.len() as u32)
     }
 
@@ -923,10 +923,11 @@ impl Calls {
         }
         depth.set(depth.get() + 1);
         let _in_call = InCall(depth);
+        let callee_thread = callee.lua.current_thread().to_pointer() as usize;
         self.0
             .invokers
             .borrow_mut()
-            .push((caller.to_owned(), resource.to_owned()));
+            .push((caller.to_owned(), resource.to_owned(), callee_thread));
         let _in_invoker = InInvoker(&self.0.invokers);
         let results = callee.call_provided(name, &args, until)?;
         let mut out = MultiValue::new();
