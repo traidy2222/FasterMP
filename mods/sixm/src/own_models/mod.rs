@@ -685,8 +685,9 @@ fn fit_bounds(m: &larp_mod_api::Mod, a: &dyn Live) {
 }
 
 /// Grows model `key`'s boxes around its grown parts now ([`bounds`]), if it has any.
-pub(crate) fn fit_model(m: &larp_mod_api::Mod, key: u64) {
-    let Some(a) = STATE.lock().unwrap_or_else(|e| e.into_inner()).active.clone() else { return };
+/// Whether the model has grown parts (its collision then comes from their shape).
+pub(crate) fn fit_model(m: &larp_mod_api::Mod, key: u64) -> bool {
+    let Some(a) = STATE.lock().unwrap_or_else(|e| e.into_inner()).active.clone() else { return false };
     let shapes = a.shapes();
     if let Some(base) = (!shapes.is_empty()).then(crate::pool::title_at_hand).flatten() {
         let f = bounds::fit(base, key, &shapes);
@@ -701,12 +702,16 @@ pub(crate) fn fit_model(m: &larp_mod_api::Mod, key: u64) {
                 Err(why) => m.log(&format!("models: {key:016x} {why}")),
             }
         }
+        return f.parts > 0;
     }
+    false
 }
 
 /// A stock model a map file places solid gets collision from its own parts' boxes before its first
 /// object ([`bounds::stock_pieces`]): placed objects have none otherwise. A grown model got its
-/// own from its shape in [`fit_model`] already, and one with collision of its own keeps it. Tried
+/// own from its shape in [`fit_model`] (never call this for one: other boxes would replace its
+/// shape's), and one with collision of its own keeps it. Only the boxes the game already keeps are
+/// read (at most 64 models of 256 parts): nothing is sampled or built on the game's thread. Tried
 /// once per model a run; the outcome is logged once.
 pub(crate) fn solid_stock(m: &larp_mod_api::Mod, key: u64) {
     static TRIED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
