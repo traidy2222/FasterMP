@@ -54,9 +54,10 @@ pub(super) fn valid(name: &str) -> bool {
 }
 
 /// A donor handed out: to which resource, for which name, and whether that resource runs it now.
-/// One a resource gave up (it stopped, or a restart left it out) stays with it, not running, until
-/// the server restarts: players who were there may still have its old shape on that donor, and
-/// a server restart is when every one of them joins again. The resource gets it back if it asks.
+/// One a model gave up (its resource stopped, or a restart left it out or renamed it) stays with
+/// that resource and name, not running, until the server restarts: players who were there may
+/// still have its old shape on that donor, and a server restart is when every one of them joins
+/// again. Only the same model of the same resource gets it back.
 #[derive(Clone, Debug, PartialEq)]
 struct Held {
     resource: String,
@@ -105,8 +106,8 @@ pub(super) fn release(resource: &str) {
 }
 
 /// Donors for `resource`'s named shapes (name, box), in order: each the nearest box among those
-/// no other resource holds (its own, running or given up, are given back first by name). Nothing
-/// is taken here: the start that succeeds commits the picks ([`commit`]).
+/// held for no other model (a model's own, running or given up, is given back first by name).
+/// Nothing is taken here: the start that succeeds commits the picks ([`commit`]).
 pub(super) fn assign(resource: &str, shapes: &[(String, ([f32; 3], [f32; 3]))]) -> Result<Vec<&'static Donor>, String> {
     assign_from(table(), &book(), resource, shapes)
 }
@@ -119,11 +120,13 @@ fn assign_from<'a>(
 ) -> Result<Vec<&'a Donor>, String> {
     let before: BTreeMap<String, u64> =
         book.iter().filter(|(_, h)| h.resource == resource).map(|(k, h)| (h.name.clone(), *k)).collect();
-    let others = |k: u64| book.get(&k).is_some_and(|h| h.resource != resource);
+    // A donor is kept for one model of one resource: another resource, or another name in the
+    // same one (a rename), never gets it while the server runs.
+    let others = |k: u64, name: &str| book.get(&k).is_some_and(|h| h.resource != resource || h.name != name);
     let mut out = Vec::new();
     let mut mine = Vec::new();
     for (name, shape) in shapes {
-        let free = |d: &&Donor| !others(d.key()) && !mine.contains(&d.key());
+        let free = |d: &&Donor| !others(d.key(), name) && !mine.contains(&d.key());
         // The donor it had, if still free: a restart changes nothing.
         let again = before.get(name).and_then(|k| table.iter().filter(free).find(|d| d.key() == *k));
         let best = again.or_else(|| {
@@ -133,7 +136,7 @@ fn assign_from<'a>(
             })
         });
         let Some(d) = best else {
-            let resting = book.values().filter(|h| !h.running && h.resource != resource).count();
+            let resting = book.values().filter(|h| !h.running).count();
             return Err(format!(
                 "no free donor left for model {name:?} ({} in the table, {resting} kept for stopped resources until the server restarts)",
                 table.len()
@@ -215,9 +218,29 @@ mod tests {
         assert_eq!(start(&t, &mut book, "r2", &[("z".into(), bx(1.8))]).unwrap(), ["0x00000000000000c3"]);
         let e = start(&t, &mut book, "r3", &[("y".into(), bx(1.8))]).unwrap_err();
         assert!(e.contains("2 kept for stopped resources until the server restarts"), "{e}");
-        // r1 comes back: it gets its own again, by name.
+        // r1 comes back: each model gets its own again, by name.
         assert_eq!(start(&t, &mut book, "r1", &[("b".into(), bx(0.4)), ("a".into(), bx(1.8))]).unwrap(),
             ["0x00000000000000a1", "0x00000000000000b2"]);
+    }
+
+    #[test]
+    fn a_renamed_model_gets_another_donor_not_the_old_names() {
+        let t = test_table();
+        let mut book = BTreeMap::new();
+        assert_eq!(start(&t, &mut book, "r1", &[("bench".into(), bx(1.8))]).unwrap(), ["0x00000000000000b2"]);
+        // Renamed in a restart of the same resource: players may still show bench on b2.
+        assert_eq!(start(&t, &mut book, "r1", &[("seat".into(), bx(1.8))]).unwrap(), ["0x00000000000000c3"]);
+        // Two models swapping names in one restart don't swap donors either.
+        let mut book = BTreeMap::new();
+        start(&t, &mut book, "r1", &[("a".into(), bx(1.8)), ("b".into(), bx(8.))]).unwrap();
+        let e = start(&t, &mut book, "r1", &[("b".into(), bx(1.8)), ("a".into(), bx(8.)), ("c".into(), bx(1.))]);
+        assert_eq!(e.unwrap(), ["0x00000000000000c3", "0x00000000000000b2", "0x00000000000000a1"],
+            "each keeps its donor by name");
+        // The old name, back again, gets its donor back.
+        let mut book = BTreeMap::new();
+        start(&t, &mut book, "r1", &[("bench".into(), bx(1.8))]).unwrap();
+        start(&t, &mut book, "r1", &[("seat".into(), bx(1.8))]).unwrap();
+        assert_eq!(start(&t, &mut book, "r1", &[("bench".into(), bx(1.8))]).unwrap(), ["0x00000000000000b2"]);
     }
 
     fn given_in(book: &Book, r: &str) -> Vec<u64> {
