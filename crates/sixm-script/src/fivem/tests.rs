@@ -1167,9 +1167,13 @@ fn game_calls_go_through_sixms_own_functions() {
         vm.eval("local b = GetFirstBlipInfoId(8) return { b, DoesBlipExist(b), GetBlipInfoIdCoord(b), IsWaypointActive() }").unwrap(),
         json!([0x7ffffff8, true, {"x": 10, "y": 20, "z": 30}, true])
     );
+    assert_eq!(vm.eval("return { GetBlipInfoIdCoord(6).x, (pcall(GetBlipInfoIdCoord, 5)) }").unwrap(), json!([0, false]));
     vm.load("t", "RemoveBlip(GetFirstBlipInfoId(8)) RemoveBlip(5)").unwrap();
     assert_eq!(logged(&said), vec![("map.waypoint".into(), vec![]), ("RemoveBlip".into(), vec![json!(5)])]);
-    assert_eq!(vm.fivem_missing(["SetEntityCoords(a) GetSelectedPedWeapon(a) IsControlJustPressed(0, 38) CreateVehicle(a)"].into_iter()), ["CreateVehicle"]);
+    assert_eq!(
+        vm.fivem_missing(["SetEntityCoords(a) GetSelectedPedWeapon(a) IsControlJustPressed(0, 38) CreateVehicle(a) IsModelValid(m)"].into_iter()),
+        ["CreateVehicle", "IsModelValid"]
+    );
 }
 
 /// A control is the key GTA V gives it on a keyboard: pressed, held and let

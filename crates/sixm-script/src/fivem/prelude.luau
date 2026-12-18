@@ -1138,13 +1138,13 @@ do
     end
 
     -- Loading a model, an animation or a texture is the game's business here:
-    -- what a script waits for is there at once, so `while not HasModelLoaded`
-    -- ends. What the script then does with it is checked as usual.
+    -- a script's wait for a load ends at once. Whether a model or a set of
+    -- animations exists isn't known, so IsModelValid and its kin stay missing,
+    -- and the calls that use one are checked as usual.
     local function no() end
     local function yes() return true end
-    RequestModel, SetModelAsNoLongerNeeded = no, no
-    HasModelLoaded, IsModelValid, IsModelInCdimage = yes, yes, yes
-    RequestAnimDict, RemoveAnimDict, HasAnimDictLoaded, DoesAnimDictExist = no, no, yes, yes
+    RequestModel, SetModelAsNoLongerNeeded, HasModelLoaded = no, no, yes
+    RequestAnimDict, RemoveAnimDict, HasAnimDictLoaded = no, no, yes
     RequestStreamedTextureDict, SetStreamedTextureDictAsNoLongerNeeded, HasStreamedTextureDictLoaded = no, no, yes
 
     if sixm_input then
@@ -1404,8 +1404,15 @@ do
         function GetFirstBlipInfoId(sprite)
             return if tonumber(sprite) == 8 and sixm_waypoint() ~= nil then WAYPOINT else 0
         end
+        -- Only the waypoint's place is known: another blip that exists is an
+        -- error, not the origin. One that doesn't is the zero vector, as in FiveM.
         function GetBlipInfoIdCoord(blip)
-            if blip ~= WAYPOINT then return vector3(0, 0, 0) end
+            if blip ~= WAYPOINT then
+                if blip_exists and blip_exists(blip) then
+                    error("GetBlipInfoIdCoord: sixm knows the place of the waypoint's blip only", 2)
+                end
+                return vector3(0, 0, 0)
+            end
             local x, y, z = sixm_waypoint()
             return vector3(x or 0, y or 0, z or 0)
         end

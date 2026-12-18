@@ -909,15 +909,12 @@ Made from FasterMP's own client functions, with their limits. The ones that chan
 | `SetWaypointOff` | none | Void. `map.waypoint()`. | `SetWaypointOff()` |
 | `IsWaypointActive` | none | Boolean: `waypoint()` gives a point. | `IsWaypointActive()` |
 | `GetFirstBlipInfoId` | `sprite` | For sprite 8, a handle standing for the waypoint while there is one; otherwise 0. `DoesBlipExist` and `RemoveBlip` (takes the waypoint off) know it. | `local b = GetFirstBlipInfoId(8)` |
-| `GetBlipInfoIdCoord` | `blip` | The waypoint's vector3 from `waypoint()` for its handle, else a zero vector. | `GetBlipInfoIdCoord(GetFirstBlipInfoId(8))` |
+| `GetBlipInfoIdCoord` | `blip` | The waypoint's vector3 from `waypoint()` for its handle. Another blip that exists raises (its place isn't known here); one that doesn't gives a zero vector. | `GetBlipInfoIdCoord(GetFirstBlipInfoId(8))` |
 | `RequestModel` | `m` | Void, does nothing: a model is there when asked for. | `RequestModel(m)` |
-| `HasModelLoaded` | `m` | Always true, so a script's wait for a load ends. What it does next is checked as usual. | `while not HasModelLoaded(m) do Wait(0) end` |
-| `IsModelValid` | `m` | Always true. | `IsModelValid(m)` |
-| `IsModelInCdimage` | `m` | Always true. | `IsModelInCdimage(m)` |
+| `HasModelLoaded` | `m` | Always true, so a script's wait for a load ends. Whether the model exists isn't known: `IsModelValid` and `IsModelInCdimage` stay missing, and what the script does with the model is checked as usual. | `while not HasModelLoaded(m) do Wait(0) end` |
 | `SetModelAsNoLongerNeeded` | `m` | Void, does nothing. | `SetModelAsNoLongerNeeded(m)` |
 | `RequestAnimDict` | `name` | Void, does nothing. | `RequestAnimDict(name)` |
 | `HasAnimDictLoaded` | `name` | Always true. | `HasAnimDictLoaded(name)` |
-| `DoesAnimDictExist` | `name` | Always true. | `DoesAnimDictExist(name)` |
 | `RemoveAnimDict` | `name` | Void, does nothing. | `RemoveAnimDict(name)` |
 | `RequestStreamedTextureDict` | `name` | Void, does nothing. | `RequestStreamedTextureDict(name)` |
 | `HasStreamedTextureDictLoaded` | `name` | Always true. | `HasStreamedTextureDictLoaded(name)` |

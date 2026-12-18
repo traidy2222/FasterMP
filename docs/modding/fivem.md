@@ -56,7 +56,7 @@ Before you start, some scripts won't work whatever you do:
 | Your own character | `SetEntityCoords`, `SetPedIntoVehicle`, `TaskLeaveVehicle`, `SetEntityHealth`, `NetworkResurrectLocalPlayer`, `GetSelectedPedWeapon`, `RemoveWeaponFromPed`, the ammo ones and their kin, for `PlayerPedId()` only, made from FasterMP's functions in section 3. A seat only in a car the server shares |
 | The map | `RequestIpl` and its kin, `SetNewWaypoint`, `SetWaypointOff`, `IsWaypointActive`, and the waypoint as `GetFirstBlipInfoId(8)` |
 | Controls | `IsControlJustPressed` and its kin: the key GTA V gives the control on a keyboard, so `38` is `E`. Mouse controls are never pressed. `DisableControlAction` for jump, enter, attack, aim, punches and the weapon wheel |
-| Loading | `RequestModel`, `HasModelLoaded` and the animation and texture ones: loaded at once, so waits end |
+| Loading | `RequestModel`, `HasModelLoaded` and the animation and texture loads: loaded at once, so waits end. `IsModelValid` and `IsModelInCdimage` aren't here: whether a model exists isn't known |
 | A shared car's ID | `VehToNet`, `NetworkGetNetworkIdFromEntity` and `NetToVeh`, `NetworkGetEntityFromNetworkId`: the object ID the server uses, and back. 0 for a street car or one not bound here |
 
 Some answers are fixed: `GetPlayerEndpoint` is empty, a
