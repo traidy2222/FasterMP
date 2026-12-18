@@ -112,6 +112,90 @@ mod tests {
     }
 
     #[test]
+    fn npc_pose_order_is_negotiated_per_observer() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let opts = server::ServerOptions {
+            bind: (std::net::Ipv4Addr::LOCALHOST, 0).into(),
+            ..Default::default()
+        };
+        let host = rt.block_on(server::start(opts, |_| {})).unwrap();
+        let join = |name, bits| {
+            Client::connect_with_mod_bits(
+                &host.addr.to_string(),
+                name,
+                Identity::generate().unwrap(),
+                bits,
+            )
+            .unwrap()
+        };
+        let sender = join("sender", world::offer());
+        let modern = join("modern", world::offer());
+        let legacy = join("legacy", world::offer_without(world::ORDERED_NPC_POSE));
+        until(|| [&sender, &modern, &legacy].iter().all(|c| c.view().players.len() == 2));
+        let mut seq = 1u32;
+        until(|| {
+            for (c, x) in [(&sender, 0.0), (&modern, 0.0), (&legacy, 50.0)] {
+                c.send_state(PlayerState {
+                    seq,
+                    pos: [x, 0.0, 0.0],
+                    health: 100,
+                    ..Default::default()
+                });
+            }
+            seq += 1;
+            sender.view().states.len() == 2 && modern.view().states.len() == 2
+        });
+        sender.share(ObjectKind::Ped, 42, [0.; 3], 0., 1);
+        until(|| modern.view().objects.len() == 1 && legacy.view().objects.len() == 1);
+        sender.send_object_pose(
+            *modern.view().objects.keys().next().unwrap(),
+            901,
+            vec![8, 9],
+        );
+        let oid = *modern.view().objects.keys().next().unwrap();
+        until(|| {
+            modern.view().object_poses.contains_key(&oid)
+                && legacy.view().object_poses.contains_key(&oid)
+        });
+        for (c, expected) in [(&modern, 1), (&legacy, 901)] {
+            let v = c.view();
+            let (seq, bytes, _) = &v.object_poses[&oid];
+            assert_eq!((*seq, bytes.as_ref()), (expected, &[8u8, 9][..]));
+        }
+
+        // Hand off ownership to `modern` via cull and send a lower sender sequence (1 < 901).
+        let modern_id = id_of(&modern);
+        sender.culled_object(oid);
+        until(|| {
+            [&sender, &modern, &legacy].iter().all(|c| {
+                c.view()
+                    .objects
+                    .get(&oid)
+                    .is_some_and(|o| o.owner == modern_id)
+            })
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        modern.send_object_pose(oid, 1, vec![3, 4]);
+        until(|| {
+            sender
+                .view()
+                .object_poses
+                .get(&oid)
+                .is_some_and(|(_, b, _)| b.as_ref() == [3u8, 4])
+                && legacy
+                    .view()
+                    .object_poses
+                    .get(&oid)
+                    .is_some_and(|(_, b, _)| b.as_ref() == [3u8, 4])
+        });
+        for (c, expected) in [(&sender, 2), (&legacy, 1)] {
+            let v = c.view();
+            let (seq, bytes, _) = &v.object_poses[&oid];
+            assert_eq!((*seq, bytes.as_ref()), (expected, &[3u8, 4][..]));
+        }
+    }
+
+    #[test]
     fn old_build_gets_one_private_notice_or_a_refusal_before_welcome() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let (logs, lines) = std::sync::mpsc::channel();

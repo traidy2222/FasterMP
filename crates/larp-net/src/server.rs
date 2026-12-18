@@ -857,6 +857,28 @@ impl ObjectRelay {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct PoseRelay {
+    last: Option<((u32, u32, usize), u32, Instant)>,
+    output: u32,
+}
+
+impl PoseRelay {
+    pub(crate) fn accept(&mut self, source: (u32, u32, usize), seq: u32, now: Instant) -> Option<u32> {
+        if let Some((previous, last, at)) = self.last {
+            let step = seq.wrapping_sub(last);
+            if previous == source && (step == 0 || step >= 1 << 31)
+                && now.saturating_duration_since(at) < Duration::from_secs(1)
+            {
+                return None;
+            }
+        }
+        self.last = Some((source, seq, now));
+        self.output = self.output.wrapping_add(1);
+        Some(self.output)
+    }
+}
+
 struct Hub {
     /// [`ServerOptions::console`].
     console: crate::proto::ConsoleAccess,
@@ -915,6 +937,7 @@ struct Hub {
     /// handed it back ([`CULL_BLOCK`]).
     cull_blocks: HashMap<u32, Vec<(u32, Instant)>>,
     object_relays: BTreeMap<u32, ObjectRelay>,
+    pose_relays: BTreeMap<u32, PoseRelay>,
     script_looks: VecDeque<u32>,
     script_looks_sent: Instant,
     /// Zones whose games share none of their own people, traffic and parked
@@ -1224,6 +1247,7 @@ impl Hub {
         self.script_cars.remove(&id);
         self.grants.remove(&id);
         self.object_relays.remove(&id);
+        self.pose_relays.remove(&id);
         self.script_looks.retain(|queued| *queued != id);
         self.cull_blocks.remove(&id);
         self.objects.remove(&id)
@@ -1463,7 +1487,7 @@ impl Hub {
     /// Who gets a body pose, come now, of `thing` at `at` (player `but`, or a
     /// ped they run).
     /// `beat`: a still player's heartbeat ([`crate::idle`]), not thinned again.
-    fn pose_audience(&mut self, thing: Thing, at: [f32; 3], but: u32, beat: bool) -> Vec<(Outbox, bool)> {
+    fn pose_audience(&mut self, thing: Thing, at: [f32; 3], but: u32, beat: bool) -> Vec<(Outbox, u32)> {
         let (zone, now) = (self.zone_of(but), Instant::now());
         self.rank_feeds(now);
         self.peers
@@ -1471,7 +1495,7 @@ impl Hub {
             .filter(|(id, p)| **id != but && p.zone == zone)
             .filter_map(|(_, p)| {
                 let d = p.pos.map(|q| dist(q, at));
-                p.feed.pose(thing, d, now, beat).then(|| (p.out.clone(), p.mod_bits & crate::world::COMPACT_POSE != 0))
+                p.feed.pose(thing, d, now, beat).then(|| (p.out.clone(), p.mod_bits))
             })
             .collect()
     }
@@ -2859,6 +2883,7 @@ pub async fn start_with_rules(options: ServerOptions, file: Option<std::path::Pa
         objects: BTreeMap::new(),
         cull_blocks: HashMap::new(),
         object_relays: BTreeMap::new(),
+        pose_relays: BTreeMap::new(),
         script_looks: VecDeque::new(),
         script_looks_sent: Instant::now(),
         quiet_zones: Default::default(),
@@ -5376,28 +5401,38 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                         };
                         if others.is_empty() { continue; }
                         let original = bytes::Bytes::from(crate::proto::encode_pose(id, seq, pose));
-                        let compact = if others.iter().any(|(_, enabled)| *enabled) {
+                        let compact = if others.iter().any(|(_, bits)| bits & crate::world::COMPACT_POSE != 0) {
                             crate::compact_pose::pack(&original)
                         } else { None };
-                        for (o, enabled) in others {
-                            let packet = if enabled { compact.as_ref().unwrap_or(&original) } else { &original };
+                        for (o, bits) in others {
+                            let packet = if bits & crate::world::COMPACT_POSE != 0 { compact.as_ref().unwrap_or(&original) } else { &original };
                             o.send(Kind::Pose(Thing::Player(id)), packet.clone());
                         }
                     }
                 }
                 Ok(bytes) if crate::proto::decode_object_pose(&bytes).is_some() => {
-                    if let Some((oid, _, _)) = crate::proto::decode_object_pose(&bytes) {
-                        let others = {
+                    if let Some((oid, seq, pose)) = crate::proto::decode_object_pose(&bytes) {
+                        let (others, ordered) = {
                             let mut h = hub(&shared);
                             if !h.peers.get(&id).is_some_and(|p| p.conn.stable_id() == conn.stable_id()) {
                                 continue;
                             }
-                            let Some(at) = h.objects.get(&oid).filter(|o| o.kind == ObjectKind::Ped && o.owner == id).map(|o| o.pos)
+                            let Some((at, epoch)) = h.objects.get(&oid).filter(|o| o.kind == ObjectKind::Ped && o.owner == id).map(|o| (o.pos, o.owner_epoch))
                                 else { continue };
-                            h.pose_audience(Thing::Object(oid), at, id, false)
+                            let ordered = h.pose_relays.entry(oid).or_default()
+                                .accept((id, epoch, conn.stable_id()), seq, Instant::now());
+                            (h.pose_audience(Thing::Object(oid), at, id, false), ordered)
                         };
-                        for (o, _) in others {
-                            o.send(Kind::Pose(Thing::Object(oid)), bytes.clone());
+                        // Keep the original datagram for legacy observers. Encode at most once.
+                        let mut packet = None;
+                        for (o, bits) in others {
+                            let data = if bits & crate::world::ORDERED_NPC_POSE != 0 {
+                                let Some(next) = ordered else { continue };
+                                packet.get_or_insert_with(|| bytes::Bytes::from(
+                                    crate::proto::encode_object_pose(oid, next, pose)
+                                )).clone()
+                            } else { bytes.clone() };
+                            o.send(Kind::Pose(Thing::Object(oid)), data);
                         }
                     }
                 }
