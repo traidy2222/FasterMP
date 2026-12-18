@@ -12,6 +12,9 @@ zone or `/w #12 hello` for player 12. Whispers still pass through the server.
 To see each player's ID by their name in chat (`Ann #5: hello`), tick
 **Settings > Players > Show player IDs in chat** while on a server. It's
 off at first, saved, and shows at once, on lines already there too.
+To star swearing out of chat (`what the f***`, slurs as stars), turn on
+**Settings > General > Filter swear words** (also under **Players**). Only
+your screen changes: others see what was typed.
 
 Press **Backtick** to toggle the player list or use `/roster`. Find your
 friend's number. On a server with levels (the `online` game mode), each
@@ -133,6 +136,8 @@ the gesture starts once both players are ready. The kiss ends on its own.
 For **Hold hands and follow**, the person who sent the request leads. The other
 player walks alongside automatically and can steer manually. Either player can
 press **Backspace** or **B** to stop. Moving too far apart also ends the gesture.
+To stop others asking you, turn off **Let players ask me for gestures** in
+**Settings > General**: their asks are then declined without a prompt.
 Both clients and the server need support for these interactions.
 
 ### Barber shops and salons
@@ -184,7 +189,6 @@ and press the D-pad direction. A dash means no default.
 | `page_up` | Previous page or tab | Page Up | LB |
 | `page_down` | Next page or tab | Page Down | RB |
 | `hotmic` | Hot mic on or off | — | — |
-| `voicemap` | Voice range map: who is around you and inside your voice range | F11 | — |
 
 On a fresh Neo launcher profile, use **Home** for the browser and **F8**
 for the console. In the console, type a command such as `players` and
