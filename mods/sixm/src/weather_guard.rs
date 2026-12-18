@@ -36,7 +36,7 @@ pub fn set_on(m: &Mod, on: bool) -> Result<String, String> {
 /// The weather the server asked for and FasterMP applied, with what the game
 /// read back after the last set. The target is kept even when that read
 /// failed, so the guard can still repair it.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Target {
     pub weather: u32,
     /// The game's reading right after our last set; `None` until one worked.
