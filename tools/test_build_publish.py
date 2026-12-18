@@ -45,6 +45,9 @@ MARK = "<!-- fastermp-test-build"
 FILES = {"sixm.dll", "sixm_host.dll", "sixm-server.exe", "README.txt", "test-install.bat", "build.txt"}
 MOST_BYTES = 256 * 1024 * 1024
 PURPLE = 9133302
+# Whose comment holds the approval. The pull request's author can't edit it. Another login only to
+# try this script by hand.
+BOT = os.environ.get("TEST_BUILD_BOT") or "github-actions[bot]"
 
 
 def tag(pr: int) -> str:
@@ -221,7 +224,7 @@ def api(path: str, *args: str) -> object:
 def bot_comment(repo: str, n: int) -> dict | None:
     for page in json.loads(gh("api", "--paginate", "--slurp", f"repos/{repo}/issues/{n}/comments").stdout):
         for c in page:
-            if (c.get("user") or {}).get("login") == "github-actions[bot]" and MARK in (c.get("body") or ""):
+            if (c.get("user") or {}).get("login") == BOT and MARK in (c.get("body") or ""):
                 return c
     return None
 
