@@ -81,6 +81,7 @@ struct Row {
     n: usize,
     f: [u8; 5],
     bx: Option<([f32; 3], [f32; 3])>,
+    slot: Option<(u8, u32)>,
 }
 pub(super) struct Watch {
     start: Instant,
@@ -138,6 +139,9 @@ impl Watch {
             if let Some((lo, hi)) = x.bx {
                 write!(file, " box {:.3},{:.3},{:.3} {:.3},{:.3},{:.3}", lo[0], lo[1], lo[2], hi[0], hi[1], hi[2])?
             }
+            if let Some((kind, slot)) = x.slot {
+                write!(file, " slot {kind}:{slot}")?
+            }
             writeln!(file)?;
         }
         Ok(())
@@ -172,6 +176,7 @@ impl See for Watch {
                 n,
                 f,
                 bx: super::swaps::bounds(b, n),
+                slot: super::slots::loading(),
             });
         }
     }

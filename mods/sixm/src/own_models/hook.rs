@@ -744,6 +744,9 @@ fn change(how: impl FnOnce(&mut Work)) -> Result<(), String> {
         let base = base()?;
         page = hook(base + SITE_AT, base + MAKE_AT)
             .map_err(|e| format!("the game is found, but its code here is not the build own models are for ({e})"))?;
+        // Which slot a buffer is for: not needed for what works today, so a refusal only shows
+        // as `places=None` in `models`.
+        let _ = super::slots::hook(base);
         // A copy before this one cleared its own on unload.
         give(page, false);
         PAGE.store(page, Ordering::Release);

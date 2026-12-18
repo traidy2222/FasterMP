@@ -8,6 +8,7 @@ mod collision;
 mod format;
 mod grow;
 mod hook;
+mod slots;
 mod swaps;
 mod watch;
 
@@ -494,7 +495,7 @@ pub(super) fn command(m: &larp_mod_api::Mod, line: &str) -> Result<String, Strin
     match cmd {
         Command::Status => {
             return Ok(format!(
-                "models {} watch={} collision={} ({} model(s)) {:?} {}{}",
+                "models {} watch={} collision={} ({} model(s)) {:?} places={:?} {}{}",
                 match (&s.active, s.from_server) {
                     (Some(_), true) => "on (the server's)",
                     (Some(_), false) => "on (yours)",
@@ -504,6 +505,7 @@ pub(super) fn command(m: &larp_mod_api::Mod, line: &str) -> Result<String, Strin
                 if collision::ON.load(Relaxed) { "on" } else { "off" },
                 collision::count(),
                 hook::counts(),
+                slots::placed(),
                 s.active.as_ref().map(|x| x.status()).unwrap_or_default(),
                 served(&s)
             ));
@@ -522,6 +524,23 @@ pub(super) fn command(m: &larp_mod_api::Mod, line: &str) -> Result<String, Strin
             return Ok("off for future loads".into());
         }
         Command::Find(_) => return Err("no proven name mapping; use models watch".into()),
+        Command::Registered => {
+            let base = crate::pool::title_at_hand().ok_or("the game isn't found")?;
+            let all = slots::registered(base);
+            let dir = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("no LOCALAPPDATA")?)
+                .join("larp/mods-data/sixm/models");
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            let path = dir.join("registered.txt");
+            let text: String = all.iter().map(|(k, kind, slot)| format!("{k:016x} {kind} {slot}\n")).collect();
+            std::fs::write(&path, text).map_err(|e| e.to_string())?;
+            return Ok(format!("{} models with a shape slot written to models/registered.txt", all.len()));
+        }
+        Command::Slot(key) => {
+            let base = crate::pool::title_at_hand().ok_or("the game isn't found")?;
+            return slots::slot_of(base, key)
+                .map(|(kind, slot)| format!("model {key:#018x}: store kind {kind}, slot {slot}"))
+                .ok_or_else(|| format!("model {key:#018x}: not in the model store"));
+        }
         Command::Collision(on) => {
             collision::ON.store(on, Release);
             return Ok(format!("collision from shapes {} for models not done yet", if on { "on" } else { "off" }));
@@ -882,6 +901,7 @@ pub(super) fn stop() {
     // With the callback disabled, WORK empty and all previous users drained,
     // a timeout here can only concern the permanent pass-through stub.
     let _stub_idle = hook::stop();
+    slots::unhook();
 }
 
 /// The maker for now (no maker tool yet): `OWN_MODELS_DIR=<folder with targets.json> cargo test -p sixm

@@ -10,13 +10,15 @@ pub enum Command<'a> {
     Server(bool),
     Grow(bool),
     Collision(bool),
+    Slot(u64),
+    Registered,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Seconds(pub(super) u16);
 
 pub fn parse(line: &str) -> Result<Command<'_>, &'static str> {
-    const USAGE: &str = "models [status | on | off | server on|off | grow on|off | collision on|off | find <model> | watch <1..300>]";
+    const USAGE: &str = "models [status | on | off | server on|off | grow on|off | collision on|off | find <model> | watch <1..300> | slot <0x model key> | registered]";
     if line.len() > 128 || line.bytes().any(|b| !b.is_ascii_graphic() && b != b' ') {
         return Err(USAGE);
     }
@@ -40,6 +42,13 @@ pub fn parse(line: &str) -> Result<Command<'_>, &'static str> {
         {
             Ok(Command::Find(name))
         }
+        (Some("registered"), None, None) => Ok(Command::Registered),
+        (Some("slot"), Some(k), None) => k
+            .strip_prefix("0x")
+            .filter(|h| (1..=16).contains(&h.len()))
+            .and_then(|h| u64::from_str_radix(h, 16).ok())
+            .map(Command::Slot)
+            .ok_or(USAGE),
         (Some("watch"), Some(n), None) if n.bytes().all(|b| b.is_ascii_digit()) => {
             let seconds = n.parse::<u16>().map_err(|_| USAGE)?;
             if !(1..=300).contains(&seconds) {
