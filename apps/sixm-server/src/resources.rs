@@ -80,6 +80,7 @@ use sixm_script::{Json, Limits, Vm, to_json};
 mod fivem;
 mod maps;
 mod models;
+mod names;
 
 mod registry;
 mod places;
@@ -607,8 +608,9 @@ fn client_bundle(
     convars: &BTreeMap<String, String>,
 ) -> Result<Bundle, String> {
     use sixm_script::nui;
-    let mut files = maps::load(dir, manifest)?;
-    files.extend(models::load(dir, manifest)?);
+    let (models, names) = models::load(name, dir, manifest)?;
+    let mut files = maps::load(dir, manifest, &names)?;
+    files.extend(models);
     if manifest.files.iter().chain(&manifest.client_scripts).chain(&manifest.ui_page)
         .any(|p| larp_net::streams::reserved(p)) {
         return Err("stream/ is reserved for binary data".into());
