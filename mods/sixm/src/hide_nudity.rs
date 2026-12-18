@@ -90,9 +90,12 @@ pub(crate) fn tick(m: &Mod) {
     crate::outfit::cover_tick(m, &peds, &skip);
 }
 
-/// FasterMP unloading: everyone as they were.
+/// FasterMP unloading: everyone as they were. Queued applies are cancelled
+/// and the filter's session ended before the last pass, so nothing lent can
+/// go on after it.
 pub(crate) fn unload(m: &Mod) {
-    let _ = crate::outfit::cover_undo(m);
+    crate::outfit::clear_queue();
+    crate::outfit::cover_unload(m);
 }
 
 /// For the `nudity` command.

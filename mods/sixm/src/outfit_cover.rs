@@ -331,6 +331,8 @@ struct Cover {
     later: HashMap<Guid, Instant>,
     /// Why someone nude isn't dressed yet, for the `nudity` command.
     waiting: HashMap<Guid, &'static str>,
+    /// The filter's session ended (FasterMP unloading): nothing more is lent.
+    closed: bool,
 }
 
 static COVER: LazyLock<Mutex<Cover>> = LazyLock::new(Default::default);
@@ -387,6 +389,9 @@ pub(crate) fn tick(m: &Mod, peds: &[Guid], skip: &[Guid]) {
     let Some(b) = base() else { return };
     let now = Instant::now();
     let mut c = cover();
+    if c.closed {
+        return;
+    }
     c.dressed.retain(|g, _| peds.contains(g));
     c.later.retain(|g, at| peds.contains(g) && *at > now);
     c.waiting.retain(|g, _| peds.contains(g));
@@ -552,10 +557,26 @@ fn take_off(m: &Mod, ped: Guid, item: u32) {
     let _ = m.call(n::_REMOVE_CLOTHING_ITEM_FROM_PED, &Args::new().guid(ped).hash(item));
 }
 
-/// Everything put on here taken off again (the setting turned off, or
-/// FasterMP unloading). A piece is forgotten only once it's read back gone,
-/// so this is called again until it says nothing is left.
+/// Everything put on here taken off again (the setting turned off). A piece
+/// is forgotten only once it's read back gone, so this is called again until
+/// it says nothing is left.
 pub(crate) fn undo(m: &Mod) -> bool {
+    undo_pass(m, false)
+}
+
+/// FasterMP unloading: the session is ended first, so nothing more is lent,
+/// then one last pass. There is no later pass, so pieces asked for but not yet
+/// read on are asked off too: one the game puts on late is taken off after.
+pub(crate) fn unload(m: &Mod) {
+    close(&mut cover());
+    let _ = undo_pass(m, true);
+}
+
+fn close(c: &mut Cover) {
+    c.closed = true;
+}
+
+fn undo_pass(m: &Mod, last: bool) -> bool {
     let now = Instant::now();
     let mut c = cover();
     c.later.clear();
@@ -567,11 +588,16 @@ pub(crate) fn undo(m: &Mod) -> bool {
         for l in &mut d.items {
             l.off = true;
         }
+        let wanted = wanted_items(g);
+        if last {
+            for item in still_coming(d, &wanted) {
+                take_off(m, g, item);
+            }
+        }
         match variants::with_drawn_categories(g, |_, _, worn| Some(worn.to_vec())) {
             Some(worn) => settle(m, g, d, &worn, now),
             // Can't be read: ask anyway, keep it for the next call.
             None => {
-                let wanted = wanted_items(g);
                 for l in d.items.iter().filter(|l| !theirs(l.item, &d.before, &wanted)) {
                     take_off(m, g, l.item);
                 }
@@ -580,6 +606,11 @@ pub(crate) fn undo(m: &Mod) -> bool {
         !d.items.is_empty()
     });
     !c.dressed.is_empty()
+}
+
+/// Ours asked for but never read on yet, and not their own: still coming.
+fn still_coming(d: &Dressed, wanted: &[u32]) -> Vec<u32> {
+    d.items.iter().filter(|l| !l.seen && !theirs(l.item, &d.before, wanted)).map(|l| l.item).collect()
 }
 
 /// For the `nudity` command.
@@ -724,6 +755,19 @@ mod tests {
 
     fn dressed_in(items: Vec<Lent>) -> Dressed {
         Dressed { items, ..Dressed::default() }
+    }
+
+    #[test]
+    fn an_unload_with_a_loan_still_coming_leaves_nothing_to_go_on() {
+        let now = Instant::now();
+        let mut c = Cover::default();
+        close(&mut c);
+        assert!(c.closed, "no lending after the session ended");
+        let d = dressed_in(vec![lent(0x10, true, now), Lent { seen: true, ..lent(0x20, false, now) }]);
+        // The one not read on yet is asked off at once; the shown one by settle.
+        assert_eq!(still_coming(&d, &[]), vec![0x10]);
+        // One their player chose since is theirs, never taken off.
+        assert!(still_coming(&d, &[0x10]).is_empty());
     }
 
     #[test]

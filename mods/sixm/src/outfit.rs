@@ -20,7 +20,7 @@ mod barber;
 mod strip;
 #[path = "outfit_cover.rs"]
 mod cover;
-pub(crate) use cover::{report as cover_report, tick as cover_tick, undo as cover_undo};
+pub(crate) use cover::{report as cover_report, tick as cover_tick, undo as cover_undo, unload as cover_unload};
 #[allow(unused_imports)]
 pub use variants::{active_variants, variant_context};
 pub(crate) use own::{Look, MOST_ITEMS};
@@ -389,7 +389,7 @@ fn take_rejected(ped: Guid) -> usize {
 /// authoritative outfit, read by the nudity cover so it never takes off a
 /// piece someone chose, even one it had lent them first.
 /// Entries leave with their owner (retire, stream-out, resource stop via
-/// [`cancel_ped`], disconnect via [`clear_queue`]); the cap is a backstop.
+/// [`retire_look`], disconnect via [`reset`]); the cap is a backstop.
 /// Kept whether or not the nudity filter is on.
 static WANTED: LazyLock<Mutex<WantedLooks>> = LazyLock::new(Default::default);
 
@@ -424,17 +424,29 @@ pub(crate) fn wanted_items(ped: Guid) -> Vec<u32> {
     WANTED.lock().unwrap_or_else(|e| e.into_inner()).get(&ped).cloned().unwrap_or_default()
 }
 
-/// Cancels any pending queued clothing items for `ped` (on retire or model swap).
+/// Cancels any pending queued clothing items for `ped` (a look change, its own
+/// player's queue). The ped stays, so its authoritative look is kept.
 pub(crate) fn cancel_ped(ped: Guid) {
     QUEUE.lock().unwrap_or_else(|e| e.into_inner()).queue.cancel_ped(ped);
+}
+
+/// `ped` is leaving (puppet retired or streamed out, its resource stopped, a
+/// model swap's old body): its queued work is cancelled and its look retired.
+pub(crate) fn retire_look(ped: Guid) {
+    cancel_ped(ped);
     WANTED.lock().unwrap_or_else(|e| e.into_inner()).remove(&ped);
 }
 
-/// Clears all pending queued clothing items (on disconnect or purge).
+/// Clears all pending queued clothing items (a purge, FasterMP unloading).
+/// Characters that stay, like passengers kept in a car, keep their looks;
+/// those that go retire theirs through [`retire_look`].
 pub(crate) fn clear_queue() {
-    let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    q.queue.clear();
-    drop(q);
+    QUEUE.lock().unwrap_or_else(|e| e.into_inner()).queue.clear();
+}
+
+/// The full reset on disconnect: queued work and every look gone.
+fn forget_looks() {
+    clear_queue();
     WANTED.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
@@ -755,7 +767,7 @@ pub fn dress(m: &Mod, dressed: &mut Dressed, ped: Guid, model:u64, items: &[u32]
     let now = Instant::now();
     if dressed.ped != Some(ped) {
         if let Some(old) = dressed.ped {
-            cancel_ped(old);
+            retire_look(old);
         }
         let bare = dressed.hat.bare;
         dressed.clear_hat(m);
@@ -989,7 +1001,7 @@ static SENT: LazyLock<Mutex<(Option<Instant>, Capture)>> =
 
 pub fn reset() {
     *SENT.lock().unwrap_or_else(|e| e.into_inner()) = (None, Capture::default());
-    clear_queue();
+    forget_looks();
 }
 
 impl Capture {
@@ -1359,6 +1371,24 @@ mod tests {
         // A placed person not dressed yet is looked over sooner.
         assert!(!check_due(ready + PLACED_AGAIN / 2, Some(ready), true, Some(ready), PLACED_AGAIN));
         assert!(check_due(ready + PLACED_AGAIN, Some(ready), true, Some(ready), PLACED_AGAIN));
+    }
+
+    #[test]
+    fn clearing_queued_work_keeps_a_living_look_and_retiring_removes_it() {
+        let _g = OWN_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let (stays, goes) = (Guid { low: 91, high: 0x4f }, Guid { low: 92, high: 0x4f });
+        let model = 0x2_0000_0042u64;
+        WANTED.lock().unwrap().insert(stays, vec![11, 12]);
+        WANTED.lock().unwrap().insert(goes, vec![13]);
+        assert_eq!(enqueue_put_on(stays, model, 11, None), queue::EnqueueResult::Queued);
+        cancel_ped(stays);
+        clear_queue();
+        assert_eq!(QUEUE.lock().unwrap().queue.pending_for_ped(stays), 0);
+        assert_eq!(wanted_items(stays), vec![11, 12]);
+        retire_look(goes);
+        assert!(wanted_items(goes).is_empty());
+        retire_look(stays);
+        assert!(wanted_items(stays).is_empty());
     }
 
     /// A live puppet of `model` that takes every item, recording what went on.
