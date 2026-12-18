@@ -229,7 +229,8 @@ mod tests {
         let mut book = BTreeMap::new();
         assert_eq!(start(&t, &mut book, "r1", &[("bench".into(), bx(1.8))]).unwrap(), ["0x00000000000000b2"]);
         // Renamed in a restart of the same resource: players may still show bench on b2.
-        assert_eq!(start(&t, &mut book, "r1", &[("seat".into(), bx(1.8))]).unwrap(), ["0x00000000000000c3"]);
+        // The next nearest box, never b2.
+        assert_eq!(start(&t, &mut book, "r1", &[("seat".into(), bx(1.8))]).unwrap(), ["0x00000000000000a1"]);
         // Two models swapping names in one restart don't swap donors either.
         let mut book = BTreeMap::new();
         start(&t, &mut book, "r1", &[("a".into(), bx(1.8)), ("b".into(), bx(8.))]).unwrap();
