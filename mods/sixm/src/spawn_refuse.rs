@@ -26,7 +26,9 @@ pub(crate) const MAX_RADIUS_M: f32 = 20_000.0;
 pub(crate) const PERIODIC_LOG_EVERY: Duration = Duration::from_secs(5);
 /// Burst-window width used to detect per-frame retry storms.
 pub(crate) const BURST_WINDOW_MS: u64 = 50;
-/// Watchdog sustain duration in consecutive 1-second samples.
+/// Bounded wait for in-flight `decide()` calls to drain during disarm/re-arm.
+pub(crate) const DISARM_DRAIN_WAIT: Duration = Duration::from_millis(50);
+/// Watchdog sustain duration in wall-clock seconds above the rate limit.
 pub(crate) const WATCHDOG_SUSTAIN_SECS: u32 = 3;
 /// Watchdog rate limit (refusals/s) for leaf-creator classes (`cargen`,
 /// `streamed`, `pavement`, `traffic_leaf`). Baseline leaf rates across all
@@ -478,6 +480,9 @@ pub(crate) struct EngineSnapshot {
 pub(crate) struct RefuseEngine {
     /// Fast-path gate: `0` = off, `1..=5` = `RefuseClass::encode`.
     active_class: AtomicU32,
+    /// Number of worker threads currently inside a decision (and any caller-side
+    /// counter update guarded by `DecisionGuard`). Drained on disarm/re-arm.
+    in_flight: AtomicU64,
     /// Fail-open seqlock counter: odd while writer updates config fields.
     seq: AtomicU64,
     all_sites_hooked: AtomicBool,
@@ -494,10 +499,32 @@ pub(crate) struct RefuseEngine {
     fail_open_allowed: AtomicU64,
 }
 
+/// RAII scope guard holding `RefuseEngine::in_flight` across configuration
+/// evaluation and any associated per-site counter increment.
+pub(crate) struct DecisionGuard<'a> {
+    engine: &'a RefuseEngine,
+}
+
+impl DecisionGuard<'_> {
+    /// Evaluates one candidate while holding the in-flight drain guard.
+    #[inline]
+    pub(crate) fn decide(&self, cand: &SpawnCandidate, now_ms: u64) -> bool {
+        self.engine.decide_inner(cand, now_ms)
+    }
+}
+
+impl Drop for DecisionGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.engine.in_flight.fetch_sub(1, Ordering::Release);
+    }
+}
+
 impl RefuseEngine {
     pub(crate) const fn new() -> Self {
         Self {
             active_class: AtomicU32::new(0),
+            in_flight: AtomicU64::new(0),
             seq: AtomicU64::new(0),
             all_sites_hooked: AtomicBool::new(false),
             build_supported: AtomicBool::new(false),
@@ -526,6 +553,44 @@ impl RefuseEngine {
         self.active_class.load(Ordering::Acquire) != 0
     }
 
+    /// Current number of in-flight decisions.
+    #[cfg(test)]
+    pub(crate) fn in_flight(&self) -> u64 {
+        self.in_flight.load(Ordering::Acquire)
+    }
+
+    /// Enters a drained decision scope if refusal is currently active.
+    /// Uses a Dekker `SeqCst` handshake with `disarm_with_timeout`:
+    /// zero `lock xadd` when refusal is off.
+    #[inline]
+    pub(crate) fn enter_if_active(&self) -> Option<DecisionGuard<'_>> {
+        if self.active_class.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        self.in_flight.fetch_add(1, Ordering::SeqCst);
+        let guard = DecisionGuard { engine: self };
+        if self.active_class.load(Ordering::SeqCst) == 0 {
+            return None;
+        }
+        Some(guard)
+    }
+
+    /// Enters a drained decision scope only if `class` is currently active.
+    /// Zero `lock xadd` when off or when any other class is selected.
+    #[inline]
+    pub(crate) fn enter_if_class(&self, class: RefuseClass) -> Option<DecisionGuard<'_>> {
+        let want = class.encode();
+        if self.active_class.load(Ordering::Acquire) != want {
+            return None;
+        }
+        self.in_flight.fetch_add(1, Ordering::SeqCst);
+        let guard = DecisionGuard { engine: self };
+        if self.active_class.load(Ordering::SeqCst) != want {
+            return None;
+        }
+        Some(guard)
+    }
+
     pub(crate) fn set_readiness(&self, all_sites_hooked: bool, build_supported: bool) {
         self.all_sites_hooked
             .store(all_sites_hooked, Ordering::Release);
@@ -533,9 +598,40 @@ impl RefuseEngine {
             .store(build_supported, Ordering::Release);
     }
 
-    /// Publishes a new active refusal configuration tear-free. Caller must
-    /// serialize writers under `spawn_probe`'s `STATE` mutex.
+    fn wait_in_flight(&self, limit: Duration) -> u64 {
+        let mut cur = self.in_flight.load(Ordering::SeqCst);
+        if cur == 0 || limit.is_zero() {
+            return cur;
+        }
+        let start = std::time::Instant::now();
+        let mut spins = 0u32;
+        while cur != 0 {
+            if start.elapsed() >= limit {
+                break;
+            }
+            if spins < 64 {
+                std::hint::spin_loop();
+                spins += 1;
+            } else if spins < 128 {
+                std::thread::yield_now();
+                spins += 1;
+            } else {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            cur = self.in_flight.load(Ordering::SeqCst);
+        }
+        cur
+    }
+
+    /// Publishes a new active refusal configuration tear-free. Drains any
+    /// in-flight decisions from a previous session before resetting counters.
+    /// Caller must serialize writers under `spawn_probe`'s `STATE` mutex.
     pub(crate) fn arm(&self, cfg: ActiveConfig, all_sites_hooked: bool, build_supported: bool) {
+        if self.active_class.load(Ordering::Acquire) != 0 {
+            let _ = self.disarm_with_timeout(DISARM_DRAIN_WAIT);
+        } else {
+            let _ = self.wait_in_flight(DISARM_DRAIN_WAIT);
+        }
         self.reset_counters();
         self.seq.fetch_add(1, Ordering::Release); // odd: writer active
         fence(Ordering::Release);
@@ -557,18 +653,26 @@ impl RefuseEngine {
         fence(Ordering::Release);
         self.seq.fetch_add(1, Ordering::Release); // even: stable
         self.active_class
-            .store(cfg.class.encode(), Ordering::Release);
+            .store(cfg.class.encode(), Ordering::SeqCst);
     }
 
-    /// Immediately stops all new refusals (single Release store to `active_class`).
-    /// Counters are preserved so `spawnrefuse report` can still read final numbers.
-    pub(crate) fn disarm(&self) {
-        self.active_class.store(0, Ordering::Release);
+    /// Immediately stops all new refusals and waits (bounded by
+    /// `DISARM_DRAIN_WAIT`) for in-flight decisions to drain. Returns the
+    /// number of decisions still in flight (0 on clean drain). Counters are
+    /// preserved so `spawnrefuse report` can still read final numbers.
+    pub(crate) fn disarm(&self) -> u64 {
+        self.disarm_with_timeout(DISARM_DRAIN_WAIT)
+    }
+
+    /// Like [`disarm`](Self::disarm), with an explicit bounded drain timeout.
+    pub(crate) fn disarm_with_timeout(&self, limit: Duration) -> u64 {
+        self.active_class.store(0, Ordering::SeqCst);
         self.seq.fetch_add(1, Ordering::Release);
         fence(Ordering::Release);
         self.cfg_class.store(0, Ordering::Relaxed);
-        fence(Ordering::Release);
+        fence(Ordering::SeqCst);
         self.seq.fetch_add(1, Ordering::Release);
+        self.wait_in_flight(limit)
     }
 
     pub(crate) fn reset_counters(&self) {
@@ -618,9 +722,13 @@ impl RefuseEngine {
     /// Hot-path decision invoked on arbitrary game worker threads.
     /// Returns `true` to REFUSE this spawn, `false` to ALLOW.
     pub(crate) fn decide(&self, cand: &SpawnCandidate, now_ms: u64) -> bool {
-        if self.active_class.load(Ordering::Acquire) == 0 {
+        let Some(guard) = self.enter_if_active() else {
             return false;
-        }
+        };
+        guard.decide(cand, now_ms)
+    }
+
+    fn decide_inner(&self, cand: &SpawnCandidate, now_ms: u64) -> bool {
         let Some((cfg, all_hooked, build_ok)) = self.load_config_wait_free() else {
             self.fail_open_allowed.fetch_add(1, Ordering::Relaxed);
             return false;
@@ -692,7 +800,8 @@ pub(crate) struct Watchdog {
     sustain_secs: u32,
     last_sample_ms: u64,
     last_refused: u64,
-    hot_streak: u32,
+    /// Start timestamp of the current uninterrupted above-threshold streak.
+    hot_since_ms: Option<u64>,
     last_rate_per_sec: f64,
 }
 
@@ -703,7 +812,7 @@ impl Watchdog {
             sustain_secs: sustain_secs.max(1),
             last_sample_ms: start_ms,
             last_refused: 0,
-            hot_streak: 0,
+            hot_since_ms: None,
             last_rate_per_sec: 0.0,
         }
     }
@@ -713,13 +822,15 @@ impl Watchdog {
     }
 
     /// Evaluates the watchdog at `now_ms`. Samples once every >=1,000 ms;
-    /// returns `Some(WatchdogTrip)` if `sustain_secs` consecutive samples
-    /// strictly exceed `limit_per_sec`.
+    /// returns `Some(WatchdogTrip)` if the rate stays strictly above
+    /// `limit_per_sec` for at least `sustain_secs` of wall time (regardless of
+    /// frame rate / tick cadence).
     pub(crate) fn sample(&mut self, now_ms: u64, total_refused: u64) -> Option<WatchdogTrip> {
         let dt_ms = now_ms.saturating_sub(self.last_sample_ms);
         if dt_ms < 1000 {
             return None;
         }
+        let prev_sample_ms = self.last_sample_ms;
         let delta = total_refused.saturating_sub(self.last_refused);
         let rate = (delta as f64) * 1000.0 / (dt_ms as f64);
         self.last_sample_ms = now_ms;
@@ -727,8 +838,9 @@ impl Watchdog {
         self.last_rate_per_sec = rate;
 
         if rate > self.limit_per_sec {
-            self.hot_streak = self.hot_streak.saturating_add(1);
-            if self.hot_streak >= self.sustain_secs {
+            let since = *self.hot_since_ms.get_or_insert(prev_sample_ms);
+            let sustain_ms = u64::from(self.sustain_secs).saturating_mul(1000);
+            if now_ms.saturating_sub(since) >= sustain_ms {
                 return Some(WatchdogTrip {
                     rate_per_sec: rate,
                     limit_per_sec: self.limit_per_sec,
@@ -736,7 +848,7 @@ impl Watchdog {
                 });
             }
         } else {
-            self.hot_streak = 0;
+            self.hot_since_ms = None;
         }
         None
     }
@@ -1272,6 +1384,133 @@ mod tests {
         assert!(exact.sample(1000, 200).is_none());
         assert!(exact.sample(2000, 400).is_none());
         assert!(exact.sample(3000, 600).is_none());
+    }
+
+    #[test]
+    fn watchdog_trips_on_wall_time_at_low_frame_rates() {
+        // 1.5 s per tick: two hot ticks cover 3.0 s of wall time and must trip
+        //    on the 2nd sample rather than waiting for a 3rd tick (4.5 s).
+        let mut slow = Watchdog::new(200.0, 3, 1000);
+        assert!(slow.sample(2500, 375).is_none()); // dt=1500ms, rate=250/s, hot=1.5s
+        let trip = slow
+            .sample(4000, 750)
+            .expect("must trip at 3.0s elapsed even with only 2 ticks");
+        assert!((trip.rate_per_sec - 250.0).abs() < 1e-6);
+
+        // Single 3.5 s stall above threshold trips immediately on that tick.
+        let mut stall = Watchdog::new(200.0, 3, 1000);
+        let trip = stall
+            .sample(4500, 1050)
+            .expect("must trip on single 3.5s hot interval");
+        assert!((trip.rate_per_sec - 300.0).abs() < 1e-6);
+
+        // Cool interval resets wall-time streak even at low tick cadence.
+        let mut dip = Watchdog::new(200.0, 3, 0);
+        assert!(dip.sample(2000, 500).is_none()); // 250/s, hot=2s
+        assert!(dip.sample(4000, 700).is_none()); // 100/s -> reset
+        assert!(dip.sample(6000, 1200).is_none()); // 250/s, hot=2s
+        assert!(dip.sample(8000, 1700).is_some()); // 250/s, hot=4s >= 3s
+    }
+
+    #[test]
+    fn disarm_drains_in_flight_decisions_and_timeout_is_bounded() {
+        use std::sync::{Arc, mpsc};
+
+        // 1. Deterministic forced race: disarm waits until an in-flight decision
+        //    finishes, and the snapshot taken right after disarm includes it.
+        let eng = Arc::new(RefuseEngine::new());
+        let cfg = ActiveConfig::new(RefuseClass::CarGen, [0.0, 0.0, 0.0], 100.0);
+        let cand = leaf_cand(Site::VehCreate, 5, 0x0A, [10.0, 0.0, 0.0]);
+        eng.arm(cfg, true, true);
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let site_synth = Arc::new(AtomicU64::new(0));
+        let eng_r = Arc::clone(&eng);
+        let synth_r = Arc::clone(&site_synth);
+        let reader = std::thread::spawn(move || {
+            let guard = eng_r.enter_if_active().expect("engine must be active");
+            assert!(guard.decide(&cand, 1000));
+            // Simulate delay between `decide()` returning true and bumping `SITE_SYNTH_REFUSED`.
+            entered_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            synth_r.fetch_add(1, Ordering::Relaxed);
+            drop(guard);
+        });
+
+        entered_rx.recv().unwrap();
+        let eng_w = Arc::clone(&eng);
+        let writer = std::thread::spawn(move || {
+            let t0 = std::time::Instant::now();
+            let rem = eng_w.disarm_with_timeout(Duration::from_millis(200));
+            (rem, t0.elapsed())
+        });
+
+        std::thread::sleep(Duration::from_millis(15));
+        release_tx.send(()).unwrap();
+        let (rem, elapsed) = writer.join().unwrap();
+        reader.join().unwrap();
+        assert_eq!(rem, 0);
+        assert!(elapsed >= Duration::from_millis(10), "elapsed={elapsed:?}");
+        assert_eq!(eng.snapshot().classes[RefuseClass::CarGen as usize].refused, 1);
+        assert_eq!(site_synth.load(Ordering::Relaxed), 1);
+
+        // 2. Bounded timeout: stalled decision does not hang disarm forever.
+        eng.arm(cfg, true, true);
+        let guard = eng.enter_if_active().expect("engine must be active");
+        let t0 = std::time::Instant::now();
+        let rem = eng.disarm_with_timeout(Duration::from_millis(15));
+        let elapsed = t0.elapsed();
+        assert_eq!(rem, 1);
+        assert!(elapsed < Duration::from_millis(250), "elapsed={elapsed:?}");
+        drop(guard);
+        assert_eq!(eng.in_flight(), 0);
+    }
+
+    #[test]
+    fn arm_disarm_stress_no_late_counter_bumps_after_disarm() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        let eng = Arc::new(RefuseEngine::new());
+        let stop = Arc::new(AtomicBool::new(false));
+        let cargen_in = leaf_cand(Site::VehCreate, 5, 0x0A, [10.0, 0.0, 0.0]);
+        let pav_in = leaf_cand(Site::PedCreate, 3, 0x10, [10.0, 0.0, 0.0]);
+        let cfg_cargen = ActiveConfig::new(RefuseClass::CarGen, [0.0, 0.0, 0.0], 100.0);
+        let cfg_pav = ActiveConfig::new(RefuseClass::Pavement, [0.0, 0.0, 0.0], 100.0);
+
+        let mut handles = Vec::new();
+        for t in 0..8 {
+            let eng = Arc::clone(&eng);
+            let stop = Arc::clone(&stop);
+            let cand = if t % 2 == 0 { cargen_in } else { pav_in };
+            handles.push(std::thread::spawn(move || {
+                let mut now = 1000u64;
+                while !stop.load(Ordering::Relaxed) {
+                    let _ = eng.decide(&cand, now);
+                    now = now.wrapping_add(1);
+                }
+            }));
+        }
+
+        for i in 0..60 {
+            let cfg = if i % 2 == 0 { cfg_cargen } else { cfg_pav };
+            eng.arm(cfg, true, true);
+            std::thread::sleep(Duration::from_micros(500));
+            let rem = eng.disarm();
+            assert_eq!(rem, 0, "cycle {i}: disarm must drain all workers");
+            let s1 = eng.snapshot();
+            // Readers are still spinning hard calling `decide`; counters must stay frozen.
+            std::thread::sleep(Duration::from_micros(500));
+            let s2 = eng.snapshot();
+            assert_eq!(s1, s2, "cycle {i}: counter changed after disarm returned 0");
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(eng.in_flight(), 0);
     }
 
     #[test]
