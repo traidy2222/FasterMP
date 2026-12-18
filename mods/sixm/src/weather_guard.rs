@@ -34,7 +34,7 @@ pub fn set_on(m: &Mod, on: bool) -> Result<String, String> {
 }
 
 /// The weather the server asked for and FasterMP applied, with what the game
-/// read back after the last set. The target is kept even when that read
+/// read back after the last set (only when it was that weather). The target is kept even when that read
 /// failed, so the guard can still repair it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Target {
@@ -50,11 +50,14 @@ impl Target {
         Self { weather, seen: None, misses: 0 }
     }
 
-    /// Takes the reading after a set: a good one verifies the target.
-    pub fn read_back(&mut self, read: Option<(u32, u32)>) {
-        match read {
+    /// Takes the reading after a set. Only a reading of the requested
+    /// weather (`is_target`, the caller's canonical-key comparison) verifies
+    /// the target; a failed reading or another weather (another mod won the
+    /// read) is a miss: the guard sets it again, with the backoff.
+    pub fn read_back(&mut self, read: Option<(u32, u32)>, is_target: impl Fn((u32, u32)) -> bool) {
+        match read.filter(|&r| is_target(r)) {
             Some(r) => { self.seen = Some(r); self.misses = 0; }
-            None => self.misses = self.misses.saturating_add(1),
+            None => { self.seen = None; self.misses = self.misses.saturating_add(1); }
         }
     }
 
@@ -101,10 +104,30 @@ fn keep(dir: &std::path::Path, on: bool) -> std::io::Result<()> {
 mod tests {
     use super::*;
 
+    fn any(_: (u32, u32)) -> bool { true }
+
     fn verified(r: (u32, u32)) -> Target {
         let mut t = Target::new(7);
-        t.read_back(Some(r));
+        t.read_back(Some(r), any);
         t
+    }
+
+    #[test]
+    fn weather_guard_wrong_but_readable_is_a_miss() {
+        // Target A = (1, 1); another mod wins the read with B = (3, 3).
+        let is_a = |r: (u32, u32)| r == (1, 1);
+        let mut t = Target::new(7);
+        t.read_back(Some((3, 3)), is_a);
+        assert_eq!(t.seen, None, "B never confirms A");
+        assert_eq!(t.misses, 1);
+        assert_eq!(t.interval().as_secs(), 2);
+        assert_eq!(decide(Some(&t), Some((3, 3)), true), Step::Reapply);
+        // The reapply reads A: confirmed.
+        t.read_back(Some((1, 1)), is_a);
+        assert_eq!(t.seen, Some((1, 1)));
+        assert_eq!(t.misses, 0);
+        assert_eq!(decide(Some(&t), Some((1, 1)), true), Step::Wait);
+        assert_eq!(decide(Some(&t), Some((3, 3)), true), Step::Reapply);
     }
 
     #[test]
@@ -130,19 +153,19 @@ mod tests {
     fn weather_guard_failed_first_read_recovers_with_the_same_server_weather() {
         // The set's read-back failed: the target stays, unverified.
         let mut t = Target::new(7);
-        t.read_back(None);
+        t.read_back(None, any);
         assert_eq!(t.weather, 7);
         assert_eq!(t.interval().as_secs(), 2);
         // Next tick (server weather unchanged): retry, and the read fails again.
         assert_eq!(decide(Some(&t), None, true), Step::Reapply);
-        t.read_back(None);
+        t.read_back(None, any);
         assert_eq!(t.interval().as_secs(), 4);
-        t.read_back(None);
-        t.read_back(None);
+        t.read_back(None, any);
+        t.read_back(None, any);
         assert_eq!(t.interval().as_secs(), 5, "backoff is bounded");
         // A later tick retries and the read works: verified.
         assert_eq!(decide(Some(&t), Some((3, 3)), true), Step::Reapply);
-        t.read_back(Some((1, 1)));
+        t.read_back(Some((1, 1)), any);
         assert_eq!(t.interval().as_secs(), 1);
         assert_eq!(decide(Some(&t), Some((1, 1)), true), Step::Wait);
         // Another mod changes it later: repaired.
