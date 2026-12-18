@@ -2118,6 +2118,8 @@ pub(crate) fn forget_connection() {
     p.far_bodies.clear();
     p.delays.clear();
     p.last_tick = None;
+    drop(p);
+    crate::player_hide::forget_connection();
 }
 
 /// Forget streamed puppets now; never bypass the retirement grace on a teleport, toggle or disconnect.
@@ -3330,6 +3332,9 @@ pub fn fighting_tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Gu
             crate::pose::forget_player(*id);
             puppets().pose_since.insert(*id, Instant::now());
         }
+        // A copy made again (respawn, a car, a zone, back in range) is seen
+        // until told otherwise: so each tick, as it is bound.
+        crate::player_hide::apply(m, *id, p.ped.guid(), p.vehicle.guid().filter(|_| s.flags & flags::DRIVER != 0));
         pvp_trace(m, view, *id, &p, &s, newest, *received, here, compensation);
         if p.ped.guid().is_some() { crate::low_fps::shown(); }
         if p.ped.guid().is_some() && let Some(wanted) = p.wanted.take() { shown(m, *id, wanted, p.asked.take(), now); }

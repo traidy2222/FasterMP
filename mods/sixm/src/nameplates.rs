@@ -538,7 +538,7 @@ pub(crate) fn pick(view: &View) {
                 .into_iter()
                 .filter_map(|(id, guid)| {
                     let peer = view.players.get(&id)?;
-                    if !remote(view.id, id, id == 99 && peer.key == "00000000") {
+                    if !remote(view.id, id, id == 99 && peer.key == "00000000") || crate::player_hide::wanted(id) {
                         return None;
                     }
                     let (state, heard) = view.states.get(&id)?;

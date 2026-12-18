@@ -172,6 +172,7 @@ mod heat;
 mod ped_flags;
 mod ped_hide;
 mod hide_nudity;
+mod player_hide;
 mod ragdoll;
 mod script_map;
 mod tp;

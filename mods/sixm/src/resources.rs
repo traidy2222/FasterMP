@@ -1822,6 +1822,7 @@ fn end_scripts(vm: &Vm, name: &str) -> Vec<String> {
     crate::game_text::release(name);
     crate::script_cam::release(name);
     crate::ped_hide::release(name);
+    crate::player_hide::release(name);
     errors
 }
 
@@ -1852,6 +1853,7 @@ fn drop_claims(shared: &RefCell<Shared>, name: &str) {
     crate::game_text::release(name);
     crate::script_cam::release(name);
     crate::ped_hide::release(name);
+    crate::player_hide::release(name);
     crate::car_tune::release(name);
     crate::map_objects::release(name);
     crate::stream_sounds::release(name);
@@ -3488,6 +3490,7 @@ impl Runtime {
             Ok(Value::Boolean(shared.borrow_mut().menu.publish(&owner, page)))
         })?;
         vm.function("", "IsTitleOverlayOpen", |_, ()| Ok(crate::map_visibility::open()))?;
+        conceal_api(vm)?;
         // Which families of the F9 console's tools this player may use here
         // (the server's `[console]`): all, from a server that didn't say.
         vm.function("", "console_access", |lua, ()| {
@@ -4699,6 +4702,16 @@ fn map_api(vm: &Vm, m: &Mod) -> Result<(), String> {
         Ok(mm.call(n::IS_IPL_ACTIVE_HASH, &Args::new().u64(k)).is_some_and(|r| r.bool()))
     })?;
     Ok(())
+}
+
+/// FiveM's `NetworkConcealPlayer(player, toggle)`: another player's copy out of
+/// sight on this screen only, and kept so as it is made again. Ends with the
+/// resource.
+fn conceal_api(vm: &Vm) -> Result<(), String> {
+    let owner = vm.name().to_owned();
+    vm.function("", "NetworkConcealPlayer", move |_, (id, on): (u32, bool)| {
+        crate::player_hide::ask(&owner, id, on).map_err(mlua::Error::runtime)
+    })
 }
 
 /// `anim.play(dict, clip, {mode, duration, cancel_on_move})`,
@@ -7930,6 +7943,24 @@ mod input_tests {
         assert!(vm.load("bad", "input.hide_pad('menu', true)").is_err());
         shared.borrow_mut().release_input("editor");
         assert!(shared.borrow().pad_hidden.is_empty());
+    }
+
+    /// `NetworkConcealPlayer` keeps one wish per player id for the resource that
+    /// asked, and refuses past its limit or a bad id.
+    #[test]
+    fn concealing_a_player_is_the_resources_until_it_stops() {
+        let _turn = crate::player_hide::OWN_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let (vm, _) = editor();
+        super::conceal_api(&vm).unwrap();
+        vm.load("hide", "for _ = 1, 1000 do NetworkConcealPlayer(4_000_000_005, true) end").unwrap();
+        assert!(crate::player_hide::wanted(4_000_000_005));
+        assert!(vm.load("bad", "NetworkConcealPlayer(-1, true)").is_err());
+        assert!(vm.load("bad2", "NetworkConcealPlayer('x', true)").is_err());
+        vm.load("show", "NetworkConcealPlayer(4_000_000_005, false)").unwrap();
+        assert!(!crate::player_hide::wanted(4_000_000_005));
+        vm.load("again", "NetworkConcealPlayer(4_000_000_005, true)").unwrap();
+        crate::player_hide::release("editor");
+        assert!(!crate::player_hide::wanted(4_000_000_005));
     }
 
     /// `input.block` keeps actions per resource until given back or the

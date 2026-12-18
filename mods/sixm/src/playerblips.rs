@@ -73,6 +73,7 @@ fn map_targets(view: &View, now: Instant) -> Vec<(u32, Pos)> {
             // Membership and position must both still be in the local server view.
             if id == 0
                 || id == me
+                || crate::player_hide::wanted(id)
                 || !view.players.contains_key(&id)
                 || now.saturating_duration_since(received) > STALE
                 || !valid(state.pos)
