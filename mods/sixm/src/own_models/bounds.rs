@@ -107,7 +107,8 @@ pub(super) fn holds_box(at: usize) -> bool {
 }
 
 /// The sphere at `at` (centre, radius) made to hold the box after it (min at +0x10, max at +0x20),
-/// as the game keeps them together.
+/// as the game keeps them together. A sphere that holds the whole box from its own centre stays;
+/// else it becomes the box's own.
 fn fit_sphere(at: usize) -> Option<()> {
     if !super::hook::writable(at, 0x10) {
         return None;
@@ -116,7 +117,14 @@ fn fit_sphere(at: usize) -> Option<()> {
     let hi: [f32; 3] = [0, 1, 2].map(|a| get::<f32>(at + 0x20 + 4 * a).unwrap_or(f32::NAN));
     let centre = [0, 1, 2].map(|a| (lo[a] + hi[a]) / 2.);
     let radius = (0..3).map(|a| (hi[a] - lo[a]).powi(2)).sum::<f32>().sqrt() / 2.;
-    if !radius.is_finite() || radius < get::<f32>(at + 12)? {
+    if !radius.is_finite() {
+        return Some(());
+    }
+    // The box's farthest corner from the old sphere's own centre: a box off to one side can leave
+    // it even when the old radius is the larger.
+    let old: [f32; 3] = [0, 1, 2].map(|a| get::<f32>(at + 4 * a).unwrap_or(f32::NAN));
+    let far = (0..3).map(|a| (lo[a] - old[a]).abs().max((hi[a] - old[a]).abs()).powi(2)).sum::<f32>().sqrt();
+    if far <= get::<f32>(at + 12)? {
         return Some(());
     }
     // SAFETY: writable, checked above.
@@ -230,6 +238,21 @@ mod tests {
         assert_eq!(grow_box(at + 0x10, [0.; 3], [0.1; 3]), Some(false));
         fit_sphere(at);
         assert_eq!(rec, before);
+        // Grown to one side only: the old sphere is larger than the new box's but no longer holds
+        // it from where it is, so it follows the box.
+        let mut one = vec![0f32; 16];
+        one[..4].copy_from_slice(&[0., 0., 0., 3.]);
+        one[4..7].copy_from_slice(&[-0.5, -0.5, -0.5]);
+        one[8..11].copy_from_slice(&[0.5, 0.5, 0.5]);
+        let o = one.as_mut_ptr() as usize;
+        assert_eq!(grow_box(o + 0x10, [0., 0., 0.], [4., 0.5, 0.5]), Some(true));
+        fit_sphere(o);
+        let (c, r) = ([one[0], one[1], one[2]], one[3]);
+        assert!(r < 3. || c != [0., 0., 0.], "the old sphere would leave x = 4 out");
+        for corner in [[-0.5, -0.5, -0.5], [4., 0.5, 0.5], [4., -0.5, -0.5]] {
+            let d = (0..3).map(|a| (corner[a] - c[a]).powi(2)).sum::<f32>().sqrt();
+            assert!(d <= r + 1e-5, "{corner:?} outside the sphere ({c:?}, {r})");
+        }
         // Not a box: left alone.
         rec[4] = f32::NAN;
         assert_eq!(grow_box(at + 0x10, [-9.; 3], [9.; 3]), None);
