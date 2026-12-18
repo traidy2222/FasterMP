@@ -582,6 +582,18 @@ fn spawnmanagers_exports_are_answered_in_the_game() {
     vm.load_fivem("g.lua", "exports.spawnmanager:spawnPlayer({ x = 70, y = 80, z = 90 })").unwrap();
     assert!(run_for(&vm, 30).is_empty());
     assert_eq!(vm.eval("return #got").unwrap(), json!(0), "a refused move is no spawn");
+
+    // The origin is a real place; a newer spawn takes over from one still waiting.
+    vm.load("t", "got = {} teleport.to = function(x, y, z) at = { x, y, z } end").unwrap();
+    vm.load_fivem("h.lua", "exports.spawnmanager:spawnPlayer({ x = 0, y = 0, z = 0 })").unwrap();
+    assert!(run_for(&vm, 30).is_empty());
+    assert_eq!(vm.eval("return got").unwrap(), json!([0]));
+    vm.load("t", "got, gone = {}, true").unwrap();
+    vm.load_fivem("i.lua", "exports.spawnmanager:spawnPlayer({ x = 1, y = 1, z = 1 }) exports.spawnmanager:spawnPlayer({ x = 30, y = 30, z = 30 })").unwrap();
+    assert!(run_for(&vm, 30).is_empty());
+    vm.load("t", "gone = false").unwrap();
+    assert!(run_for(&vm, 30).is_empty());
+    assert_eq!(vm.eval("return got").unwrap(), json!([30]), "only the newer spawn is heard");
 }
 
 #[test]

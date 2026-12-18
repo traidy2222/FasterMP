@@ -1074,7 +1074,8 @@ do
     end
     local function is_dead() return life() == "dead" end
     -- Alive, and for a point there: coordinates read from that same ped,
-    -- finite, never the zeros of a failed read, within 5 m.
+    -- finite, within 5 m. The ped exists before and after the read, so its
+    -- zeros are a real place (a failed read can only come from no ped).
     local function alive_at(at)
         local state, ped = life()
         if state ~= "alive" then return false end
@@ -1084,7 +1085,6 @@ do
         local x, y, z = g.GetEntityCoords(ped)
         x, y, z = tonumber(x), tonumber(y), tonumber(z)
         if not (x and y and z) or x ~= x or y ~= y or z ~= z then return false end
-        if x == 0 and y == 0 and z == 0 then return false end
         if g.DoesEntityExist(ped) ~= true then return false end
         local dx, dy, dz = x - at.x, y - at.y, z - at.z
         return dx * dx + dy * dy + dz * dz < 25
@@ -1111,7 +1111,8 @@ do
     end
     -- Puts the player at `at` (or back on their feet where they are); true
     -- once the game shows them alive there (both read from one ped), within 10 s.
-    local function place(at)
+    local asked = 0
+    local function place(at, mine)
         if at then
             if not (sixm_health and sixm_health.revive(at.x, at.y, at.z)) then
                 if is_dead() or not sixm_teleport then return false end
@@ -1122,6 +1123,8 @@ do
         end
         local until_ms = GetGameTimer() + 10000
         repeat
+            -- A newer spawn takes over: this one is never heard.
+            if mine ~= asked then return false end
             if alive_at(at) then return true end
             Citizen.Wait(0)
         until GetGameTimer() > until_ms
@@ -1173,8 +1176,10 @@ do
             for _, p in next, points do table.insert(all, p) end
             at = if #all > 0 then all[math.random(#all)] else nil
         end
+        asked += 1
+        local mine = asked
         Citizen.CreateThread(function()
-            if not place(at) then
+            if not place(at, mine) then
                 sixm_print("spawnmanager: the player could not be spawned")
                 return
             end
