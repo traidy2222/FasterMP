@@ -13,7 +13,7 @@ import { MONGO_SYNC_EVERY_MS, MONGO_SYNC_PAUSE_MS, copyRows, createSyncedStore }
 function atlas() {
   const data = { lists: new Map(), listings: new Map(), icons: new Map() };
   const state = { data, down: false, connects: 0, closed: 0, commits: 0, conflicts: 0, before: null,
-    indexFails: 0, indexes: 0, slowConnect: 0 };
+    indexFails: 0, indexes: 0, slowConnect: 0, starts: 0, commitFails: [] };
   const fail = () => { if (state.down) throw new Error("connection refused"); };
   const clone = (x) => structuredClone(x);
   const markV = () => data.lists.get("sixm:synced")?.v ?? 0;
@@ -66,9 +66,14 @@ function atlas() {
     };
   }
   const session = () => ({
-    startTransaction() { this.snap = clone(data); this.ops = []; this.base = markV(); },
+    startTransaction() { state.starts++; this.snap = clone(data); this.ops = []; this.base = markV(); this.committed = false; },
     async commitTransaction() {
       fail();
+      // Committing again a transaction Atlas already committed answers that it did.
+      if (this.committed) return;
+      const unknown = () => Object.assign(new Error("reply lost"), { hasErrorLabel: (l) => l === "UnknownTransactionCommitResult" });
+      const trouble = state.commitFails.shift();
+      if (trouble === "before") throw unknown(); // nothing written; the commit may be retried
       // Another copy committing between this one's reads and its commit.
       if (state.before && this.ops.length) { const f = state.before; state.before = null; await f(); }
       if (this.ops.length && markV() !== this.base) {
@@ -78,9 +83,14 @@ function atlas() {
       }
       for (const [name, op] of this.ops) op(data[name]);
       if (this.ops.length) state.commits++;
+      this.committed = true;
+      if (trouble === "after") throw unknown(); // written, but the reply never came
+    },
+    async abortTransaction() {
+      // Atlas refuses to abort a committed transaction.
+      if (this.committed) throw new Error("cannot abort after commit");
       this.snap = null;
     },
-    async abortTransaction() { this.snap = null; },
     async endSession() {},
   });
   state.connect = async () => {
@@ -161,6 +171,23 @@ test("a copy that wrote meanwhile isn't overwritten: the loser reads again", asy
   assert.equal(db.conflicts, 1, "two's first try lost to one's commit");
   assert.deepEqual(shared(db), ["a", "b", "c"]);
   assert.deepEqual(await names(two), ["a", "b", "c"]);
+});
+
+test("a commit whose reply is lost is committed again, never run as a new transaction", async () => {
+  for (const trouble of ["after", "before", "before"]) {
+    const db = atlas();
+    const store = make(db);
+    await store.all();
+    const started = db.starts;
+    db.commitFails = trouble === "after" ? ["after"] : ["before", "before"];
+    at.ms += MONGO_SYNC_EVERY_MS + 1;
+    await beat(store, "a");
+    await store.all();
+    assert.equal(db.starts - started, 1, `${trouble}: one transaction, its commit retried`);
+    assert.equal(db.commits, 1, `${trouble}: written once`);
+    assert.deepEqual(shared(db), ["a"]);
+    assert.equal(db.data.lists.get("sixm:synced").v, 1, `${trouble}: the marker moved once`);
+  }
 });
 
 test("Atlas down: the list goes on from memory and catches up a minute later", async (t) => {

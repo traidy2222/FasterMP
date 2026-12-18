@@ -13,7 +13,9 @@
 /** How long one database step waits at most. A cold start also connects (TLS, SRV lookup). */
 export const MONGO_WAIT_MS = 4_000;
 /** Transactions that lost to another copy's before this one gives up until the next sync. */
-const TRIES = 5;
+const TRIES = 8;
+/** Before running a lost transaction again: a random wait, longer each time, so copies stop colliding. */
+const backoff = (i) => new Promise((r) => setTimeout(r, Math.random() * 25 * 2 ** Math.min(i, 5)));
 /** After the icons' expiry index couldn't be made, how long until it is tried again. */
 export const INDEX_RETRY_MS = 10 * 60_000;
 /** How often a copy deletes run-out icons itself, whether or not the index exists. */
@@ -27,8 +29,7 @@ function within(promise, ms) {
   return Promise.race([promise, late]).finally(() => clearTimeout(timer));
 }
 
-const retryable = (e) => typeof e?.hasErrorLabel === "function" &&
-  (e.hasErrorLabel("TransientTransactionError") || e.hasErrorLabel("UnknownTransactionCommitResult"));
+const labelled = (e, label) => typeof e?.hasErrorLabel === "function" && e.hasErrorLabel(label);
 
 export function createMongoBackend({ uri, prefix, copyRows, dbName = "fastermp", waitMs = MONGO_WAIT_MS,
   connect, now = () => Date.now() }) {
@@ -73,24 +74,54 @@ export function createMongoBackend({ uri, prefix, copyRows, dbName = "fastermp",
   const id = prefix + "synced";
   const rowId = (k) => `${id}:${k}`;
 
-  /** Run `work(session)` as one transaction, again when it lost to another copy's. */
+  /**
+   * Run `work(session)` as one transaction. Lost to another copy's (a
+   * transient error): abort and run it again on the newer rows. A commit whose
+   * outcome is unknown (its reply was lost): commit the same transaction again,
+   * which Atlas answers for the one it may already have committed; never start
+   * a new one over it.
+   */
   async function transaction(client, work) {
     const session = client.startSession();
     try {
       for (let i = 0; i < TRIES; i++) {
-        session.startTransaction({ readConcern: { level: "snapshot" }, writeConcern: { w: "majority" } });
+        session.startTransaction({
+          readConcern: { level: "snapshot" }, writeConcern: { w: "majority" }, maxCommitTimeMS: waitMs,
+        });
+        let result;
         try {
-          const result = await work(session);
-          await within(session.commitTransaction(), waitMs);
-          return result;
+          result = await work(session);
         } catch (e) {
           await session.abortTransaction().catch(() => {});
-          if (!retryable(e)) throw e;
+          if (labelled(e, "TransientTransactionError")) { await backoff(i); continue; }
+          throw e;
         }
+        const outcome = await commit(session);
+        if (outcome === "done") return result;
+        // "again": aborted by a conflict at commit; run it again.
+        await backoff(i);
       }
       throw new Error("database: busy");
     } finally {
       await session.endSession().catch(() => {});
+    }
+  }
+
+  async function commit(session) {
+    for (let c = 0; ; c++) {
+      try {
+        // No `within` here: walking away from a commit leaves its outcome unknown.
+        // The driver bounds it (maxCommitTimeMS, socketTimeoutMS).
+        await session.commitTransaction();
+        return "done";
+      } catch (e) {
+        if (labelled(e, "UnknownTransactionCommitResult") && c < TRIES - 1) continue;
+        if (labelled(e, "TransientTransactionError")) {
+          await session.abortTransaction().catch(() => {});
+          return "again";
+        }
+        throw e;
+      }
     }
   }
 
