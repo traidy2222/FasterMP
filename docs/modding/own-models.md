@@ -25,8 +25,9 @@ Tested in the game: six kiosks along the shore showed a diamond instead, from th
 - **Keeps:** the stock colours and materials, and its collision. A grown corner takes the
   surface (colour and material) of the stock corner nearest to it. The stock shape's collision
   stays, so your shape can't be walked through differently.
-- **Can't yet:** pictures. Parts with more than three corner planes
-  are only fitted in place. Collision stays the stock part's, so a much larger shape can be walked
+- **Can't yet:** pictures. A grown part with texture planes takes each corner's from the stock
+  corner nearest it (your shape shows, with the stock texture stretched over it); parts with
+  other extra planes are only fitted in place. Collision stays the stock part's, so a much larger shape can be walked
   through where the stock one wasn't.
 - **Runners:** works on any runner that runs this build of the game, not only larp. FasterMP finds
   the game by its own code, whatever the runner calls it. Nothing is changed if:
@@ -129,7 +130,9 @@ ordinary model file and map for it, so this works for every game, older builds t
 console says which donor each model is on when the resource starts:
 `[myres] model "my_knot" is on donor 0x...`. The donor's collision stays (about your shape's
 size), and its key is what scripts see for the object. A restart of the resource keeps its
-donors. The server has a table of a few dozen donors, from a few centimetres to about 95 m across.
+donors. The server has a table of about a hundred donors, from a few centimetres to about 95 m across
+(most around 2 m). A game build from before named models shows a donor with texture planes as
+the stock prop, not your shape.
 
 ### On a donor you pick
 

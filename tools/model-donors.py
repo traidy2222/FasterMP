@@ -4,7 +4,9 @@ Builds the server's donor table (apps/sixm-server/src/resources/donors.json) fro
 each fp/batch-*.txt names its `models watch` file, then one line per candidate prop: key, when it
 was asked and when it was done (ms since the watch began), and whether an object of it appeared.
 A model's corner blocks are the rows with a box; its triangle block is the row after each. Kept:
-props that appeared, whose window holds 1-8 clean corner+triangle pairs and nothing ambiguous.
+props that appeared, whose window holds 1-8 clean corner+triangle pairs and nothing ambiguous,
+each corner block with planes a grown shape can take: corners, normals and surface (layout
+[42, 26, 21, 00, 00]), with or without two texture planes ([42, 26, 21, 28, 28]).
 Parts are numbered in load order (part 0 with the largest box: where the collision is).
 """
 import json, os, re, sys
@@ -12,12 +14,12 @@ import json, os, re, sys
 def rows(path):
     out = []
     for line in open(path, encoding='utf-8', errors='replace'):
-        m = re.match(r'(\d+) (\d+) (\d+) \[[^\]]*\] ([0-9a-f]{64})(?: box (\S+) (\S+))?', line)
+        m = re.match(r'(\d+) (\d+) (\d+) \[([^\]]*)\] ([0-9a-f]{64})(?: box (\S+) (\S+))?', line)
         if m:
             box = None
-            if m[5]:
-                box = ([float(v) for v in m[5].split(',')], [float(v) for v in m[6].split(',')])
-            out.append((int(m[1]), int(m[2]), int(m[3]), m[4], box))
+            if m[6]:
+                box = ([float(v) for v in m[6].split(',')], [float(v) for v in m[7].split(',')])
+            out.append((int(m[1]), int(m[2]), int(m[3]), m[5], box, m[4].replace(' ', '')))
     return out
 
 def donors(fp_dir, watch_dir):
@@ -49,6 +51,8 @@ def donors(fp_dir, watch_dir):
                 parts.append({'low': c[4][0], 'high': c[4][1], 'points': [c[1], c[3]], 'triangles': [t[1], t[3]]})
             if bad or not 1 <= len(parts) <= 8:
                 why[key] = f'{len(parts)} pairs' if not bad else 'unpaired'; continue
+            if any(win[j][5] not in ('42,26,21,00,00', '42,26,21,28,28') for j in corners):
+                why[key] = 'other planes'; continue
             if len({p['points'][1] for p in parts}) != len(parts):
                 why[key] = 'repeats'; continue
             size = lambda p: sum(p['high'][k] - p['low'][k] for k in range(3))
