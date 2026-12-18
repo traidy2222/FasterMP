@@ -176,11 +176,11 @@ enum PartBox {
 
 /// The box at `at`, without an allocation.
 fn part_box(at: usize) -> PartBox {
-    let lane = |o: usize| get::<f32>(at + o).filter(|v| v.is_finite() && v.abs() <= super::format::MOST_REACH);
-    let (Some(low), Some(high)) = ([0, 4, 8].map(lane).into_iter().collect::<Option<Vec<_>>>(), [0x10, 0x14, 0x18].map(lane).into_iter().collect::<Option<Vec<_>>>()) else {
+    let Some(raw) = get::<[f32; 8]>(at) else { return PartBox::Unread };
+    let (low, high) = ([raw[0], raw[1], raw[2]], [raw[4], raw[5], raw[6]]);
+    if low.iter().chain(&high).any(|v| !v.is_finite() || v.abs() > super::format::MOST_REACH) {
         return PartBox::Unread;
-    };
-    let (low, high) = ([low[0], low[1], low[2]], [high[0], high[1], high[2]]);
+    }
     if !(0..3).all(|a| low[a] <= high[a]) {
         return PartBox::Unread;
     }
@@ -200,61 +200,83 @@ fn piece_at(at: usize) -> Option<super::collision::Piece> {
 /// At most this many part slots are looked at in one model's walk.
 const MOST_PROBES: usize = 4096;
 
+/// How far a walk over a model's parts got.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Walk {
+    /// Every part seen: the pieces are the model's.
+    Complete,
+    /// Past a fixed limit (64 models, 256 parts in one, [`MOST_PROBES`] slots): the model is built
+    /// that way, so every walk ends the same; its whole box stands for it for good.
+    Capped,
+    /// Something not read yet (a list, a model, a part, a box): its whole box for now, walked
+    /// again later.
+    NotYet,
+}
+
 /// A stock model placed solid by a map file: collision pieces from drawable `d`'s own boxes, and
-/// whether they are the whole model (complete). Its drawable carries no bound (see
+/// how far the walk got ([`Walk`]). Its drawable carries no bound (see
 /// [`super::collision`]) and its triangles are gone once it has loaded, but each finest-level
 /// part's corner buffer keeps its box (+50/+60, in the model's own space): one piece per part, the
 /// same box once. More boxes than [`MOST_PIECES`] are merged (neighbours into one box around them)
 /// until they fit, so every part stays covered.
 ///
-/// A walk that can't see every part (its part list not there yet, a model or part it can't read,
-/// more than 64 models or 256 parts in one, or past [`MOST_PROBES`] slots) is not complete: it
-/// takes the drawable's own box (+30/+40), one box around all of it, so no part is left open, and
-/// the caller walks it again later rather than keeping it. So does a model with no part box.
+/// A walk that can't see every part takes the drawable's own box (+30/+40), one box around all of
+/// it, so no part is left open: for good when the model is past a fixed limit ([`Walk::Capped`]),
+/// for now when something isn't read yet ([`Walk::NotYet`]). So does a model with no part box. The
+/// same box is found once each, through a set: no search over the ones found.
 ///
 /// [`MOST_PIECES`]: super::collision::MOST_PIECES
-pub(super) fn stock_pieces(d: usize) -> (Vec<super::collision::Piece>, bool) {
+pub(super) fn stock_pieces(d: usize) -> (Vec<super::collision::Piece>, Walk) {
     use super::collision::MOST_PIECES;
     let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     let mut probes = 0;
-    let complete = 'walk: {
-        let Some(list) = ptr(d + 0x50) else { break 'walk false };
-        let (Some(models), Some(count)) = (ptr(list), get::<u16>(list + 8)) else { break 'walk false };
+    let walk = 'walk: {
+        let Some(list) = ptr(d + 0x50) else { break 'walk Walk::NotYet };
+        let (Some(models), Some(count)) = (ptr(list), get::<u16>(list + 8)) else { break 'walk Walk::NotYet };
         if count > 64 {
-            break 'walk false;
+            break 'walk Walk::Capped;
         }
+        // The limits first, from the counts alone: a capped model costs no part reads.
+        let mut lists = [(0usize, 0usize); 64];
         for i in 0..usize::from(count) {
-            let Some(model) = ptr(models + 8 * i) else { break 'walk false };
-            let (Some(n), Some(parts)) = (get::<u16>(model + 0x36), ptr(model + 8)) else { break 'walk false };
+            let Some(model) = ptr(models + 8 * i) else { break 'walk Walk::NotYet };
+            let (Some(n), Some(parts)) = (get::<u16>(model + 0x36), ptr(model + 8)) else { break 'walk Walk::NotYet };
             if n > 256 {
-                break 'walk false;
+                break 'walk Walk::Capped;
             }
-            for j in 0..usize::from(n) {
-                probes += 1;
-                if probes > MOST_PROBES {
-                    break 'walk false;
-                }
-                let Some(v) = ptr(parts + 8 * j).and_then(|p| ptr(p + 8)) else { break 'walk false };
+            probes += usize::from(n);
+            if probes > MOST_PROBES {
+                break 'walk Walk::Capped;
+            }
+            lists[i] = (parts, usize::from(n));
+        }
+        for &(parts, n) in &lists[..usize::from(count)] {
+            for j in 0..n {
+                let Some(v) = ptr(parts + 8 * j).and_then(|p| ptr(p + 8)) else { break 'walk Walk::NotYet };
                 match part_box(v + 0x50) {
                     PartBox::Solid(p) => {
-                        if !out.contains(&p) {
+                        if seen.insert([p.low, p.high].map(|c| c.map(f32::to_bits))) {
                             out.push(p);
                         }
                     }
                     PartBox::Empty => {}
-                    PartBox::Unread => break 'walk false,
+                    PartBox::Unread => break 'walk Walk::NotYet,
                 }
             }
         }
-        true
+        Walk::Complete
     };
-    if out.is_empty() || !complete {
-        return (piece_at(d + 0x30).into_iter().collect(), complete && out.is_empty() && piece_at(d + 0x30).is_some());
+    if out.is_empty() || walk != Walk::Complete {
+        let whole: Vec<_> = piece_at(d + 0x30).into_iter().collect();
+        // No box of its own to stand for it: nothing found yet.
+        let walk = if whole.is_empty() { Walk::NotYet } else { walk };
+        return (whole, walk);
     }
     if out.len() > MOST_PIECES {
         out = merged(out, MOST_PIECES);
     }
-    (out, true)
+    (out, Walk::Complete)
 }
 
 /// `pieces` in at most `most` boxes, each around the pieces whose centres share a cell of a grid
@@ -431,14 +453,14 @@ mod tests {
         let own = ([-9.; 3], [9.; 3]);
         // The same box in two models counts once; a flat one is thickened; an empty part is fine.
         let d = f.drawable(Some(own), &[vec![a, b], vec![a, ([0.; 3], [0.; 3])]]);
-        let (p, complete) = stock_pieces(d);
-        assert!(complete);
+        let (p, walk) = stock_pieces(d);
+        assert_eq!(walk, Walk::Complete);
         assert_eq!(p.len(), 2);
         assert_eq!((p[0].low, p[0].high), a);
         assert!(p[1].high[2] > p[1].low[2]);
         // No part with a box: the drawable's own, and that is the whole model.
         let d = f.drawable(Some(([-1., -2., 0.], [1., 2., 3.])), &[vec![([0.; 3], [0.; 3])]]);
-        assert_eq!(stock_pieces(d), (vec![super::super::collision::Piece { low: [-1., -2., 0.], high: [1., 2., 3.] }], true));
+        assert_eq!(stock_pieces(d), (vec![super::super::collision::Piece { low: [-1., -2., 0.], high: [1., 2., 3.] }], Walk::Complete));
         // Nothing at all: no pieces.
         assert!(stock_pieces(f.drawable(None, &[])).0.is_empty());
     }
@@ -448,40 +470,62 @@ mod tests {
         let mut f = Fake(Vec::new());
         let (a, own) = (([-0.5, -0.5, 0.], [0.5, 0.5, 2.]), ([-9.; 3], [9.; 3]));
         let d = f.drawable(Some(own), &[vec![a, ([f32::NAN; 3], [1.; 3])]]);
-        // One part unread: never the other part's box alone, and not complete (walked again).
-        assert_eq!((boxes(&stock_pieces(d).0), stock_pieces(d).1), (vec![own], false));
+        // One part unread: never the other part's box alone, and not yet (walked again).
+        assert_eq!((boxes(&stock_pieces(d).0), stock_pieces(d).1), (vec![own], Walk::NotYet));
         // Readable now: both parts, complete.
         Fake::boxed(buffer(d, 0, 1) + 0x50, [1., 1., 0.], [2., 2., 1.]);
-        let (p, complete) = stock_pieces(d);
-        assert!(complete);
+        let (p, walk) = stock_pieces(d);
+        assert_eq!(walk, Walk::Complete);
         assert_eq!(boxes(&p).len(), 2);
         // A part slot with no part in it is not read either.
         let d = f.drawable(Some(own), &[vec![a, a]]);
         let slots = ptr(ptr(ptr(ptr(d + 0x50).unwrap()).unwrap()).unwrap() + 8).unwrap();
         Fake::put(slots + 8, 0usize);
-        assert_eq!((boxes(&stock_pieces(d).0), stock_pieces(d).1), (vec![own], false));
-        // No part list yet: the whole box, not complete.
+        assert_eq!((boxes(&stock_pieces(d).0), stock_pieces(d).1), (vec![own], Walk::NotYet));
+        // No part list yet: the whole box, not yet.
         let d = f.drawable(Some(own), &[]);
         Fake::put(d + 0x50, 0usize);
-        assert_eq!((boxes(&stock_pieces(d).0), stock_pieces(d).1), (vec![own], false));
+        assert_eq!((boxes(&stock_pieces(d).0), stock_pieces(d).1), (vec![own], Walk::NotYet));
+        // A part unread and no box of the model's own: nothing yet.
+        let d = f.drawable(None, &[vec![([f32::NAN; 3], [1.; 3])]]);
+        assert_eq!(stock_pieces(d), (vec![], Walk::NotYet));
     }
 
     #[test]
-    fn past_any_list_limit_takes_the_whole_box() {
+    fn past_any_list_limit_takes_the_whole_box_for_good() {
         let mut f = Fake(Vec::new());
         let own = ([-1., -1., 0.], [9., 300., 2.]);
         let parts = |n: usize| (0..n).map(|j| ([0., j as f32, 0.], [0.5, j as f32 + 0.5, 1.])).collect::<Vec<_>>();
-        // 257 parts in one model, well under the slot budget: not all walked, so the whole box.
+        // 257 parts in one model, well under the slot budget: capped, the whole box for good.
         let d = f.drawable(Some(own), &[parts(257)]);
-        assert_eq!((boxes(&stock_pieces(d).0), stock_pieces(d).1), (vec![own], false));
+        assert_eq!((boxes(&stock_pieces(d).0), stock_pieces(d).1), (vec![own], Walk::Capped));
         // 65 models.
         let d = f.drawable(Some(own), &vec![parts(1); 65]);
-        assert_eq!((boxes(&stock_pieces(d).0), stock_pieces(d).1), (vec![own], false));
+        assert_eq!((boxes(&stock_pieces(d).0), stock_pieces(d).1), (vec![own], Walk::Capped));
         // 17 models of 256 slots: past MOST_PROBES.
         let d = f.drawable(Some(own), &vec![parts(256); 17]);
-        assert_eq!((boxes(&stock_pieces(d).0), stock_pieces(d).1), (vec![own], false));
+        assert_eq!((boxes(&stock_pieces(d).0), stock_pieces(d).1), (vec![own], Walk::Capped));
         // 256 parts: all walked.
-        assert!(stock_pieces(f.drawable(Some(own), &[parts(256)])).1);
+        assert_eq!(stock_pieces(f.drawable(Some(own), &[parts(256)])).1, Walk::Complete);
+    }
+
+    #[test]
+    fn a_capped_model_is_told_from_its_counts_without_reading_parts() {
+        let mut f = Fake(Vec::new());
+        let own = ([-1.; 3], [1.; 3]);
+        let parts = |n: usize| (0..n).map(|j| ([0., j as f32, 0.], [0.5, j as f32 + 0.5, 1.])).collect::<Vec<_>>();
+        // Every part box of the first models unreadable, and the last model past the slot budget:
+        // capped all the same, so none of the unread parts was looked at.
+        let d = f.drawable(Some(own), &vec![parts(256); 17]);
+        for m in 0..16 {
+            for j in 0..256 {
+                Fake::boxed(buffer(d, m, j) + 0x50, [f32::NAN; 3], [1.; 3]);
+            }
+        }
+        assert_eq!((boxes(&stock_pieces(d).0), stock_pieces(d).1), (vec![own], Walk::Capped));
+        // The same two boxes many times over: each kept once.
+        let d = f.drawable(Some(own), &vec![vec![([0.; 3], [1.; 3]), ([2.; 3], [3.; 3])]; 64]);
+        assert_eq!(stock_pieces(d).0.len(), 2);
     }
 
     #[test]
@@ -492,8 +536,8 @@ mod tests {
         // Three models of 256 distinct boxes: 768, merged to fit, none left open.
         let all: Vec<_> = (0..3).flat_map(parts).collect();
         let d = f.drawable(None, &[parts(0), parts(1), parts(2)]);
-        let (p, complete) = stock_pieces(d);
-        assert!(complete);
+        let (p, walk) = stock_pieces(d);
+        assert_eq!(walk, Walk::Complete);
         assert!(!p.is_empty() && p.len() <= MOST_PIECES, "{}", p.len());
         for (lo, hi) in all {
             assert!(p.iter().any(|q| (0..3).all(|a| q.low[a] <= lo[a] && q.high[a] >= hi[a])), "{lo:?} not covered");
