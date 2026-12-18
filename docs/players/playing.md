@@ -21,9 +21,8 @@ your screen. Anyone without a top or bottoms (a player on one of the game's
 nude models, a player who took their clothes off, a nudist in the street) wears
 a t-shirt and shorts or pants, borrowed from someone clothed nearby. They keep
 their own skin, face and hair. Only your screen changes, and it's off at first.
-Turn it off and the borrowed clothes come off again. A nude man's genitals are
-taken off under the shorts, and come back only when he's next loaded in (a
-respawn, a rejoin, or a new passer-by).
+Turn it off and the borrowed clothes come off again. Nothing of their own is
+taken off.
 
 Press **Backtick** to toggle the player list or use `/roster`. Find your
 friend's number. On a server with levels (the `online` game mode), each
