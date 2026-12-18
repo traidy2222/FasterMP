@@ -1631,6 +1631,9 @@ impl Host {
                     r.manifest.client_scripts.len()
                 );
                 r.db.activate();
+                for (model, key) in names::given(name) {
+                    self.say(format!("[{name}] model {model:?} is on donor {key:#018x} (its collision is the donor's)"));
+                }
                 self.running.insert(name.to_owned(), r);
                 // Only now: a resource that failed to start was never callable.
                 self.calls.publish(&self.running[name].vm);

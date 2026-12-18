@@ -25,7 +25,7 @@ Tested in the game: six kiosks along the shore showed a diamond instead, from th
 - **Keeps:** the stock colours and materials, and its collision. A grown corner takes the
   surface (colour and material) of the stock corner nearest to it. The stock shape's collision
   stays, so your shape can't be walked through differently.
-- **Can't yet:** new models (a new name) and pictures. Parts with more than three corner planes
+- **Can't yet:** pictures. Parts with more than three corner planes
   are only fitted in place. Collision stays the stock part's, so a much larger shape can be walked
   through where the stock one wasn't.
 - **Runners:** works on any runner that runs this build of the game, not only larp. FasterMP finds
@@ -102,7 +102,38 @@ with no files of their own.
 
 ## Adding a prop of your own
 
-There are no new model names yet, but a stock model can carry your shape: a **donor**. With
+### By a name of its own
+
+Give the model file a `name` and your shape, with no stock part:
+
+```json
+{
+  "version": 1,
+  "name": "my_knot",
+  "parts": [
+    { "lod": 0, "corners": [[0, 0, 0, 0, 0, 1], ...], "faces": [[0, 1, 2], ...] }
+  ]
+}
+```
+
+- `name`: 1 to 48 of `a-z`, `0-9` and `_`, not starting with `0x`.
+- `parts`: one per detail level (`lod` 0 to 3, each once; 0 is the closest). A corner is its
+  position and its normal (`x, y, z, nx, ny, nz`), as in other model files.
+
+Then use the name as the model in a [map file](maps.md) of the same resource:
+`{"model":"my_knot","pos":[10,20,30]}`.
+
+The server gives each named model a **donor**: a stock prop that free roam never places, with the
+box nearest your shape's (finest detail level), and no two models share one. It sends players an
+ordinary model file and map for it, so this works for every game, older builds too. The server
+console says which donor each model is on when the resource starts:
+`[myres] model "my_knot" is on donor 0x...`. The donor's collision stays (about your shape's
+size), and its key is what scripts see for the object. A restart of the resource keeps its
+donors. The server has a table of a few dozen donors, from a few centimetres to about 95 m across.
+
+### On a donor you pick
+
+A stock model can also carry your shape on a **donor** you choose. With
 [map files](maps.md) and a model file in the same resource:
 
 1. **Pick a donor** that is rarely seen in the world (its corner and triangle counts and its box

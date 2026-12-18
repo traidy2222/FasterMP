@@ -62,6 +62,14 @@ fn mismatch(a: ([f32; 3], [f32; 3]), b: ([f32; 3], [f32; 3])) -> f32 {
     (0..3).map(|k| (a.0[k] - b.0[k]).abs() + (a.1[k] - b.1[k]).abs()).sum()
 }
 
+/// `resource`'s named models and the donor key each is on, by name.
+pub(super) fn given(resource: &str) -> Vec<(String, u64)> {
+    let taken = TAKEN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut v: Vec<_> = taken.iter().filter(|(_, (r, _))| r == resource).map(|(k, (_, n))| (n.clone(), *k)).collect();
+    v.sort();
+    v
+}
+
 /// Donors for `resource`'s named shapes (name, box), in order: each the free donor of the
 /// nearest box. Any it had before are given back first.
 pub(super) fn assign(resource: &str, shapes: &[(String, ([f32; 3], [f32; 3]))]) -> Result<Vec<&'static Donor>, String> {
