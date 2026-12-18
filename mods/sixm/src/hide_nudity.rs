@@ -58,8 +58,8 @@ const LOOK_AGAIN: Duration = Duration::from_millis(500);
 /// When everyone was last looked over, and whether it was on then.
 static LOOKED: Mutex<(Option<Instant>, bool)> = Mutex::new((None, false));
 
-/// Twice a second while on: the nude dressed. Once when turned off: what was
-/// put on taken off again.
+/// Twice a second while on: the nude dressed. When turned off: what was put
+/// on taken off again, until it's read back gone.
 pub(crate) fn tick(m: &Mod) {
     let now = Instant::now();
     let on = on();
@@ -69,13 +69,15 @@ pub(crate) fn tick(m: &Mod) {
         if !on && !was {
             return;
         }
-        if on && at.is_some_and(|at| now.saturating_duration_since(at) < LOOK_AGAIN) {
+        if at.is_some_and(|at| now.saturating_duration_since(at) < LOOK_AGAIN) {
             return;
         }
         *looked = (Some(now), on);
     }
     if !on {
-        crate::outfit::cover_undo(m);
+        // Kept going while anything of ours is still read back on them.
+        let left = crate::outfit::cover_undo(m);
+        LOOKED.lock().unwrap_or_else(|e| e.into_inner()).1 = left;
         return;
     }
     let Some(peds) = crate::pool::peds() else { return };
@@ -90,7 +92,7 @@ pub(crate) fn tick(m: &Mod) {
 
 /// FasterMP unloading: everyone as they were.
 pub(crate) fn unload(m: &Mod) {
-    crate::outfit::cover_undo(m);
+    let _ = crate::outfit::cover_undo(m);
 }
 
 /// For the `nudity` command.

@@ -193,13 +193,103 @@ const SETTLED: Duration = Duration::from_secs(10);
 const NO_OUTFIT: Duration = Duration::from_secs(2);
 /// How long after asking the game for clothes to read whether they went on.
 const APPLIED: Duration = Duration::from_secs(1);
+/// How long a piece asked for may take to show before it's taken as never
+/// having gone on. One that shows later is still known as ours.
+const LATE: Duration = Duration::from_secs(10);
 /// How far from this player people are looked at.
 const NEAR: f32 = 120.0;
 
+/// A piece this filter asked the game to put on someone.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Lent {
+    item: u32,
+    /// The part it covers (true: the top).
+    top: bool,
+    /// When it was asked for.
+    asked: Instant,
+    /// Read back on them at least once.
+    seen: bool,
+    /// To be taken off: kept until it is read back gone, asked again each
+    /// look until then.
+    off: bool,
+    /// Of the outfit being swapped out: stays on until a newer piece for
+    /// the same part is read back on, so they're never left uncovered.
+    old: bool,
+}
+
+impl Lent {
+    fn new(item: u32, top: bool, asked: Instant) -> Self {
+        Self { item, top, asked, seen: false, off: false, old: false }
+    }
+}
+
+fn has(worn: &[(u32, u32)], item: u32) -> bool {
+    worn.iter().any(|&(i, _)| i == item)
+}
+
+/// Swapped-out pieces whose part now shows a newer one of ours: marked to come
+/// off. Those whose replacement never came stay on, as the cover.
+fn retire(items: &mut [Lent], worn: &[(u32, u32)]) {
+    let fresh_on = |top: bool, items: &[Lent]| {
+        items.iter().any(|l| !l.old && !l.off && l.top == top && has(worn, l.item))
+    };
+    let fresh_coming = |top: bool, items: &[Lent]| items.iter().any(|l| !l.old && !l.off && l.top == top);
+    for top in [true, false] {
+        let (on, coming) = (fresh_on(top, items), fresh_coming(top, items));
+        for l in items.iter_mut().filter(|l| l.old && l.top == top) {
+            if on {
+                l.off = true;
+            } else if !coming {
+                l.old = false;
+            }
+        }
+    }
+}
+
+/// What to ask off now: ours marked off, still on them, and not part of the
+/// outfit they had before this filter touched them.
+fn to_remove(items: &[Lent], before: &[u32], worn: &[(u32, u32)]) -> Vec<u32> {
+    items
+        .iter()
+        .filter(|l| l.off && has(worn, l.item) && !before.contains(&l.item))
+        .map(|l| l.item)
+        .collect()
+}
+
+/// Whether a piece of ours can be forgotten: read back gone after being
+/// taken off or after having been on, or never shown in [`LATE`]. A piece
+/// still on is never forgotten, so a failed removal is asked again.
+fn forget(l: &Lent, worn: &[(u32, u32)], now: Instant) -> bool {
+    if has(worn, l.item) {
+        return false;
+    }
+    l.off || l.seen || now.saturating_duration_since(l.asked) >= LATE
+}
+
+/// Brings what this filter knows of `ped` up to what they wear: pieces seen,
+/// swapped ones retired, removals asked (again), the gone forgotten.
+fn settle(m: &Mod, ped: Guid, d: &mut Dressed, worn: &[(u32, u32)], now: Instant) {
+    for l in &mut d.items {
+        if has(worn, l.item) {
+            l.seen = true;
+        }
+    }
+    retire(&mut d.items, worn);
+    for item in to_remove(&d.items, &d.before, worn) {
+        take_off(m, ped, item);
+    }
+    // One of theirs from before: never ours to take off, never tracked.
+    let before = d.before.clone();
+    d.items.retain(|l| !before.contains(&l.item) && !forget(l, worn, now));
+}
+
 #[derive(Default)]
 struct Dressed {
-    /// What was put on them here, and in which part (true: the top).
-    items: Vec<(u32, bool)>,
+    /// What was put on them here.
+    items: Vec<Lent>,
+    /// What they wore before this filter first put anything on them: their
+    /// own, never taken off here.
+    before: Vec<u32>,
     /// Tries since the last wait, and when the last was.
     tries: u8,
     last_try: Option<Instant>,
@@ -296,7 +386,14 @@ pub(crate) fn tick(m: &Mod, peds: &[Guid], skip: &[Guid]) {
             c.later.insert(g, now + SETTLED);
             continue;
         };
-        let ours = c.dressed.get(&g).map(|d| d.items.clone()).unwrap_or_default();
+        if let Some(d) = c.dressed.get_mut(&g) {
+            settle(m, g, d, &worn, now);
+        }
+        let ours: Vec<(u32, bool)> = c
+            .dressed
+            .get(&g)
+            .map(|d| d.items.iter().filter(|l| !l.off).map(|l| (l.item, l.top)).collect())
+            .unwrap_or_default();
         // Enough outfits for both sexes: no need to read who could lend.
         let full = c.lent.len() >= 2 && c.lent.values().all(|o| o.len() >= OUTFITS);
         if !full
@@ -313,7 +410,16 @@ pub(crate) fn tick(m: &Mod, peds: &[Guid], skip: &[Guid]) {
                 outfits.push(((pair.0, variant(pair.0)), (pair.1, variant(pair.1))));
             }
         }
-        match step(&worn, &ours) {
+        // Being swapped: the new outfit is asked for over the old one.
+        let swapping = c.dressed.get(&g).is_some_and(|d| d.outfit.is_none() && d.items.iter().any(|l| l.old));
+        let todo = match step(&worn, &ours) {
+            Step::Nothing if swapping => {
+                let parts = |top: bool| ours.iter().any(|&(_, t)| t == top);
+                Step::On { top: parts(true), bottom: parts(false) }
+            }
+            s => s,
+        };
+        match todo {
             Step::Nothing => {
                 c.waiting.remove(&g);
                 c.later.insert(g, now + SETTLED);
@@ -330,19 +436,23 @@ pub(crate) fn tick(m: &Mod, peds: &[Guid], skip: &[Guid]) {
                     continue;
                 }
                 changed = true;
+                // The cover on now stays until the new one is read back on
+                // (`retire`): never off first.
                 let d = c.dressed.get_mut(&g).expect("read above");
-                for &(item, _) in &d.items {
-                    take_off(m, g, item);
+                for l in &mut d.items {
+                    l.old = true;
                 }
-                *d = Dressed { changed: true, ..Dressed::default() };
-                c.later.insert(g, now + APPLIED);
+                d.changed = true;
+                d.tries = 0;
+                d.outfit = None;
+                c.later.insert(g, now);
             }
             Step::Off(items) => {
-                for item in &items {
-                    take_off(m, g, *item);
-                }
                 if let Some(d) = c.dressed.get_mut(&g) {
-                    d.items.retain(|(i, _)| !items.contains(i));
+                    for l in d.items.iter_mut().filter(|l| items.contains(&l.item)) {
+                        l.off = true;
+                    }
+                    settle(m, g, d, &worn, now);
                 }
                 c.later.insert(g, now + APPLIED);
             }
@@ -378,7 +488,10 @@ pub(crate) fn tick(m: &Mod, peds: &[Guid], skip: &[Guid]) {
                     continue;
                 };
                 let (t, bt) = outfit;
-                let d = c.dressed.entry(g).or_default();
+                let d = c.dressed.entry(g).or_insert_with(|| Dressed {
+                    before: worn.iter().map(|&(i, _)| i).collect(),
+                    ..Dressed::default()
+                });
                 d.tries += 1;
                 d.attempt = d.attempt.wrapping_add(1);
                 d.last_try = Some(now);
@@ -387,8 +500,14 @@ pub(crate) fn tick(m: &Mod, peds: &[Guid], skip: &[Guid]) {
                 if let Some(object) = ped_object(b, g) {
                     for (want, piece, is_top) in [(top, t, true), (bottom, bt, false)] {
                         // Asked again on a later try if it didn't take.
-                        if want && put_on(b, object, piece.0, keyed(g, piece)) && !d.items.iter().any(|&(i, _)| i == piece.0) {
-                            d.items.push((piece.0, is_top));
+                        // Already theirs: not put on, so never taken off here.
+                        if want
+                            && !d.before.contains(&piece.0)
+                            && !d.items.iter().any(|l| l.item == piece.0 && !l.off && l.seen)
+                            && put_on(b, object, piece.0, keyed(g, piece))
+                        {
+                            d.items.retain(|l| l.item != piece.0);
+                            d.items.push(Lent::new(piece.0, is_top, now));
                         }
                     }
                 }
@@ -404,7 +523,7 @@ pub(crate) fn tick(m: &Mod, peds: &[Guid], skip: &[Guid]) {
 fn worn_by_others(c: &Cover, ped: Guid, key: (u32, bool)) -> Vec<Outfit> {
     c.dressed
         .iter()
-        .filter(|(g, d)| **g != ped && !d.items.is_empty())
+        .filter(|(g, d)| **g != ped && d.items.iter().any(|l| !l.off))
         .filter_map(|(_, d)| d.outfit.filter(|(k, _)| *k == key).map(|(_, o)| o))
         .collect()
 }
@@ -414,27 +533,38 @@ fn take_off(m: &Mod, ped: Guid, item: u32) {
 }
 
 /// Everything put on here taken off again (the setting turned off, or
-/// FasterMP unloading).
-pub(crate) fn undo(m: &Mod) {
-    let all: Vec<(Guid, Dressed)> = {
-        let mut c = cover();
-        c.later.clear();
-        c.waiting.clear();
-        c.dressed.drain().collect()
-    };
-    for (g, d) in all {
-        if crate::world::existence(m, g) != Some(false) {
-            for (item, _) in d.items {
-                take_off(m, g, item);
+/// FasterMP unloading). A piece is forgotten only once it's read back gone,
+/// so this is called again until it says nothing is left.
+pub(crate) fn undo(m: &Mod) -> bool {
+    let now = Instant::now();
+    let mut c = cover();
+    c.later.clear();
+    c.waiting.clear();
+    c.dressed.retain(|&g, d| {
+        if crate::world::existence(m, g) == Some(false) {
+            return false;
+        }
+        for l in &mut d.items {
+            l.off = true;
+        }
+        match variants::with_drawn_categories(g, |_, _, worn| Some(worn.to_vec())) {
+            Some(worn) => settle(m, g, d, &worn, now),
+            // Can't be read: ask anyway, keep it for the next call.
+            None => {
+                for l in &d.items {
+                    take_off(m, g, l.item);
+                }
             }
         }
-    }
+        !d.items.is_empty()
+    });
+    !c.dressed.is_empty()
 }
 
 /// For the `nudity` command.
 pub(crate) fn report() -> String {
     let c = cover();
-    let dressed = c.dressed.values().filter(|d| !d.items.is_empty()).count();
+    let dressed = c.dressed.values().filter(|d| d.items.iter().any(|l| !l.off)).count();
     let mut lent: Vec<String> = c
         .lent
         .iter()
@@ -506,6 +636,64 @@ mod tests {
         // A top of theirs too: ours comes off.
         dressed.push((8, joaat("altshirts")));
         assert_eq!(step(&dressed, &ours), Step::Off(vec![100, 101]));
+    }
+
+    fn lent(item: u32, top: bool, asked: Instant) -> Lent {
+        Lent::new(item, top, asked)
+    }
+
+    #[test]
+    fn turning_off_removes_only_what_is_ours_and_still_on() {
+        let now = Instant::now();
+        let mut items = [lent(100, true, now), lent(101, false, now), lent(102, false, now)];
+        for l in &mut items {
+            l.off = true;
+        }
+        // 101 already gone; 102 they wore before the filter touched them.
+        let worn = [(100, joaat("tshirts")), (102, joaat("shorts"))];
+        assert_eq!(to_remove(&items, &[102], &worn), vec![100]);
+        // Not marked off: never removed.
+        items[0].off = false;
+        assert!(to_remove(&items, &[102], &worn).is_empty());
+    }
+
+    #[test]
+    fn a_piece_is_forgotten_only_once_read_back_gone() {
+        let now = Instant::now();
+        let worn = [(100, joaat("tshirts"))];
+        let mut l = lent(100, true, now);
+        l.off = true;
+        // Removal asked but it's still on: kept, asked again.
+        assert!(!forget(&l, &worn, now + LATE * 2));
+        assert!(forget(&l, &[], now));
+        // Asked for, not on yet: may still come, kept until LATE.
+        let l = lent(100, true, now);
+        assert!(!forget(&l, &[], now + APPLIED));
+        assert!(forget(&l, &[], now + LATE));
+        // Came on late: ours, not forgotten while on.
+        assert!(!forget(&l, &worn, now + LATE * 2));
+        // Was on, the game took it off itself.
+        let mut l = lent(100, true, now);
+        l.seen = true;
+        assert!(forget(&l, &[], now));
+    }
+
+    #[test]
+    fn a_swapped_out_cover_stays_until_the_new_one_is_on() {
+        let now = Instant::now();
+        let mut old = lent(100, true, now);
+        old.old = true;
+        let mut items = vec![old, lent(200, true, now)];
+        // New one not on yet: the old stays.
+        retire(&mut items, &[(100, joaat("tshirts"))]);
+        assert!(!items[0].off);
+        // New one read back on: the old comes off.
+        retire(&mut items, &[(100, joaat("tshirts")), (200, joaat("tanktops"))]);
+        assert!(items[0].off);
+        // The new one never came: the old one is the cover again.
+        let mut items = vec![old];
+        retire(&mut items, &[(100, joaat("tshirts"))]);
+        assert!(!items[0].off && !items[0].old);
     }
 
     #[test]
