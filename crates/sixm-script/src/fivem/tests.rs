@@ -1196,33 +1196,29 @@ fn controls_are_their_keyboard_keys() {
     vm.fire("tick", &[]);
     assert_eq!(released(), json!(false));
 
+    // A menu that passes whether it is open: false on an idle game asks for nothing.
+    let shut = || vm.load("t", "DisableControlAction(0, 24, false)").unwrap();
+    shut();
+    vm.fire("tick", &[]);
+    shut();
+    vm.fire("tick", &[]);
+    assert!(logged(&said).is_empty(), "false from idle blocks nothing");
+
     let off = || vm.load("t", "DisableControlAction(0, 24, true) DisableControlAction(0, 999, true)").unwrap();
     off();
     vm.fire("tick", &[]);
     off();
     vm.fire("tick", &[]);
     assert_eq!(logged(&said), vec![("input.block".into(), vec![json!("attack"), json!(true)])]);
-    // A menu that passes whether it is open: false from the start asks for nothing...
-    let shut = || vm.load("t", "DisableControlAction(0, 24, false)").unwrap();
+    // Then false, still called each frame: let go on the first tick with no
+    // true, and only once.
     shut();
     vm.fire("tick", &[]);
-    assert_eq!(logged(&said), vec![("input.block".into(), vec![json!("attack"), json!(true)])]);
-    // ...and false after true lets the block go a frame later, though it is still called.
-    shut();
-    vm.fire("tick", &[]);
-    shut();
-    vm.fire("tick", &[]);
-    shut();
-    vm.fire("tick", &[]);
-    assert_eq!(
-        logged(&said),
-        vec![("input.block".into(), vec![json!("attack"), json!(true)]), ("input.block".into(), vec![json!("attack"), json!(false)])]
-    );
-    off();
-    vm.fire("tick", &[]);
+    let both = vec![("input.block".into(), vec![json!("attack"), json!(true)]), ("input.block".into(), vec![json!("attack"), json!(false)])];
+    assert_eq!(logged(&said), both);
     shut();
     vm.fire("tick", &[]);
     shut();
     vm.fire("tick", &[]);
-    assert_eq!(logged(&said).len(), 4, "blocked again, then let go again");
+    assert_eq!(logged(&said), both, "no second release");
 }
