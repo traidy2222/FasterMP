@@ -661,7 +661,10 @@ end
 -- player data. What a server script sets replicated (`state.key = v` is) goes
 -- to every game, as `player_data.set` sends it, and every resource on the
 -- server reads it. What it sets not replicated stays in this resource: no
--- game sees it, as in FiveM. A game's own sets stay in that game.
+-- game sees it, as in FiveM. A game's own sets stay in that game. A local
+-- value hides the shared one until the next shared change of that key, which
+-- replaces it: a handler is told only what a read then gives. Values are
+-- copies, and a player's are forgotten when they leave.
 -- `GlobalState` and entities' bags are not here yet.
 do
     local sixm_data, own = player_data, me
@@ -682,19 +685,26 @@ do
     end
     function RemoveStateBagChangeHandler(c) handlers[c] = nil end
 
+    -- A value as a new table each time, as a set and a read pass it.
+    local function copy(v)
+        if raw_type(v) ~= "table" then return v end
+        return revive(sixm_json.decode(sixm_json.encode(clean(v))))
+    end
     local function read(id, key)
         if id == nil then return nil end
         local here = kept[id] and kept[id][key]
-        if here ~= nil then return here end
+        if here ~= nil then return copy(here) end
         return if sixm_data then revive(sixm_data.get(id, key)) else nil
     end
     local function write(id, key, value, replicated)
         if id == nil then return end
         key = tostring(key)
         replicated = replicated == true
+        value = copy(value)
         if replicated and SIDE_SERVER and sixm_data then
+            -- Refused (no such player): nothing changes, and nobody is told.
+            if not sixm_data.set(id, key, if value == nil then nil else clean(value)) then return end
             if kept[id] then kept[id][key] = nil end
-            sixm_data.set(id, key, if value == nil then nil else clean(value))
         else
             if replicated and not said then
                 said = true
@@ -744,10 +754,21 @@ do
             return Player(if m then m.id else -1).state
         end,
     })
-    -- What the server's scripts set, as it reaches this game.
+    -- What the server's scripts set, as it reaches this game: it replaces
+    -- this game's own value of that key.
     if not SIDE_SERVER and sixm_data then
-        sixm_on("player_data", function(id, key, value) changed(`player:{id}`, key, revive(value), true) end)
+        sixm_on("player_data", function(id, key, value)
+            if kept[id] then kept[id][key] = nil end
+            changed(`player:{id}`, key, revive(value), true)
+        end)
     end
+    -- A player who leaves takes their values and their bag with them. In a
+    -- game, `player_left` is also someone going out of view: their shared
+    -- values come back from the player data; this game's own go.
+    sixm_on("player_left", function(p)
+        local id = raw_type(p) == "table" and tonumber(p.id)
+        if id then kept[id], players[id] = nil, nil end
+    end)
 end
 
 if SIDE_SERVER then
@@ -810,10 +831,19 @@ if SIDE_SERVER then
 
     -- Routing buckets are sixm's zones: players in one see and hear only each other.
     local sixm_set_zone, sixm_zone_ambient = set_zone, set_zone_ambient
-    local function bucket(n) return math.clamp(math.floor(tonumber(n) or 0), 0, 0xffffffff) end
+    -- A bucket that is no whole number from 0 is an error: never bucket 0,
+    -- which would take a player out of the one they were put in.
+    local function bucket(n, what)
+        local b = tonumber(n)
+        if not b or b % 1 ~= 0 or b < 0 or b > 0xffffffff then
+            error(`{what}: a routing bucket is a whole number from 0 (got {tostring(n)})`, 3)
+        end
+        return b
+    end
     function SetPlayerRoutingBucket(id, n)
+        local b = bucket(n, "SetPlayerRoutingBucket")
         local p = player_id(id)
-        if p and sixm_set_zone then sixm_set_zone(p, bucket(n)) end
+        if p and sixm_set_zone then sixm_set_zone(p, b) end
     end
     function GetPlayerRoutingBucket(id)
         local p = who(id)
@@ -821,14 +851,17 @@ if SIDE_SERVER then
     end
     -- Only a player's ped is an entity the server has.
     function SetEntityRoutingBucket(e, n)
-        if raw_type(e) == "number" and e > 0x10000 then SetPlayerRoutingBucket(e - 0x10000, n) end
+        local b = bucket(n, "SetEntityRoutingBucket")
+        if raw_type(e) == "number" and e > 0x10000 then SetPlayerRoutingBucket(e - 0x10000, b) end
     end
     function GetEntityRoutingBucket(e)
         return if raw_type(e) == "number" and e > 0x10000 then GetPlayerRoutingBucket(e - 0x10000) else 0
     end
     if sixm_zone_ambient then
         -- Off: nobody in the bucket shares their people, traffic or parked cars.
-        function SetRoutingBucketPopulationEnabled(n, on) sixm_zone_ambient(bucket(n), on and true or false) end
+        function SetRoutingBucketPopulationEnabled(n, on)
+            sixm_zone_ambient(bucket(n, "SetRoutingBucketPopulationEnabled"), on and true or false)
+        end
     end
 
     -- A player's game sends no hardware tokens to a sixm server.
@@ -1016,13 +1049,61 @@ function NetworkIsSessionStarted() return sixm_me() ~= nil end
 -- Spawn points are this resource's own.
 do
     local sixm_health, sixm_teleport = health, teleport
-    local points, next_point, auto, after_death, was_dead = {}, 0, true, nil, false
-    local function hold() if sixm_health and sixm_health.hold then sixm_health.hold(not auto or after_death ~= nil) end end
+    local points, next_point, auto, after_death = {}, 0, true, nil
+    -- The hold asked for, the one the game has (nil: none yet), on which
+    -- ped, and whether that ped was dead at the last frame.
+    local used, held, held_on, was_dead = false, false, nil, false
+    local function game_ped()
+        local g = host.game
+        return if g and g.PlayerPedId then g.PlayerPedId() else nil
+    end
+    local function is_dead()
+        local g, ped = host.game, game_ped()
+        return ped ~= nil and ped ~= 0 and g.IsEntityDead ~= nil and g.IsEntityDead(ped) == true
+    end
+    -- The game lets a hold go when there is no player yet or the ped changes:
+    -- it is asked again then, each frame until it holds.
+    local function hold()
+        used = true
+        local want = not auto or after_death ~= nil
+        local ped = game_ped()
+        if want == held and ped == held_on then return end
+        if not want and not held then
+            held_on = ped
+            return
+        end
+        if not (sixm_health and sixm_health.hold) then return end
+        if sixm_health.hold(want) ~= false then held, held_on = want, ped end
+    end
     local function point(at)
         if raw_type(at) ~= "table" then return nil end
         local x, y, z = tonumber(at.x), tonumber(at.y), tonumber(at.z)
         if not (x and y and z) then return nil end
         return { x = x, y = y, z = z, heading = tonumber(at.heading) or 0, model = at.model, skipFade = at.skipFade == true }
+    end
+    -- Puts the player at `at` (or back on their feet where they are); true
+    -- once the game shows it done.
+    local function place(at)
+        if not at then
+            if sixm_health and sixm_health.revive() then return true end
+            return not is_dead()
+        end
+        if sixm_health and sixm_health.revive(at.x, at.y, at.z) then return true end
+        if is_dead() or not sixm_teleport then return false end
+        if not pcall(sixm_teleport.to, at.x, at.y, at.z, false, { exact = true }) then return false end
+        local g, until_ms = host.game, GetGameTimer() + 10000
+        repeat
+            Citizen.Wait(0)
+            local busy = sixm_teleport.busy and sixm_teleport.busy()
+        until not busy or GetGameTimer() > until_ms
+        if sixm_teleport.busy and sixm_teleport.busy() then return false end
+        local ped = game_ped()
+        if g and g.GetEntityCoords and ped and ped ~= 0 then
+            local x, y, z = g.GetEntityCoords(ped)
+            local dx, dy, dz = (x or 0) - at.x, (y or 0) - at.y, (z or 0) - at.z
+            return dx * dx + dy * dy + dz * dz < 25
+        end
+        return true
     end
     local manager = {}
     manager.addSpawnPoint = function(at)
@@ -1048,11 +1129,17 @@ do
         hold()
     end
     -- A point by its number, the one given, or one of the points at random;
-    -- with none, where the player is.
+    -- with none, where the player is. In a thread, as FiveM's: playerSpawned
+    -- and the callback come once the game shows the player there.
     manager.spawnPlayer = function(which, done)
+        used = true
         local at
         if raw_type(which) == "table" then
             at = point(which)
+            if not at then
+                sixm_print("spawnmanager: a spawn needs x, y and z")
+                return
+            end
         elseif which ~= nil then
             at = points[tonumber(which) or -1]
             if not at then
@@ -1064,18 +1151,17 @@ do
             for _, p in next, points do table.insert(all, p) end
             at = if #all > 0 then all[math.random(#all)] else nil
         end
-        if at then
-            if not (sixm_health and sixm_health.revive(at.x, at.y, at.z)) and sixm_teleport then
-                sixm_teleport.to(at.x, at.y, at.z, false, { exact = true })
+        Citizen.CreateThread(function()
+            if not place(at) then
+                sixm_print("spawnmanager: the player could not be spawned")
+                return
             end
-        elseif sixm_health then
-            sixm_health.revive()
-        end
-        at = at or {}
-        TriggerEvent("playerSpawned", at)
-        if raw_type(done) == "function" then done(at) end
+            local spawned = at or {}
+            TriggerEvent("playerSpawned", spawned)
+            if raw_type(done) == "function" then done(spawned) end
+        end)
     end
-    manager.forceRespawn = function() Citizen.CreateThread(function() manager.spawnPlayer() end) end
+    manager.forceRespawn = function() manager.spawnPlayer() end
 
     local call = host.call
     host.call = function(res, name, ...)
@@ -1083,13 +1169,15 @@ do
         if f then return f(...) end
         return call(res, name, ...)
     end
-    -- The callback runs when the player dies while it is set and spawning is on.
+    -- Once the resource has used spawnmanager: keep the hold it asked for,
+    -- and run the callback when the player dies while it is set and spawning
+    -- is on. Deaths are followed either way, so turning it on after a death
+    -- doesn't count that death again.
     sixm_on("tick", function()
-        if not (auto and after_death) then return end
-        local g = host.game
-        if not (g and g.PlayerPedId and g.IsEntityDead) then return end
-        local dead = g.IsEntityDead(g.PlayerPedId()) == true
-        if dead and not was_dead then spawn("spawnmanager", "", after_death) end
+        if not used then return end
+        hold()
+        local dead = is_dead()
+        if dead and not was_dead and auto and after_death then spawn("spawnmanager", "", after_death) end
         was_dead = dead
     end)
 end
