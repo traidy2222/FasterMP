@@ -84,6 +84,8 @@ pub fn local_population_owner(at: [f32; 3], sources: impl Iterator<Item = (u32, 
 // Reserve the message bits without enabling them in either handshake.
 pub const PATROL_RETURN: u32 = 65536;
 pub const EMERGENCY_VEHICLES: u32 = 262144;
+/// Receive NPC pose sequences assigned by the relay across ownership changes.
+pub const ORDERED_NPC_POSE: u32 = 1 << 28;
 const ENABLED: u32 = SHOVE
     | COMPACT_POSE
     | COMPACT_STATE
@@ -103,9 +105,10 @@ const ENABLED: u32 = SHOVE
     | STREAM_SOUNDS
     | GESTURES
     | GESTURE_READY
-    | WANTED | VOICE_EFFECTS | BIG_BUNDLES; // MAP stays off
+    | WANTED | VOICE_EFFECTS | BIG_BUNDLES | ORDERED_NPC_POSE; // MAP stays off
 /// Every feature, MAP too. A new one goes here as well.
-const FEATURES: [u32; 25] = [
+const FEATURES: [u32; 26] = [
+    ORDERED_NPC_POSE,
     BIG_BUNDLES,
     MAP,
     SHOVE,
@@ -295,7 +298,7 @@ mod tests {
                     | STREAM_SOUNDS
                     | GESTURES
                     | GESTURE_READY
-                    | WANTED | VOICE_EFFECTS | BIG_BUNDLES
+                    | WANTED | VOICE_EFFECTS | BIG_BUNDLES | ORDERED_NPC_POSE
             )
         );
         assert_eq!(negotiate(ENABLED & !GRAPPLE, offer()), offer_without(GRAPPLE));
@@ -378,7 +381,7 @@ mod tests {
                     | STREAM_SOUNDS
                     | GESTURES
                     | GESTURE_READY
-                    | WANTED | VOICE_EFFECTS | BIG_BUNDLES
+                    | WANTED | VOICE_EFFECTS | BIG_BUNDLES | ORDERED_NPC_POSE
             )
         );
     }
