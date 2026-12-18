@@ -749,6 +749,11 @@ fn control(id: &str, args: &str) {
     let verb = args.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
     match verb.as_str() {
         "" | "help" | "list" => run_command(id, args),
+        // Needs nothing of the game thread: answered at once, even in menus and loading screens.
+        "pad" | "stick" | "trigger" => match crate::pad::command(args) {
+            Ok(text) => tracing::info!(target: "larp::control", "control {id} ok: {text}"),
+            Err(text) => tracing::info!(target: "larp::control", "control {id} error: {text}"),
+        },
         _ => {
             PENDING.lock().unwrap_or_else(|e| e.into_inner()).push((id.to_owned(), args.to_owned()));
             if TICK_COUNT.load(Ordering::Relaxed) == 0 {
@@ -770,6 +775,9 @@ const HELP: &[&str] = &[
     "mod threads                    every running script by the title's own iterator: id and name hash",
     "mod end <id>...                asks script threads to exit (_REQUEST_THREAD_EXIT); ids from mod threads",
     "mod kill <id>...               ends script threads at once (TERMINATE_THREAD)",
+    "mod pad <button> [ms]          presses pad 0's button (a b x y menu view up down left right lb rb ls rs; 150 ms)",
+    "mod stick <l|r> <x> <y> [ms]   holds a stick (-1..1, up positive; 1000 ms)",
+    "mod trigger <l|r> <v> [ms]     holds a trigger (0..1; 1000 ms)",
     "mod fade in|out [ms]           fades the screen from or to black (the title's own fader; 500 ms)",
     "mod <command> [args]           a command a mod added (list shows them)",
 ];

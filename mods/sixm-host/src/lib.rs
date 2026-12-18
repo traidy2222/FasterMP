@@ -9,6 +9,7 @@ mod mods;
 #[path = "runtime/world.rs"]
 mod world;
 mod host;
+mod pad;
 
 // Increment for every distinct released host, independent of the client build.
 #[unsafe(no_mangle)]
