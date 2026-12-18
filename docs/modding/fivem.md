@@ -46,10 +46,10 @@ Before you start, some scripts won't work whatever you do:
 | Exports | `exports("name", fn)` and `exports.other:name(...)` between resources on the same side: server to server, and game to game. Never across the network. See `exports` in the [reference](reference.md) |
 | Saved data | `SetResourceKvp` and the rest of it, `LoadResourceFile`, `SaveResourceFile` on the server |
 | Settings | `GetConvar`, `GetConvarInt`, `GetConvarFloat`, `GetConvarBool`: the host's `[convars]` (server only) and `[convars_players]` (players too) tables in `server.toml` |
+| Player state bags | `Player(id).state`, `LocalPlayer.state` and `AddStateBagChangeHandler`, as FasterMP's player data: the server's replicated sets reach every game. `GlobalState` and `Entity(e).state` aren't here yet ([reference](reference.md#state-bags)) |
 | Pages | `SendNUIMessage`, `RegisterNUICallback`, `SetNuiFocus`, jQuery |
 | Text | `chat:addMessage`; `chat:addSuggestion`, `chat:removeSuggestion` and `chat:clear` for the chat box ([reference](reference.md#bundled-resource-events)); help text and notifications come as FasterMP notices |
 | Looking at the game | `GetEntityCoords`, `GetEntityHeading`, `GetEntitySpeed`, `GetEntityHealth`, `GetEntityMaxHealth`, `GetPedMaxHealth`, `GetEntityModel`, `GetVehiclePedIsIn`, `GetPedInVehicleSeat`, `IsPedInAnyVehicle`, shape tests and their like |
-| Player state bags | `Player(id).state`, `LocalPlayer.state` and `AddStateBagChangeHandler`, as FasterMP's player data: the server's replicated sets reach every game. `GlobalState` and `Entity(e).state` aren't here yet ([reference](reference.md#state-bags)) |
 | A shared car's ID | `VehToNet`, `NetworkGetNetworkIdFromEntity` and `NetToVeh`, `NetworkGetEntityFromNetworkId`: the object ID the server uses, and back. 0 for a street car or one not bound here |
 
 Some answers are fixed: `GetPlayerEndpoint` is empty, a
