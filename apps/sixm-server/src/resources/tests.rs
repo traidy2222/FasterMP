@@ -33,7 +33,7 @@ fn player_queue_budget_is_bounded_and_released() {
 fn one_players_full_queue_still_serves_another() {
     let (player_queue, warnings) = PlayerQueueBudget::new();
     let (tx, rx) = mpsc::channel();
-    let scripts = ToThread { tx, player_queue, pending_wanted: Mutex::default() };
+    let scripts = ToThread { tx, player_queue, pending_wanted: Mutex::default(), connecting: Default::default() };
     let name = "chat:message";
     let args = vec![json!("hello")];
     let charge = event_queue_bytes(name, &args);
@@ -3626,22 +3626,32 @@ fn resources_decide_who_comes_in() {
     std::fs::write(dir.join("fxgate/fxmanifest.lua"), "fx_version 'cerulean'\ngame 'gta5'\nserver_script 'server.lua'").unwrap();
     std::fs::write(
         dir.join("fxgate/server.lua"),
-        r#"AddEventHandler('playerConnecting', function(name, setKickReason, deferrals)
+        r#"local seen = {}
+        AddEventHandler('playerConnecting', function(name, setKickReason, deferrals)
             local src = source
+            seen[name] = src
             print('connecting ' .. name .. ' ' .. #GetPlayerIdentifiers(src) .. ' ' .. tostring(GetPlayerName(src)) .. ' ' .. tostring(src > 65535))
             if name == 'eve' then setKickReason('eve is banned'); CancelEvent(); return end
             if name == 'carol' then
                 deferrals.defer()
                 Wait(200)
                 deferrals.done('carol must wait for tomorrow')
-            elseif name == 'dave' then
+            elseif name == 'dave' or name == 'frank' or name == 'gina' then
                 deferrals.defer()
-                Wait(200)
+                Wait(if name == 'dave' then 200 else 50)
                 deferrals.done()
             end
         end)
+        -- A second handler: its deferral is its own, and the join waits for it.
+        AddEventHandler('playerConnecting', function(name, _, deferrals)
+            if name ~= 'frank' and name ~= 'gina' then return end
+            deferrals.defer()
+            Wait(400)
+            if name == 'frank' then deferrals.done('frank failed the second check') else deferrals.done() end
+        end)
         AddEventHandler('playerJoining', function(old)
-            print('joining ' .. GetPlayerName(source) .. ' was ' .. tostring(tonumber(old) > 65535))
+            local name = GetPlayerName(source)
+            print('joining ' .. name .. ' was ' .. tostring(tonumber(old) > 65535) .. ' same ' .. tostring(tonumber(old) == seen[name]))
         end)"#,
     )
     .unwrap();
@@ -3679,13 +3689,23 @@ fn resources_decide_who_comes_in() {
     assert_eq!(outcome(&carol), Err("carol must wait for tomorrow".into()));
     let dave = join("dave");
     assert_eq!(outcome(&dave), Ok(()));
-    assert_eq!(server.players().len(), 3);
+    // One handler done doesn't end another's check.
+    let frank = join("frank");
+    assert_eq!(outcome(&frank), Err("frank failed the second check".into()));
+    let gina = join("gina");
+    std::thread::sleep(Duration::from_millis(250));
+    assert!(gina.view().id.is_none(), "gina waits for the second handler");
+    assert_eq!(outcome(&gina), Ok(()));
+    assert_eq!(server.players().len(), 4);
     std::thread::sleep(Duration::from_millis(200));
     let said = lines.lock().unwrap().join("\n");
     assert!(said.contains("connecting alice 1 alice true"), "{said}");
-    assert!(said.contains("joining dave was true"), "{said}");
+    // Their `oldID` is the very `source` they had while joining, held or not.
+    for name in ["alice", "dave", "gina"] {
+        assert!(said.contains(&format!("joining {name} was true same true")), "{said}");
+    }
     assert!(said.contains("[gate] refused \"mallory\" joining"), "{said}");
-    drop((alice, mallory, bob, eve, carol, dave));
+    drop((alice, mallory, bob, eve, carol, dave, frank, gina));
     drop(host);
     let _ = std::fs::remove_dir_all(dir);
 }

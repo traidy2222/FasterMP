@@ -1381,6 +1381,8 @@ mod tests {
     struct Door {
         asked: std::sync::Mutex<Vec<server::Joining>>,
         held: std::sync::Mutex<Vec<tokio::sync::oneshot::Sender<Result<(), String>>>>,
+        /// How each attempt ended: `(attempt, Some(name))` in, `(attempt, None)` not.
+        ended: std::sync::Mutex<Vec<(u32, Option<String>)>>,
     }
 
     impl server::Scripts for Door {
@@ -1391,6 +1393,12 @@ mod tests {
                 _ => { let _ = verdict.send(Ok(())); }
             }
             self.asked.lock().unwrap().push(who);
+        }
+        fn joined_after(&self, p: &PlayerInfo, attempt: Option<u32>) {
+            self.ended.lock().unwrap().push((attempt.unwrap_or(0), Some(p.name.clone())));
+        }
+        fn connect_ended(&self, attempt: u32) {
+            self.ended.lock().unwrap().push((attempt, None));
         }
         fn joined(&self, _: &PlayerInfo) {}
         fn left(&self, _: &PlayerInfo, _: &'static str) {}
@@ -1415,7 +1423,7 @@ mod tests {
         let alice = Client::connect(&addr, "alice", alice_id).unwrap();
         assert!(wait_for(&alice, |v| v.id.is_some()).id.is_some(), "alice is let in");
         let asked = door.asked.lock().unwrap().clone();
-        assert_eq!(asked, vec![server::Joining { name: "alice".into(), key: Some(alice_key), fluxer: None }]);
+        assert_eq!(asked, vec![server::Joining { attempt: 1, name: "alice".into(), key: Some(alice_key), fluxer: None }]);
 
         let mallory = Client::connect(&addr, "mallory", Identity::generate().unwrap()).unwrap();
         let refused = event(&mallory, |e| matches!(e, Event::Refused(_)));
@@ -1433,6 +1441,23 @@ mod tests {
         verdict.send(Ok(())).unwrap();
         assert!(wait_for(&bob, |v| v.id.is_some()).id.is_some(), "bob is let in once answered");
         assert_eq!(server.players().len(), 2);
+        // Held again, then gone before the answer: that attempt ends too.
+        let carol = Client::connect(&addr, "bob", Identity::generate().unwrap()).unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        while door.held.lock().unwrap().is_empty() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Its game is gone without a word: the server stops waiting after
+        // CONNECTING_WAIT at the latest.
+        carol.close();
+        let until = Instant::now() + server::CONNECTING_WAIT + Duration::from_secs(3);
+        while door.ended.lock().unwrap().len() < 4 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // Each attempt ended once, the right way, under its own number.
+        let mut ended = door.ended.lock().unwrap().clone();
+        ended.sort();
+        assert_eq!(ended, [(1, Some("alice".into())), (2, None), (3, Some("bob".into())), (4, None)]);
         drop((alice, mallory, bob, server));
     }
 

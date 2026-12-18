@@ -9,6 +9,36 @@ pub type Verdict = oneshot::Sender<Result<(), String>>;
 
 /// Shown when a handler refuses without a reason.
 pub const REFUSED: &str = "you can't join this server right now";
+/// Shown when too many joins wait for the scripts' thread.
+pub const BUSY: &str = "too many players are joining at once: try again in a moment";
+/// Most joins queued for the scripts' thread at once.
+pub const MOST_QUEUED: usize = 64;
+
+/// Joins sent to the scripts' thread and not taken yet.
+#[derive(Default)]
+pub struct Queue(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl Queue {
+    /// A place in the queue, or `None` when it is full.
+    pub fn enter(&self) -> Option<Queued> {
+        use std::sync::atomic::Ordering;
+        self.0
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < MOST_QUEUED).then_some(n + 1)
+            })
+            .ok()
+            .map(|_| Queued(self.0.clone()))
+    }
+}
+
+/// A join's place in the [`Queue`], given back when dropped.
+pub struct Queued(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for Queued {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
 
 struct Pending {
     verdict: Verdict,
@@ -18,31 +48,34 @@ struct Pending {
     asking: bool,
 }
 
-/// The players waiting to be let in, by their join number.
+/// The players waiting to be let in, by their join number (the server's
+/// attempt number).
 #[derive(Default)]
 pub struct Joins {
-    last: u32,
     pending: BTreeMap<u32, Pending>,
 }
 
 impl Joins {
-    /// A player is joining: their join number, for the resources.
-    pub fn open(&mut self, verdict: Verdict) -> u32 {
-        loop {
-            self.last = self.last.wrapping_add(1).max(1);
-            if !self.pending.contains_key(&self.last) {
-                break;
-            }
+    /// Join `n` begins. False (and `verdict` dropped) if `n` is already open.
+    pub fn open(&mut self, n: u32, verdict: Verdict) -> bool {
+        if self.pending.contains_key(&n) {
+            return false;
         }
         self.pending.insert(
-            self.last,
+            n,
             Pending {
                 verdict,
                 held: BTreeSet::new(),
                 asking: true,
             },
         );
-        self.last
+        true
+    }
+
+    /// Join `n` ended (the player came in, was refused, or left): nothing
+    /// more to answer.
+    pub fn ended(&mut self, n: u32) {
+        self.pending.remove(&n);
     }
 
     /// `resource` holds join `n` until it calls [`Joins::done`]. False when
@@ -144,7 +177,9 @@ mod tests {
 
     fn join(j: &mut Joins) -> (u32, oneshot::Receiver<Result<(), String>>) {
         let (tx, rx) = oneshot::channel();
-        (j.open(tx), rx)
+        let n = j.pending.keys().last().map_or(1, |n| n + 1);
+        assert!(j.open(n, tx));
+        (n, rx)
     }
 
     #[test]
@@ -209,6 +244,28 @@ mod tests {
         j.asked(n, None);
         j.stopped("queue");
         assert_eq!(rx.try_recv(), Ok(Ok(())));
+    }
+
+    #[test]
+    fn a_number_opens_once_and_ends() {
+        let mut j = Joins::default();
+        let (n, _rx) = join(&mut j);
+        let (tx, _) = oneshot::channel();
+        assert!(!j.open(n, tx));
+        j.ended(n);
+        assert_eq!(j.waiting(), 0);
+        assert!(!j.hold(n, "queue"));
+    }
+
+    #[test]
+    fn the_queue_is_bounded_and_gives_places_back() {
+        let q = Queue::default();
+        let places: Vec<_> = (0..MOST_QUEUED)
+            .map(|_| q.enter().expect("a place"))
+            .collect();
+        assert!(q.enter().is_none(), "full");
+        drop(places);
+        assert!(q.enter().is_some());
     }
 
     #[test]

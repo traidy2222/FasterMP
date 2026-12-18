@@ -175,8 +175,22 @@ pub trait Scripts: Send + Sync {
     /// them `why`. They wait up to [`CONNECTING_WAIT`]; no answer by then
     /// refuses them. A `verdict` dropped unanswered lets them go on. The
     /// server's own checks (bans, whitelist, a full server) come after.
+    /// Each attempt asked about ends in exactly one of
+    /// [`Scripts::joined_after`] (with `who.attempt`) or
+    /// [`Scripts::connect_ended`].
     fn connecting(&self, who: Joining, verdict: tokio::sync::oneshot::Sender<Result<(), String>>) {
         let _ = (who, verdict.send(Ok(())));
+    }
+    /// Player `player` is in (after their welcome). `attempt` is the
+    /// [`Joining::attempt`] the scripts were asked about, if they were.
+    fn joined_after(&self, player: &PlayerInfo, attempt: Option<u32>) {
+        let _ = attempt;
+        self.joined(player);
+    }
+    /// Attempt `attempt` ([`Joining::attempt`]) ended without the player
+    /// coming in: refused (by the scripts or a later check), or they left.
+    fn connect_ended(&self, attempt: u32) {
+        let _ = attempt;
     }
     /// Player `player` is in (after their welcome).
     fn joined(&self, player: &PlayerInfo);
@@ -252,8 +266,10 @@ pub trait Scripts: Send + Sync {
 /// How long an impact waits for the resources' verdict.
 pub const IMPACT_WAIT: Duration = Duration::from_millis(25);
 /// How long a joining player waits for the resources' answer
-/// ([`Scripts::connecting`]): long enough for a queue or a slow lookup.
-pub const CONNECTING_WAIT: Duration = Duration::from_secs(300);
+/// ([`Scripts::connecting`]). A joining game gives up 15 s after it began
+/// (`JOIN_WAIT` in the game's server list) and hears nothing from the
+/// server meanwhile, so the answer must come well within that.
+pub const CONNECTING_WAIT: Duration = Duration::from_secs(8);
 /// The most players waiting for that answer at once; past it, refused.
 pub const CONNECTING_AT_ONCE: usize = 64;
 /// Refused when the resources don't answer within [`CONNECTING_WAIT`].
@@ -262,6 +278,8 @@ pub const CONNECTING_LATE: &str = "the server took too long to let you in";
 /// Who is joining, as [`Scripts::connecting`] is told.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Joining {
+    /// This attempt's number, unique while the server runs (never 0).
+    pub attempt: u32,
     /// The name they will have: their Fluxer name where the server requires one.
     pub name: String,
     /// Their proven key, or `None` for a guest (no proven key).
@@ -936,6 +954,8 @@ struct Hub {
     scripts: Option<Arc<dyn Scripts>>,
     /// Players waiting for the scripts' answer ([`Scripts::connecting`]).
     connecting: usize,
+    /// The last [`Joining::attempt`] given.
+    last_attempt: u32,
     /// The server is stopping: its own close of a connection is no kick.
     stopping: bool,
     grants: BTreeMap<u32, handoff::Grant>,
@@ -2933,6 +2953,7 @@ pub async fn start_with_rules(options: ServerOptions, file: Option<std::path::Pa
         voice_policy: None,
         scripts: None,
         connecting: 0,
+        last_attempt: 0,
         stopping: false,
     }));
     let log: Log = Arc::new(log);
@@ -3743,20 +3764,49 @@ fn send_to(shared: &Shared, to: u32, msg: ServerMsg) -> bool {
 
 /// Tells the client why it is turned away and waits (a little) for it to
 /// have read that before closing.
+/// An attempt the scripts were asked about ([`Scripts::connecting`]): they
+/// hear how it ends, [`Attempt::joined`] or, when dropped first,
+/// [`Scripts::connect_ended`].
+struct Attempt {
+    scripts: Arc<dyn Scripts>,
+    number: u32,
+    told: bool,
+}
+
+impl Attempt {
+    fn joined(mut self, player: &PlayerInfo) {
+        self.told = true;
+        self.scripts.joined_after(player, Some(self.number));
+    }
+}
+
+impl Drop for Attempt {
+    fn drop(&mut self) {
+        if !self.told {
+            self.scripts.connect_ended(self.number);
+        }
+    }
+}
+
 /// The resources' answer about a joining player ([`Scripts::connecting`]):
 /// `Err(why)` refuses them. A game that goes while it waits is refused too.
-async fn ask_scripts(shared: &Shared, conn: &quinn::Connection, who: Joining) -> Result<(), String> {
+/// `Ok(None)` when there are no scripts to ask.
+async fn ask_scripts(shared: &Shared, conn: &quinn::Connection, mut who: Joining) -> Result<Option<Attempt>, String> {
     let (tx, rx) = tokio::sync::oneshot::channel();
-    {
+    let attempt = {
         let mut h = hub(shared);
-        let Some(scripts) = h.scripts.clone() else { return Ok(()) };
+        let Some(scripts) = h.scripts.clone() else { return Ok(None) };
         if h.connecting >= CONNECTING_AT_ONCE {
             return Err("too many players are joining at once: try again in a moment".into());
         }
         h.connecting += 1;
+        h.last_attempt = h.last_attempt.wrapping_add(1).max(1);
+        who.attempt = h.last_attempt;
         drop(h);
+        let attempt = Attempt { scripts: scripts.clone(), number: who.attempt, told: false };
         scripts.connecting(who, tx);
-    }
+        attempt
+    };
     // Counted out however this ends, also when the join task is dropped.
     struct Waits<'a>(&'a Shared);
     impl Drop for Waits<'_> {
@@ -3765,7 +3815,7 @@ async fn ask_scripts(shared: &Shared, conn: &quinn::Connection, who: Joining) ->
         }
     }
     let _waits = Waits(shared);
-    tokio::select! {
+    let answer = tokio::select! {
         answer = tokio::time::timeout(CONNECTING_WAIT, rx) => match answer {
             Ok(Ok(verdict)) => verdict,
             // Dropped unanswered: nobody objects.
@@ -3773,7 +3823,9 @@ async fn ask_scripts(shared: &Shared, conn: &quinn::Connection, who: Joining) ->
             Err(_) => Err(CONNECTING_LATE.into()),
         },
         _ = conn.closed() => Err("left while waiting to join".into()),
-    }
+    };
+    // A refusal drops `attempt`: the scripts hear it ended.
+    answer.map(|()| Some(attempt))
 }
 
 async fn refuse_with(conn: &quinn::Connection, send: &mut quinn::SendStream, reason: String) {
@@ -4616,14 +4668,18 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
     };
     // The resources may refuse them or make them wait (a whitelist, a queue).
     let joining = Joining {
+        attempt: 0,
         name: account.as_ref().and_then(|a| fluxer_name(a, |_| false).ok()).unwrap_or_else(|| name.clone()),
         key: proven.then(|| key.clone()),
         fluxer: account.as_ref().map(|a| a.id.clone()).filter(|id| crate::fluxer::valid_id(id)),
     };
-    if let Err(reason) = ask_scripts(&shared, &conn, joining).await {
-        refuse_with(&conn, &mut send, reason.clone()).await;
-        return Err(Error::Refused(reason));
-    }
+    let attempt = match ask_scripts(&shared, &conn, joining).await {
+        Ok(attempt) => attempt,
+        Err(reason) => {
+            refuse_with(&conn, &mut send, reason.clone()).await;
+            return Err(Error::Refused(reason));
+        }
+    };
     let _serving = if let Some(offer) = offer.clone() {
         Some(store.begin(&conn, &mut recv, offer, &key).await?)
     } else { None };
@@ -4865,8 +4921,13 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
         h.tell_zone(h.zone_of(id), id, &ServerMsg::Joined { player: me.clone() });
     }
     let scripts = || hub(&shared).scripts.clone();
-    if let Some(s) = scripts() {
-        s.joined(&me);
+    match attempt {
+        Some(attempt) => attempt.joined(&me),
+        None => {
+            if let Some(s) = scripts() {
+                s.joined(&me);
+            }
+        }
     }
 
     let writer = tokio::spawn(async move {
