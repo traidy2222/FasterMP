@@ -62,8 +62,8 @@ const RING_CAP: usize = 8192;
 const DRAIN_PER_TICK: usize = 512;
 /// Size of one site's code slot inside the never-freed stub allocation.
 const STUB_SLOT: usize = 512;
-/// Total size of the never-freed executable stub allocation (2 pages: 9 * 512
-/// bytes of stub slots = 4608 bytes, plus UNWIND_INFO and RUNTIME_FUNCTION table).
+/// Total size of the never-freed executable stub allocation (2 pages: 10 * 512
+/// bytes of stub slots = 5120 bytes, plus UNWIND_INFO and RUNTIME_FUNCTION table).
 const STUB_ALLOC_BYTES: usize = 2 * 4096;
 /// Maximum bytes written to a single probe log file.
 const MOST_BYTES: u64 = 128 * 1024 * 1024;
@@ -81,11 +81,16 @@ const DISABLE_WAIT: Duration = Duration::from_secs(2);
 const UNLOAD_WAIT: Duration = Duration::from_secs(10);
 /// Magic stamp in `StubControl` so a hot-reloaded `sixm.dll` can recognise
 /// stubs left behind by a previous instance.
-const STUB_CONTROL_MAGIC: u64 = 0x5350_574E_5052_4233; // "SPWNPRB3"
+const STUB_CONTROL_MAGIC: u64 = 0x5350_574E_5052_4234; // "SPWNPRB4"
 /// Semantic ABI version mixed into `ABI_LAYOUT_HASH` alongside struct sizes and
 /// field offsets. Bump when changing the meaning of fields or flags even if
 /// sizes and offsets stay the same.
-const ABI_LAYOUT_VERSION: u64 = 1;
+const ABI_LAYOUT_VERSION: u64 = 2;
+
+/// Return action codes from `on_enter` to a call-wrapped stub.
+const ACTION_ALLOW_WITH_EXIT: u64 = 0;
+const ACTION_ALLOW_NO_EXIT: u64 = 1;
+const ACTION_REFUSE: u64 = 2;
 
 /// Stub stack frame sizes (`frame % 16 == 8` so `RSP` is 16-byte aligned after
 /// `sub rsp, frame`, given Win64 entry `RSP % 16 == 8`).
@@ -137,10 +142,11 @@ pub(crate) enum Site {
     TrafficOcc = 6,
     BatchVeh = 7,
     BatchPed = 8,
+    TrafficPred = 9,
 }
 
 impl Site {
-    pub(crate) const COUNT: usize = 9;
+    pub(crate) const COUNT: usize = 10;
 
     pub(crate) const fn from_u8(v: u8) -> Option<Self> {
         match v {
@@ -153,6 +159,7 @@ impl Site {
             6 => Some(Self::TrafficOcc),
             7 => Some(Self::BatchVeh),
             8 => Some(Self::BatchPed),
+            9 => Some(Self::TrafficPred),
             _ => None,
         }
     }
@@ -168,6 +175,7 @@ impl Site {
             Self::TrafficOcc => "traffic_occ",
             Self::BatchVeh => "batch_veh",
             Self::BatchPed => "batch_ped",
+            Self::TrafficPred => "traffic_pred",
         }
     }
 
@@ -191,8 +199,14 @@ pub(crate) enum ReturnKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StubKind {
     /// Calls the displaced original inside a framed stub to capture the return
-    /// value, forwarding `stack_args` (0 or 2) Win64 stack arguments.
-    Call { stack_args: u8, ret: ReturnKind },
+    /// value, forwarding `stack_args` (0 or 2) Win64 stack arguments. When
+    /// `can_refuse` is true, `on_enter` returning `ACTION_REFUSE` short-circuits
+    /// the original and returns the site's native failure value (`-1` or `AL=0`).
+    Call {
+        stack_args: u8,
+        ret: ReturnKind,
+        can_refuse: bool,
+    },
     /// Runs `on_enter_tail`, tears down its frame, and tail-jumps to the
     /// displaced original (`ret=?`). Needs no argument forwarding and keeps no
     /// stub frame during the original call.
@@ -231,6 +245,7 @@ const SITES: [SiteSpec; Site::COUNT] = [
         stub_kind: StubKind::Call {
             stack_args: 0,
             ret: ReturnKind::I32NegOneRefused,
+            can_refuse: true,
         },
     },
     // CarGen: title+0x30FF2F0..0x30FF3B3 (.pdata: 1 push + sub rsp, 0x30; frame=0x38).
@@ -245,6 +260,7 @@ const SITES: [SiteSpec; Site::COUNT] = [
         stub_kind: StubKind::Call {
             stack_args: 0,
             ret: ReturnKind::BoolAlZeroRefused,
+            can_refuse: false,
         },
     },
     // PedCreate: title+0xC4FF40..0xC50075 (.pdata: 8 pushes + sub rsp, 0x278; frame=0x2B8).
@@ -264,6 +280,7 @@ const SITES: [SiteSpec; Site::COUNT] = [
         stub_kind: StubKind::Call {
             stack_args: 2,
             ret: ReturnKind::I32NegOneRefused,
+            can_refuse: true,
         },
     },
     // AmbientPed: title+0x3B5E050..0x3B5E954 (.pdata: 8 pushes + sub rsp, 0xC88; frame=0xCC8).
@@ -324,6 +341,7 @@ const SITES: [SiteSpec; Site::COUNT] = [
         stub_kind: StubKind::Call {
             stack_args: 0,
             ret: ReturnKind::I32NegOneRefused,
+            can_refuse: false,
         },
     },
     // BatchVeh: title+0x12B9DE0..0x12B9E1A (.pdata: 2 pushes + sub rsp, 0x28; frame=0x38),
@@ -343,6 +361,7 @@ const SITES: [SiteSpec; Site::COUNT] = [
         stub_kind: StubKind::Call {
             stack_args: 0,
             ret: ReturnKind::I32NegOneRefused,
+            can_refuse: true,
         },
     },
     // BatchPed: title+0x9AB5E0..0x9AB623 (.pdata: 3 pushes + sub rsp, 0x20; frame=0x38),
@@ -363,6 +382,31 @@ const SITES: [SiteSpec; Site::COUNT] = [
         stub_kind: StubKind::Call {
             stack_args: 0,
             ret: ReturnKind::I32NegOneRefused,
+            can_refuse: false,
+        },
+    },
+    // TrafficPred: title+0x54187A0..0x541883D (.pdata: 3 pushes + sub rsp, 0x40; frame=0x58).
+    // Verified against game_scarlett_master.exe 1.0.2.1: 5 xrefs total, all ambient moving traffic
+    //   (0x4A6DC2F & 0x4A6DFA4 in 0x4A6D7E0, 0x900F0E in 0x900DB0, 0x4A6BAB8 in 0x4A6BAA0, 0x4A6BAF1 in 0x4A6BAD0).
+    // Args: 2 GPRs (rcx=virtual vehicle slot, rdx=float* out_dist_sq); 0 stack args; 0 XMM args.
+    //   Reads pos ptr at [rcx+0xC28] (+0x54187A7 -> vmovaps [rax] at +0x54187C1) and unrealized flag
+    //   dword [rcx+0xC98] (+0x54187FF: 0 = already realized, != 0 = unrealized).
+    // Return: bool in AL (+0x5418832 seta al); none of the 5 callers read *out_dist_sq when AL == 0.
+    // Stub: Call (0 stack args, can_refuse: true) — skips on_exit on allow (ACTION_ALLOW_NO_EXIT)
+    //   and returns AL=0 (xor eax, eax) on refuse.
+    SiteSpec {
+        site: Site::TrafficPred,
+        rva: 0x0541_87A0,
+        expected: &[
+            0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x40,
+            0x48, 0x8B, 0x81, 0x28, 0x0C, 0x00, 0x00,
+            0x48, 0x8D, 0x5C, 0x24, 0x30,
+        ],
+        displaced: 7, // push rsi; push rdi; push rbx; sub rsp, 0x40
+        stub_kind: StubKind::Call {
+            stack_args: 0,
+            ret: ReturnKind::BoolAlZeroRefused,
+            can_refuse: true,
         },
     },
 ];
@@ -411,6 +455,7 @@ const FLAG_CALLER_IN_TITLE: u16 = 1 << 5;
 const FLAG_REFUSED: u16 = 1 << 6;
 const FLAG_HAS_VIA: u16 = 1 << 7;
 const FLAG_HAS_RET: u16 = 1 << 8;
+const FLAG_SYNTHETIC_REFUSE: u16 = 1 << 9;
 
 /// Fixed-size hit record filled in `on_enter` on the stub's own stack frame
 /// (or directly in `on_enter_tail`), finalized with the return value in
@@ -612,6 +657,26 @@ static START_TICK_MS: AtomicU64 = AtomicU64::new(0);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static VEH_WRAP_100_OK: AtomicBool = AtomicBool::new(false);
 static VEH_WRAP_0B0_OK: AtomicBool = AtomicBool::new(false);
+/// Lock-free per-site hit and synthetic-refusal counters updated on every hook
+/// invocation (kept active during standalone `spawnrefuse` as well as `spawnprobe`).
+static SITE_HITS: [AtomicU64; Site::COUNT] = [const { AtomicU64::new(0) }; Site::COUNT];
+static SITE_SYNTH_REFUSED: [AtomicU64; Site::COUNT] = [const { AtomicU64::new(0) }; Site::COUNT];
+
+fn reset_site_counters() {
+    for c in &SITE_HITS {
+        c.store(0, Ordering::Relaxed);
+    }
+    for c in &SITE_SYNTH_REFUSED {
+        c.store(0, Ordering::Relaxed);
+    }
+}
+
+fn snapshot_site_counters() -> ([u64; Site::COUNT], [u64; Site::COUNT]) {
+    (
+        std::array::from_fn(|i| SITE_HITS[i].load(Ordering::Relaxed)),
+        std::array::from_fn(|i| SITE_SYNTH_REFUSED[i].load(Ordering::Relaxed)),
+    )
+}
 
 fn ring_or_init() -> &'static Ring {
     RING.get_or_init(|| Box::new(Ring::with_capacity(RING_CAP)))
@@ -886,19 +951,154 @@ fn populate_record(site_idx: u32, ctx: &CallCtx) -> RawRecord {
                 }
             }
         }
+        Some(Site::TrafficPred) => {
+            // RCX = virtual vehicle slot (`title+0x54187A0`):
+            //   +0xC98 unrealized flag (u32: 0 = already realized, != 0 = unrealized)
+            //   +0xC28 pointer to world pos ([f32; 3]).
+            let cand = read_traffic_pred_candidate(ctx.rcx as usize);
+            if let Some(p) = cand.pos {
+                rec.pos = p;
+                rec.flags |= FLAG_HAS_POS;
+            }
+            if let Some(u) = cand.traffic_unrealized {
+                rec.extra_tag = u32::from(u);
+                rec.flags |= FLAG_HAS_TAG;
+            }
+        }
         None => {}
     }
 
     rec
 }
 
+/// Defensively extracts the refusal candidate from `TrafficPred` (`title+0x54187A0`).
+/// Verified against `game_scarlett_master.exe` 1.0.2.1:
+/// - `dword ptr [rcx + 0xC98]`: `0` = already realized (never refuse), `!= 0` = unrealized.
+/// - `qword ptr [rcx + 0xC28]`: pointer to 16-byte-aligned world position `[f32; 3]`.
+pub(crate) fn read_traffic_pred_candidate(vveh: usize) -> crate::spawn_refuse::SpawnCandidate {
+    let unrealized = safe_read::<4>(vveh.wrapping_add(0xC98)).map(|b| read_u32(&b, 0) != 0);
+    let pos = if unrealized == Some(true) {
+        safe_read::<8>(vveh.wrapping_add(0xC28))
+            .map(|b| u64::from_le_bytes(b) as usize)
+            .filter(|&ptr| ptr != 0)
+            .and_then(safe_read::<12>)
+            .and_then(|b| read_pos3(&b, 0))
+    } else {
+        None
+    };
+    crate::spawn_refuse::SpawnCandidate {
+        site: Site::TrafficPred,
+        pop_type: Some(5),
+        source_tag: Some(0x0E),
+        pos,
+        traffic_unrealized: unrealized,
+    }
+}
+
+fn read_refuse_fields_only(site: Site, ctx: &CallCtx) -> RawRecord {
+    let mut rec = RawRecord::default();
+    rec.site = site as u8;
+    match site {
+        Site::VehCreate => read_veh_request(ctx.r8 as usize, &mut rec),
+        Site::BatchVeh => read_veh_request(ctx.rdx as usize, &mut rec),
+        Site::PedCreate => read_ped_request(ctx.r9 as usize, &mut rec),
+        Site::BatchPed => read_ped_request(ctx.rdx as usize, &mut rec),
+        _ => {}
+    }
+    rec
+}
+
+fn candidate_from_record(site: Site, rec: &RawRecord) -> crate::spawn_refuse::SpawnCandidate {
+    crate::spawn_refuse::SpawnCandidate {
+        site,
+        pop_type: (rec.flags & FLAG_HAS_POP != 0).then_some(rec.pop_type),
+        source_tag: (rec.flags & FLAG_HAS_SRC != 0).then_some(rec.source_tag),
+        pos: (rec.flags & FLAG_HAS_POS != 0).then_some(rec.pos),
+        traffic_unrealized: None,
+    }
+}
+
 /// Entry callback invoked by a call-wrapped stub. Runs on arbitrary game and
 /// worker threads: NO allocations, NO locks, NO game calls.
-unsafe extern "C" fn on_enter(site_idx: u32, ctx: *const CallCtx, out: *mut RawRecord) {
-    // SAFETY: The stub allocates both `ctx` and `out` in its stack frame.
-    let rec = populate_record(site_idx, unsafe { &*ctx });
-    unsafe {
-        out.write(rec);
+///
+/// Returns `ACTION_ALLOW_WITH_EXIT` (0), `ACTION_ALLOW_NO_EXIT` (1), or
+/// `ACTION_REFUSE` (2) for `can_refuse` sites when regional refusal vetoes.
+unsafe extern "C" fn on_enter(site_idx: u32, ctx: *const CallCtx, out: *mut RawRecord) -> u64 {
+    let Some(site) = Site::from_u8(site_idx as u8) else {
+        return ACTION_ALLOW_NO_EXIT;
+    };
+    SITE_HITS[site as usize].fetch_add(1, Ordering::Relaxed);
+    // SAFETY: The stub allocates `ctx` in its stack frame.
+    let ctx_ref = unsafe { &*ctx };
+
+    // Fast path for `TrafficPred` (`title+0x54187A0`): called hundreds of times
+    // per frame by the traffic producer; never pushes into the spawnprobe ring.
+    if site == Site::TrafficPred {
+        if !crate::spawn_refuse::ENGINE.is_active() {
+            return ACTION_ALLOW_NO_EXIT;
+        }
+        // SAFETY: `GetTickCount64` is a wait-free read.
+        let now_ms = unsafe { GetTickCount64() };
+        let cand = read_traffic_pred_candidate(ctx_ref.rcx as usize);
+        if crate::spawn_refuse::ENGINE.decide(&cand, now_ms) {
+            SITE_SYNTH_REFUSED[site as usize].fetch_add(1, Ordering::Relaxed);
+            return ACTION_REFUSE;
+        }
+        return ACTION_ALLOW_NO_EXIT;
+    }
+
+    let probe_on = ACTIVE.load(Ordering::Acquire);
+    let refuse_on = crate::spawn_refuse::ENGINE.is_active();
+    if !probe_on && !refuse_on {
+        return ACTION_ALLOW_NO_EXIT;
+    }
+
+    let mut rec = if probe_on {
+        populate_record(site_idx, ctx_ref)
+    } else {
+        read_refuse_fields_only(site, ctx_ref)
+    };
+
+    // Only the four leaf creators are evaluated against the refusal engine here
+    // (outer gates `car_gen`/`traffic_occ` are non-refusable and would otherwise
+    // double-count leaf spawns in `never_refuse_allowed`).
+    if refuse_on
+        && matches!(
+            site,
+            Site::VehCreate | Site::BatchVeh | Site::PedCreate | Site::BatchPed
+        )
+    {
+        // SAFETY: `GetTickCount64` is a wait-free read.
+        let now_ms = unsafe { GetTickCount64() };
+        let cand = candidate_from_record(site, &rec);
+        if crate::spawn_refuse::ENGINE.decide(&cand, now_ms) {
+            SITE_SYNTH_REFUSED[site as usize].fetch_add(1, Ordering::Relaxed);
+            if probe_on {
+                let synth_rax = match site.stub_kind() {
+                    StubKind::Call {
+                        ret: ReturnKind::BoolAlZeroRefused,
+                        ..
+                    } => 0u64,
+                    _ => 0xFFFF_FFFFu64,
+                };
+                finalize_return(&mut rec, synth_rax);
+                rec.flags |= FLAG_SYNTHETIC_REFUSE;
+                if let Some(ring) = RING.get() {
+                    ring.push(rec);
+                }
+            }
+            return ACTION_REFUSE;
+        }
+    }
+
+    if probe_on {
+        // SAFETY: The stub allocates `out` in its stack frame.
+        unsafe {
+            out.write(rec);
+        }
+        ACTION_ALLOW_WITH_EXIT
+    } else {
+        ACTION_ALLOW_NO_EXIT
     }
 }
 
@@ -916,6 +1116,12 @@ unsafe extern "C" fn on_exit(rec_ptr: *mut RawRecord, raw_rax: u64) {
 /// Entry callback invoked by a tail-jump stub. Captures fields and pushes
 /// directly to the ring (`ret=?`), leaving no frame during the original call.
 unsafe extern "C" fn on_enter_tail(site_idx: u32, ctx: *const CallCtx) {
+    if let Some(site) = Site::from_u8(site_idx as u8) {
+        SITE_HITS[site as usize].fetch_add(1, Ordering::Relaxed);
+    }
+    if !ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
     // SAFETY: The stub allocates `ctx` in its stack frame.
     let rec = populate_record(site_idx, unsafe { &*ctx });
     if let Some(ring) = RING.get() {
@@ -1071,9 +1277,19 @@ pub(crate) fn build_site_stub(
     stub_kind: StubKind,
 ) -> BuiltStub {
     match stub_kind {
-        StubKind::Call { stack_args, .. } => {
-            build_call_stub(site_idx, control_addr, displaced, resume_addr, stack_args)
-        }
+        StubKind::Call {
+            stack_args,
+            ret,
+            can_refuse,
+        } => build_call_stub(
+            site_idx,
+            control_addr,
+            displaced,
+            resume_addr,
+            stack_args,
+            ret,
+            can_refuse,
+        ),
         StubKind::TailJump => build_tail_stub(site_idx, control_addr, displaced, resume_addr),
     }
 }
@@ -1083,8 +1299,9 @@ pub(crate) fn build_site_stub(
 /// - `[rsp+0x20..0x30]`: forwarded stack args 5 & 6 (when `stack_args == 2`)
 /// - `[rsp+0x30..0x60]`: `CallCtx`
 /// - `[rsp+0x60..0xC0]`: `RawRecord`
-/// - `[rsp+0xC0..0xC8]`: saved return `rax`
-/// - `[rsp+0xC8..0xD0]`: `entered` flag (`0` or `1`)
+/// - `[rsp+0xC0..0xC8]`: saved return `rax` (or synthetic refusal return value)
+/// - `[rsp+0xC8..0xD0]`: `action` returned by `on_enter` (`0` = allow + `on_exit`,
+///   `1` = allow + skip `on_exit`, `2` = refuse without calling original)
 /// - `[rsp+0xD0..0x130]`: saved `xmm0..xmm5` (16-byte aligned; `+0xD0` reused
 ///   to preserve float return `xmm0` across `on_exit`).
 fn build_call_stub(
@@ -1093,9 +1310,11 @@ fn build_call_stub(
     displaced: &[u8],
     resume_addr: usize,
     stack_args: u8,
+    ret: ReturnKind,
+    can_refuse: bool,
 ) -> BuiltStub {
     assert!(stack_args == 0 || stack_args == 2);
-    let mut c = Vec::with_capacity(420);
+    let mut c = Vec::with_capacity(440);
 
     // Fast bypass before touching RSP: mov r10, control_addr; cmp qword [r10+8], 0; je tramp
     c.extend_from_slice(&[0x49, 0xBA]);
@@ -1126,8 +1345,8 @@ fn build_call_stub(
         emit_movups_store_xmm(&mut c, reg, 0xD0 + i32::from(reg) * 16);
     }
 
-    // mov qword ptr [rsp + 0xC8], 0  (entered = 0)
-    c.extend_from_slice(&[0x48, 0xC7, 0x84, 0x24, 0xC8, 0x00, 0x00, 0x00, 0, 0, 0, 0]);
+    // mov qword ptr [rsp + 0xC8], ACTION_ALLOW_NO_EXIT (1): default if on_enter is null
+    c.extend_from_slice(&[0x48, 0xC7, 0x84, 0x24, 0xC8, 0x00, 0x00, 0x00, 1, 0, 0, 0]);
 
     // Dekker enter gate: lock inc [r10+0x10]; mov rax, [r10+0x18]; test rax, rax; jz skip_enter
     c.extend_from_slice(&[0xF0, 0x49, 0xFF, 0x42, 0x10]);
@@ -1136,14 +1355,14 @@ fn build_call_stub(
     c.extend_from_slice(&[0x74, 0x00]);
     let jz_skip_enter = c.len() - 1;
 
-    // call on_enter(ecx = site_idx, rdx = &CallCtx, r8 = &RawRecord)
+    // call on_enter(ecx = site_idx, rdx = &CallCtx, r8 = &RawRecord) -> rax (action)
     c.push(0xB9);
     c.extend_from_slice(&u32::from(site_idx).to_le_bytes());
     c.extend_from_slice(&[0x48, 0x8D, 0x54, 0x24, 0x30]); // lea rdx, [rsp+0x30]
     c.extend_from_slice(&[0x4C, 0x8D, 0x44, 0x24, 0x60]); // lea r8, [rsp+0x60]
     c.extend_from_slice(&[0xFF, 0xD0]); // call rax
-    // mov qword ptr [rsp + 0xC8], 1  (entered = 1)
-    c.extend_from_slice(&[0x48, 0xC7, 0x84, 0x24, 0xC8, 0x00, 0x00, 0x00, 1, 0, 0, 0]);
+    // mov qword ptr [rsp + 0xC8], rax  (save action)
+    c.extend_from_slice(&[0x48, 0x89, 0x84, 0x24, 0xC8, 0x00, 0x00, 0x00]);
 
     let skip_enter = c.len();
     c[jz_skip_enter] = u8::try_from(skip_enter - (jz_skip_enter + 1)).expect("short jz skip_enter");
@@ -1152,6 +1371,35 @@ fn build_call_stub(
     c.extend_from_slice(&[0x49, 0xBA]);
     c.extend_from_slice(&(control_addr as u64).to_le_bytes());
     c.extend_from_slice(&[0xF0, 0x49, 0xFF, 0x4A, 0x10]);
+
+    // Optional short-circuit refusal path (only emitted for `can_refuse` sites).
+    // Jumps to the single canonical epilogue `done:` so Windows x64 unwind stays exact.
+    let mut jmp_refuse_done_disp = None;
+    if can_refuse {
+        // cmp qword ptr [rsp + 0xC8], ACTION_REFUSE (2); jne allow_path
+        c.extend_from_slice(&[0x48, 0x83, 0xBC, 0x24, 0xC8, 0x00, 0x00, 0x00, 2]);
+        c.extend_from_slice(&[0x75, 0x00]);
+        let jne_allow = c.len() - 1;
+
+        match ret {
+            ReturnKind::I32NegOneRefused => {
+                // mov eax, 0xFFFFFFFF (zero-extended 32-bit -1, matching native leaf early-return)
+                c.extend_from_slice(&[0xB8, 0xFF, 0xFF, 0xFF, 0xFF]);
+            }
+            ReturnKind::BoolAlZeroRefused => {
+                // xor eax, eax (AL = 0, full RAX = 0)
+                c.extend_from_slice(&[0x31, 0xC0]);
+            }
+        }
+        // mov qword ptr [rsp + 0xC0], rax
+        c.extend_from_slice(&[0x48, 0x89, 0x84, 0x24, 0xC0, 0x00, 0x00, 0x00]);
+        // jmp rel32 done
+        c.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
+        jmp_refuse_done_disp = Some(c.len() - 4);
+
+        let allow_path = c.len();
+        c[jne_allow] = u8::try_from(allow_path - (jne_allow + 1)).expect("short jne allow_path");
+    }
 
     // Restore XMM0-XMM5 and GPR arguments before calling the original function.
     for reg in 0..6u8 {
@@ -1183,10 +1431,10 @@ fn build_call_stub(
     c.extend_from_slice(&[0x48, 0x89, 0x84, 0x24, 0xC0, 0x00, 0x00, 0x00]);
     emit_movups_store_xmm(&mut c, 0, 0xD0);
 
-    // If entered == 0, skip on_exit
+    // Only call on_exit if action == ACTION_ALLOW_WITH_EXIT (0); otherwise skip to done.
     c.extend_from_slice(&[0x48, 0x83, 0xBC, 0x24, 0xC8, 0x00, 0x00, 0x00, 0x00]);
-    c.extend_from_slice(&[0x74, 0x00]);
-    let jz_done = c.len() - 1;
+    c.extend_from_slice(&[0x75, 0x00]); // jne done
+    let jne_done = c.len() - 1;
 
     // Dekker exit gate: mov r10, control_addr; lock inc [r10+0x10]; mov rax, [r10+0x20]; test rax, rax; jz skip_exit
     c.extend_from_slice(&[0x49, 0xBA]);
@@ -1211,7 +1459,11 @@ fn build_call_stub(
     c.extend_from_slice(&[0xF0, 0x49, 0xFF, 0x4A, 0x10]);
 
     let done = c.len();
-    c[jz_done] = u8::try_from(done - (jz_done + 1)).expect("short jz done");
+    c[jne_done] = u8::try_from(done - (jne_done + 1)).expect("short jne done");
+    if let Some(disp) = jmp_refuse_done_disp {
+        let rel = i32::try_from(done as isize - (disp as isize + 4)).expect("rel32 refuse done");
+        c[disp..disp + 4].copy_from_slice(&rel.to_le_bytes());
+    }
 
     // Restore XMM0 and RAX, unwind frame, ret
     emit_movups_load_xmm(&mut c, 0, 0xD0);
@@ -1496,6 +1748,9 @@ pub(crate) fn format_hit(rec: &RawRecord) -> String {
     } else {
         line.push_str(" pos=-");
     }
+    if rec.flags & FLAG_SYNTHETIC_REFUSE != 0 {
+        line.push_str(" synth=1");
+    }
     line.push('\n');
     line
 }
@@ -1558,8 +1813,47 @@ impl StubPages {
 // allocations live for the lifetime of the process.
 unsafe impl Send for StubPages {}
 
+struct RefuseSession {
+    on: bool,
+    config: Option<crate::spawn_refuse::ActiveConfig>,
+    started_ms: u64,
+    stopped_elapsed_ms: Option<u64>,
+    off_reason: Option<String>,
+    watchdog: Option<crate::spawn_refuse::Watchdog>,
+    last_periodic_log: Option<Instant>,
+}
+
+impl RefuseSession {
+    const fn new() -> Self {
+        Self {
+            on: false,
+            config: None,
+            started_ms: 0,
+            stopped_elapsed_ms: None,
+            off_reason: None,
+            watchdog: None,
+            last_periodic_log: None,
+        }
+    }
+
+    fn elapsed_ms(&self, now_ms: u64) -> u64 {
+        if self.on {
+            now_ms.saturating_sub(self.started_ms)
+        } else {
+            self.stopped_elapsed_ms.unwrap_or(0)
+        }
+    }
+
+    fn recent_rate(&self) -> f64 {
+        self.watchdog
+            .as_ref()
+            .map_or(0.0, crate::spawn_refuse::Watchdog::last_rate_per_sec)
+    }
+}
+
 struct ProbeState {
     on: bool,
+    refuse: RefuseSession,
     pages: Option<StubPages>,
     installed: Vec<InstalledHook>,
     /// Hooks whose original entry bytes could not be restored during an earlier
@@ -1581,6 +1875,7 @@ impl ProbeState {
     const fn new() -> Self {
         Self {
             on: false,
+            refuse: RefuseSession::new(),
             pages: None,
             installed: Vec::new(),
             stuck_hooks: Vec::new(),
@@ -1907,9 +2202,9 @@ fn allocate_pages(base: usize, existing_control: Option<usize>) -> Result<StubPa
         data as *const StubControl
     };
 
-    // Allocate 2 pages (8192 bytes) within rel32 reach of all 9 sites
-    // (spanning 0x75E9B0..0x3B5E050; centering at +0x2000000 keeps all 9 well within 2 GiB).
-    let code_page = pages_near(base + 0x0200_0000, STUB_ALLOC_BYTES)
+    // Allocate 2 pages (8192 bytes) within rel32 reach of all 10 sites
+    // (spanning 0x75E9B0..0x54187A0; centering at +0x2C00000 keeps all 10 within ~40 MiB).
+    let code_page = pages_near(base + 0x02C0_0000, STUB_ALLOC_BYTES)
         .ok_or_else(|| "no executable pages near the title".to_owned())?;
 
     let unwind_call_off = Site::COUNT * STUB_SLOT;
@@ -2106,36 +2401,56 @@ fn verify_veh_wrappers(base: usize) -> Option<String> {
     }
 }
 
-/// Starts the probe: verifies build bytes (including `VehCreate` wrappers),
-/// adopts any stubs left by a previous hot-reloaded instance, installs detours
-/// only where bytes and unwind metadata match, opens the log file, and activates
-/// callbacks ONLY after all hooks are in place.
-fn enable(m: &Mod) -> Result<String, String> {
-    if cfg!(test) {
-        return Err("spawnprobe disabled in tests".into());
+fn publish_callbacks(controls: &[*const StubControl]) {
+    for &ctrl in controls {
+        // SAFETY: `ctrl` points to our never-freed RW page.
+        unsafe {
+            (*ctrl)
+                .on_enter
+                .store(on_enter as *const () as usize, Ordering::SeqCst);
+            (*ctrl)
+                .on_exit
+                .store(on_exit as *const () as usize, Ordering::SeqCst);
+            (*ctrl)
+                .on_enter_tail
+                .store(on_enter_tail as *const () as usize, Ordering::SeqCst);
+            (*ctrl).active.store(1, Ordering::SeqCst);
+        }
     }
-    let mut log_lines: Vec<String> = Vec::new();
-    let result = {
-        let mut s = state();
-        enable_locked(&mut s, &mut log_lines)
-    };
-    for line in &log_lines {
-        m.log(line);
-    }
-    result
 }
 
-fn enable_locked(s: &mut ProbeState, log_lines: &mut Vec<String>) -> Result<String, String> {
-    if s.on {
-        let hooked: Vec<Site> = s.installed.iter().map(|h| h.site).collect();
-        return Ok(format!(
-            "spawnprobe already on ({}/{} sites, file={})",
-            hooked.len(),
-            Site::COUNT,
-            s.file_name.as_deref().unwrap_or("none")
-        ));
+/// Ensures all probe sites are patched and returns `(controls, skipped_names)`.
+/// If `s.installed` is already populated (for example when `spawnrefuse` armed
+/// hooks before `spawnprobe on`, or vice versa), reuses those installed hooks.
+fn ensure_hooks_installed_locked(
+    s: &mut ProbeState,
+    log_to_file: bool,
+    log_lines: &mut Vec<String>,
+) -> Result<(Vec<*const StubControl>, Vec<&'static str>), String> {
+    if !s.installed.is_empty() {
+        let controls = s
+            .pages
+            .as_ref()
+            .map(StubPages::all_controls)
+            .unwrap_or_default();
+        if log_to_file {
+            let hooked_sites: Vec<Site> = s.installed.iter().map(|h| h.site).collect();
+            for site in hooked_sites {
+                if let Some(w) = s.write_row(&format!(
+                    "0 hook site={} rva={:#x} status=ok note=already_installed\n",
+                    site.name(),
+                    site.rva()
+                )) {
+                    log_lines.push(w);
+                }
+            }
+        }
+        crate::spawn_refuse::ENGINE.set_readiness(s.installed.len() == Site::COUNT, true);
+        return Ok((controls, Vec::new()));
     }
+
     let Some(base) = crate::pool::title_if_there() else {
+        crate::spawn_refuse::ENGINE.set_readiness(false, false);
         log_lines.push("spawnprobe: title image not found or another build; nothing hooked".into());
         return Err("title image not found or unsupported build".into());
     };
@@ -2145,9 +2460,6 @@ fn enable_locked(s: &mut ProbeState, log_lines: &mut Vec<String>) -> Result<Stri
     if let Some(warn) = verify_veh_wrappers(base) {
         log_lines.push(warn);
     }
-
-    // Lazily allocate the 8192-slot ring on the heap before any hook can fire.
-    let ring = ring_or_init();
 
     // Scan for any stubs left in place by a previous hot-reloaded instance so
     // we can reuse their control block and re-adopt those sites cleanly.
@@ -2177,22 +2489,6 @@ fn enable_locked(s: &mut ProbeState, log_lines: &mut Vec<String>) -> Result<Stri
     // thread can enter callbacks before every hook is installed.
     let _ = quiesce_controls(&controls, DISABLE_WAIT);
 
-    // Drain any stale records from a previous session and reset running totals.
-    while ring.pop().is_some() {}
-    let _ = ring.take_dropped();
-    s.summary = Summary::default();
-    // SAFETY: `GetCurrentThreadId` and `GetTickCount64` are wait-free reads.
-    let start_tick_tid = unsafe { GetCurrentThreadId() };
-    s.summary.start_tick_tid = start_tick_tid;
-    START_TICK_MS.store(unsafe { GetTickCount64() }, Ordering::Release);
-    s.last_player = None;
-
-    let folder = logs_dir().ok_or_else(|| "LOCALAPPDATA not set".to_owned())?;
-    let wall = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
-    let file_name = s
-        .open_log(&folder, wall, start_tick_tid)
-        .map_err(|e| format!("could not open log: {e}"))?;
-
     let mut installed = Vec::new();
     let mut skipped = Vec::new();
     let prev_stuck = std::mem::take(&mut s.stuck_hooks);
@@ -2206,11 +2502,13 @@ fn enable_locked(s: &mut ProbeState, log_lines: &mut Vec<String>) -> Result<Stri
                 spec.site.name(),
                 spec.rva
             ));
-            if let Some(w) = s.write_row(&format!(
-                "0 hook site={} rva={:#x} status=skipped reason=unwind_unsupported\n",
-                spec.site.name(),
-                spec.rva
-            )) {
+            if log_to_file
+                && let Some(w) = s.write_row(&format!(
+                    "0 hook site={} rva={:#x} status=skipped reason=unwind_unsupported\n",
+                    spec.site.name(),
+                    spec.rva
+                ))
+            {
                 log_lines.push(w);
             }
             skipped.push(spec.site.name());
@@ -2220,11 +2518,13 @@ fn enable_locked(s: &mut ProbeState, log_lines: &mut Vec<String>) -> Result<Stri
         if let Some(prev) = prev_stuck.iter().find(|h| h.site == spec.site && h.at == at) {
             let mut now = vec![0u8; prev.jump.len()];
             if crate::pool::copy(at, &mut now) && now == prev.jump {
-                if let Some(w) = s.write_row(&format!(
-                    "0 hook site={} rva={:#x} status=ok note=reused\n",
-                    spec.site.name(),
-                    spec.rva
-                )) {
+                if log_to_file
+                    && let Some(w) = s.write_row(&format!(
+                        "0 hook site={} rva={:#x} status=ok note=reused\n",
+                        spec.site.name(),
+                        spec.rva
+                    ))
+                {
                     log_lines.push(w);
                 }
                 installed.push(prev.clone());
@@ -2232,11 +2532,13 @@ fn enable_locked(s: &mut ProbeState, log_lines: &mut Vec<String>) -> Result<Stri
             }
         }
         if let Some(adopted) = reloaded[i].take() {
-            if let Some(w) = s.write_row(&format!(
-                "0 hook site={} rva={:#x} status=ok note=reused_after_reload\n",
-                spec.site.name(),
-                spec.rva
-            )) {
+            if log_to_file
+                && let Some(w) = s.write_row(&format!(
+                    "0 hook site={} rva={:#x} status=ok note=reused_after_reload\n",
+                    spec.site.name(),
+                    spec.rva
+                ))
+            {
                 log_lines.push(w);
             }
             installed.push(InstalledHook {
@@ -2255,11 +2557,13 @@ fn enable_locked(s: &mut ProbeState, log_lines: &mut Vec<String>) -> Result<Stri
                 spec.site.name(),
                 spec.rva
             ));
-            if let Some(w) = s.write_row(&format!(
-                "0 hook site={} rva={:#x} status=skipped reason=unreadable\n",
-                spec.site.name(),
-                spec.rva
-            )) {
+            if log_to_file
+                && let Some(w) = s.write_row(&format!(
+                    "0 hook site={} rva={:#x} status=skipped reason=unreadable\n",
+                    spec.site.name(),
+                    spec.rva
+                ))
+            {
                 log_lines.push(w);
             }
             skipped.push(spec.site.name());
@@ -2271,11 +2575,13 @@ fn enable_locked(s: &mut ProbeState, log_lines: &mut Vec<String>) -> Result<Stri
                 spec.site.name(),
                 spec.rva
             ));
-            if let Some(w) = s.write_row(&format!(
-                "0 hook site={} rva={:#x} status=skipped reason=mismatch\n",
-                spec.site.name(),
-                spec.rva
-            )) {
+            if log_to_file
+                && let Some(w) = s.write_row(&format!(
+                    "0 hook site={} rva={:#x} status=skipped reason=mismatch\n",
+                    spec.site.name(),
+                    spec.rva
+                ))
+            {
                 log_lines.push(w);
             }
             skipped.push(spec.site.name());
@@ -2287,11 +2593,13 @@ fn enable_locked(s: &mut ProbeState, log_lines: &mut Vec<String>) -> Result<Stri
                 spec.site.name(),
                 spec.rva
             ));
-            if let Some(w) = s.write_row(&format!(
-                "0 hook site={} rva={:#x} status=skipped reason=reach\n",
-                spec.site.name(),
-                spec.rva
-            )) {
+            if log_to_file
+                && let Some(w) = s.write_row(&format!(
+                    "0 hook site={} rva={:#x} status=skipped reason=reach\n",
+                    spec.site.name(),
+                    spec.rva
+                ))
+            {
                 log_lines.push(w);
             }
             skipped.push(spec.site.name());
@@ -2299,11 +2607,13 @@ fn enable_locked(s: &mut ProbeState, log_lines: &mut Vec<String>) -> Result<Stri
         };
         match replace_with_retries(at, &original, &jump) {
             Ok(()) => {
-                if let Some(w) = s.write_row(&format!(
-                    "0 hook site={} rva={:#x} status=ok\n",
-                    spec.site.name(),
-                    spec.rva
-                )) {
+                if log_to_file
+                    && let Some(w) = s.write_row(&format!(
+                        "0 hook site={} rva={:#x} status=ok\n",
+                        spec.site.name(),
+                        spec.rva
+                    ))
+                {
                     log_lines.push(w);
                 }
                 installed.push(InstalledHook {
@@ -2321,11 +2631,13 @@ fn enable_locked(s: &mut ProbeState, log_lines: &mut Vec<String>) -> Result<Stri
                     spec.rva,
                     fault.reason
                 ));
-                if let Some(w) = s.write_row(&format!(
-                    "0 hook site={} rva={:#x} status=ok note=protect_or_cache_warn\n",
-                    spec.site.name(),
-                    spec.rva
-                )) {
+                if log_to_file
+                    && let Some(w) = s.write_row(&format!(
+                        "0 hook site={} rva={:#x} status=ok note=protect_or_cache_warn\n",
+                        spec.site.name(),
+                        spec.rva
+                    ))
+                {
                     log_lines.push(w);
                 }
                 installed.push(InstalledHook {
@@ -2342,11 +2654,13 @@ fn enable_locked(s: &mut ProbeState, log_lines: &mut Vec<String>) -> Result<Stri
                     spec.rva,
                     fault.reason
                 ));
-                if let Some(w) = s.write_row(&format!(
-                    "0 hook site={} rva={:#x} status=skipped reason=patch_failed\n",
-                    spec.site.name(),
-                    spec.rva
-                )) {
+                if log_to_file
+                    && let Some(w) = s.write_row(&format!(
+                        "0 hook site={} rva={:#x} status=skipped reason=patch_failed\n",
+                        spec.site.name(),
+                        spec.rva
+                    ))
+                {
                     log_lines.push(w);
                 }
                 skipped.push(spec.site.name());
@@ -2355,29 +2669,81 @@ fn enable_locked(s: &mut ProbeState, log_lines: &mut Vec<String>) -> Result<Stri
     }
 
     if installed.is_empty() {
-        // Controls were already quiesced above and callbacks have not been published.
-        s.close_log();
+        crate::spawn_refuse::ENGINE.set_readiness(false, false);
         return Err("no spawn probe sites could be hooked".into());
     }
 
-    // Publish callbacks and activate ONLY after all hooks are in place.
-    for &ctrl in &controls {
-        // SAFETY: `ctrl` points to our never-freed RW page.
-        unsafe {
-            (*ctrl)
-                .on_enter
-                .store(on_enter as *const () as usize, Ordering::SeqCst);
-            (*ctrl)
-                .on_exit
-                .store(on_exit as *const () as usize, Ordering::SeqCst);
-            (*ctrl)
-                .on_enter_tail
-                .store(on_enter_tail as *const () as usize, Ordering::SeqCst);
-            (*ctrl).active.store(1, Ordering::SeqCst);
-        }
+    s.installed = installed;
+    crate::spawn_refuse::ENGINE.set_readiness(s.installed.len() == Site::COUNT, true);
+    Ok((controls, skipped))
+}
+
+/// Starts the probe: verifies build bytes (including `VehCreate` wrappers),
+/// adopts any stubs left by a previous hot-reloaded instance, installs detours
+/// only where bytes and unwind metadata match, opens the log file, and activates
+/// callbacks ONLY after all hooks are in place.
+fn enable(m: &Mod) -> Result<String, String> {
+    if cfg!(test) {
+        return Err("spawnprobe disabled in tests".into());
+    }
+    let mut log_lines: Vec<String> = Vec::new();
+    let result = {
+        let mut s = state();
+        enable_locked(&mut s, &mut log_lines)
+    };
+    for line in &log_lines {
+        m.log(line);
+    }
+    result
+}
+
+fn enable_locked(s: &mut ProbeState, log_lines: &mut Vec<String>) -> Result<String, String> {
+    if s.on {
+        let hooked: Vec<Site> = s.installed.iter().map(|h| h.site).collect();
+        return Ok(format!(
+            "spawnprobe already on ({}/{} sites, file={})",
+            hooked.len(),
+            Site::COUNT,
+            s.file_name.as_deref().unwrap_or("none")
+        ));
+    }
+    if s.installed.is_empty() && crate::pool::title_if_there().is_none() {
+        crate::spawn_refuse::ENGINE.set_readiness(false, false);
+        log_lines.push("spawnprobe: title image not found or another build; nothing hooked".into());
+        return Err("title image not found or unsupported build".into());
     }
 
-    s.installed = installed;
+    // Lazily allocate the 8192-slot ring on the heap before any hook can fire.
+    let ring = ring_or_init();
+    while ring.pop().is_some() {}
+    let _ = ring.take_dropped();
+    s.summary = Summary::default();
+    if !s.refuse.on {
+        reset_site_counters();
+    }
+    // SAFETY: `GetCurrentThreadId` and `GetTickCount64` are wait-free reads.
+    let start_tick_tid = unsafe { GetCurrentThreadId() };
+    s.summary.start_tick_tid = start_tick_tid;
+    START_TICK_MS.store(unsafe { GetTickCount64() }, Ordering::Release);
+    s.last_player = None;
+
+    let folder = logs_dir().ok_or_else(|| "LOCALAPPDATA not set".to_owned())?;
+    let wall = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    let file_name = s
+        .open_log(&folder, wall, start_tick_tid)
+        .map_err(|e| format!("could not open log: {e}"))?;
+
+    let (controls, skipped) = match ensure_hooks_installed_locked(s, true, log_lines) {
+        Ok(res) => res,
+        Err(e) => {
+            s.close_log();
+            return Err(e);
+        }
+    };
+
+    // Publish callbacks and activate ONLY after all hooks are in place.
+    publish_callbacks(&controls);
+
     s.on = true;
     ACTIVE.store(true, Ordering::Release);
     if let Some(w) = s.maybe_flush() {
@@ -2402,6 +2768,50 @@ fn enable_locked(s: &mut ProbeState, log_lines: &mut Vec<String>) -> Result<Stri
     Ok(summary)
 }
 
+/// Immediately disarms active refusal under `STATE` lock and emits the final
+/// `ev=spawn_refuse` log line. Always clears `ENGINE` atomically first.
+fn disarm_refuse_locked(
+    s: &mut ProbeState,
+    state_label: &str,
+    reason_tag: &str,
+    reason_human: &str,
+    now_ms: u64,
+    log_lines: &mut Vec<String>,
+) -> Option<String> {
+    crate::spawn_refuse::ENGINE.disarm();
+    if !s.refuse.on {
+        return None;
+    }
+    let elapsed_ms = now_ms.saturating_sub(s.refuse.started_ms);
+    s.refuse.on = false;
+    s.refuse.stopped_elapsed_ms = Some(elapsed_ms);
+    s.refuse.off_reason = Some(reason_human.to_owned());
+
+    let cfg = s.refuse.config?;
+    let snap = crate::spawn_refuse::ENGINE.snapshot();
+    let (site_hits, _) = snapshot_site_counters();
+    let rate = s.refuse.recent_rate();
+    let ev = crate::spawn_refuse::format_event_line(
+        state_label,
+        Some(reason_tag),
+        &cfg,
+        elapsed_ms,
+        rate,
+        &snap,
+        &site_hits,
+    );
+    log_lines.push(ev);
+    let sel = snap.classes[cfg.class as usize];
+    Some(format!(
+        "spawnrefuse off ({reason_human}): class={} refused={} allow_in={} allow_out={} max_50ms={}",
+        cfg.class.name(),
+        sel.refused,
+        sel.allowed_inside,
+        sel.allowed_outside,
+        sel.max_per_50ms,
+    ))
+}
+
 fn disable_locked(
     s: &mut ProbeState,
     unloading: bool,
@@ -2419,11 +2829,33 @@ fn disable_locked_with(
     mut pin_fn: impl FnMut() -> bool,
 ) -> (String, Vec<String>) {
     let was_on = s.on;
+    let was_refuse_on = s.refuse.on;
     let has_work = was_on
+        || was_refuse_on
         || !s.installed.is_empty()
         || !s.stuck_hooks.is_empty()
         || s.file.is_some()
         || any_in_flight(s);
+
+    // 0. Always turn refusal off FIRST before quiescing or unhooking (also
+    //    guarantees `spawnprobe off` while refusal is active disarms refusal first).
+    let mut log_lines: Vec<String> = Vec::new();
+    crate::spawn_refuse::ENGINE.set_readiness(false, false);
+    if was_refuse_on {
+        // SAFETY: `GetTickCount64` is a wait-free read.
+        let now_ms = unsafe { GetTickCount64() };
+        let (tag, human) = if unloading {
+            ("dll_unload", "dll unload")
+        } else {
+            ("spawnprobe_off", "turned off before spawnprobe off")
+        };
+        if let Some(summary) = disarm_refuse_locked(s, "off", tag, human, now_ms, &mut log_lines) {
+            log_lines.push(summary);
+        }
+    } else {
+        crate::spawn_refuse::ENGINE.disarm();
+    }
+
     if !has_work && !(unloading && s.pages.is_some()) {
         return ("spawnprobe already off".into(), Vec::new());
     }
@@ -2433,7 +2865,6 @@ fn disable_locked_with(
     //    On unload, always run the long wait and DLL pin fallback whenever stub
     //    pages exist (even if an earlier `spawnprobe off` already timed out and
     //    marked the probe off while a callback was still stalled).
-    let mut log_lines: Vec<String> = Vec::new();
     if let Some(pages) = s.pages.as_ref() {
         let controls = pages.all_controls();
         let remaining = quiesce_controls(&controls, wait_limit);
@@ -2537,51 +2968,120 @@ fn disable(m: Option<&Mod>, unloading: bool) -> String {
 }
 
 /// Game tick: drains up to `DRAIN_PER_TICK` records from the lock-free ring
-/// into the log file and logs the player's position once a second. Cheap single
-/// atomic load when off.
+/// into the log file, logs player position once a second, and drives the
+/// spawn-refusal watchdog + 5 s periodic `ev=spawn_refuse` log. Cheap two
+/// atomic loads when both probe and refusal are off.
 pub fn tick(m: &Mod) {
-    if !ACTIVE.load(Ordering::Acquire) {
+    let probe_active = ACTIVE.load(Ordering::Acquire);
+    let refuse_active = crate::spawn_refuse::ENGINE.is_active();
+    if !probe_active && !refuse_active {
         return;
     }
-    let (need_player, warn) = {
-        let mut s = state();
-        if !s.on {
-            return;
-        }
-        let warn = drain_locked(&mut s, Some(DRAIN_PER_TICK));
-        let need = s.last_player.is_none_or(|at| at.elapsed() >= PLAYER_POS_EVERY);
-        (need, warn)
-    };
-    if let Some(w) = warn {
-        m.log(&w);
-    }
-    if need_player {
-        let pos = game::player_ped(m)
-            .and_then(|p| game::coords(m, p))
-            .map(|c| [c.x, c.y, c.z]);
-        let warn = {
+
+    if probe_active {
+        let (need_player, warn) = {
             let mut s = state();
             if s.on {
-                s.last_player = Some(Instant::now());
-                if let Some(pos) = pos
-                    && pos.iter().all(|v| v.is_finite())
-                {
-                    // SAFETY: `GetTickCount64` is a wait-free read.
-                    let tick_ms = unsafe { GetTickCount64() }
-                        .saturating_sub(START_TICK_MS.load(Ordering::Relaxed));
-                    let row = format_player(tick_ms, pos);
-                    let w1 = s.write_row(&row);
-                    let w2 = s.maybe_flush();
-                    w1.or(w2)
-                } else {
-                    None
-                }
+                let warn = drain_locked(&mut s, Some(DRAIN_PER_TICK));
+                let need = s.last_player.is_none_or(|at| at.elapsed() >= PLAYER_POS_EVERY);
+                (need, warn)
             } else {
-                None
+                (false, None)
             }
         };
         if let Some(w) = warn {
             m.log(&w);
+        }
+        if need_player {
+            let pos = game::player_ped(m)
+                .and_then(|p| game::coords(m, p))
+                .map(|c| [c.x, c.y, c.z]);
+            let warn = {
+                let mut s = state();
+                if s.on {
+                    s.last_player = Some(Instant::now());
+                    if let Some(pos) = pos
+                        && pos.iter().all(|v| v.is_finite())
+                    {
+                        // SAFETY: `GetTickCount64` is a wait-free read.
+                        let tick_ms = unsafe { GetTickCount64() }
+                            .saturating_sub(START_TICK_MS.load(Ordering::Relaxed));
+                        let row = format_player(tick_ms, pos);
+                        let w1 = s.write_row(&row);
+                        let w2 = s.maybe_flush();
+                        w1.or(w2)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some(w) = warn {
+                m.log(&w);
+            }
+        }
+    }
+
+    if refuse_active {
+        // SAFETY: `GetTickCount64` is a wait-free read.
+        let now_ms = unsafe { GetTickCount64() };
+        let mut log_lines: Vec<String> = Vec::new();
+        {
+            let mut s = state();
+            if s.refuse.on
+                && let Some(cfg) = s.refuse.config
+            {
+                let total_refused = crate::spawn_refuse::ENGINE.selected_refused(cfg.class);
+                let tripped = s
+                    .refuse
+                    .watchdog
+                    .as_mut()
+                    .and_then(|wd| wd.sample(now_ms, total_refused));
+                if let Some(trip) = tripped {
+                    let human = format!(
+                        "watchdog: sustained {:.1}/s > {:.0}/s for {}s",
+                        trip.rate_per_sec, trip.limit_per_sec, trip.sustain_secs
+                    );
+                    if let Some(summary) = disarm_refuse_locked(
+                        &mut s,
+                        "watchdog_trip",
+                        "watchdog",
+                        &human,
+                        now_ms,
+                        &mut log_lines,
+                    ) {
+                        log_lines.push(summary);
+                    }
+                    if !s.on {
+                        let (off_msg, off_logs) =
+                            disable_locked(&mut s, false, replace_with_retries);
+                        log_lines.extend(off_logs);
+                        log_lines.push(off_msg);
+                    }
+                } else if s
+                    .refuse
+                    .last_periodic_log
+                    .is_none_or(|at| at.elapsed() >= crate::spawn_refuse::PERIODIC_LOG_EVERY)
+                {
+                    s.refuse.last_periodic_log = Some(Instant::now());
+                    let snap = crate::spawn_refuse::ENGINE.snapshot();
+                    let (site_hits, _) = snapshot_site_counters();
+                    let ev = crate::spawn_refuse::format_event_line(
+                        "on",
+                        None,
+                        &cfg,
+                        s.refuse.elapsed_ms(now_ms),
+                        s.refuse.recent_rate(),
+                        &snap,
+                        &site_hits,
+                    );
+                    log_lines.push(ev);
+                }
+            }
+        }
+        for line in &log_lines {
+            m.log(line);
         }
     }
 }
@@ -2592,6 +3092,7 @@ fn any_in_flight(s: &ProbeState) -> bool {
 
 fn stop_needed(s: &ProbeState) -> bool {
     s.on
+        || s.refuse.on
         || !s.installed.is_empty()
         || !s.stuck_hooks.is_empty()
         || s.file.is_some()
@@ -2599,10 +3100,12 @@ fn stop_needed(s: &ProbeState) -> bool {
         || any_in_flight(s)
 }
 
-/// Called from `m.on_unload`: disables callbacks, waits for `in_flight == 0`
-/// (pinning the DLL if ever exceeded), retries all installed AND stuck hooks,
-/// and flushes the log.
+/// Called from `m.on_unload`: disarms refusal immediately, disables callbacks,
+/// waits for `in_flight == 0` (pinning the DLL if ever exceeded), retries all
+/// installed AND stuck hooks, and flushes the log.
 pub fn stop(m: &Mod) {
+    crate::spawn_refuse::ENGINE.disarm();
+    crate::spawn_refuse::ENGINE.set_readiness(false, false);
     let need = ACTIVE.load(Ordering::Acquire) || stop_needed(&state());
     if need {
         let _ = disable(Some(m), true);
@@ -2636,6 +3139,190 @@ pub fn command(m: &Mod, args: &[&str]) -> Result<String, String> {
             Ok(text)
         }
         _ => Err("spawnprobe on|off|report".into()),
+    }
+}
+
+fn refuse_disable_locked(
+    s: &mut ProbeState,
+    now_ms: u64,
+    patch_fn: impl FnMut(usize, &[u8], &[u8]) -> Result<(), crate::code_patch::Fault>,
+) -> (String, Vec<String>) {
+    if !s.refuse.on {
+        crate::spawn_refuse::ENGINE.disarm();
+        return ("spawnrefuse already off".into(), Vec::new());
+    }
+    let mut log_lines: Vec<String> = Vec::new();
+    let summary = disarm_refuse_locked(s, "off", "manual", "manual", now_ms, &mut log_lines)
+        .unwrap_or_else(|| "spawnrefuse off".into());
+    if !s.on {
+        let (off_msg, off_logs) = disable_locked(s, false, patch_fn);
+        log_lines.extend(off_logs);
+        log_lines.push(off_msg.clone());
+        let msg = format!("{summary} ({off_msg})");
+        (msg, log_lines)
+    } else {
+        let msg = format!("{summary} (spawnprobe stays on)");
+        log_lines.push(msg.clone());
+        (msg, log_lines)
+    }
+}
+
+/// Console command handler:
+/// `spawnrefuse <cargen|streamed|pavement|traffic|traffic_leaf> <radius_m> [x y z]`
+/// `spawnrefuse off` | `spawnrefuse report`.
+pub fn refuse_command(m: &Mod, args: &[&str]) -> Result<String, String> {
+    let parsed = crate::spawn_refuse::parse_command(args)?;
+    match parsed {
+        crate::spawn_refuse::ParsedCommand::Report => {
+            // SAFETY: `GetTickCount64` is a wait-free read.
+            let now_ms = unsafe { GetTickCount64() };
+            let text = {
+                let s = state();
+                let snap = crate::spawn_refuse::ENGINE.snapshot();
+                let (site_hits, site_synth) = snapshot_site_counters();
+                crate::spawn_refuse::format_report(
+                    s.refuse.on,
+                    s.refuse.config.as_ref(),
+                    s.refuse.off_reason.as_deref(),
+                    s.installed.len(),
+                    s.refuse.elapsed_ms(now_ms),
+                    s.refuse.recent_rate(),
+                    &snap,
+                    &site_hits,
+                    &site_synth,
+                )
+            };
+            for line in text.lines() {
+                m.log(line);
+            }
+            Ok(text)
+        }
+        crate::spawn_refuse::ParsedCommand::Off => {
+            // SAFETY: `GetTickCount64` is a wait-free read.
+            let now_ms = unsafe { GetTickCount64() };
+            let (msg, log_lines) = {
+                let mut s = state();
+                refuse_disable_locked(&mut s, now_ms, replace_with_retries)
+            };
+            for line in &log_lines {
+                m.log(line);
+            }
+            Ok(msg)
+        }
+        crate::spawn_refuse::ParsedCommand::Enable {
+            class,
+            radius_m,
+            center,
+        } => {
+            if cfg!(test) {
+                return Err("spawnrefuse disabled in tests".into());
+            }
+            let center = match center {
+                Some(c) => c,
+                None => {
+                    let pos = game::player_ped(m)
+                        .and_then(|p| game::coords(m, p))
+                        .map(|c| [c.x, c.y, c.z]);
+                    match pos {
+                        Some(p) if p.iter().all(|v| v.is_finite()) => p,
+                        _ => {
+                            return Err(
+                                "could not read local player position; pass x y z explicitly"
+                                    .into(),
+                            );
+                        }
+                    }
+                }
+            };
+            // SAFETY: `GetTickCount64` is a wait-free read.
+            let now_ms = unsafe { GetTickCount64() };
+            let mut log_lines: Vec<String> = Vec::new();
+            let result = {
+                let mut s = state();
+                let had_hooks = !s.installed.is_empty();
+                match ensure_hooks_installed_locked(&mut s, false, &mut log_lines) {
+                    Err(e) => Err(format!("spawnrefuse could not hook sites (fail-open): {e}")),
+                    Ok((_controls, _)) if s.installed.len() != Site::COUNT => {
+                        let hooked = s.installed.len();
+                        crate::spawn_refuse::ENGINE.disarm();
+                        crate::spawn_refuse::ENGINE.set_readiness(false, false);
+                        if !had_hooks && !s.on {
+                            let (_, off_logs) =
+                                disable_locked(&mut s, false, replace_with_retries);
+                            log_lines.extend(off_logs);
+                        }
+                        Err(format!(
+                            "spawnrefuse refused to arm: only {hooked}/{} sites hooked (fail-open requires all sites)",
+                            Site::COUNT
+                        ))
+                    }
+                    Ok((controls, _)) => {
+                        if s.refuse.on {
+                            let _ = disarm_refuse_locked(
+                                &mut s,
+                                "off",
+                                "switched",
+                                "switched class",
+                                now_ms,
+                                &mut log_lines,
+                            );
+                        }
+                        publish_callbacks(&controls);
+                        if !s.on {
+                            reset_site_counters();
+                        }
+                        let cfg = crate::spawn_refuse::ActiveConfig::new(class, center, radius_m);
+                        crate::spawn_refuse::ENGINE.arm(cfg, true, true);
+                        s.refuse.on = true;
+                        s.refuse.config = Some(cfg);
+                        s.refuse.started_ms = now_ms;
+                        s.refuse.stopped_elapsed_ms = None;
+                        s.refuse.off_reason = None;
+                        s.refuse.watchdog = Some(crate::spawn_refuse::Watchdog::new(
+                            class.watchdog_limit_per_sec(),
+                            crate::spawn_refuse::WATCHDOG_SUSTAIN_SECS,
+                            now_ms,
+                        ));
+                        s.refuse.last_periodic_log = Some(Instant::now());
+
+                        let snap = crate::spawn_refuse::ENGINE.snapshot();
+                        let (site_hits, _) = snapshot_site_counters();
+                        log_lines.push(crate::spawn_refuse::format_event_line(
+                            "on",
+                            None,
+                            &cfg,
+                            0,
+                            0.0,
+                            &snap,
+                            &site_hits,
+                        ));
+                        let bad_note = if class.is_known_bad() {
+                            " [KNOWN-BAD A/B: expects per-frame retry churn]"
+                        } else {
+                            ""
+                        };
+                        let msg = format!(
+                            "spawnrefuse on: class={}{bad_note} center=({:.1}, {:.1}, {:.1}) radius={:.1}m (2D) hooked={}/{} watchdog={:.0}/s ({}s)",
+                            class.name(),
+                            center[0],
+                            center[1],
+                            center[2],
+                            radius_m,
+                            s.installed.len(),
+                            Site::COUNT,
+                            class.watchdog_limit_per_sec(),
+                            crate::spawn_refuse::WATCHDOG_SUSTAIN_SECS,
+                        );
+                        log_lines.push(msg.clone());
+                        Ok(msg)
+                    }
+                }
+            };
+            for line in &log_lines {
+                m.log(line);
+            }
+            result
+        }
     }
 }
 
@@ -2719,7 +3406,8 @@ mod tests {
             SITES[Site::PedCreate as usize].stub_kind,
             StubKind::Call {
                 stack_args: 2,
-                ret: ReturnKind::I32NegOneRefused
+                ret: ReturnKind::I32NegOneRefused,
+                can_refuse: true,
             }
         );
         for spec in &SITES {
@@ -2730,7 +3418,7 @@ mod tests {
     }
 
     #[test]
-    fn unwind_info_for_displaced_matches_all_nine_sites_and_rejects_unsupported() {
+    fn unwind_info_for_displaced_matches_all_ten_sites_and_rejects_unsupported() {
         let expected: [(Site, &[u8]); Site::COUNT] = [
             // push r15; push r14; push r13
             (Site::VehCreate, &[0x01, 0x06, 0x03, 0x00, 0x06, 0xD0, 0x04, 0xE0, 0x02, 0xF0, 0x00, 0x00]),
@@ -2750,6 +3438,8 @@ mod tests {
             (Site::BatchVeh, &[0x01, 0x06, 0x03, 0x00, 0x06, 0x42, 0x02, 0x70, 0x01, 0x60, 0x00, 0x00]),
             // push rsi; push rdi; push rbx; sub rsp, 0x20
             (Site::BatchPed, &[0x01, 0x07, 0x04, 0x00, 0x07, 0x32, 0x03, 0x30, 0x02, 0x70, 0x01, 0x60]),
+            // push rsi; push rdi; push rbx; sub rsp, 0x40 (matches .pdata UNWIND_INFO @0x67a1224 byte-for-byte)
+            (Site::TrafficPred, &[0x01, 0x07, 0x04, 0x00, 0x07, 0x72, 0x03, 0x30, 0x02, 0x70, 0x01, 0x60]),
         ];
         for (site, want) in expected {
             let spec = &SITES[site as usize];
@@ -2923,7 +3613,7 @@ mod tests {
             Some("sixm-spawnprobe-1.txt"),
             Some("size limit reached (1024 bytes)"),
         );
-        assert!(report.contains("spawnprobe on: hooked=2/9 hits=3 refused=1 dropped=0 file=sixm-spawnprobe-1.txt"));
+        assert!(report.contains("spawnprobe on: hooked=2/10 hits=3 refused=1 dropped=0 file=sixm-spawnprobe-1.txt"));
         assert!(report.contains("log_stopped: size limit reached (1024 bytes)"));
         assert!(report.contains("thread that ran the mod's tick when logging started"));
         assert!(report.contains("10*=2(m=101)"));
@@ -3015,7 +3705,7 @@ mod tests {
     fn generated_x64_stub_preserves_6_args_captures_return_and_bypasses_when_off() {
         static EVENTS: Mutex<Vec<(u32, CallCtx, i64)>> = Mutex::new(Vec::new());
 
-        unsafe extern "C" fn test_enter(site_idx: u32, ctx: *const CallCtx, out: *mut RawRecord) {
+        unsafe extern "C" fn test_enter(site_idx: u32, ctx: *const CallCtx, out: *mut RawRecord) -> u64 {
             let ctx = unsafe { *ctx };
             let mut rec = RawRecord::default();
             rec.site = site_idx as u8;
@@ -3025,6 +3715,7 @@ mod tests {
             rec.pop_type = ctx.r9 as u32;
             rec.tick_ms = ctx.ret_addr;
             unsafe { out.write(rec) };
+            ACTION_ALLOW_WITH_EXIT
         }
 
         unsafe extern "C" fn test_exit(rec_ptr: *mut RawRecord, raw_rax: u64) {
@@ -3134,9 +3825,10 @@ mod tests {
             std::hint::black_box(acc);
         }
 
-        unsafe extern "C" fn clobber_enter(_: u32, _: *const CallCtx, out: *mut RawRecord) {
+        unsafe extern "C" fn clobber_enter(_: u32, _: *const CallCtx, out: *mut RawRecord) -> u64 {
             clobber_xmms();
             unsafe { out.write(RawRecord::default()) };
+            ACTION_ALLOW_WITH_EXIT
         }
         unsafe extern "C" fn clobber_exit(_: *mut RawRecord, _: u64) {
             clobber_xmms();
@@ -3168,6 +3860,7 @@ mod tests {
             StubKind::Call {
                 stack_args: 0,
                 ret: ReturnKind::I32NegOneRefused,
+                can_refuse: true,
             },
             StubKind::TailJump,
         ] {
@@ -3205,12 +3898,13 @@ mod tests {
     fn stack_walk_passes_through_call_and_tail_stubs_from_callbacks_and_hooked_target() {
         static TRACES: Mutex<Vec<(&'static str, String)>> = Mutex::new(Vec::new());
 
-        unsafe extern "C" fn trace_enter(_: u32, _: *const CallCtx, out: *mut RawRecord) {
+        unsafe extern "C" fn trace_enter(_: u32, _: *const CallCtx, out: *mut RawRecord) -> u64 {
             TRACES.lock().unwrap().push((
                 "on_enter",
                 std::backtrace::Backtrace::force_capture().to_string(),
             ));
             unsafe { out.write(RawRecord::default()) };
+            ACTION_ALLOW_WITH_EXIT
         }
         unsafe extern "C" fn trace_exit(_: *mut RawRecord, _: u64) {
             TRACES.lock().unwrap().push((
@@ -3248,6 +3942,7 @@ mod tests {
                 StubKind::Call {
                     stack_args: 0,
                     ret: ReturnKind::I32NegOneRefused,
+                    can_refuse: true,
                 },
                 &["on_enter", "target", "on_exit"][..],
             ),
@@ -3323,18 +4018,20 @@ mod tests {
         static INSIDE: AtomicBool = AtomicBool::new(false);
         static LET_GO: AtomicBool = AtomicBool::new(false);
 
-        unsafe extern "C" fn slow_enter(_: u32, _: *const CallCtx, out: *mut RawRecord) {
+        unsafe extern "C" fn slow_enter(_: u32, _: *const CallCtx, out: *mut RawRecord) -> u64 {
             INSIDE.store(true, Ordering::SeqCst);
             while !LET_GO.load(Ordering::SeqCst) {
                 std::hint::spin_loop();
             }
             unsafe { out.write(RawRecord::default()) };
+            ACTION_ALLOW_WITH_EXIT
         }
-        unsafe extern "C" fn watched_enter(_: u32, _: *const CallCtx, out: *mut RawRecord) {
+        unsafe extern "C" fn watched_enter(_: u32, _: *const CallCtx, out: *mut RawRecord) -> u64 {
             if UNLOADED.load(Ordering::SeqCst) {
                 LATE.fetch_add(1, Ordering::SeqCst);
             }
             unsafe { out.write(RawRecord::default()) };
+            ACTION_ALLOW_WITH_EXIT
         }
         unsafe extern "C" fn watched_exit(_: *mut RawRecord, _: u64) {
             if UNLOADED.load(Ordering::SeqCst) {
@@ -3372,6 +4069,7 @@ mod tests {
                 StubKind::Call {
                     stack_args: 0,
                     ret: ReturnKind::I32NegOneRefused,
+                    can_refuse: true,
                 },
             );
             let b_tail = build_site_stub(
@@ -3667,10 +4365,11 @@ mod tests {
     fn nested_tail_and_call_stubs_keep_independent_frames_and_return_values() {
         static LOG: Mutex<Vec<(u32, Option<i32>)>> = Mutex::new(Vec::new());
 
-        unsafe extern "C" fn nest_enter(site_idx: u32, _ctx: *const CallCtx, out: *mut RawRecord) {
+        unsafe extern "C" fn nest_enter(site_idx: u32, _ctx: *const CallCtx, out: *mut RawRecord) -> u64 {
             let mut rec = RawRecord::default();
             rec.site = site_idx as u8;
             unsafe { out.write(rec) };
+            ACTION_ALLOW_WITH_EXIT
         }
         unsafe extern "C" fn nest_exit(rec_ptr: *mut RawRecord, raw_rax: u64) {
             let rec = unsafe { rec_ptr.read() };
@@ -3721,6 +4420,7 @@ mod tests {
                 StubKind::Call {
                     stack_args: 0,
                     ret: ReturnKind::I32NegOneRefused,
+                    can_refuse: true,
                 },
             );
             std::ptr::copy_nonoverlapping(outer_stub.code.as_ptr(), outer_stub_addr as *mut u8, outer_stub.code.len());
@@ -3972,9 +4672,10 @@ mod tests {
             std::hint::black_box(f)(std::hint::black_box(x))
         }
 
-        // Test both a Call stub (3 REX pushes) and a TailJump stub (3 pushes + sub rsp, 0x20)
-        // at every instruction boundary inside the trampoline tail, including at the far jump.
-        let cases: [(&str, &[u8], &[u8], &[usize], StubKind); 2] = [
+        // Test Call stubs (3 REX pushes and TrafficPred's 3 pushes + sub rsp, 0x40) and
+        // TailJump stub (3 pushes + sub rsp, 0x20) at every instruction boundary inside
+        // the trampoline tail, including at the far jump.
+        let cases: [(&str, &[u8], &[u8], &[usize], StubKind); 3] = [
             (
                 "call_3pushes",
                 &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], // push r15; push r14; push r13
@@ -3983,6 +4684,18 @@ mod tests {
                 StubKind::Call {
                     stack_args: 0,
                     ret: ReturnKind::I32NegOneRefused,
+                    can_refuse: true,
+                },
+            ),
+            (
+                "traffic_pred_3pushes_sub40",
+                &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x40], // push rsi; push rdi; push rbx; sub rsp, 0x40
+                &[0x8D, 0x41, 0x05, 0x48, 0x83, 0xC4, 0x40, 0x5B, 0x5F, 0x5E, 0xC3], // lea eax, [rcx+5]; add rsp, 0x40; pop rbx; pop rdi; pop rsi; ret
+                &[0, 1, 2, 3, 7],
+                StubKind::Call {
+                    stack_args: 0,
+                    ret: ReturnKind::BoolAlZeroRefused,
+                    can_refuse: true,
                 },
             ),
             (
@@ -4354,5 +5067,306 @@ mod tests {
         assert!(report.contains("log_stopped: size limit reached"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stub_refuse_path_bytes_and_live_execution_for_all_refusable_sites() {
+        // 1. Byte-level check across all 10 sites: only `can_refuse` sites emit
+        //    `cmp qword ptr [rsp+0xC8], 2` (`48 83 BC 24 C8 00 00 00 02`) and the
+        //    matching failure return (`B8 FF FF FF FF` for leaf i32 -1, `31 C0` for AL=0).
+        let cmp_refuse = [0x48u8, 0x83, 0xBC, 0x24, 0xC8, 0x00, 0x00, 0x00, 0x02];
+        let mov_neg_one = [0xB8u8, 0xFF, 0xFF, 0xFF, 0xFF];
+        let xor_eax_eax = [0x31u8, 0xC0];
+        let store_rax_c0 = [0x48u8, 0x89, 0x84, 0x24, 0xC0, 0x00, 0x00, 0x00];
+
+        for spec in &SITES {
+            let built = build_site_stub(
+                spec.site as u8,
+                0x1_0000_2000,
+                &spec.expected[..spec.displaced],
+                0x1_4000_0000 + spec.rva + spec.displaced,
+                spec.stub_kind,
+            );
+            let frame = &built.code[built.frame_begin..built.frame_end];
+            let has_cmp = frame.windows(cmp_refuse.len()).any(|w| w == cmp_refuse);
+            match spec.stub_kind {
+                StubKind::Call {
+                    can_refuse: true,
+                    ret,
+                    ..
+                } => {
+                    assert!(has_cmp, "missing refuse cmp in {}", spec.site.name());
+                    let mut pat = Vec::new();
+                    match ret {
+                        ReturnKind::I32NegOneRefused => pat.extend_from_slice(&mov_neg_one),
+                        ReturnKind::BoolAlZeroRefused => pat.extend_from_slice(&xor_eax_eax),
+                    }
+                    pat.extend_from_slice(&store_rax_c0);
+                    pat.push(0xE9); // jmp rel32 done
+                    assert!(
+                        frame.windows(pat.len()).any(|w| w == pat.as_slice()),
+                        "missing refuse return sequence in {}",
+                        spec.site.name()
+                    );
+                }
+                _ => {
+                    assert!(!has_cmp, "unexpected refuse branch in {}", spec.site.name());
+                }
+            }
+        }
+
+        // 2. Live x64 execution of refuse and allow-no-exit paths across:
+        //    - I32NegOneRefused (0 stack args: VehCreate / BatchVeh)
+        //    - I32NegOneRefused (2 stack args: PedCreate)
+        //    - BoolAlZeroRefused (0 stack args: TrafficPred)
+        static ACTION: AtomicU64 = AtomicU64::new(ACTION_REFUSE);
+        static ORIG_CALLED: AtomicU64 = AtomicU64::new(0);
+        static EXIT_CALLED: AtomicU64 = AtomicU64::new(0);
+
+        unsafe extern "C" fn ctl_enter(_: u32, _: *const CallCtx, out: *mut RawRecord) -> u64 {
+            unsafe { out.write(RawRecord::default()) };
+            ACTION.load(Ordering::SeqCst)
+        }
+        unsafe extern "C" fn ctl_exit(_: *mut RawRecord, _: u64) {
+            EXIT_CALLED.fetch_add(1, Ordering::SeqCst);
+        }
+        extern "C" fn mark_orig(x: u64) -> u64 {
+            ORIG_CALLED.fetch_add(1, Ordering::SeqCst);
+            x + 100
+        }
+
+        for (label, site, displaced, pop_epilogue) in [
+            (
+                "veh_create",
+                Site::VehCreate,
+                &[0x41u8, 0x57, 0x41, 0x56, 0x41, 0x55][..],
+                &[0x41u8, 0x5D, 0x41, 0x5E, 0x41, 0x5F, 0xC3][..],
+            ),
+            (
+                "ped_create_2stack",
+                Site::PedCreate,
+                &[0x41u8, 0x57, 0x41, 0x56, 0x41, 0x55][..],
+                &[0x41u8, 0x5D, 0x41, 0x5E, 0x41, 0x5F, 0xC3][..],
+            ),
+            (
+                "traffic_pred",
+                Site::TrafficPred,
+                &[0x56u8, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x40][..],
+                &[0x48u8, 0x83, 0xC4, 0x40, 0x5B, 0x5F, 0x5E, 0xC3][..],
+            ),
+        ] {
+            let mut func_code = displaced.to_vec();
+            // Make sure the synthetic original keeps RSP 16-byte aligned before `call mark_orig`.
+            let needs_sub = displaced.len() == 6; // 3 pushes -> RSP%16==0, need sub 0x28 -> %16==8? Wait: entry %16==8, 3 pushes -> %16==0, sub 0x20 -> %16==0!
+            if needs_sub {
+                func_code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x20]);
+            }
+            func_code.extend_from_slice(&[0x48, 0xB8]); // mov rax, mark_orig
+            func_code.extend_from_slice(&(mark_orig as *const () as u64).to_le_bytes());
+            func_code.extend_from_slice(&[0xFF, 0xD0]); // call rax
+            if needs_sub {
+                func_code.extend_from_slice(&[0x48, 0x83, 0xC4, 0x20]);
+            }
+            func_code.extend_from_slice(pop_epilogue);
+
+            unsafe {
+                let mem = VirtualAlloc(
+                    std::ptr::null(),
+                    0x2000,
+                    MEM_COMMIT | MEM_RESERVE,
+                    PAGE_EXECUTE_READWRITE,
+                ) as usize;
+                assert!(mem != 0);
+                let func_addr = mem;
+                let stub_addr = mem + 0x200;
+                let ctrl = (mem + 0x1000) as *mut StubControl;
+                (*ctrl).magic = STUB_CONTROL_MAGIC;
+                (*ctrl).layout_hash = ABI_LAYOUT_HASH;
+                (*ctrl)
+                    .on_enter
+                    .store(ctl_enter as *const () as usize, Ordering::SeqCst);
+                (*ctrl)
+                    .on_exit
+                    .store(ctl_exit as *const () as usize, Ordering::SeqCst);
+                (*ctrl).active.store(1, Ordering::SeqCst);
+
+                std::ptr::copy_nonoverlapping(func_code.as_ptr(), func_addr as *mut u8, func_code.len());
+                let built = build_site_stub(
+                    site as u8,
+                    ctrl as usize,
+                    displaced,
+                    func_addr + displaced.len(),
+                    site.stub_kind(),
+                );
+                std::ptr::copy_nonoverlapping(built.code.as_ptr(), stub_addr as *mut u8, built.code.len());
+                let jmp = crate::entry_hook::near_jump(func_addr, stub_addr, displaced.len()).unwrap();
+                std::ptr::copy_nonoverlapping(jmp.as_ptr(), func_addr as *mut u8, jmp.len());
+                FlushInstructionCache(GetCurrentProcess(), mem as *const _, 0x1000);
+
+                let f6: extern "system" fn(u64, u64, u64, u64, u64, u64) -> u64 =
+                    std::mem::transmute(func_addr);
+
+                // A. ACTION_REFUSE skips original and on_exit, returning exact failure value.
+                ORIG_CALLED.store(0, Ordering::SeqCst);
+                EXIT_CALLED.store(0, Ordering::SeqCst);
+                ACTION.store(ACTION_REFUSE, Ordering::SeqCst);
+                let got_ref = f6(7, 2, 3, 4, 5, 6);
+                let want_ref = match site.stub_kind() {
+                    StubKind::Call {
+                        ret: ReturnKind::BoolAlZeroRefused,
+                        ..
+                    } => 0u64,
+                    _ => 0x0000_0000_FFFF_FFFFu64,
+                };
+                assert_eq!(got_ref, want_ref, "{label}: wrong refuse return");
+                assert_eq!(ORIG_CALLED.load(Ordering::SeqCst), 0, "{label}: original ran on refuse");
+                assert_eq!(EXIT_CALLED.load(Ordering::SeqCst), 0, "{label}: on_exit ran on refuse");
+                assert_eq!((*ctrl).in_flight.load(Ordering::SeqCst), 0, "{label}: in_flight leaked");
+
+                // B. ACTION_ALLOW_NO_EXIT runs original and skips on_exit.
+                ACTION.store(ACTION_ALLOW_NO_EXIT, Ordering::SeqCst);
+                assert_eq!(f6(7, 2, 3, 4, 5, 6), 107, "{label}: allow_no_exit return");
+                assert_eq!(ORIG_CALLED.load(Ordering::SeqCst), 1, "{label}: original must run");
+                assert_eq!(EXIT_CALLED.load(Ordering::SeqCst), 0, "{label}: on_exit must be skipped");
+                assert_eq!((*ctrl).in_flight.load(Ordering::SeqCst), 0);
+
+                // C. ACTION_ALLOW_WITH_EXIT runs original AND on_exit.
+                ACTION.store(ACTION_ALLOW_WITH_EXIT, Ordering::SeqCst);
+                assert_eq!(f6(8, 2, 3, 4, 5, 6), 108, "{label}: allow_with_exit return");
+                assert_eq!(ORIG_CALLED.load(Ordering::SeqCst), 2);
+                assert_eq!(EXIT_CALLED.load(Ordering::SeqCst), 1);
+                assert_eq!((*ctrl).in_flight.load(Ordering::SeqCst), 0);
+
+                VirtualFree(mem as *mut _, 0, MEM_RELEASE);
+            }
+        }
+    }
+
+    #[test]
+    fn traffic_pred_candidate_reader_handles_realized_unrealized_and_bad_ptrs() {
+        // Bad/null pointer -> fails open (None).
+        let bad = read_traffic_pred_candidate(0);
+        assert_eq!(bad.traffic_unrealized, None);
+        assert_eq!(bad.pos, None);
+
+        // Unrealized virtual vehicle (`[rcx+0xC98] = 1`, `*(qword*)(rcx+0xC28) -> pos`).
+        let pos_buf: [f32; 4] = [123.5, -456.25, 18.0, 0.0];
+        let mut vveh = vec![0u8; 0xCC0];
+        vveh[0xC28..0xC30].copy_from_slice(&(pos_buf.as_ptr() as u64).to_le_bytes());
+        vveh[0xC98..0xC9C].copy_from_slice(&1u32.to_le_bytes());
+        let unreal = read_traffic_pred_candidate(vveh.as_ptr() as usize);
+        assert_eq!(unreal.site, Site::TrafficPred);
+        assert_eq!(unreal.traffic_unrealized, Some(true));
+        assert_eq!(unreal.pos, Some([123.5, -456.25, 18.0]));
+
+        // Already realized (`[rcx+0xC98] = 0`) -> marked realized without needing pos.
+        vveh[0xC98..0xC9C].copy_from_slice(&0u32.to_le_bytes());
+        let real = read_traffic_pred_candidate(vveh.as_ptr() as usize);
+        assert_eq!(real.traffic_unrealized, Some(false));
+
+        // Null pos pointer on unrealized -> fails open (`pos = None`).
+        vveh[0xC98..0xC9C].copy_from_slice(&1u32.to_le_bytes());
+        vveh[0xC28..0xC30].copy_from_slice(&0u64.to_le_bytes());
+        let null_pos = read_traffic_pred_candidate(vveh.as_ptr() as usize);
+        assert_eq!(null_pos.traffic_unrealized, Some(true));
+        assert_eq!(null_pos.pos, None);
+    }
+
+    #[test]
+    fn spawnprobe_off_disarms_active_refusal_first_and_refuse_off_restores_standalone_hooks() {
+        let h1 = InstalledHook {
+            site: Site::VehCreate,
+            at: 0x1000,
+            original: vec![0x41, 0x57, 0x41, 0x56, 0x41, 0x55],
+            jump: vec![0xE9, 1, 2, 3, 4, 0x90],
+        };
+        let cfg = crate::spawn_refuse::ActiveConfig::new(
+            crate::spawn_refuse::RefuseClass::CarGen,
+            [10.0, 20.0, 5.0],
+            350.0,
+        );
+
+        // Case A: `spawnprobe off` while refusal is active disarms refusal FIRST, then restores hooks.
+        let mut s = ProbeState::new();
+        s.on = true;
+        s.installed = vec![h1.clone()];
+        s.refuse.on = true;
+        s.refuse.config = Some(cfg);
+        s.refuse.started_ms = 1000;
+        crate::spawn_refuse::ENGINE.arm(cfg, true, true);
+        assert!(crate::spawn_refuse::ENGINE.is_active());
+
+        let mut patch_saw_engine_inactive = false;
+        let (msg, logs) = disable_locked(&mut s, false, |_, _, _| {
+            patch_saw_engine_inactive = !crate::spawn_refuse::ENGINE.is_active();
+            Ok(())
+        });
+        assert!(patch_saw_engine_inactive, "refusal must be disarmed BEFORE restoring hooks");
+        assert!(!s.refuse.on);
+        assert!(!s.on);
+        assert!(s.installed.is_empty());
+        assert!(msg.contains("restored 1 site(s)"), "{msg}");
+        assert!(
+            logs.iter()
+                .any(|l| l.contains("ev=spawn_refuse state=off") && l.contains("reason=spawnprobe_off")),
+            "expected spawnrefuse off event line in {logs:?}"
+        );
+
+        // Case B: standalone `spawnrefuse off` (when `spawnprobe` is NOT on) restores hooks cleanly.
+        let mut s2 = ProbeState::new();
+        s2.on = false;
+        s2.installed = vec![h1.clone()];
+        s2.refuse.on = true;
+        s2.refuse.config = Some(cfg);
+        s2.refuse.started_ms = 2000;
+        crate::spawn_refuse::ENGINE.arm(cfg, true, true);
+        let (msg2, logs2) = refuse_disable_locked(&mut s2, 5000, |_, _, _| Ok(()));
+        assert!(!crate::spawn_refuse::ENGINE.is_active());
+        assert!(!s2.refuse.on);
+        assert!(s2.installed.is_empty(), "standalone spawnrefuse off must restore hooks");
+        assert!(msg2.contains("restored 1 site(s)"), "{msg2}");
+        assert!(logs2.iter().any(|l| l.contains("ev=spawn_refuse state=off")));
+
+        // Case C: `spawnrefuse off` while `spawnprobe` IS on disarms refusal but keeps probe hooks.
+        let mut s3 = ProbeState::new();
+        s3.on = true;
+        s3.installed = vec![h1];
+        s3.refuse.on = true;
+        s3.refuse.config = Some(cfg);
+        s3.refuse.started_ms = 3000;
+        crate::spawn_refuse::ENGINE.arm(cfg, true, true);
+        let (msg3, _) = refuse_disable_locked(&mut s3, 6000, |_, _, _| {
+            panic!("must not unhook while spawnprobe is still on");
+        });
+        assert!(!crate::spawn_refuse::ENGINE.is_active());
+        assert!(!s3.refuse.on);
+        assert!(s3.on);
+        assert_eq!(s3.installed.len(), 1);
+        assert!(msg3.contains("spawnprobe stays on"), "{msg3}");
+
+        // Synthetic refusal flag renders `synth=1` without breaking base hit format.
+        let rec = RawRecord {
+            tick_ms: 500,
+            caller_rva: 0x30F_F909,
+            tid: 12,
+            model: 0x99,
+            pop_type: 5,
+            ret_val: -1,
+            pos: [1.0, 2.0, 3.0],
+            site: Site::VehCreate as u8,
+            source_tag: 0x0A,
+            flags: FLAG_CALLER_IN_TITLE
+                | FLAG_HAS_RET
+                | FLAG_REFUSED
+                | FLAG_SYNTHETIC_REFUSE
+                | FLAG_HAS_MODEL
+                | FLAG_HAS_POP
+                | FLAG_HAS_SRC
+                | FLAG_HAS_POS,
+            ..Default::default()
+        };
+        let line = format_hit(&rec);
+        assert!(line.ends_with(" synth=1\n"), "{line}");
+        assert!(line.contains("ret=-1 refused=1"), "{line}");
     }
 }
