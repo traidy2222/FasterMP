@@ -34,12 +34,19 @@ pub const RELEASE_RADIUS: f32 = 384.0;
 /// to `RELEASE_RADIUS`.
 pub const MAX_CELLS_PER_PLAYER: usize = 16;
 
-/// Continuous dwell time in `CLAIM_RADIUS` before a player may claim a cell.
+/// Continuous dwell time with a cell's centre inside `CLAIM_RADIUS` before a
+/// player may claim that cell.
 ///
-/// At driving speeds (~30-40 m/s) a vehicle crosses a 128 m cell in 3-4 s.
-/// Holding off for 3 s stops a player driving through from grabbing and
-/// immediately dropping cells, while letting slower or stationary players claim
-/// promptly.
+/// Because dwell is measured across the 512 m diameter of `CLAIM_RADIUS`
+/// (256 m radius), a car driving at ~35 m/s stays within `CLAIM_RADIUS` of a
+/// cell on its path for ~14-15 s and still claims cells ~150 m ahead, while
+/// releasing them past `RELEASE_RADIUS` (384 m behind). That is desirable for
+/// the shadow observer: blocking claims while driving would push every normal
+/// driver's spawns into `births_unheld` and hide real coverage gaps, whereas an
+/// occupied area is already protected by existing leases and travel
+/// `lease_changes` accurately reflect cell turnover. The 3 s hold-off still
+/// filters out brief edge grazes near the outer rim, teleports, zone switches,
+/// and transient spawn blips.
 pub const CLAIM_HOLDOFF: Duration = Duration::from_secs(3);
 
 /// Lease lifetime refreshed on each 1 s `keep()` tick.
@@ -48,10 +55,50 @@ pub const CLAIM_HOLDOFF: Duration = Duration::from_secs(3);
 /// automatic expiry if a peer stops refreshing without a clean release.
 pub const LEASE_TTL: Duration = Duration::from_secs(10);
 
-/// Global cap on active cell leases and tracked ambient entities in the shadow
-/// registry (fits 256 spread-out players at 16 cells each, keeping memory
-/// bounded under load).
-pub const REGISTRY_CAP: usize = 4096;
+/// Maximum tracked ambient objects one player may have live under the server's
+/// per-player limits: `MAX_PEDS_EACH` (96) + `MAX_PARKED_EACH` (96) +
+/// `MAX_OBJECTS_EACH` (16, covering enrolled street cars) = 208.
+pub(super) const MAX_AMBIENT_PER_PLAYER: usize =
+    super::MAX_PEDS_EACH + super::MAX_PARKED_EACH + super::MAX_OBJECTS_EACH;
+
+/// Upper bound on player slots used when sizing shadow registry caps so an
+/// extreme `ServerOptions::max_players` cannot make shadow memory unbounded.
+pub(super) const MAX_CAP_PLAYERS: usize = 256;
+
+/// Global cap on active cell leases for a server with `max_players` slots.
+///
+/// Sized to `MAX_CELLS_PER_PLAYER` (16) per player, clamped to
+/// `[1, MAX_CAP_PLAYERS]` players (1,024 for the default 64-player server, up
+/// to 4,096 at 256 players).
+pub(super) const fn lease_cap_for(max_players: usize) -> usize {
+    let players = if max_players == 0 {
+        1
+    } else if max_players > MAX_CAP_PLAYERS {
+        MAX_CAP_PLAYERS
+    } else {
+        max_players
+    };
+    players * MAX_CELLS_PER_PLAYER
+}
+
+/// Global cap on tracked ambient entities for a server with `max_players` slots.
+///
+/// Sized from the server's per-player limits (`MAX_PEDS_EACH` 96 +
+/// `MAX_PARKED_EACH` 96 + `MAX_OBJECTS_EACH` 16 for enrolled street cars = 208
+/// per player) times `max_players` (clamped to `[1, MAX_CAP_PLAYERS]`): 13,312
+/// for the default 64-player server, up to 53,248 at 256 players. Kept separate
+/// from the lease cap so entity tracking does not saturate on a busy server and
+/// silently undercount deaths.
+pub(super) const fn entity_cap_for(max_players: usize) -> usize {
+    let players = if max_players == 0 {
+        1
+    } else if max_players > MAX_CAP_PLAYERS {
+        MAX_CAP_PLAYERS
+    } else {
+        max_players
+    };
+    players * MAX_AMBIENT_PER_PLAYER
+}
 
 /// Cap on per-window cell creator entries so pathological churn stays bounded.
 pub const MAX_WINDOW_CELLS: usize = 4096;
@@ -61,45 +108,50 @@ const LEASE_TTL_MS: u64 = LEASE_TTL.as_millis() as u64;
 
 /// Snapshot of shadow-mode ambient lease and birth counters.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct AmbientShadowSnapshot {
+pub(crate) struct AmbientShadowSnapshot {
     /// Currently held cells across all zones at snapshot time.
-    pub cells_held: usize,
+    pub(crate) cells_held: usize,
     /// Currently live ambient entities tracked in the shadow registry.
-    pub entities: usize,
+    pub(crate) entities: usize,
     /// Accepted ambient births in a cell held by the sharing player.
-    pub births_holder: u64,
+    pub(crate) births_holder: u64,
     /// Accepted ambient births in a cell held by a different player ("two creators").
-    pub births_non_holder: u64,
+    pub(crate) births_non_holder: u64,
     /// Accepted ambient births in a cell nobody currently holds.
-    pub births_unheld: u64,
+    pub(crate) births_unheld: u64,
+    /// Accepted ambient births that could not be tracked (e.g. entity cap reached),
+    /// so their later deaths will not be counted.
+    pub(crate) births_untracked: u64,
     /// Tracked ambient entity removals fed through the registry.
-    pub deaths: u64,
+    pub(crate) deaths: u64,
     /// Lease transitions (claims, releases, expiries, disconnect/zone transfers).
-    pub lease_changes: u64,
+    pub(crate) lease_changes: u64,
     /// Distinct cells in this 30 s window where >= 2 different players created ambient entities.
-    pub multi_creator_cells: u64,
+    pub(crate) multi_creator_cells: u64,
 }
 
 impl AmbientShadowSnapshot {
-    pub fn should_log(&self) -> bool {
+    pub(super) fn should_log(&self) -> bool {
         self.cells_held > 0
             || self.entities > 0
             || self.births_holder > 0
             || self.births_non_holder > 0
             || self.births_unheld > 0
+            || self.births_untracked > 0
             || self.deaths > 0
             || self.lease_changes > 0
             || self.multi_creator_cells > 0
     }
 
-    pub fn format_line(&self, seconds: u64) -> String {
+    pub(super) fn format_line(&self, seconds: u64) -> String {
         format!(
-            "ambient shadow: seconds={seconds} cells_held={} entities={} births_holder={} births_non_holder={} births_unheld={} deaths={} lease_changes={} multi_creator_cells={}",
+            "ambient shadow: seconds={seconds} cells_held={} entities={} births_holder={} births_non_holder={} births_unheld={} births_untracked={} deaths={} lease_changes={} multi_creator_cells={}",
             self.cells_held,
             self.entities,
             self.births_holder,
             self.births_non_holder,
             self.births_unheld,
+            self.births_untracked,
             self.deaths,
             self.lease_changes,
             self.multi_creator_cells,
@@ -112,6 +164,7 @@ struct ShadowWindow {
     births_holder: u64,
     births_non_holder: u64,
     births_unheld: u64,
+    births_untracked: u64,
     deaths: u64,
     lease_changes: u64,
     multi_creator_cells: u64,
@@ -137,10 +190,19 @@ pub(super) struct AmbientShadow {
 }
 
 impl AmbientShadow {
-    pub(super) fn new(boot: u64, started: Instant) -> Self {
+    pub(super) fn new(boot: u64, started: Instant, max_players: usize) -> Self {
+        Self::with_caps(
+            boot,
+            started,
+            lease_cap_for(max_players),
+            entity_cap_for(max_players),
+        )
+    }
+
+    fn with_caps(boot: u64, started: Instant, lease_cap: usize, entity_cap: usize) -> Self {
         Self {
             started,
-            registry: Registry::new(boot, REGISTRY_CAP),
+            registry: Registry::new(boot, lease_cap, entity_cap),
             live_objects: HashMap::new(),
             pending: HashMap::new(),
             window_creators: BTreeMap::new(),
@@ -168,6 +230,28 @@ impl AmbientShadow {
             .get(&player)
             .and_then(|cells| cells.get(&cell))
             .is_some_and(|&since| now_ms.saturating_sub(since) >= CLAIM_HOLDOFF_MS)
+    }
+
+    #[cfg(test)]
+    pub(super) fn holder_at(&self, zone: u32, pos: [f32; 3], now: Instant) -> Option<u32> {
+        let cell = Cell::at(zone, pos[0], pos[1])?;
+        self.registry
+            .holder(cell, self.tick_ms(now))
+            .map(|lease| lease.session as u32)
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_ready_at(
+        &self,
+        player: u32,
+        zone: u32,
+        pos: [f32; 3],
+        now: Instant,
+    ) -> bool {
+        let Some(cell) = Cell::at(zone, pos[0], pos[1]) else {
+            return false;
+        };
+        self.is_ready(player, cell, self.tick_ms(now))
     }
 
     /// Periodic update (called every 1 s from `keep()`).
@@ -354,8 +438,13 @@ impl AmbientShadow {
                 self.registry.record_shadow_entity(cell, kind, model)
             }
         };
-        if let Ok(reg_id) = enrolled {
-            self.live_objects.insert(oid, reg_id);
+        match enrolled {
+            Ok(reg_id) => {
+                self.live_objects.insert(oid, reg_id);
+            }
+            Err(_) => {
+                self.window.births_untracked = self.window.births_untracked.saturating_add(1);
+            }
         }
         if let Some(entry) = self.window_creators.get_mut(&cell) {
             if let CellCreators::One(first) = *entry {
@@ -387,6 +476,7 @@ impl AmbientShadow {
             births_holder: self.window.births_holder,
             births_non_holder: self.window.births_non_holder,
             births_unheld: self.window.births_unheld,
+            births_untracked: self.window.births_untracked,
             deaths: self.window.deaths,
             lease_changes: self.window.lease_changes,
             multi_creator_cells: self.window.multi_creator_cells,
@@ -417,9 +507,9 @@ mod tests {
     }
 
     #[test]
-    fn holdoff_blocks_drive_through_and_claims_after_dwell() {
+    fn holdoff_blocks_brief_pass_and_claims_after_dwell() {
         let t0 = Instant::now();
-        let mut s = AmbientShadow::new(1, t0);
+        let mut s = AmbientShadow::new(1, t0, 64);
         let origin = Cell::at(0, 64.0, 64.0).unwrap();
 
         // Enter range at t=0, stay at t=1 s and t=2 s: still in hold-off.
@@ -451,7 +541,7 @@ mod tests {
     #[test]
     fn per_player_cap_limits_held_cells_while_travelling() {
         let t0 = Instant::now();
-        let mut s = AmbientShadow::new(1, t0);
+        let mut s = AmbientShadow::new(1, t0, 64);
 
         // Claim 13 cells around (64, 64).
         s.tick(&[(1, 0, at(64.0, 64.0))], t0);
@@ -473,7 +563,7 @@ mod tests {
     #[test]
     fn hysteresis_keeps_cells_until_release_radius_then_releases() {
         let t0 = Instant::now();
-        let mut s = AmbientShadow::new(1, t0);
+        let mut s = AmbientShadow::new(1, t0, 64);
         let origin = Cell::at(0, 64.0, 64.0).unwrap();
 
         s.tick(&[(1, 0, at(64.0, 64.0))], t0);
@@ -500,7 +590,7 @@ mod tests {
     #[test]
     fn two_players_approaching_same_cell_only_one_claims_and_other_is_counted_as_non_holder() {
         let t0 = Instant::now();
-        let mut s = AmbientShadow::new(1, t0);
+        let mut s = AmbientShadow::new(1, t0, 64);
         let target = Cell::at(0, 64.0, 64.0).unwrap();
 
         // Player 1 enters range at t=0, player 2 enters at t=1 s.
@@ -558,7 +648,7 @@ mod tests {
     #[test]
     fn disconnect_transfers_cells_to_dwelling_peer_and_keeps_entities_alive() {
         let t0 = Instant::now();
-        let mut s = AmbientShadow::new(1, t0);
+        let mut s = AmbientShadow::new(1, t0, 64);
         let origin = Cell::at(0, 64.0, 64.0).unwrap();
 
         // Both players dwell in range past hold-off; player 1 wins the leases.
@@ -593,7 +683,7 @@ mod tests {
     #[test]
     fn zone_change_releases_old_zone_leases() {
         let t0 = Instant::now();
-        let mut s = AmbientShadow::new(1, t0);
+        let mut s = AmbientShadow::new(1, t0, 64);
         let z0 = Cell::at(0, 64.0, 64.0).unwrap();
 
         s.tick(&[(1, 0, at(64.0, 64.0))], t0);
@@ -612,5 +702,60 @@ mod tests {
         let now_ms = s.tick_ms(t_move + CLAIM_HOLDOFF);
         assert_eq!(s.registry.holder(z0, now_ms), None);
         assert_eq!(s.registry.holder(z7, now_ms).map(|l| l.session), Some(1));
+    }
+
+    #[test]
+    fn entity_cap_counts_untracked_births_without_blocking_leases() {
+        assert_eq!(MAX_AMBIENT_PER_PLAYER, 208);
+        assert_eq!(lease_cap_for(64), 64 * MAX_CELLS_PER_PLAYER);
+        assert_eq!(entity_cap_for(64), 64 * MAX_AMBIENT_PER_PLAYER);
+        assert_eq!(lease_cap_for(0), MAX_CELLS_PER_PLAYER);
+        assert_eq!(entity_cap_for(0), MAX_AMBIENT_PER_PLAYER);
+        assert_eq!(lease_cap_for(10_000), MAX_CAP_PLAYERS * MAX_CELLS_PER_PLAYER);
+        assert_eq!(entity_cap_for(10_000), MAX_CAP_PLAYERS * MAX_AMBIENT_PER_PLAYER);
+
+        let t0 = Instant::now();
+        // Lease cap (16) is larger than entity cap (3) to verify they are independent.
+        let mut s = AmbientShadow::with_caps(1, t0, 16, 3);
+        let t_held = t0 + CLAIM_HOLDOFF;
+        s.tick(&[(1, 0, at(64.0, 64.0))], t0);
+        s.tick(&[(1, 0, at(64.0, 64.0))], t_held);
+        assert_eq!(s.snapshot(t_held).cells_held, 13);
+
+        // Fill entity_cap (3) across holder, non-holder and unheld cells.
+        s.on_birth(1, 1, 0, at(64.0, 64.0), Kind::Ped, 10, t_held);
+        s.on_birth(2, 2, 0, at(64.0, 64.0), Kind::Car, 20, t_held);
+        s.on_birth(3, 1, 0, at(2000.0, 64.0), Kind::Ped, 10, t_held);
+        assert_eq!(s.snapshot(t_held).entities, 3);
+        assert_eq!(s.snapshot(t_held).births_untracked, 0);
+
+        // Drive past entity_cap: births still classify, but overflow is counted as untracked.
+        s.on_birth(4, 1, 0, at(64.0, 64.0), Kind::Ped, 10, t_held);
+        s.on_birth(5, 2, 0, at(64.0, 64.0), Kind::Car, 20, t_held);
+        s.on_birth(6, 1, 0, at(2000.0, 64.0), Kind::Ped, 10, t_held);
+        let snap = s.snapshot(t_held);
+        assert_eq!(snap.entities, 3);
+        assert_eq!(snap.births_holder, 2);
+        assert_eq!(snap.births_non_holder, 2);
+        assert_eq!(snap.births_unheld, 2);
+        assert_eq!(snap.births_untracked, 3);
+        assert!(snap.format_line(30).contains("births_untracked=3"));
+
+        // Deaths of untracked objects do not decrement entities or count as deaths;
+        // freeing a tracked entity allows subsequent births to be tracked again.
+        s.on_death(4);
+        assert_eq!(s.snapshot(t_held).deaths, 0);
+        assert_eq!(s.snapshot(t_held).entities, 3);
+        s.on_death(1);
+        assert_eq!(s.snapshot(t_held).deaths, 1);
+        assert_eq!(s.snapshot(t_held).entities, 2);
+        s.on_birth(7, 1, 0, at(64.0, 64.0), Kind::Ped, 10, t_held);
+        assert_eq!(s.snapshot(t_held).entities, 3);
+        assert_eq!(s.snapshot(t_held).births_untracked, 3);
+
+        // Window rotation resets births_untracked.
+        let rotated = s.take_window(t_held);
+        assert_eq!(rotated.births_untracked, 3);
+        assert_eq!(s.snapshot(t_held).births_untracked, 0);
     }
 }

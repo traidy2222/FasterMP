@@ -3245,115 +3245,190 @@ mod tests {
         }
     }
 
-    #[test]
-    fn ambient_shadow_observes_near_and_far_sharing_clients() {
-        let (_rt_near, near_server, near_addr) = serve();
-        let (_rt_far, far_server, far_addr) = serve();
-        let near_handle = near_server.handle();
-        let far_handle = far_server.handle();
+    struct ShadowPeer {
+        client: Client,
+        pos: [f32; 3],
+        seq: u32,
+    }
 
-        // Near pair: 30 m apart inside cell (0, 0, 0). Connect A first so A has
-        // higher claim priority when both dwell past CLAIM_HOLDOFF.
-        let near_a = Client::connect(&near_addr, "shadow-near-a", Identity::generate().unwrap()).unwrap();
-        let _near_aid = wait_for(&near_a, |v| v.id.is_some()).id.unwrap();
-        let near_b = Client::connect(&near_addr, "shadow-near-b", Identity::generate().unwrap()).unwrap();
-        let near_b_session = wait_for(&near_b, |v| v.id.is_some() && v.street_session.is_some())
-            .street_session
-            .unwrap();
-
-        // Far pair: 1280 m apart (exact centres of cells (0,0,0) and (0,10,0)).
-        let far_a = Client::connect(&far_addr, "shadow-far-a", Identity::generate().unwrap()).unwrap();
-        let _far_aid = wait_for(&far_a, |v| v.id.is_some()).id.unwrap();
-        let far_b = Client::connect(&far_addr, "shadow-far-b", Identity::generate().unwrap()).unwrap();
-        let _far_bid = wait_for(&far_b, |v| v.id.is_some()).id.unwrap();
-
-        let alive_at = |seq, x| PlayerState {
-            seq,
-            health: 200,
-            pos: [x, 64.0, 0.0],
-            ..PlayerState::default()
-        };
-
-        // Birth during hold-off (before any cell is leased) counts as unheld.
-        near_a.send_state(alive_at(1, 64.0));
-        near_b.send_state(alive_at(1, 94.0));
-        far_a.send_state(alive_at(1, 64.0));
-        far_b.send_state(alive_at(1, 1344.0));
-        near_a.share(ObjectKind::Ped, 99, [65.0, 64.0, 0.0], 0.0, 1);
-        until(|| near_handle.ambient_shadow_snapshot().births_unheld == 1);
-        assert_eq!(near_handle.ambient_shadow_snapshot().cells_held, 0);
-
-        // Keep poses fresh until both servers pass the 3 s claim hold-off.
-        let deadline = Instant::now() + Duration::from_secs(12);
-        let mut seq = 1u32;
-        while Instant::now() < deadline {
-            seq += 1;
-            near_a.send_state(alive_at(seq, 64.0));
-            near_b.send_state(alive_at(seq, 94.0));
-            far_a.send_state(alive_at(seq, 64.0));
-            far_b.send_state(alive_at(seq, 1344.0));
-            if near_handle.ambient_shadow_snapshot().cells_held >= 13
-                && far_handle.ambient_shadow_snapshot().cells_held == 26
-            {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(200));
+    impl ShadowPeer {
+        fn new(client: Client, pos: [f32; 3]) -> Self {
+            Self { client, pos, seq: 0 }
         }
-        assert!(
-            near_handle.ambient_shadow_snapshot().cells_held >= 13,
-            "near cells_held={}",
-            near_handle.ambient_shadow_snapshot().cells_held
-        );
-        assert_eq!(far_handle.ambient_shadow_snapshot().cells_held, 26);
 
-        // Near pair (30 m apart): holder A shares a ped + parked car in cell (0,0,0),
-        // while non-holder B enrolls a street vehicle in the same cell (0,0,0).
-        near_a.share(ObjectKind::Ped, 100, [66.0, 64.0, 0.0], 0.0, 2);
-        near_a.share(ObjectKind::Vehicle, 101, [67.0, 64.0, 0.0], 0.0, PARKED_TAG | 1);
-        near_b.enroll_street(near_b_session, 1, 102, [94.0, 64.0, 0.0], 0.0);
-        until(|| {
-            let s = near_handle.ambient_shadow_snapshot();
+        fn pulse(&mut self) {
+            self.seq += 1;
+            self.client.send_state(PlayerState {
+                seq: self.seq,
+                health: 200,
+                pos: self.pos,
+                ..PlayerState::default()
+            });
+        }
+    }
+
+    /// Polls `ok` while keeping every peer in `peers` fresh (sending poses every
+    /// 100 ms so the server's 2 s pose staleness check never expires a lease).
+    fn wait_shadow(
+        peers: &mut [&mut ShadowPeer],
+        timeout: Duration,
+        mut ok: impl FnMut() -> bool,
+    ) {
+        let deadline = Instant::now() + timeout;
+        let mut last_pulse: Option<Instant> = None;
+        loop {
+            if last_pulse.is_none_or(|t| t.elapsed() >= Duration::from_millis(100)) {
+                for peer in peers.iter_mut() {
+                    peer.pulse();
+                }
+                last_pulse = Some(Instant::now());
+            }
+            if ok() {
+                return;
+            }
+            assert!(Instant::now() < deadline, "shadow condition never met");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn ambient_shadow_observes_near_sharing_clients() {
+        let (_rt, server, addr) = serve();
+        let handle = server.handle();
+        let cell_origin = [64.0, 64.0, 0.0];
+
+        // Connect A first and share before sending any pose: nobody is eligible
+        // yet, so the birth is deterministically unheld regardless of runner speed.
+        let near_a = Client::connect(&addr, "shadow-near-a", Identity::generate().unwrap()).unwrap();
+        let near_aid = wait_for(&near_a, |v| v.id.is_some()).id.unwrap();
+        near_a.share(ObjectKind::Ped, 99, [65.0, 64.0, 0.0], 0.0, 1);
+        until(|| handle.ambient_shadow_snapshot().births_unheld == 1);
+        assert_eq!(handle.ambient_shadow_snapshot().cells_held, 0);
+        assert_eq!(handle.ambient_shadow_holder(0, cell_origin), None);
+
+        // Let A dwell alone until A is observed holding cell (0,0,0) and all 13
+        // cells within CLAIM_RADIUS before B enters, so holder identity is deterministic.
+        let mut peer_a = ShadowPeer::new(near_a, cell_origin);
+        wait_shadow(&mut [&mut peer_a], Duration::from_secs(15), || {
+            handle.ambient_shadow_holder(0, cell_origin) == Some(near_aid)
+                && handle.ambient_shadow_snapshot().cells_held == 13
+        });
+
+        // Connect B 30 m away inside the same cell (0,0,0) and keep both poses
+        // fresh until B has also cleared CLAIM_HOLDOFF without stealing A's lease.
+        let near_b = Client::connect(&addr, "shadow-near-b", Identity::generate().unwrap()).unwrap();
+        let mut near_b_ids = None;
+        wait_shadow(&mut [&mut peer_a], Duration::from_secs(10), || {
+            let v = near_b.view();
+            if let (Some(id), Some(sess)) = (v.id, v.street_session) {
+                near_b_ids = Some((id, sess));
+                true
+            } else {
+                false
+            }
+        });
+        let (near_bid, near_b_session) = near_b_ids.unwrap();
+        let mut peer_b = ShadowPeer::new(near_b, [94.0, 64.0, 0.0]);
+        wait_shadow(&mut [&mut peer_a, &mut peer_b], Duration::from_secs(15), || {
+            handle.ambient_shadow_ready(near_bid, 0, cell_origin)
+        });
+        assert_eq!(handle.ambient_shadow_holder(0, cell_origin), Some(near_aid));
+        assert_eq!(handle.ambient_shadow_snapshot().cells_held, 13);
+
+        // Holder A shares a ped + parked car in cell (0,0,0), while non-holder B
+        // enrolls a street vehicle in the same cell (0,0,0).
+        peer_a.client.share(ObjectKind::Ped, 100, [66.0, 64.0, 0.0], 0.0, 2);
+        peer_a.client.share(ObjectKind::Vehicle, 101, [67.0, 64.0, 0.0], 0.0, PARKED_TAG | 1);
+        peer_b.client.enroll_street(near_b_session, 1, 102, [94.0, 64.0, 0.0], 0.0);
+        wait_shadow(&mut [&mut peer_a, &mut peer_b], Duration::from_secs(10), || {
+            let s = handle.ambient_shadow_snapshot();
             s.births_holder == 2 && s.births_non_holder == 1 && s.multi_creator_cells == 1
         });
-        let near_snap = near_handle.ambient_shadow_snapshot();
-        assert_eq!(near_snap.births_unheld, 1);
-        assert_eq!(near_snap.entities, 4);
-        assert!(near_snap.lease_changes >= 13);
+        let snap = handle.ambient_shadow_snapshot();
+        assert_eq!(snap.births_unheld, 1);
+        assert_eq!(snap.births_untracked, 0);
+        assert_eq!(snap.entities, 4);
+        assert!(snap.lease_changes >= 13);
 
-        // Removal feeds through as a death.
-        let ped_id = wait_for(&near_a, |v| {
-            v.objects.values().any(|o| o.kind == ObjectKind::Ped && o.model == 100)
-        })
-        .objects
-        .values()
-        .find(|o| o.kind == ObjectKind::Ped && o.model == 100)
-        .unwrap()
-        .id;
-        near_a.remove_object(ped_id);
-        until(|| near_handle.ambient_shadow_snapshot().deaths == 1);
-        assert_eq!(near_handle.ambient_shadow_snapshot().entities, 3);
+        // Removal feeds through as a death while both poses stay fresh.
+        let mut ped_id = None;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut last_pulse: Option<Instant> = None;
+        while ped_id.is_none() {
+            if last_pulse.is_none_or(|t| t.elapsed() >= Duration::from_millis(100)) {
+                peer_a.pulse();
+                peer_b.pulse();
+                last_pulse = Some(Instant::now());
+            }
+            ped_id = peer_a
+                .client
+                .view()
+                .objects
+                .values()
+                .find(|o| o.kind == ObjectKind::Ped && o.model == 100)
+                .map(|o| o.id);
+            if ped_id.is_none() {
+                assert!(Instant::now() < deadline, "shared ped never appeared");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        peer_a.client.remove_object(ped_id.unwrap());
+        wait_shadow(&mut [&mut peer_a, &mut peer_b], Duration::from_secs(10), || {
+            handle.ambient_shadow_snapshot().deaths == 1
+        });
+        assert_eq!(handle.ambient_shadow_snapshot().entities, 3);
 
-        // Disconnecting holder A triggers lease changes while dwelling B keeps coverage.
-        let changes_before_leave = near_handle.ambient_shadow_snapshot().lease_changes;
-        seq += 1;
-        near_b.send_state(alive_at(seq, 94.0));
-        near_a.close();
-        until(|| near_handle.ambient_shadow_snapshot().lease_changes > changes_before_leave);
-        assert!(near_handle.ambient_shadow_snapshot().cells_held > 0);
+        // Disconnecting holder A hands cell (0,0,0) (and the 10 cells within
+        // CLAIM_RADIUS of B) over to already-ready B while keeping entities alive.
+        peer_b.pulse();
+        let changes_before_leave = handle.ambient_shadow_snapshot().lease_changes;
+        peer_a.client.close();
+        wait_shadow(&mut [&mut peer_b], Duration::from_secs(15), || {
+            handle.ambient_shadow_holder(0, cell_origin) == Some(near_bid)
+        });
+        let after_leave = handle.ambient_shadow_snapshot();
+        assert!(after_leave.lease_changes > changes_before_leave);
+        assert_eq!(after_leave.cells_held, 10);
+        assert_eq!(after_leave.entities, 3);
+    }
 
-        // Far pair (1280 m apart): each player holds their own cells -> zero conflicts.
-        far_a.share(ObjectKind::Ped, 200, [65.0, 64.0, 0.0], 0.0, 1);
-        far_a.share(ObjectKind::Vehicle, 201, [66.0, 64.0, 0.0], 0.0, PARKED_TAG | 1);
-        far_b.share(ObjectKind::Ped, 202, [1345.0, 64.0, 0.0], 0.0, 1);
-        far_b.share(ObjectKind::Vehicle, 203, [1346.0, 64.0, 0.0], 0.0, PARKED_TAG | 1);
-        until(|| far_handle.ambient_shadow_snapshot().births_holder == 4);
-        let far_snap = far_handle.ambient_shadow_snapshot();
-        assert_eq!(far_snap.births_holder, 4);
-        assert_eq!(far_snap.births_non_holder, 0);
-        assert_eq!(far_snap.births_unheld, 0);
-        assert_eq!(far_snap.multi_creator_cells, 0);
-        assert_eq!(far_snap.cells_held, 26);
-        assert_eq!(far_snap.entities, 4);
+    #[test]
+    fn ambient_shadow_observes_far_sharing_clients() {
+        let (_rt, server, addr) = serve();
+        let handle = server.handle();
+        let pos_a = [64.0, 64.0, 0.0];
+        let pos_b = [1344.0, 64.0, 0.0];
+
+        // Far pair: 1280 m apart (exact centres of cells (0,0,0) and (0,10,0)).
+        let far_a = Client::connect(&addr, "shadow-far-a", Identity::generate().unwrap()).unwrap();
+        let far_aid = wait_for(&far_a, |v| v.id.is_some()).id.unwrap();
+        let far_b = Client::connect(&addr, "shadow-far-b", Identity::generate().unwrap()).unwrap();
+        let far_bid = wait_for(&far_b, |v| v.id.is_some()).id.unwrap();
+
+        let mut peer_a = ShadowPeer::new(far_a, pos_a);
+        let mut peer_b = ShadowPeer::new(far_b, pos_b);
+        wait_shadow(&mut [&mut peer_a, &mut peer_b], Duration::from_secs(15), || {
+            handle.ambient_shadow_holder(0, pos_a) == Some(far_aid)
+                && handle.ambient_shadow_holder(0, pos_b) == Some(far_bid)
+                && handle.ambient_shadow_snapshot().cells_held == 26
+        });
+
+        // Each player holds their own 13 cells -> zero conflicts while poses stay fresh.
+        peer_a.client.share(ObjectKind::Ped, 200, [65.0, 64.0, 0.0], 0.0, 1);
+        peer_a.client.share(ObjectKind::Vehicle, 201, [66.0, 64.0, 0.0], 0.0, PARKED_TAG | 1);
+        peer_b.client.share(ObjectKind::Ped, 202, [1345.0, 64.0, 0.0], 0.0, 1);
+        peer_b.client.share(ObjectKind::Vehicle, 203, [1346.0, 64.0, 0.0], 0.0, PARKED_TAG | 1);
+        wait_shadow(&mut [&mut peer_a, &mut peer_b], Duration::from_secs(10), || {
+            handle.ambient_shadow_snapshot().births_holder == 4
+        });
+        let snap = handle.ambient_shadow_snapshot();
+        assert_eq!(snap.births_holder, 4);
+        assert_eq!(snap.births_non_holder, 0);
+        assert_eq!(snap.births_unheld, 0);
+        assert_eq!(snap.births_untracked, 0);
+        assert_eq!(snap.multi_creator_cells, 0);
+        assert_eq!(snap.cells_held, 26);
+        assert_eq!(snap.entities, 4);
     }
 
     /// A zone told to be quiet takes none of its games' street life: what

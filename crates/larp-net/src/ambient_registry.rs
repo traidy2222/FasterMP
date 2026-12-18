@@ -120,7 +120,8 @@ struct Entity {
 pub struct Registry {
     boot: u64,
     next: u64,
-    cap: usize,
+    lease_cap: usize,
+    entity_cap: usize,
     holders: BTreeMap<Cell, Holder>,
     /// Reverse index from session to currently tracked cells for O(held) release.
     session_cells: BTreeMap<u64, BTreeSet<Cell>>,
@@ -129,11 +130,12 @@ pub struct Registry {
     entities: BTreeMap<Id, Entity>,
 }
 impl Registry {
-    pub fn new(boot: u64, cap: usize) -> Self {
+    pub fn new(boot: u64, lease_cap: usize, entity_cap: usize) -> Self {
         Self {
             boot,
             next: 0,
-            cap,
+            lease_cap,
+            entity_cap,
             holders: BTreeMap::new(),
             session_cells: BTreeMap::new(),
             next_expiry: u64::MAX,
@@ -250,7 +252,7 @@ impl Registry {
             }
         }
         self.expire(now);
-        if self.holders.len() >= self.cap {
+        if self.holders.len() >= self.lease_cap {
             return Err(Error::Limit);
         }
         let lease = Lease {
@@ -424,7 +426,7 @@ impl Registry {
             self.entities.get_mut(&id).unwrap().receipt = Some((l.generation, birth));
             id
         } else {
-            if self.entities.len() >= self.cap {
+            if self.entities.len() >= self.entity_cap {
                 return Err(Error::Limit);
             }
             let id = Id(self.boot, self.serial()?);
@@ -446,9 +448,9 @@ impl Registry {
         Ok(id)
     }
     /// Shadow-only: records an ambient birth that happened without a valid lease
-    /// (either another player holds the cell or nobody holds it). Bounded by `cap`.
+    /// (either another player holds the cell or nobody holds it). Bounded by `entity_cap`.
     pub fn record_shadow_entity(&mut self, cell: Cell, kind: Kind, model: u64) -> R<Id> {
-        if self.entities.len() >= self.cap {
+        if self.entities.len() >= self.entity_cap {
             return Err(Error::Limit);
         }
         let id = Id(self.boot, self.serial()?);
@@ -533,7 +535,7 @@ mod tests {
     }
     #[test]
     fn producer_transfer() {
-        let mut r = Registry::new(44, 4);
+        let mut r = Registry::new(44, 4, 4);
         let l = r.claim(cell(), 1, 0, 5).unwrap();
         assert_eq!(r.claim(cell(), 2, 1, 5), Err(Error::Busy));
         let a = r.enroll(l, 0, Kind::Car, 1, 7, None).unwrap();
@@ -562,7 +564,7 @@ mod tests {
     }
     #[test]
     fn births_and_seats() {
-        let mut r = Registry::new(44, 3);
+        let mut r = Registry::new(44, 3, 3);
         let l = r.claim(cell(), 1, 0, 9).unwrap();
         let a = r.enroll(l, 0, Kind::Car, 1, 44, None).unwrap();
         let b = r.enroll(l, 0, Kind::Car, 2, 44, None).unwrap();
@@ -582,7 +584,7 @@ mod tests {
     }
     #[test]
     fn claim_around_respects_radius_nearest_order_and_cap() {
-        let mut r = Registry::new(1, 64);
+        let mut r = Registry::new(1, 64, 64);
         // At the centre of (0,0), 256 m covers 13 cells: (0,0), 4 cardinal, 4 diagonal, 4 at distance 2.
         let near = Cell::within_radius(0, 64., 64., 256.);
         assert_eq!(near.len(), 13);
@@ -599,7 +601,7 @@ mod tests {
     }
     #[test]
     fn release_and_transfer_on_disconnect_keep_entities_intact() {
-        let mut r = Registry::new(1, 64);
+        let mut r = Registry::new(1, 64, 64);
         let c = Cell::at(0, 64., 64.).unwrap();
         let l1 = r.claim(c, 1, 0, 100).unwrap();
         let car = r.enroll(l1, 0, Kind::Car, 1, 44, None).unwrap();
@@ -620,7 +622,7 @@ mod tests {
     }
     #[test]
     fn expiry_and_release_cell_clean_session_index() {
-        let mut r = Registry::new(1, 64);
+        let mut r = Registry::new(1, 64, 64);
         let c0 = Cell::at(0, 0., 0.).unwrap();
         let c1 = Cell::at(0, 128., 0.).unwrap();
         r.claim(c0, 1, 0, 10).unwrap();
@@ -635,5 +637,18 @@ mod tests {
         assert_eq!(exp[0].cell, c1);
         assert_eq!(r.cells_held(20), 0);
         assert!(r.active_sessions().is_empty());
+    }
+    #[test]
+    fn separate_lease_and_entity_caps_enforce_independently() {
+        let mut r = Registry::new(1, 1, 3);
+        let c0 = Cell::at(0, 0., 0.).unwrap();
+        let c1 = Cell::at(0, 128., 0.).unwrap();
+        let l0 = r.claim(c0, 1, 0, 100).unwrap();
+        assert_eq!(r.claim(c1, 1, 0, 100), Err(Error::Limit));
+        assert!(r.enroll(l0, 0, Kind::Ped, 1, 10, None).is_ok());
+        assert!(r.enroll(l0, 0, Kind::Ped, 2, 10, None).is_ok());
+        assert!(r.record_shadow_entity(c1, Kind::Car, 20).is_ok());
+        assert_eq!(r.enroll(l0, 0, Kind::Ped, 3, 10, None), Err(Error::Limit));
+        assert_eq!(r.record_shadow_entity(c1, Kind::Car, 20), Err(Error::Limit));
     }
 }

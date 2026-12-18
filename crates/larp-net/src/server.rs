@@ -416,7 +416,8 @@ mod population;
 mod wanted;
 mod gestures;
 pub use admin_moves::Moves;
-pub use ambient_shadow::AmbientShadowSnapshot;
+#[cfg(test)]
+pub(crate) use ambient_shadow::AmbientShadowSnapshot;
 
 struct Peer {
     mobility: admin_moves::Status,
@@ -2753,8 +2754,21 @@ impl Handle {
     }
 
     /// Current shadow-mode ambient cell lease and birth/death counters (non-destructive).
-    pub fn ambient_shadow_snapshot(&self) -> AmbientShadowSnapshot {
+    #[cfg(test)]
+    pub(crate) fn ambient_shadow_snapshot(&self) -> AmbientShadowSnapshot {
         hub(&self.hub).ambient_shadow.snapshot(Instant::now())
+    }
+
+    /// Current shadow lease holder for the cell at `(zone, pos)`, if any.
+    #[cfg(test)]
+    pub(crate) fn ambient_shadow_holder(&self, zone: u32, pos: [f32; 3]) -> Option<u32> {
+        hub(&self.hub).ambient_shadow.holder_at(zone, pos, Instant::now())
+    }
+
+    /// Whether `player` has dwelled past `CLAIM_HOLDOFF` for the cell at `(zone, pos)`.
+    #[cfg(test)]
+    pub(crate) fn ambient_shadow_ready(&self, player: u32, zone: u32, pos: [f32; 3]) -> bool {
+        hub(&self.hub).ambient_shadow.is_ready_at(player, zone, pos, Instant::now())
     }
 
     /// Removes a shared object, whoever's it is.
@@ -2913,7 +2927,7 @@ pub async fn start_with_rules(options: ServerOptions, file: Option<std::path::Pa
     let shared: Shared = Arc::new(Mutex::new(Hub {
         rules, bans, whitelist,
         object_window: ObjectWindow::default(),
-        ambient_shadow: ambient_shadow::AmbientShadow::new(1, Instant::now()),
+        ambient_shadow: ambient_shadow::AmbientShadow::new(1, Instant::now(), options.max_players),
         own_peds: false,
         anticheat: Arc::new(AtomicU8::new(options.anticheat as u8)),
         next_id: 1,
