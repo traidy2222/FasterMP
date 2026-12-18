@@ -22,6 +22,7 @@ pub(crate) fn admits_person(player: bool) -> bool { drawable_health::admits_pers
 pub(crate) fn people_short() -> bool { drawable_health::people_short() }
 pub(super) fn movement_sample() -> Result<String, String> { drawable_health::movement_sample() }
 pub(super) fn drawable_sample() -> Result<String, String> { drawable_health::sample() }
+pub(super) fn drawables_slots() -> Option<(u32, u32)> { drawable_health::drawables_slots() }
 
 /// `mov rax,[rdi+10h]; mov r12,0FFFFFFFF00000000h; cmp byte [rax+28h],0; js`
 const AT: usize = 0x1EC_8C2F;

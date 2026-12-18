@@ -37,6 +37,10 @@ const PROTECTED_LIST: usize = 0x0A4A_C190;
 const VEHICLE_POOL_GLOBAL: usize = 0x0ABB_E8C8;
 const VEHICLE_POOL_ELEM_SIZE: u32 = 0x100;
 const VEHICLE_POOL_MAX_CAP: u32 = 4096;
+const RECORD_POOL_GLOBAL: usize = 0x07BC_4FD8;
+const RECORD_POOL_ELEM_SIZE: u32 = 0x78;
+const RECORD_POOL_EMPTY: u32 = 0x1FFFE;
+const RECORD_POOL_MASK: u32 = 0x1FFFF;
 
 // Verified code addresses and bytes.
 const SET_POP_TYPE: usize = 0x00CB_6F80;
@@ -80,13 +84,22 @@ const VEH_POOL_COPY_DST: (usize, [u8; 7]) = (
     0x01D3_2DFC,
     [0x48, 0x89, 0x05, 0xCD, 0xB9, 0xE8, 0x08],
 );
-const PROT_LIST_INIT: (usize, [u8; 6]) = (
-    0x05EC_C184,
-    [0x89, 0x05, 0x06, 0x00, 0x5E, 0x04],
+const PROT_LIST_INIT: (usize, [u8; 7]) = (
+    0x05EC_C183,
+    [0x48, 0x89, 0x05, 0x06, 0x00, 0x5E, 0x04],
 );
 const PROT_LIST_LEA: (usize, [u8; 7]) = (
     0x00CB_7096,
     [0x48, 0x8D, 0x0D, 0xF3, 0x50, 0x7F, 0x09],
+);
+const RECORD_POOL_LEA: (usize, [u8; 7]) = (
+    0x00CB_594D,
+    [0x48, 0x8B, 0x0D, 0x84, 0xF6, 0xF0, 0x06],
+);
+const RECORD_POOL_INC: (usize, [u8; 4]) = (0x00CB_599A, [0xF0, 0xFF, 0x41, 0x10]);
+const RECORD_POOL_SIZE_IMM: (usize, [u8; 6]) = (
+    0x05B4_9FC4,
+    [0x41, 0xB8, 0x78, 0x00, 0x00, 0x00],
 );
 const RESOLVE: (usize, [u8; 8]) = (
     0x00D3_5050,
@@ -110,6 +123,10 @@ const ONE_OBSERVE_FOR: Duration = Duration::from_secs(60);
 const DELETE_WATCH_FOR: Duration = Duration::from_secs(5);
 /// Matches `title+0xBF970`'s ambient floor `max(cap, 40) - 40`.
 const VEHICLE_POOL_MIN_FREE: u32 = 40;
+/// Above `drawable_health.rs`'s background hold of 20 free.
+const DRAWABLES_MIN_FREE: u32 = 24;
+/// Above `direct_car::register`'s 16-free floor so new cars stay registered.
+const RECORD_POOL_MIN_FREE: u32 = 24;
 const GRID_COLUMNS: usize = 10;
 const GRID_SPACING_X: f32 = 6.5;
 const GRID_SPACING_Y: f32 = 8.5;
@@ -146,6 +163,8 @@ struct CountsSnapshot {
     prot_used: Option<u32>,
     prot_cap: Option<u32>,
     veh_pool: Option<PoolSlots>,
+    drawables: Option<PoolSlots>,
+    record_pool: Option<PoolSlots>,
 }
 
 impl CountsSnapshot {
@@ -155,20 +174,18 @@ impl CountsSnapshot {
             (Some(u), Some(c)) => format!("{u}/{c}"),
             _ => "?".into(),
         };
-        let pool = self
-            .veh_pool
-            .map_or_else(|| "?".into(), |s| format!("{}/{} (free {})", s.used, s.capacity, s.free()));
-        let draw = crate::crashfix::drawable_sample()
-            .ok()
-            .unwrap_or_else(|| "drawables=?".into());
+        let fmt_pool = |p: Option<PoolSlots>| {
+            p.map_or_else(|| "?".into(), |s| format!("{}/{} (free {})", s.used, s.capacity, s.free()))
+        };
         format!(
-            "pop7={} in_flight={} pop6={} prot={} veh_pool={} {}",
+            "pop7={} in_flight={} pop6={} prot={} veh_pool={} drawables={} record_pool={}",
             opt(self.pop7),
             opt(self.in_flight),
             opt(self.pop6),
             prot,
-            pool,
-            draw
+            fmt_pool(self.veh_pool),
+            fmt_pool(self.drawables),
+            fmt_pool(self.record_pool),
         )
     }
 }
@@ -246,6 +263,9 @@ fn verify_code_with(check: impl Fn(usize, &[u8]) -> bool) -> Result<(), String> 
         ("vehicle pool copy dst", VEH_POOL_COPY_DST.0, &VEH_POOL_COPY_DST.1),
         ("protected list init", PROT_LIST_INIT.0, &PROT_LIST_INIT.1),
         ("protected list lea", PROT_LIST_LEA.0, &PROT_LIST_LEA.1),
+        ("record pool lea", RECORD_POOL_LEA.0, &RECORD_POOL_LEA.1),
+        ("record pool inc", RECORD_POOL_INC.0, &RECORD_POOL_INC.1),
+        ("record pool size", RECORD_POOL_SIZE_IMM.0, &RECORD_POOL_SIZE_IMM.1),
         ("entity resolve", RESOLVE.0, &RESOLVE.1),
     ];
     for &(name, rva, expected) in required {
@@ -309,14 +329,72 @@ fn parse_vehicle_pool_header(buf: &[u8; 52]) -> Option<PoolSlots> {
     Some(PoolSlots { used, capacity })
 }
 
-fn stress_should_stop(veh_pool: Option<PoolSlots>, min_free: u32) -> Option<&'static str> {
-    let Some(s) = veh_pool else {
+fn can_convert_ownership(ours: Option<bool>) -> Result<(), &'static str> {
+    match ours {
+        Some(true) => Ok(()),
+        Some(false) => Err("car is not registered to our script"),
+        None => Err("car script ownership unreadable"),
+    }
+}
+
+fn parse_record_pool_header(buf: &[u8; 52]) -> Option<PoolSlots> {
+    let word = |at: usize| u32::from_le_bytes(buf[at..at + 4].try_into().unwrap());
+    let ptr_present = |at: usize| u64::from_le_bytes(buf[at..at + 8].try_into().unwrap()) >= 0x10000;
+    let size = word(8);
+    let capacity = word(12);
+    let used = word(16);
+    let head = word(32);
+    let mask = word(48);
+    if !ptr_present(0)
+        || !ptr_present(40)
+        || size != RECORD_POOL_ELEM_SIZE
+        || mask != RECORD_POOL_MASK
+        || capacity == 0
+        || capacity > RECORD_POOL_EMPTY
+        || used > capacity
+        || (head != RECORD_POOL_EMPTY && head >= capacity)
+        || (head == RECORD_POOL_EMPTY) != (used == capacity)
+    {
+        return None;
+    }
+    Some(PoolSlots { used, capacity })
+}
+
+fn stress_should_stop(
+    veh_pool: Option<PoolSlots>,
+    drawables: Option<PoolSlots>,
+    record_pool: Option<PoolSlots>,
+) -> Option<&'static str> {
+    let Some(v) = veh_pool else {
         return Some("vehicle pool unreadable");
     };
-    if s.free() < min_free {
+    if v.free() < VEHICLE_POOL_MIN_FREE {
         return Some("vehicle pool below safe free margin");
     }
+    let Some(d) = drawables else {
+        return Some("drawables pool unreadable");
+    };
+    if d.free() < DRAWABLES_MIN_FREE {
+        return Some("drawables pool below safe free margin");
+    }
+    let Some(r) = record_pool else {
+        return Some("record pool unreadable");
+    };
+    if r.free() < RECORD_POOL_MIN_FREE {
+        return Some("record pool below safe free margin");
+    }
     None
+}
+
+fn convert_failure_stop_reason(conv: Result<(u32, u32), &str>) -> Option<&'static str> {
+    match conv {
+        Ok((_, TARGET_RAW_POP)) => None,
+        _ => Some("convert failed"),
+    }
+}
+
+fn is_vtable_aligned(vtable: usize) -> bool {
+    vtable >= 0x10000 && vtable % size_of::<usize>() == 0
 }
 
 fn grid_offset(index: usize) -> (f32, f32) {
@@ -369,6 +447,8 @@ fn read_counts() -> CountsSnapshot {
         (None, None)
     };
     let veh_pool = read_vehicle_pool(base);
+    let drawables = crate::crashfix::drawables_slots().map(|(used, capacity)| PoolSlots { used, capacity });
+    let record_pool = read_record_pool(base);
     CountsSnapshot {
         pop7,
         in_flight,
@@ -376,7 +456,25 @@ fn read_counts() -> CountsSnapshot {
         prot_used,
         prot_cap,
         veh_pool,
+        drawables,
+        record_pool,
     }
+}
+
+fn read_record_pool(base: usize) -> Option<PoolSlots> {
+    if !pool::matches_code(RECORD_POOL_LEA.0, &RECORD_POOL_LEA.1)
+        || !pool::matches_code(RECORD_POOL_INC.0, &RECORD_POOL_INC.1)
+        || !pool::matches_code(RECORD_POOL_SIZE_IMM.0, &RECORD_POOL_SIZE_IMM.1)
+    {
+        return None;
+    }
+    let global = base.checked_add(RECORD_POOL_GLOBAL)?;
+    let p = read_usize(global)?;
+    let mut buf = [0u8; 52];
+    if !pool::copy(p, &mut buf) || read_usize(global) != Some(p) {
+        return None;
+    }
+    parse_record_pool_header(&buf)
 }
 
 fn read_vehicle_pool(base: usize) -> Option<PoolSlots> {
@@ -434,8 +532,8 @@ fn convert_to_pop6(m: &Mod, guid: Guid) -> Result<(u32, u32), String> {
             let slot_addr = vtable
                 .checked_add(VTABLE_SET_POP_TYPE_OFFSET)
                 .ok_or("vtable offset overflow")?;
-            if vtable < 0x10000 || !pool::readable(slot_addr, size_of::<usize>()) {
-                return Err("vtable slot unreadable".into());
+            if !is_vtable_aligned(vtable) || !pool::readable(slot_addr, size_of::<usize>()) {
+                return Err("vtable slot invalid, unaligned, or unreadable".into());
             }
             let slot = (slot_addr as *const usize).read();
             if !check_vtable_slot(slot, base) {
@@ -537,7 +635,7 @@ enum Job {
         guid: Guid,
         started: Instant,
         last_log: Option<Instant>,
-        secs_logged: u32,
+        secs_logged: u64,
     },
     OneDeleting {
         guid: Guid,
@@ -633,6 +731,19 @@ pub(crate) fn command<'a>(m: &Mod, args: impl Iterator<Item = &'a str>) -> Resul
     }
 }
 
+fn is_state_idle() -> bool {
+    let g = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    g.as_ref().is_none_or(|s| matches!(s.job, Job::Idle))
+}
+
+fn is_ours(m: &Mod, g: Guid) -> Option<bool> {
+    m.call(
+        larp_mod_api::natives::DOES_ENTITY_BELONG_TO_THIS_SCRIPT,
+        &larp_mod_api::Args::new().guid(g).bool(false),
+    )
+    .map(|r| r.bool())
+}
+
 fn ensure_ready_to_spawn(m: &Mod) -> Result<(), String> {
     if !story::free(m) {
         return Err("carcount spawn tests are disabled in story mode".into());
@@ -642,7 +753,7 @@ fn ensure_ready_to_spawn(m: &Mod) -> Result<(), String> {
     }
     check_call_signatures()?;
     let counts = read_counts();
-    if let Some(reason) = stress_should_stop(counts.veh_pool, VEHICLE_POOL_MIN_FREE) {
+    if let Some(reason) = stress_should_stop(counts.veh_pool, counts.drawables, counts.record_pool) {
         return Err(format!("refusing to start: {reason} ({})", counts.fmt_line()));
     }
     Ok(())
@@ -717,13 +828,17 @@ fn start_stress(m: &Mod, target: u32) -> Result<String, String> {
 /// Deletes every car created by `carcount` and abandons any in-flight requests.
 /// Never touches any car `carcount` did not create.
 pub(crate) fn cleanup(m: &Mod, reason: &str) -> String {
-    let (pending, cars, was_active) = with_state(|s| {
+    let (pending, cars, was_active) = {
+        let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(s) = g.as_mut() else {
+            return format!("carcount clean ({reason}): nothing tracked");
+        };
         let active = !matches!(s.job, Job::Idle);
         s.job = Job::Idle;
         let (p, c) = s.tracker.drain_all();
         s.tracker.clear_empty();
         (p, c, active)
-    });
+    };
     if !was_active && pending.is_empty() && cars.is_empty() {
         return format!("carcount clean ({reason}): nothing tracked");
     }
@@ -732,15 +847,25 @@ pub(crate) fn cleanup(m: &Mod, reason: &str) -> String {
         direct_car::abandon(*id);
     }
     let mut asked = 0usize;
+    let mut already_gone = 0usize;
     let mut refused = 0usize;
+    let mut noted_leftovers = 0usize;
     let mut not_acked = Vec::new();
     for g in &cars {
+        if world::existence(m, *g) == Some(false) {
+            direct_car::disposition(*g, "carcount_gone", true);
+            already_gone += 1;
+            continue;
+        }
         if world::delete(m, *g, true) {
             direct_car::disposition(*g, "carcount_deleted", true);
             asked += 1;
         } else {
             refused += 1;
-            if reason != "unload" {
+            if reason == "unload" {
+                crate::leftovers::note(m, *g, true);
+                noted_leftovers += 1;
+            } else {
                 not_acked.push(*g);
             }
         }
@@ -754,7 +879,7 @@ pub(crate) fn cleanup(m: &Mod, reason: &str) -> String {
     }
     let after = read_counts();
     let msg = format!(
-        "carcount clean ({reason}): abandoned_pending={} delete_asked={asked} delete_not_acked={refused} before=[{}] after=[{}]",
+        "carcount clean ({reason}): abandoned_pending={} already_gone={already_gone} delete_asked={asked} delete_not_acked={refused} noted_leftovers={noted_leftovers} before=[{}] after=[{}]",
         pending.len(),
         before.fmt_line(),
         after.fmt_line()
@@ -764,8 +889,7 @@ pub(crate) fn cleanup(m: &Mod, reason: &str) -> String {
 }
 
 pub(crate) fn tick(m: &Mod) {
-    let idle = with_state(|s| matches!(s.job, Job::Idle));
-    if idle {
+    if is_state_idle() {
         return;
     }
     if !story::free(m) {
@@ -802,30 +926,32 @@ fn tick_one_waiting(m: &Mod) {
                 s.tracker.take_pending(id);
                 s.tracker.add_car(g);
             });
-            let ours = m
-                .call(
-                    larp_mod_api::natives::DOES_ENTITY_BELONG_TO_THIS_SCRIPT,
-                    &larp_mod_api::Args::new().guid(g).bool(false),
-                )
-                .map(|r| r.bool());
+            let ours = is_ours(m, g);
             let before = read_counts();
             m.log(&format!("carcount one: created req={id} guid={g} ours={ours:?} before_convert=[{}]", before.fmt_line()));
-            // Safety: only convert if we still track this exact guid.
+            // Safety: only convert if we still track this exact guid AND it belongs to our script.
             let owns = with_state(|s| s.tracker.owns(g));
             if owns {
-                match convert_to_pop6(m, g) {
-                    Ok((old_pop, new_pop)) => {
-                        let after = read_counts();
+                match can_convert_ownership(ours) {
+                    Ok(()) => match convert_to_pop6(m, g) {
+                        Ok((old_pop, new_pop)) => {
+                            let after = read_counts();
+                            m.log(&format!(
+                                "carcount one: converted guid={g} raw_pop={old_pop}->{new_pop} after_convert=[{}]",
+                                after.fmt_line()
+                            ));
+                        }
+                        Err(e) => {
+                            let after = read_counts();
+                            m.log(&format!(
+                                "carcount one: CONVERT FAILED guid={g} err={e} after=[{}]",
+                                after.fmt_line()
+                            ));
+                        }
+                    },
+                    Err(why) => {
                         m.log(&format!(
-                            "carcount one: converted guid={g} raw_pop={old_pop}->{new_pop} after_convert=[{}]",
-                            after.fmt_line()
-                        ));
-                    }
-                    Err(e) => {
-                        let after = read_counts();
-                        m.log(&format!(
-                            "carcount one: CONVERT FAILED guid={g} err={e} after=[{}]",
-                            after.fmt_line()
+                            "carcount one: SKIPPED convert guid={g} reason={why} (leaving raw_pop=7)"
                         ));
                     }
                 }
@@ -860,13 +986,13 @@ fn tick_one_waiting(m: &Mod) {
 }
 
 fn tick_one_observing(m: &Mod) {
-    let Some((guid, started, last_log, secs_logged)) = with_state(|s| match s.job {
+    let Some((guid, started, last_log)) = with_state(|s| match s.job {
         Job::OneObserving {
             guid,
             started,
             last_log,
-            secs_logged,
-        } => Some((guid, started, last_log, secs_logged)),
+            ..
+        } => Some((guid, started, last_log)),
         _ => None,
     }) else {
         return;
@@ -881,9 +1007,9 @@ fn tick_one_observing(m: &Mod) {
             .zip(game::coords(m, guid))
             .map_or_else(|| "?".into(), |(a, b)| format!("{:.1}", a.distance(b)));
         let counts = read_counts();
-        let next_secs = secs_logged + 1;
+        let elapsed_s = started.elapsed().as_secs();
         m.log(&format!(
-            "carcount one: t={next_secs}s guid={guid} exists={exists:?} pop_native={pop_native:?} raw_pop={raw_pop:?} mission={mission:?} dist_m={dist} [{}]",
+            "carcount one: t={elapsed_s}s guid={guid} exists={exists:?} pop_native={pop_native:?} raw_pop={raw_pop:?} mission={mission:?} dist_m={dist} [{}]",
             counts.fmt_line()
         ));
         with_state(|s| {
@@ -894,7 +1020,7 @@ fn tick_one_observing(m: &Mod) {
             } = &mut s.job
             {
                 *ll = Some(Instant::now());
-                *sl = next_secs;
+                *sl = elapsed_s;
             }
         });
     }
@@ -960,26 +1086,73 @@ fn tick_stress(m: &Mod) {
     for (id, since) in pending {
         match direct_car::take(id, false, |_| true) {
             Some(Some(g)) => {
-                with_state(|s| {
+                let already_halted = with_state(|s| {
                     s.tracker.take_pending(id);
                     s.tracker.add_car(g);
-                    if let Job::Stress { created, .. } = &mut s.job {
+                    if let Job::Stress {
+                        created,
+                        stopped_reason,
+                        ..
+                    } = &mut s.job
+                    {
                         *created += 1;
+                        matches!(*stopped_reason, Some("convert failed") | Some("car not registered to our script"))
+                    } else {
+                        true
                     }
                 });
+                if already_halted {
+                    m.log(&format!(
+                        "carcount stress: skipping convert for late in-flight guid={g} (run already stopped)"
+                    ));
+                    continue;
+                }
+                let ours = is_ours(m, g);
+                if let Err(why) = can_convert_ownership(ours) {
+                    let counts = read_counts();
+                    with_state(|s| {
+                        if let Job::Stress {
+                            convert_failed,
+                            stopped_reason,
+                            peak_pop7,
+                            ..
+                        } = &mut s.job
+                        {
+                            *convert_failed += 1;
+                            if stopped_reason.is_none() {
+                                *stopped_reason = Some("car not registered to our script");
+                            }
+                            if let Some(p7) = counts.pop7 {
+                                *peak_pop7 = (*peak_pop7).max(p7);
+                            }
+                        }
+                    });
+                    m.log(&format!(
+                        "carcount stress: STOPPING early: guid={g} ours={ours:?} ({why}) [{}]",
+                        counts.fmt_line()
+                    ));
+                    continue;
+                }
                 let conv = convert_to_pop6(m, g);
                 let counts = read_counts();
+                let fail_reason = convert_failure_stop_reason(conv.as_ref().copied().map_err(String::as_str));
                 with_state(|s| {
                     if let Job::Stress {
                         converted,
                         convert_failed,
                         peak_pop7,
+                        stopped_reason,
                         ..
                     } = &mut s.job
                     {
-                        match conv {
-                            Ok((_, 6)) => *converted += 1,
-                            _ => *convert_failed += 1,
+                        match fail_reason {
+                            None => *converted += 1,
+                            Some(reason) => {
+                                *convert_failed += 1;
+                                if stopped_reason.is_none() {
+                                    *stopped_reason = Some(reason);
+                                }
+                            }
                         }
                         if let Some(p7) = counts.pop7 {
                             *peak_pop7 = (*peak_pop7).max(p7);
@@ -987,10 +1160,13 @@ fn tick_stress(m: &Mod) {
                     }
                 });
                 if let Err(e) = conv {
-                    m.log(&format!("carcount stress: convert failed guid={g} err={e} [{}]", counts.fmt_line()));
+                    m.log(&format!(
+                        "carcount stress: STOPPING early: convert failed guid={g} err={e} [{}]",
+                        counts.fmt_line()
+                    ));
                 } else if let Ok((old_p, new_p)) = conv && new_p != TARGET_RAW_POP {
                     m.log(&format!(
-                        "carcount stress: unexpected raw_pop after convert guid={g} {old_p}->{new_p} [{}]",
+                        "carcount stress: STOPPING early: unexpected raw_pop after convert guid={g} {old_p}->{new_p} [{}]",
                         counts.fmt_line()
                     ));
                 }
@@ -1018,7 +1194,7 @@ fn tick_stress(m: &Mod) {
 
     // 2. Sample pool & counters, stop early if pool margin is low or unreadable.
     let counts = read_counts();
-    let stop_now = stress_should_stop(counts.veh_pool, VEHICLE_POOL_MIN_FREE);
+    let stop_now = stress_should_stop(counts.veh_pool, counts.drawables, counts.record_pool);
     let (target, origin, heading_rad, next_idx, last_submit, already_stopped, should_log) =
         with_state(|s| {
             let Job::Stress {
@@ -1184,7 +1360,13 @@ mod tests {
         assert!(verify_code_with(|rva, _| rva != SET_POP_TYPE).is_err());
         assert!(verify_code_with(|rva, _| rva != LIMIT_CHECK.0).is_err());
         assert!(verify_code_with(|rva, _| rva != VEH_POOL_STORE.0).is_err());
+        assert!(verify_code_with(|rva, _| rva != PROT_LIST_INIT.0).is_err());
+        assert!(verify_code_with(|rva, _| rva != RECORD_POOL_LEA.0).is_err());
+        assert!(verify_code_with(|rva, _| rva != RECORD_POOL_INC.0).is_err());
+        assert!(verify_code_with(|rva, _| rva != RECORD_POOL_SIZE_IMM.0).is_err());
         assert!(verify_code_with(|rva, _| rva != RESOLVE.0).is_err());
+        assert_eq!(PROT_LIST_INIT.0, 0x05EC_C183);
+        assert_eq!(PROT_LIST_INIT.1[0], 0x48);
     }
 
     #[test]
@@ -1193,6 +1375,17 @@ mod tests {
         assert!(check_vtable_slot(base + SET_POP_TYPE, base));
         assert!(!check_vtable_slot(base + SET_POP_TYPE + 1, base));
         assert!(!check_vtable_slot(0, base));
+        assert!(is_vtable_aligned(0x1_4000_0000));
+        assert!(!is_vtable_aligned(0x1_4000_0004));
+        assert!(!is_vtable_aligned(0));
+
+        assert_eq!(can_convert_ownership(Some(true)), Ok(()));
+        assert!(can_convert_ownership(Some(false)).is_err());
+        assert!(can_convert_ownership(None).is_err());
+
+        assert_eq!(convert_failure_stop_reason(Ok((7, 6))), None);
+        assert_eq!(convert_failure_stop_reason(Ok((7, 5))), Some("convert failed"));
+        assert_eq!(convert_failure_stop_reason(Err("boom")), Some("convert failed"));
 
         let flags_pop7 = 7u32 << 18;
         let flags_pop6 = 6u32 << 18;
@@ -1230,15 +1423,61 @@ mod tests {
         assert_eq!(parse_vehicle_pool_header(&make(0x2_0000, 0x100, 300, 55, 0x3_0000, 0)), None);
         assert_eq!(parse_vehicle_pool_header(&make(0x2_0000, 0x100, 5000, 1, 0x3_0000, 0x1FFFF)), None);
 
-        assert_eq!(stress_should_stop(None, 40), Some("vehicle pool unreadable"));
+        let ok_veh = Some(PoolSlots { used: 260, capacity: 300 });
+        let ok_draw = Some(PoolSlots { used: 176, capacity: 200 });
+        let ok_rec = Some(PoolSlots { used: 76, capacity: 100 });
+        assert_eq!(stress_should_stop(ok_veh, ok_draw, ok_rec), None);
+        assert_eq!(stress_should_stop(None, ok_draw, ok_rec), Some("vehicle pool unreadable"));
         assert_eq!(
-            stress_should_stop(Some(PoolSlots { used: 260, capacity: 300 }), 40),
-            None
-        );
-        assert_eq!(
-            stress_should_stop(Some(PoolSlots { used: 261, capacity: 300 }), 40),
+            stress_should_stop(Some(PoolSlots { used: 261, capacity: 300 }), ok_draw, ok_rec),
             Some("vehicle pool below safe free margin")
         );
+        assert_eq!(stress_should_stop(ok_veh, None, ok_rec), Some("drawables pool unreadable"));
+        assert_eq!(
+            stress_should_stop(ok_veh, Some(PoolSlots { used: 177, capacity: 200 }), ok_rec),
+            Some("drawables pool below safe free margin")
+        );
+        assert_eq!(stress_should_stop(ok_veh, ok_draw, None), Some("record pool unreadable"));
+        assert_eq!(
+            stress_should_stop(ok_veh, ok_draw, Some(PoolSlots { used: 77, capacity: 100 })),
+            Some("record pool below safe free margin")
+        );
+
+        let make_rec = |items: u64, size: u32, cap: u32, used: u32, head: u32, flags: u64, mask: u32| {
+            let mut b = [0u8; 52];
+            b[0..8].copy_from_slice(&items.to_le_bytes());
+            b[8..12].copy_from_slice(&size.to_le_bytes());
+            b[12..16].copy_from_slice(&cap.to_le_bytes());
+            b[16..20].copy_from_slice(&used.to_le_bytes());
+            b[32..36].copy_from_slice(&head.to_le_bytes());
+            b[40..48].copy_from_slice(&flags.to_le_bytes());
+            b[48..52].copy_from_slice(&mask.to_le_bytes());
+            b
+        };
+        assert_eq!(
+            parse_record_pool_header(&make_rec(0x2_0000, 0x78, 256, 40, 12, 0x3_0000, 0x1FFFF)),
+            Some(PoolSlots { used: 40, capacity: 256 })
+        );
+        assert_eq!(
+            parse_record_pool_header(&make_rec(0x2_0000, 0x78, 256, 256, 0x1FFFE, 0x3_0000, 0x1FFFF)),
+            Some(PoolSlots { used: 256, capacity: 256 })
+        );
+        assert_eq!(parse_record_pool_header(&make_rec(0x2_0000, 0x80, 256, 40, 12, 0x3_0000, 0x1FFFF)), None);
+        assert_eq!(parse_record_pool_header(&make_rec(0x2_0000, 0x78, 256, 40, 12, 0x3_0000, 0xFFFF)), None);
+        assert_eq!(parse_record_pool_header(&make_rec(0x2_0000, 0x78, 256, 40, 0x1FFFE, 0x3_0000, 0x1FFFF)), None);
+        assert_eq!(parse_record_pool_header(&make_rec(0x2_0000, 0x78, 256, 256, 0, 0x3_0000, 0x1FFFF)), None);
+        assert_eq!(parse_record_pool_header(&make_rec(0x2_0000, 0x78, 256, 40, 256, 0x3_0000, 0x1FFFF)), None);
+        assert_eq!(parse_record_pool_header(&make_rec(0x2_0000, 0x78, 0, 0, 0x1FFFE, 0x3_0000, 0x1FFFF)), None);
+    }
+
+    #[test]
+    fn tick_does_not_initialize_state_before_use() {
+        let g = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(g.is_none());
+        drop(g);
+        assert!(is_state_idle());
+        let g = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(g.is_none());
     }
 
     #[test]
