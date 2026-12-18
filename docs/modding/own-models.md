@@ -27,7 +27,8 @@ Tested in the game: six kiosks along the shore showed a diamond instead, from th
   stays, so your shape can't be walked through differently.
 - **Can't yet:** pictures. A grown part with texture planes takes each corner's from the stock
   corner nearest it (your shape shows, with the stock texture stretched over it); parts with
-  other extra planes are only fitted in place. Collision stays the stock part's, so a much larger shape can be walked
+  other extra planes are only fitted in place. A part whose layout in the game hasn't been
+  measured yet stays stock (`models` counts these as `searched` and `unpinned`). Collision stays the stock part's, so a much larger shape can be walked
   through where the stock one wasn't.
 - **Runners:** works on any runner that runs this build of the game, not only larp. FasterMP finds
   the game by its own code, whatever the runner calls it. Nothing is changed if:

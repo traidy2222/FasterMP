@@ -138,11 +138,11 @@ impl Grown {
 }
 
 /// In the title's part, from its corner buffer: where the plane offsets are (before it) and the
-/// table with its counts (after it). They differ between models; these four were measured on stock
-/// parts (the kiosk's first; the last on a part with texture planes, found by [`search_place`]).
-/// The one whose five numbers are the stock part's own is used, and only if no other is; a part
-/// none of them holds is searched for.
-const PLACES: [(usize, usize); 5] = [(0x590, 0x1F0), (0x4B0, 0x1B0), (0x7B0, 0x130), (0x710, 0x180), (0x570, 0x1F0)];
+/// table with its counts (after it). They differ between models; each was measured live on stock
+/// parts (the kiosk's first; the last two on parts with texture planes). The one whose five
+/// numbers are the stock part's own is used, and only if no other is; a part none of them holds
+/// stays stock, and where its table is is only noted ([`note_place`]) so it can be measured.
+const PLACES: [(usize, usize); 6] = [(0x590, 0x1F0), (0x4B0, 0x1B0), (0x7B0, 0x130), (0x710, 0x180), (0x570, 0x1F0), (0x460, 0x1F0)];
 
 /// Reads a table and its planes, if all of it is the title's writable memory.
 fn read_table(table: usize, planes: usize) -> Option<Table> {
@@ -165,12 +165,11 @@ fn read_table(table: usize, planes: usize) -> Option<Table> {
 static SEARCHED: AtomicU64 = AtomicU64::new(0);
 static PLACE_FOUND: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 
-/// Where no known place holds a part's table (parts of other kinds, such as those with texture
-/// planes, keep them elsewhere): the one place in reach, if exactly one, where the planes say
-/// this part's normal and surface starts (0x10 apart from 0x60) before the buffer, and exactly
-/// one where a table of `stock` corners is after it. Only for a part that is ours (its block
-/// matched), so seldom.
-fn search_place(v: usize, stock: u32) -> Option<(usize, usize, Table)> {
+/// Where no known place holds a part's table: the one place in reach, if exactly one, where the
+/// planes say this part's normal and surface starts (0x10 apart from 0x60) before the buffer, and
+/// exactly one where a table of `stock` corners is after it. Only noted (`models` shows the last
+/// one), never written: a part at a place not measured and pinned in [`PLACES`] stays stock.
+fn note_place(v: usize, stock: u32) -> Option<(usize, usize)> {
     const BEFORE: std::ops::RangeInclusive<usize> = 0x100..=0x1000;
     const AFTER: std::ops::RangeInclusive<usize> = 0x40..=0x400;
     let want = Table::of([0, 0, stock]);
@@ -199,7 +198,7 @@ fn search_place(v: usize, stock: u32) -> Option<(usize, usize, Table)> {
     SEARCHED.fetch_add(1, Ordering::Relaxed);
     PLACE_FOUND[0].store(v - p, Ordering::Relaxed);
     PLACE_FOUND[1].store(t - v, Ordering::Relaxed);
-    Some((*t, *p, found))
+    Some((v - p, t - v))
 }
 
 /// The table and planes beside the corner buffer `v` that hold `stock` corners, if exactly one
@@ -216,7 +215,10 @@ fn locate(v: usize, stock: u32) -> Option<(usize, usize, Table)> {
             found = Some((table, planes, t));
         }
     }
-    found.or_else(|| search_place(v, stock))
+    if found.is_none() {
+        note_place(v, stock);
+    }
+    found
 }
 
 std::thread_local! {
@@ -233,10 +235,33 @@ fn texture_starts(n: u32) -> [u32; 2] {
     [0x80 + 16 * n, 0x80 + 20 * n]
 }
 
+/// Where in a planes struct the two texture planes' starts are kept (from its start), as measured
+/// live (0x70/0x74 on the stock textured parts of 12-18). Only these are ever written; a part
+/// whose starts are elsewhere stays stock.
+const TEXTURE_AT: &[[usize; 2]] = &[[0x70, 0x74]];
+static SLOT_FOUND: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+static UNPINNED: AtomicU64 = AtomicU64::new(0);
+
 /// Where in `planes` the starts of a part's two texture planes are kept: each the one word in
-/// its first 0x100 bytes that holds it. None if either is missing or there twice: then the
+/// its first 0x100 bytes that holds it, at a place pinned in [`TEXTURE_AT`]. Found elsewhere, it
+/// is only noted (`models` shows the last); missing or there twice, or not pinned: None, and the
 /// part isn't grown (its stock block goes in).
 fn texture_slots(planes: usize, stock: u32) -> Option<[usize; 2]> {
+    let found = texture_slots_by_value(planes, stock)?;
+    let at = found.map(|a| a - planes);
+    SLOT_FOUND[0].store(at[0], Ordering::Relaxed);
+    SLOT_FOUND[1].store(at[1], Ordering::Relaxed);
+    if pinned(at, TEXTURE_AT) {
+        Some(found)
+    } else {
+        UNPINNED.fetch_add(1, Ordering::Relaxed);
+        None
+    }
+}
+fn pinned(at: [usize; 2], known: &[[usize; 2]]) -> bool {
+    known.contains(&at)
+}
+fn texture_slots_by_value(planes: usize, stock: u32) -> Option<[usize; 2]> {
     const SPAN: usize = 0x100;
     if !writable(planes, SPAN) {
         return None;
@@ -273,10 +298,14 @@ pub(super) struct Counts {
     pub absent: u64,
     /// Of the replaced: grown blocks, copied by the title into memory of its own.
     pub grown: u64,
-    /// Parts whose table no known place held, found by a search ([`search_place`]), and the
+    /// Parts whose table no known place held, so left stock, noted by a search ([`note_place`]), and the
     /// last place found (before, after the corner buffer).
     pub searched: u64,
     pub place: (usize, usize),
+    /// Textured parts left stock as their texture starts were at an unpinned place, and the last
+    /// place found (from the planes struct's start).
+    pub unpinned: u64,
+    pub slots: (usize, usize),
 }
 
 const SITE_AT: usize = 0x4EC_54F0;
@@ -717,6 +746,8 @@ pub(super) fn counts() -> Counts {
         grown: of(&GROWN),
         searched: of(&SEARCHED),
         place: (PLACE_FOUND[0].load(Ordering::Relaxed), PLACE_FOUND[1].load(Ordering::Relaxed)),
+        unpinned: of(&UNPINNED),
+        slots: (SLOT_FOUND[0].load(Ordering::Relaxed), SLOT_FOUND[1].load(Ordering::Relaxed)),
     }
 }
 
@@ -1279,12 +1310,14 @@ mod late_refusal {
         planes[5] = a;
         planes[9] = b;
         let at = planes.as_ptr() as usize;
-        assert_eq!(super::texture_slots(at, 10), Some([at + 20, at + 36]));
+        assert_eq!(super::texture_slots_by_value(at, 10), Some([at + 20, at + 36]));
+        // Written only where pinned: elsewhere the part stays stock.
+        assert!(super::pinned([20, 36], &[[20, 36]]) && !super::pinned([20, 36], &[[20, 40]]) && !super::pinned([20, 36], &[]));
         planes[30] = b;
-        assert_eq!(super::texture_slots(planes.as_ptr() as usize, 10), None, "twice: not grown");
+        assert_eq!(super::texture_slots_by_value(planes.as_ptr() as usize, 10), None, "twice: not grown");
         planes[30] = 0;
         planes[5] = 0;
-        assert_eq!(super::texture_slots(planes.as_ptr() as usize, 10), None, "missing: not grown");
+        assert_eq!(super::texture_slots_by_value(planes.as_ptr() as usize, 10), None, "missing: not grown");
     }
     use std::sync::atomic::Ordering;
 
