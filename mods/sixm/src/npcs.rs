@@ -55,7 +55,7 @@ const MAX_ALL: usize = 90;
 const TRAFFIC_SHARE_RADIUS: f32 = 200.0;
 const MOVING_SHARE_RADIUS: f32 = larp_net::server::RELEVANT;
 const MAX_NEW_FOOT_PER_SCAN: usize = 6;
-const MAX_NEW_MOVING_PER_SCAN: usize = 4;
+const MAX_NEW_MOVING_PER_SCAN: usize = 10;
 
 /// Suppression is not proof of replacement. Keep a native car until a
 /// same-model shared replica is actually present, even on a follower.
@@ -903,6 +903,7 @@ fn leader_coverage(m: &Mod, view: &View, replicas: &RealizedPopulation, leader: 
                 else if s.flags & flags::DRIVER != 0 && s.vehicle != 0 { MOVING }
                 else { continue; }
             }
+            ObjectKind::Vehicle if o.is_traffic_vehicle() && o.street.is_none() => MOVING,
             ObjectKind::Vehicle if o.tag & larp_net::PARKED_TAG != 0 && o.street.is_none() => PARKED,
             _ => continue,
         };
@@ -910,7 +911,7 @@ fn leader_coverage(m: &Mod, view: &View, replicas: &RealizedPopulation, leader: 
         let at = Vector3::new(x, y, z);
         if !nearby(at) { continue; }
         expected[lane] += 1;
-        let realized = if lane == PARKED {
+        let realized = if o.kind == ObjectKind::Vehicle {
             // paint_vehicle deliberately covers explicit spawns only: its
             // UI-notification flag is never set on parked ambient replicas.
             crate::objects::seat_vehicle(o.id).is_some_and(|g| {
@@ -1186,6 +1187,7 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
         && vehicle_leader_at.is_some_and(|p| in_authoritative_vehicle_scope(here, p, at));
     crate::parked::scan(m, client, view, together, quiet, &ours_at, &seen_by_others,
         &|model, at| near_replica(&replicas.cars, model, at, SAME_SPOT), &shared_vehicle_spot);
+    crate::traffic_vehicles::maintain_owned(m, client, view, player, quiet, traffic(), &seen_by_others);
     if !together {
         return;
     }
@@ -1286,6 +1288,11 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
         share(client, driver, model, c, world::heading(m, car).unwrap_or(0.0), now);
         new_moving += 1;
     }
+    crate::traffic_vehicles::scan_candidates(
+        m, client, view, player, here, MAX_NEW_MOVING_PER_SCAN.saturating_sub(new_moving),
+        &ours_at, &seen_by_others,
+        &|model, at| near_replica(&replicas.cars, model, at, SAME_SPOT), &shared_vehicle_spot,
+    );
 }
 
 fn share(client: &Client, g: Guid, model: u64, c: Vector3, heading: f32, now: Instant) {

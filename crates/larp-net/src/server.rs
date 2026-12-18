@@ -29,7 +29,7 @@ use crate::feed::{Feed, Thing};
 use crate::identity;
 use crate::outbox::{GATHER, Kind, Lane, Outbox, Said, said};
 use crate::idle::{Go, Idle};
-use crate::proto::{Bundle, ClientMsg, Datagram, EntityRef, Impact, ImpactKind, NetObject, ObjectKind, PARKED_TAG, PlayerInfo, PlayerState, ResourceRef, ServerMsg, VERSION, VoiceKey, World, write_msg};
+use crate::proto::{AMBIENT_TAG_SEQ_MASK, AMBIENT_VEHICLE_BITS, Bundle, ClientMsg, Datagram, EntityRef, Impact, ImpactKind, NetObject, ObjectKind, PARKED_TAG, PlayerInfo, PlayerState, ResourceRef, ServerMsg, TRAFFIC_TAG, VERSION, VoiceKey, World, write_msg};
 use crate::{Error, tls};
 
 #[path = "character_names.rs"]
@@ -281,12 +281,14 @@ pub const MAX_OBJECTS_EACH: usize = 16;
 pub const MAX_PEDS_EACH: usize = 96;
 /// Parked cars one player's game may share at once.
 pub const MAX_PARKED_EACH: usize = 96;
+/// Moving ambient traffic cars one player's game may share at once.
+pub const MAX_TRAFFIC_EACH: usize = 64;
 /// Most times one connection is sent the same files of one resource.
 pub const MAX_SAME_RESOURCE: u8 = 4;
 
-/// Part of one game's world (an NPC or a parked car), not a thing to keep.
+/// Part of one game's world (an NPC or an ambient street car), not a thing to keep.
 fn ambient(o: &NetObject) -> bool {
-    o.kind == ObjectKind::Ped || o.tag & PARKED_TAG != 0
+    o.kind == ObjectKind::Ped || o.is_ambient_vehicle()
 }
 
 /// A shared object for a server resource ([`Handle::objects`]).
@@ -442,8 +444,8 @@ struct Peer {
     last_state_seq: Option<u32>,
     street_session:Option<u64>,
     last_enroll:u32,
-    /// Accepted monotonic Share tags, separate for ped, vehicle and parked vehicle.
-    last_share: [Option<u32>; 3],
+    /// Accepted monotonic Share tags, separate for ped, vehicle, parked vehicle and traffic vehicle.
+    last_share: [Option<u32>; 4],
     // Never use the relay-corrected passenger pose to authorize a takeover.
     raw_pose: Option<([f32;3], Instant)>,
     driver_hold: Option<(u32, Instant)>,
@@ -1801,11 +1803,14 @@ fn occupied_parked(h: &Hub, o: &NetObject) -> bool {
 }
 
 fn share_class(kind: ObjectKind, tag: u32) -> usize {
-    if kind == ObjectKind::Ped { 0 } else if tag & PARKED_TAG != 0 { 2 } else { 1 }
+    if kind == ObjectKind::Ped { 0 }
+    else if tag & TRAFFIC_TAG != 0 { 3 }
+    else if tag & PARKED_TAG != 0 { 2 }
+    else { 1 }
 }
 
 fn newer_share_tag(class: usize, last: Option<u32>, tag: u32) -> bool {
-    let mask = if class == 2 { !PARKED_TAG } else { u32::MAX };
+    let mask = if class == 2 || class == 3 { AMBIENT_TAG_SEQ_MASK } else { u32::MAX };
     let delta = last.map_or(1, |old| tag.wrapping_sub(old) & mask);
     delta != 0 && delta <= (mask >> 1)
 }
@@ -2682,7 +2687,7 @@ impl Handle {
                 model: o.model,
                 pos: o.pos,
                 ambient: ambient(o),
-                parked: o.kind == ObjectKind::Vehicle && o.tag & PARKED_TAG != 0,
+                parked: o.kind == ObjectKind::Vehicle && o.tag & PARKED_TAG != 0 && !o.is_traffic_vehicle(),
                 driving: o.kind == ObjectKind::Ped && relay.and_then(|r| r.said).is_some_and(said_driving),
                 riders: seated + u32::from(at_wheel),
                 quiet: relay.and_then(|r| r.updated).map(|t| t.elapsed().as_secs_f32()),
@@ -3774,31 +3779,43 @@ fn object_msg(shared: &Shared, id: u32, msg: ClientMsg) -> (String, Option<Serve
             // Reliable Share commands carry a client-generated serial, not a
             // model-based identity. A retry/replay must not allocate another
             // object, even after the first object was handed off or removed.
+            let traffic = kind == ObjectKind::Vehicle && tag & TRAFFIC_TAG != 0;
+            if traffic && !h.peers.get(&id).is_some_and(|p| p.mod_bits & crate::world::SHARED_TRAFFIC_VEHICLES != 0) {
+                return (String::new(), None);
+            }
+            let tag = if traffic { tag | PARKED_TAG } else { tag };
             let class = share_class(kind, tag);
             if !h.peers.get(&id).is_some_and(|p| newer_share_tag(class, p.last_share[class], tag)) {
                 return (String::new(), None);
             }
-            let parked = kind == ObjectKind::Vehicle && tag & PARKED_TAG != 0;
-            let have = h.objects.values().filter(|o| o.owner == id && o.kind == kind && (kind == ObjectKind::Ped || ambient(o) == parked)).count();
+            let parked = kind == ObjectKind::Vehicle && !traffic && tag & PARKED_TAG != 0;
+            let ambient_car = parked || traffic;
+            let have = h.objects.values().filter(|o| o.owner == id && o.kind == kind && match kind {
+                ObjectKind::Ped => true,
+                ObjectKind::Vehicle if traffic => o.is_traffic_vehicle(),
+                ObjectKind::Vehicle if parked => o.is_ambient_vehicle() && !o.is_traffic_vehicle(),
+                ObjectKind::Vehicle => !ambient(o),
+            }).count();
             let most = match kind {
                 ObjectKind::Ped => MAX_PEDS_EACH,
+                _ if traffic => MAX_TRAFFIC_EACH,
                 _ if parked => MAX_PARKED_EACH,
                 _ => MAX_OBJECTS_EACH,
             };
             if h.object_window.reject_share(kind, have >= most, tag, &pos) {
                 return (String::new(), None);
             }
-            if (kind == ObjectKind::Ped || parked) && h.quiet_zones.contains(&h.zone_of(id)) {
+            if (kind == ObjectKind::Ped || ambient_car) && h.quiet_zones.contains(&h.zone_of(id)) {
                 bump(&mut h.object_window.share_quiet_zone, kind);
                 return (String::new(), None);
             }
-            if (kind == ObjectKind::Ped || parked) && follows_ambient_at(&h, id, pos) {
+            if (kind == ObjectKind::Ped || ambient_car) && follows_ambient_at(&h, id, pos) {
                 bump(&mut h.object_window.share_follower_overlap, kind);
                 return (String::new(), None);
             }
             let oid = h.next_object;
             h.next_object += 1;
-            let object = NetObject { auto_place: false, id: oid, owner: id, kind, model, pos, heading, tag, parked_source:parked.then(||(id,h.peers[&id].street_session.unwrap_or(0))), street:None, paint_epoch: None, paint: None, owner_epoch: 0, looks: None };
+            let object = NetObject { auto_place: false, id: oid, owner: id, kind, model, pos, heading, tag, parked_source:ambient_car.then(||(id,h.peers[&id].street_session.unwrap_or(0))), street:None, paint_epoch: None, paint: None, owner_epoch: 0, looks: None };
             h.objects.insert(oid, object.clone());
             if let Some(peer) = h.peers.get_mut(&id) { peer.last_share[class] = Some(tag); }
             bump(&mut h.object_window.share_ok, kind);
@@ -3836,7 +3853,7 @@ fn object_msg(shared: &Shared, id: u32, msg: ClientMsg) -> (String, Option<Serve
             }
             o.assign_owner(id);
             // A driver's now: kept like any car.
-            o.tag &= !PARKED_TAG;
+            o.tag &= !AMBIENT_VEHICLE_BITS;
             let updated = o.clone();
             bump(&mut h.object_window.transferred, updated.kind);
             (format!("object {object} taken by #{id}"), Some(ServerMsg::Object { object: updated }))
@@ -4672,7 +4689,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
             last_state_seq: None,
             street_session,
             last_enroll:0,
-            last_share:[None;3],
+            last_share:[None;4],
             raw_pose:None,
             driver_hold:None,
             seat_parent: None,
@@ -5647,13 +5664,17 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
     Ok(())
 }
 
+fn project_object(o: &mut NetObject, bits: u32) {
+    if let Some(looks) = &mut o.looks { looks.for_peer(bits); }
+    if bits & crate::world::SHARED_TRAFFIC_VEHICLES == 0 && o.is_traffic_vehicle() {
+        o.tag = (o.tag & !TRAFFIC_TAG) | PARKED_TAG;
+    }
+}
+
 fn project_looks(msg: &mut ServerMsg, bits: u32) {
-    let project = |o: &mut NetObject| {
-        if let Some(looks) = &mut o.looks { looks.for_peer(bits); }
-    };
     match msg {
-        ServerMsg::Welcome { objects, .. } => objects.iter_mut().for_each(project),
-        ServerMsg::Object { object } => project(object),
+        ServerMsg::Welcome { objects, .. } => objects.iter_mut().for_each(|o| project_object(o, bits)),
+        ServerMsg::Object { object } => project_object(object, bits),
         _ => {}
     }
 }
@@ -5823,6 +5844,7 @@ fn a_server_without_wanted_levels_leaves_shared_wanted_out() {
                 | crate::world::GESTURE_READY
                 | crate::world::VOICE_EFFECTS
                 | crate::world::BIG_BUNDLES
+                | crate::world::SHARED_TRAFFIC_VEHICLES
         )
     );
     assert_eq!(welcome_bits(Some(SHARED_WANTED), true, true), Some(SHARED_WANTED));

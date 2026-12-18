@@ -53,6 +53,11 @@ pub const STREAM_SOUNDS: u32 = 2097152;
 /// game gets the resource's legacy files ([`crate::server::Server::start_resource_with_legacy`]),
 /// within the limits games had before: [`crate::proto::LEGACY_BUNDLE`].
 pub const BIG_BUNDLES: u32 = 1 << 27;
+/// Ambient moving traffic shared as first-class vehicle objects marked with
+/// [`crate::proto::TRAFFIC_TAG`] (paired with [`crate::proto::PARKED_TAG`]).
+/// Without it, peers receive traffic vehicles as ordinary ambient vehicles with
+/// `TRAFFIC_TAG` stripped and never emit `TRAFFIC_TAG` shares.
+pub const SHARED_TRAFFIC_VEHICLES: u32 = 1 << 28;
 /// Private invitations and responses for two players on foot.
 pub const GESTURES: u32 = 1 << 22;
 /// Wait for both players to line up before starting the gesture.
@@ -103,10 +108,11 @@ const ENABLED: u32 = SHOVE
     | STREAM_SOUNDS
     | GESTURES
     | GESTURE_READY
-    | WANTED | VOICE_EFFECTS | BIG_BUNDLES; // MAP stays off
+    | WANTED | VOICE_EFFECTS | BIG_BUNDLES | SHARED_TRAFFIC_VEHICLES; // MAP stays off
 /// Every feature, MAP too. A new one goes here as well.
-const FEATURES: [u32; 25] = [
+const FEATURES: [u32; 26] = [
     BIG_BUNDLES,
+    SHARED_TRAFFIC_VEHICLES,
     MAP,
     SHOVE,
     COMPACT_POSE,
@@ -295,7 +301,7 @@ mod tests {
                     | STREAM_SOUNDS
                     | GESTURES
                     | GESTURE_READY
-                    | WANTED | VOICE_EFFECTS | BIG_BUNDLES
+                    | WANTED | VOICE_EFFECTS | BIG_BUNDLES | SHARED_TRAFFIC_VEHICLES
             )
         );
         assert_eq!(negotiate(ENABLED & !GRAPPLE, offer()), offer_without(GRAPPLE));
@@ -378,9 +384,19 @@ mod tests {
                     | STREAM_SOUNDS
                     | GESTURES
                     | GESTURE_READY
-                    | WANTED | VOICE_EFFECTS | BIG_BUNDLES
+                    | WANTED | VOICE_EFFECTS | BIG_BUNDLES | SHARED_TRAFFIC_VEHICLES
             )
         );
+    }
+    #[test]
+    fn shared_traffic_vehicles_needs_both_sides() {
+        let before = ENABLED & !SHARED_TRAFFIC_VEHICLES;
+        assert_eq!(accepted(Some(before)), Some(before), "an old client does not negotiate it");
+        assert_eq!(negotiate(before, offer()).unwrap() & SHARED_TRAFFIC_VEHICLES, 0, "an old server does not negotiate it");
+        assert_eq!(accepted(offer()).unwrap() & SHARED_TRAFFIC_VEHICLES, SHARED_TRAFFIC_VEHICLES);
+        assert_eq!(accepted(Some(SHARED_TRAFFIC_VEHICLES)), Some(SHARED_TRAFFIC_VEHICLES), "a bit of its own");
+        assert_eq!(offer_without(SHARED_TRAFFIC_VEHICLES).unwrap() & SHARED_TRAFFIC_VEHICLES, 0);
+        assert_eq!(SHARED_TRAFFIC_VEHICLES & (MAP | before), 0);
     }
     #[test]
     fn response_links_are_reserved_until_both_ends_can_use_them() {

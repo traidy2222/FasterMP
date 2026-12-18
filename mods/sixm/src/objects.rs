@@ -45,6 +45,24 @@ fn parked_spawn_near(distance: Option<f32>) -> bool {
     distance.is_some_and(|d| (0.0..=larp_net::server::RELEVANT).contains(&d))
 }
 
+/// Queue priority (`0 = manual`, `1 = player/driven/moving traffic`, `2 = stationary parked`),
+/// whether this vehicle is ambient (subject to relevance/boat guards), and whether it uses
+/// a limited outer parked slot (`> PARKED_INNER`). Moving traffic (`TRAFFIC_TAG`) is exempt
+/// from the outer parked slot cap.
+fn queue_kind(net: &larp_net::NetObject, owner_driving: bool, remote: bool, distance: Option<f32>) -> (u8, bool, bool) {
+    if manual(net) {
+        return (0, false, false);
+    }
+    let ambient = net.is_ambient_vehicle() && net.street.is_none() && !owner_driving;
+    if !ambient {
+        return (1, false, false);
+    }
+    if net.is_traffic_vehicle() {
+        return (1, true, false);
+    }
+    (2, true, remote && distance.is_some_and(|d| d > PARKED_INNER))
+}
+
 #[test]
 fn new_parked_replicas_require_a_known_near_position() {
     assert!(parked_spawn_near(Some(160.0)));
@@ -402,7 +420,7 @@ impl StreetBook {
 pub(crate) fn private_car(view: &View, car: Guid) -> bool {
     if objects().by_id.values().any(|l| matches!(l.slot,
         Slot::Have { guid, .. } | Slot::VerifyVehicle { guid, .. } if guid == car))
-        || crate::parked::pending_car(car) { return false; }
+        || crate::parked::pending_car(car) || crate::traffic_vehicles::pending_car(car) { return false; }
     !street_book().pending(view, car)
 }
 
@@ -432,7 +450,7 @@ pub fn enroll_driver(m:&Mod,c:&Client,ped:Guid,car:Guid,s:&larp_net::PlayerState
     let Some(session)=c.enrollment_session() else {return false};
     if s.seat!=-1 || s.vehicle==0 || world::seat_occupant(m,car,-1)!=Some(Some(ped)) {return false}
     // No claim against mission/script cars, existing parking grants, or locally generated replicas.
-    if crate::parked::pending_car(car) {return true}
+    if crate::parked::pending_car(car) || crate::traffic_vehicles::pending_car(car) {return true}
     if crate::is_ours(car)||crate::puppets::is_puppet(car)||crate::npcs::is_shared(car) {return false}
     match m.call(larp_mod_api::natives::IS_ENTITY_A_MISSION_ENTITY,&larp_mod_api::Args::new().guid(car)).map(|r|r.bool()) {Some(true)=>return false,None=>return true,_=>{}}
     let Some((request,new))=street_book().request(session,car,s.vehicle) else{return true};
@@ -545,10 +563,11 @@ pub(crate) fn forget_session() {
     objects().by_id.clear();
     *street_book() = StreetBook::default();
     crate::parked::clear();
+    crate::traffic_vehicles::clear();
 }
 
 pub fn clear(m: &Mod) {
-    *street_book()=StreetBook::default(); crate::parked::clear();
+    *street_book()=StreetBook::default(); crate::parked::clear(); crate::traffic_vehicles::clear();
     let all: Vec<Local> = std::mem::take(&mut objects().by_id).into_values().collect();
     for mut l in all {
         // A parked car we run is the game's own: it stays.
@@ -955,19 +974,17 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
         for (id, net) in tick_vehicles(&view.objects, only) {
             // No native street/parked claims, even from older peers.
             if !crate::story::free(m) && (!manual(net) || net.street.is_some() || net.claims_local_parked(me,view.street_session)) { continue; }
-            let parked = net.tag & larp_net::PARKED_TAG != 0 && net.street.is_none()
-                && !driven_by_owner(view, *id, net.owner);
-            let priority = if manual(net) { 0 } else if !parked { 1 } else { 2 };
             let pos = view.object_states.get(id).map_or(net.pos, |(s, _)| s.pos);
             let distance = here.map(|at| at.distance(Vector3::new(pos[0], pos[1], pos[2])));
+            let owner_driving = driven_by_owner(view, *id, net.owner);
+            let (priority, ambient, outer) = queue_kind(net, owner_driving, net.owner != me, distance);
             let continuing = locals.by_id.get(id).is_some_and(|l| !matches!(l.slot, Slot::None));
             // Honor existing handle proofs and ownership first. A distant new
-            // parked replica must not compete with requested and occupied cars.
-            if parked && net.owner != me && !continuing && !parked_spawn_near(distance) { continue; }
+            // ambient replica must not compete with requested and occupied cars.
+            if ambient && net.owner != me && !continuing && !parked_spawn_near(distance) { continue; }
             // Moored boats stay each game's own (parked.rs): an older
             // client's share of one is not copied here.
-            if parked && net.owner != me && !continuing && crate::flight::floats(m, net.model) { continue; }
-            let outer = parked && net.owner != me && distance.is_some_and(|d| d > PARKED_INNER);
+            if ambient && net.owner != me && !continuing && crate::flight::floats(m, net.model) { continue; }
             if outer && continuing { outer_parked += 1; }
             let waiting = priority == 2 && net.owner != me && !continuing;
             let rank = if waiting {
@@ -996,7 +1013,12 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
         let mut original=None;
         let mut parked_original=None;
         if kept.is_none() && net.claims_local_parked(me,view.street_session) {
-            match crate::parked::claim(m,net.tag,net.model,net.pos) {
+            let claimed = if net.is_traffic_vehicle() {
+                crate::traffic_vehicles::claim(m, net.tag, net.model, net.pos)
+            } else {
+                crate::parked::claim(m, net.tag, net.model, net.pos)
+            };
+            match claimed {
                 crate::parked::Claim::Bound(g)=>parked_original=Some(g),
                 crate::parked::Claim::Defer=>continue,
                 crate::parked::Claim::Reject=>{client.remove_object(*id);continue;}
@@ -1172,6 +1194,7 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
         if l.copied.far_tier.is_none() && let Some(car) = l.slot.guid() {
             crate::far_cars::forget(m, car);
         }
+        let had_guid = l.slot.guid().is_some();
         crate::low_fps::span("car_slot", || puppets::drive_slot(m, &mut l.slot, Some(key), net.model, at, heading, None, background));
         let Some(veh) = l.slot.guid() else {
             l.settle = None;
@@ -1197,6 +1220,9 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
             objects().by_id.insert(*id, l);
             continue;
         };
+        if !had_guid && net.owner != me && net.is_traffic_vehicle() {
+            crate::traffic_vehicles::note_copy_created();
+        }
         if manual(net) && !l.bound {
             spawn_event(m, *id, net.owner == me, 1, net.model);
             if says_ready(net.owner == me, l.waited || l.unconfirmed || l.queue_notice || l.spot_notice) {
@@ -1271,7 +1297,18 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
             };
             // A parked car standing still says so once a second, unless post-exit grace
             // spotted a door/lights change or scheduled a 250 ms settle tick.
-            let every = if l.parked && world::speed(m, veh) < 0.3 { Duration::from_secs(1) } else { SEND_EVERY };
+            // Unwatched moving traffic (> 100 m from other players) sends at 5 Hz like NPCs.
+            let watched = !net.is_traffic_vehicle()
+                || game::coords(m, veh).is_none_or(|c| view.states.iter().any(|(pid, (s, _))| {
+                    *pid != me && c.distance(Vector3::new(s.pos[0], s.pos[1], s.pos[2])) <= 100.0
+                }));
+            let every = if l.parked && world::speed(m, veh) < 0.3 {
+                Duration::from_secs(1)
+            } else if net.is_traffic_vehicle() && !watched {
+                Duration::from_millis(200)
+            } else {
+                SEND_EVERY
+            };
             let send_due = post_exit_sample.is_some() || l.last_sent.is_none_or(|t| t.elapsed() >= every);
             let on_time = post_exit_sample.is_none() && every == SEND_EVERY;
             // A remote rider can be announced before their ped appears here.
@@ -1550,5 +1587,23 @@ mod spawn_tests {
             assert_eq!(tick_vehicles(&objects, only).map(|(id, _)| *id).collect::<Vec<_>>(), expected);
         }
         assert_eq!(ordered_vehicles(&objects).map(|(id, _)| *id).collect::<Vec<_>>(), [3, 4, 1, 5]);
+    }
+
+    #[test]
+    fn traffic_vehicles_are_exempt_from_outer_parked_cap() {
+        let make = |tag| NetObject {
+            auto_place: false, id: 1, kind: ObjectKind::Vehicle, tag, owner: 2, model: 123,
+            pos: [0.0; 3], heading: 0.0, parked_source: None, street: None, paint_epoch: None,
+            paint: None, owner_epoch: 0, looks: None,
+        };
+        let parked = make(PARKED_TAG | 1);
+        let traffic = make(PARKED_TAG | larp_net::TRAFFIC_TAG | 1);
+        let manual_car = make(0);
+        // Beyond PARKED_INNER (160 m): parked uses an outer slot (priority 2); traffic does not (priority 1).
+        assert_eq!(queue_kind(&parked, false, true, Some(220.0)), (2, true, true));
+        assert_eq!(queue_kind(&parked, false, true, Some(100.0)), (2, true, false));
+        assert_eq!(queue_kind(&traffic, false, true, Some(220.0)), (1, true, false));
+        assert_eq!(queue_kind(&traffic, false, true, Some(100.0)), (1, true, false));
+        assert_eq!(queue_kind(&manual_car, false, true, Some(220.0)), (0, false, false));
     }
 }

@@ -7367,6 +7367,14 @@ fn steer_vehicle(m: &Mod, place: Option<&mut bool>, p: &mut Puppet, veh: Guid, s
     // Real control-component inputs on Road/Bike copies when sent; else steer bias + handbrake.
     let guessed = wheel_angle(&mut p.steering, s, Instant::now());
     crate::drive::apply_controls(m, veh, s, guessed, HEADING_DEAD_BAND, fresh_owner, local_driver);
+    // An empty moving ambient copy carries no driver inputs; explicitly release
+    // the handbrake once (edge-tracked) so the engine's unoccupied parking brake
+    // does not hold it back.
+    if source == "ambient_shared" && driver.is_none() && !protect && fresh_owner && s.speed > 1.0
+        && crate::drive::braking(s).is_none_or(|braking| !braking)
+    {
+        crate::drive::apply_brake(m, veh, Some(false));
+    }
     // A parked car that is where it should be is left alone.
     let parked = s.speed < 0.3 && grounded && (target.x - at.x).hypot(target.y - at.y) < 0.35;
     let mut cabin_report = None;
@@ -7424,6 +7432,10 @@ fn steer_vehicle(m: &Mod, place: Option<&mut bool>, p: &mut Puppet, veh: Guid, s
             if active & 2 != 0 && m.call(n::SET_ENTITY_DYNAMIC, &Args::new().guid(veh).bool(true)).is_some() { released |= 2; }
             if active & 4 != 0 && crate::drive::braking(s).is_none_or(|braking| !braking)
                 && m.call(n::STOP_BRINGING_VEHICLE_TO_HALT, &args).is_some() { released |= 4; }
+            if driver.is_none() && crate::drive::braking(s).is_none_or(|braking| !braking) {
+                crate::drive::forget_brake(veh);
+                if m.call(n::SET_VEHICLE_HANDBRAKE, &Args::new().guid(veh).bool(false)).is_some() { released |= 8; }
+            }
             let woke = m.call(n::ACTIVATE_PHYSICS, &args).is_some();
             ambient_latches = Some((known, active, released, woke));
         }

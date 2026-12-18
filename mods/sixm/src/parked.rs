@@ -84,6 +84,7 @@ pub fn note_used(m: &Mod, player: Guid) {
 /// Cars a save put there count too: another player's save differs.
 pub(crate) fn protected_car(g: Guid) -> bool {
     with(|s| s.used.contains(&g.to_string()) || s.pending.values().any(|(p, ..)| *p == g))
+        || crate::traffic_vehicles::pending_car(g)
 }
 
 fn empty_car(m: &Mod, g: Guid) -> bool {
@@ -132,7 +133,7 @@ pub fn scan(m: &Mod, client: &Client, view: &View, together: bool, quiet: bool, 
     let mine: Vec<_> = view
         .objects
         .values()
-        .filter(|o| o.kind == ObjectKind::Vehicle && o.tag & PARKED_TAG != 0 && Some(o.owner) == view.id)
+        .filter(|o| o.kind == ObjectKind::Vehicle && o.tag & PARKED_TAG != 0 && !o.is_traffic_vehicle() && Some(o.owner) == view.id)
         .collect();
     // Ours that no one needs: off the list, the car staying here.
     for &o in &mine {
@@ -202,7 +203,7 @@ pub fn scan(m: &Mod, client: &Client, view: &View, together: bool, quiet: bool, 
             continue;
         }
         let tag = with(|s| {
-            s.next_tag = (s.next_tag + 1) & !PARKED_TAG;
+            s.next_tag = (s.next_tag + 1) & larp_net::AMBIENT_TAG_SEQ_MASK;
             let tag = s.next_tag | PARKED_TAG;
             s.pending.insert(tag, (g, Instant::now(),model,[c.x,c.y,c.z]));
             tag

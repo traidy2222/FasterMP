@@ -52,10 +52,11 @@ pub const BUILD: u32 = 195;
 pub use client::{Client, Event, Farewell, HISTORY, View};
 pub use identity::Identity;
 pub use proto::{
-    Bundle, DriverInputs, EntityRef, Impact, ImpactKind, MAX_POSE, MAX_RADIO_TRACK_TIME_MS,
-    MAX_SIREN_LEVEL, MAX_VEHICLE_LOOKS_PARTS, MAX_WANTED_LEVEL, NO_SEAT, NetObject, ObjectKind,
-    PARKED_TAG, PlayerInfo, PlayerState, RADIO_ENABLED, RADIO_HAS_TRACK, ResourceRef,
-    UNRESOLVED_SEAT_PARENT, VEHICLE_LOOKS_SLOT_LIVERY, VEHICLE_LOOKS_SLOT_PAINT_PRIMARY,
+    AMBIENT_TAG_SEQ_MASK, AMBIENT_VEHICLE_BITS, Bundle, DriverInputs, EntityRef, Impact,
+    ImpactKind, MAX_POSE, MAX_RADIO_TRACK_TIME_MS, MAX_SIREN_LEVEL, MAX_VEHICLE_LOOKS_PARTS,
+    MAX_WANTED_LEVEL, NO_SEAT, NetObject, ObjectKind, PARKED_TAG, PlayerInfo, PlayerState,
+    RADIO_ENABLED, RADIO_HAS_TRACK, ResourceRef, TRAFFIC_TAG, UNRESOLVED_SEAT_PARENT,
+    VEHICLE_LOOKS_SLOT_LIVERY, VEHICLE_LOOKS_SLOT_PAINT_PRIMARY,
     VEHICLE_LOOKS_SLOT_PAINT_SECONDARY, VEHICLE_LOOKS_SLOT_PAINT_TERTIARY,
     VEHICLE_LOOKS_SLOT_PAINT_TRIM, VEHICLE_LOOKS_SLOT_STICKER, VehicleLights, VehicleLooks,
     VehiclePaint, VehicleRadio, World, flags, light_flags, order_vehicle_looks_parts,
@@ -2762,7 +2763,7 @@ mod tests {
         let legacy = Client::connect_with_mod_bits(&addr, "legacy-off", Identity::generate().unwrap(), Some(legacy_offer)).unwrap();
         let lv = wait_for(&legacy, |v| v.id.is_some());
         assert_eq!(lv.mod_bits & world::SHARED_WANTED, 0, "legacy game keeps the police away");
-        assert_eq!(lv.mod_bits, world::SHOVE | world::COMPACT_POSE | world::COMPACT_STATE | world::CAR_LOOKS | world::LARGE_LOOKS | world::COMPACT_VOICE | world::RADIO_VOICE | world::RADIO2_VOICE | world::EMPTY_WORLD | world::STATION_AUDIO | world::PHONE_HELD | world::LOCAL_POPULATION | world::GRAPPLE | world::GRAPPLE_RENEW | world::GESTURES | world::GESTURE_READY | world::VOICE_EFFECTS | world::BIG_BUNDLES, "the other features stay");
+        assert_eq!(lv.mod_bits, world::SHOVE | world::COMPACT_POSE | world::COMPACT_STATE | world::CAR_LOOKS | world::LARGE_LOOKS | world::COMPACT_VOICE | world::RADIO_VOICE | world::RADIO2_VOICE | world::EMPTY_WORLD | world::STATION_AUDIO | world::PHONE_HELD | world::LOCAL_POPULATION | world::GRAPPLE | world::GRAPPLE_RENEW | world::GESTURES | world::GESTURE_READY | world::VOICE_EFFECTS | world::BIG_BUNDLES | world::SHARED_TRAFFIC_VEHICLES, "the other features stay");
 
         // Build 194+ client (offers WANTED): keeps SHARED_WANTED negotiated so dynamic wanted
         // enabling or leaving a quiet start zone can still share vehicle stars; World::wanted=false
@@ -5426,5 +5427,101 @@ mod tests {
         assert!(off_lines.is_empty(), "off mode must emit no anticheat events: {off_lines:?}");
 
         drop((attacker, cheater, legit, armoured, protected, admin, god_log, god2, server));
+    }
+
+    #[test]
+    fn shared_traffic_vehicles_negotiate_and_project_to_old_peers() {
+        let (_rt, server, addr) = serve();
+        let new_sharer = Client::connect(&addr, "new-owner", Identity::generate().unwrap()).unwrap();
+        let new_peer = Client::connect(&addr, "new-obs", Identity::generate().unwrap()).unwrap();
+        let old_offer = world::offer_without(world::SHARED_TRAFFIC_VEHICLES);
+        let old_peer = Client::connect_with_mod_bits(&addr, "old-obs", Identity::generate().unwrap(), old_offer).unwrap();
+
+        let sv = wait_for(&new_sharer, |v| v.players.len() == 2);
+        let nv = wait_for(&new_peer, |v| v.players.len() == 2);
+        let ov = wait_for(&old_peer, |v| v.players.len() == 2);
+        assert_ne!(sv.mod_bits & world::SHARED_TRAFFIC_VEHICLES, 0);
+        assert_ne!(nv.mod_bits & world::SHARED_TRAFFIC_VEHICLES, 0);
+        assert_eq!(ov.mod_bits & world::SHARED_TRAFFIC_VEHICLES, 0);
+
+        // An unnegotiated peer cannot share TRAFFIC_TAG vehicles (rejected); a plain parked share still works.
+        old_peer.share(ObjectKind::Vehicle, 0xaaaa, [5.0, 0.0, 0.0], 0.0, PARKED_TAG | TRAFFIC_TAG | 1);
+        old_peer.share(ObjectKind::Vehicle, 0xbbbb, [8.0, 0.0, 0.0], 0.0, PARKED_TAG | 1);
+        let v = wait_for(&new_peer, |v| v.objects.values().any(|o| o.model == 0xbbbb));
+        assert!(!v.objects.values().any(|o| o.model == 0xaaaa), "old peer must not admit TRAFFIC_TAG vehicles");
+
+        // New sharer shares a driverless moving traffic car.
+        let traffic_tag = PARKED_TAG | TRAFFIC_TAG | 7;
+        new_sharer.share(ObjectKind::Vehicle, 0xcccc, [20.0, 0.0, 0.0], 1.5, traffic_tag);
+        let nv = wait_for(&new_peer, |v| v.objects.values().any(|o| o.model == 0xcccc));
+        let new_obj = nv.objects.values().find(|o| o.model == 0xcccc).unwrap();
+        assert_eq!(new_obj.tag, traffic_tag);
+        assert!(new_obj.is_traffic_vehicle());
+        assert!(new_obj.is_ambient_vehicle());
+
+        // Old peer in the same zone receives it with TRAFFIC_TAG stripped and PARKED_TAG kept.
+        let ov = wait_for(&old_peer, |v| v.objects.contains_key(&new_obj.id));
+        let old_obj = &ov.objects[&new_obj.id];
+        assert_eq!(old_obj.tag, PARKED_TAG | 7);
+        assert!(!old_obj.is_traffic_vehicle());
+        assert!(old_obj.is_ambient_vehicle());
+
+        // Late-joining old peer also gets the projected tag in Welcome.
+        let old_late = Client::connect_with_mod_bits(&addr, "old-late", Identity::generate().unwrap(), old_offer).unwrap();
+        let lv = wait_for(&old_late, |v| v.objects.contains_key(&new_obj.id));
+        assert_eq!(lv.objects[&new_obj.id].tag, PARKED_TAG | 7);
+        assert!(!lv.objects[&new_obj.id].is_traffic_vehicle());
+
+        // Server ObjectView marks it ambient and not parked.
+        let view = server.handle().objects().into_iter().find(|o| o.id == new_obj.id).unwrap();
+        assert!(view.ambient && !view.parked);
+
+        // Taking the traffic vehicle clears both PARKED_TAG and TRAFFIC_TAG.
+        let oid = new_obj.id;
+        new_peer.send_state(PlayerState {
+            seq: 1,
+            pos: [20.0, 0.0, 0.0],
+            vehicle: 0xcccc,
+            seat: -1,
+            seat_parent: oid,
+            flags: flags::IN_VEHICLE | flags::DRIVER,
+            ..Default::default()
+        });
+        wait_for(&new_sharer, |v| v.states.values().any(|(s, _)| s.seat_parent == oid));
+        new_peer.take(oid);
+        let taken = wait_for(&new_sharer, |v| v.objects.get(&oid).is_some_and(|o| o.owner == nv.id.unwrap()));
+        assert_eq!(taken.objects[&oid].tag & AMBIENT_VEHICLE_BITS, 0);
+    }
+
+    #[test]
+    fn shared_traffic_vehicles_cap_is_separate_from_parked() {
+        let (_rt, _server, addr) = serve();
+        let owner = Client::connect(&addr, "owner", Identity::generate().unwrap()).unwrap();
+        let observer = Client::connect(&addr, "obs", Identity::generate().unwrap()).unwrap();
+        let _ = wait_for(&observer, |v| v.players.len() == 1);
+
+        // Fill the traffic vehicle cap (64) and ask for one more (65): only 64 admitted.
+        for i in 1..=(server::MAX_TRAFFIC_EACH as u32 + 1) {
+            owner.share(ObjectKind::Vehicle, 0x1000 + u64::from(i), [i as f32, 0.0, 0.0], 0.0, PARKED_TAG | TRAFFIC_TAG | i);
+        }
+        // Parked cars have a separate cap and tag sequence, so they still succeed at full traffic cap.
+        owner.share(ObjectKind::Vehicle, 0x9001, [1.0, 10.0, 0.0], 0.0, PARKED_TAG | 1);
+        owner.share(ObjectKind::Vehicle, 0x9002, [2.0, 10.0, 0.0], 0.0, PARKED_TAG | 2);
+
+        let v = wait_for(&observer, |v| v.objects.values().any(|o| o.model == 0x9002));
+        let traffic: Vec<_> = v.objects.values().filter(|o| o.is_traffic_vehicle()).collect();
+        let parked: Vec<_> = v.objects.values().filter(|o| o.is_ambient_vehicle() && !o.is_traffic_vehicle()).collect();
+        assert_eq!(traffic.len(), server::MAX_TRAFFIC_EACH);
+        assert_eq!(parked.len(), 2);
+        assert!(!v.objects.values().any(|o| o.model == 0x1000 + server::MAX_TRAFFIC_EACH as u64 + 1));
+
+        // Removing one traffic car opens a slot for a newer traffic tag.
+        let drop_id = traffic[0].id;
+        owner.remove_object(drop_id);
+        wait_for(&observer, |v| !v.objects.contains_key(&drop_id));
+        let next_tag = server::MAX_TRAFFIC_EACH as u32 + 2;
+        owner.share(ObjectKind::Vehicle, 0x2000, [99.0, 0.0, 0.0], 0.0, PARKED_TAG | TRAFFIC_TAG | next_tag);
+        let v = wait_for(&observer, |v| v.objects.values().any(|o| o.model == 0x2000));
+        assert_eq!(v.objects.values().filter(|o| o.is_traffic_vehicle()).count(), server::MAX_TRAFFIC_EACH);
     }
 }

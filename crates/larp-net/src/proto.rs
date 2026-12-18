@@ -689,6 +689,16 @@ impl NetObject {
             && self.parked_source.is_none_or(|source|source==(me,session.unwrap_or(0)))
     }
 
+    /// Whether this object is an ambient street vehicle (parked or moving traffic).
+    pub fn is_ambient_vehicle(&self) -> bool {
+        self.kind == ObjectKind::Vehicle && self.tag & AMBIENT_VEHICLE_BITS != 0
+    }
+
+    /// Whether this object is an ambient moving-traffic vehicle.
+    pub fn is_traffic_vehicle(&self) -> bool {
+        self.kind == ObjectKind::Vehicle && self.tag & TRAFFIC_TAG != 0
+    }
+
     pub(crate) fn assign_owner(&mut self, next: u32) {
         if self.owner != next {
             self.auto_place = false;
@@ -2873,6 +2883,17 @@ mod tests {
 /// In a shared vehicle's tag: a parked car of its owner's world. It goes as
 /// an NPC does (not kept far from everyone) until a driver takes it.
 pub const PARKED_TAG: u32 = 1 << 31;
+
+/// In a shared vehicle's tag: ambient moving traffic (such as distant
+/// driverless traffic cars). Always paired with [`PARKED_TAG`] on the wire so
+/// older peers treat it as an ambient street vehicle rather than a manual car.
+pub const TRAFFIC_TAG: u32 = 1 << 30;
+
+/// Tag bits marking any ambient street vehicle (parked or moving traffic).
+pub const AMBIENT_VEHICLE_BITS: u32 = PARKED_TAG | TRAFFIC_TAG;
+
+/// Local share sequence bits available on an ambient vehicle tag (30 bits).
+pub const AMBIENT_TAG_SEQ_MASK: u32 = !AMBIENT_VEHICLE_BITS;
 
 #[cfg(test)]
 mod vehicle_paint_tests {

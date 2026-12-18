@@ -85,6 +85,7 @@ mod net;
 mod noclip;
 mod arrival;
 mod npcs;
+mod traffic_vehicles;
 mod map_visibility;
 mod live_pause;
 mod nui;
@@ -950,6 +951,7 @@ pub(crate) fn command(m: &Mod, line: &str) -> Result<String, String> {
         "traffic" => Ok(npcs::traffic_report(m)),
         "ghosts" => Ok(npcs::set_ghosts(w.next() != Some("off"))),
         "handover" => Ok(npcs::set_handover(w.next() != Some("off"))),
+        "trafficcars" => Ok(traffic_vehicles::command(w.next(), net::view().as_deref())),
         "peds" => Ok(parked::peds_report(m)),
         "riders" => Ok(npcs::riders(m)),
         "copprobe" => npcs::cop_probe(m, w.next()),
