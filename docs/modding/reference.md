@@ -879,6 +879,60 @@ All five shape calls use the same approximate search, **including the radius slo
 | `StartShapeTestLosProbe` | `x1,y1,z1,x2,y2,z2,radius,mask,e?` | Single-use numeric result ID; extra arguments ignored. | `StartShapeTestLosProbe(0,0,0,0,10,0,1,2,e)` |
 | `GetShapeTestResult` | `ray` | Consumes ID. State (2 complete, 0 missing), hit integer 0/1, position vector3, fixed up vector, entity or 0. | `GetShapeTestResult(ray)` |
 
+### Client changes and controls
+
+Made from FasterMP's own client functions, with their limits. The ones that change a ped act on `PlayerPedId()` only: another handle does nothing, and the console says so once per function. The map, control and loading functions need no game bindings; the ones that change a ped do.
+
+| Function | Arguments | Result and limits | Example |
+|---|---|---|---|
+| `SetEntityCoords` | `p, x, y, z, ...` | Void. `teleport.to(x, y, z, false, {exact = true})`: at once, exactly there, the car the player drives alone with them. Out-of-range numbers raise. | `SetEntityCoords(PlayerPedId(), x, y, z)` |
+| `SetEntityCoordsNoOffset` | `p, x, y, z, ...` | As `SetEntityCoords`. | `SetEntityCoordsNoOffset(PlayerPedId(), x, y, z)` |
+| `SetPedCoordsKeepVehicle` | `p, x, y, z` | As `SetEntityCoords`. | `SetPedCoordsKeepVehicle(PlayerPedId(), x, y, z)` |
+| `StartPlayerTeleport` | `player, x, y, z, ...` | Void. `teleport.to(x, y, z, false, {direct = true})`: the game loads the place first. | `StartPlayerTeleport(PlayerId(), x, y, z, 0.0)` |
+| `IsPlayerTeleportActive` | none | `teleport.busy()`. | `IsPlayerTeleportActive()` |
+| `NetworkResurrectLocalPlayer` | `x, y, z, ...` | Void. `health.revive(x, y, z)`; a player who is alive is moved there as `SetEntityCoords` does. | `NetworkResurrectLocalPlayer(x, y, z, h, true, false)` |
+| `SetEntityHealth` | `p, n` | Void. `health.set(n)`, `n` kept within 0 to 100000. | `SetEntityHealth(PlayerPedId(), 200)` |
+| `SetPedIntoVehicle` | `p, v, seat` | Void. `seat.put(VehToNet(v), seat)`; seat `-2` (any) and below is the first free passenger seat. Only a car the server shares: another prints once and does nothing. | `SetPedIntoVehicle(PlayerPedId(), v, -1)` |
+| `TaskWarpPedIntoVehicle` | `p, v, seat` | As `SetPedIntoVehicle`. | `TaskWarpPedIntoVehicle(PlayerPedId(), v, -1)` |
+| `TaskEnterVehicle` | `p, v, timeout, seat, ...` | As `SetPedIntoVehicle`. | `TaskEnterVehicle(PlayerPedId(), v, 10000, -1, 1.0, 1, 0)` |
+| `TaskLeaveVehicle` | `p, ...` | Void. `seat.leave()`. | `TaskLeaveVehicle(PlayerPedId(), v, 0)` |
+| `TaskLeaveAnyVehicle` | `p, ...` | Void. `seat.leave()`. | `TaskLeaveAnyVehicle(PlayerPedId(), 0, 0)` |
+| `GetSelectedPedWeapon` | `p` | The weapon in hand as a number (`weapon.current()` read as hex), or 0. | `GetSelectedPedWeapon(PlayerPedId())` |
+| `RemoveWeaponFromPed` | `p, hash` | Void. `weapon.remove` with the hash as 8 hex digits (a negative 32-bit hash too). | `RemoveWeaponFromPed(PlayerPedId(), w)` |
+| `GetAmmoInPedWeapon` | `p, hash` | `ammo.count()` when `hash` is the weapon in hand, else 0. | `GetAmmoInPedWeapon(ped, GetSelectedPedWeapon(ped))` |
+| `SetPedAmmo` | `p, hash, n` | Void. `ammo.fill(n)` for the weapon in hand only (another hash does nothing), within 0 to 9999. Never lowers it. | `SetPedAmmo(ped, w, 60)` |
+| `AddAmmoToPed` | `p, hash, n` | Void. As `SetPedAmmo`, to the count plus `n`. | `AddAmmoToPed(ped, w, 30)` |
+| `RequestIpl` | `name` | Void. `map.load(name)`. | `RequestIpl("int_ufo_1")` |
+| `RemoveIpl` | `name` | Void. `map.unload(name)`. | `RemoveIpl("int_ufo_1")` |
+| `IsIplActive` | `name` | Boolean. `map.loaded(name)`. | `IsIplActive("int_ufo_1")` |
+| `SetNewWaypoint` | `x, y` | Void. `map.waypoint(x, y, 0)`. | `SetNewWaypoint(x, y)` |
+| `SetWaypointOff` | none | Void. `map.waypoint()`. | `SetWaypointOff()` |
+| `IsWaypointActive` | none | Boolean: `waypoint()` gives a point. | `IsWaypointActive()` |
+| `GetFirstBlipInfoId` | `sprite` | For sprite 8, a handle standing for the waypoint while there is one; otherwise 0. `DoesBlipExist` and `RemoveBlip` (takes the waypoint off) know it. | `local b = GetFirstBlipInfoId(8)` |
+| `GetBlipInfoIdCoord` | `blip` | The waypoint's vector3 from `waypoint()` for its handle, else a zero vector. | `GetBlipInfoIdCoord(GetFirstBlipInfoId(8))` |
+| `RequestModel` | `m` | Void, does nothing: a model is there when asked for. | `RequestModel(m)` |
+| `HasModelLoaded` | `m` | Always true, so a script's wait for a load ends. What it does next is checked as usual. | `while not HasModelLoaded(m) do Wait(0) end` |
+| `IsModelValid` | `m` | Always true. | `IsModelValid(m)` |
+| `IsModelInCdimage` | `m` | Always true. | `IsModelInCdimage(m)` |
+| `SetModelAsNoLongerNeeded` | `m` | Void, does nothing. | `SetModelAsNoLongerNeeded(m)` |
+| `RequestAnimDict` | `name` | Void, does nothing. | `RequestAnimDict(name)` |
+| `HasAnimDictLoaded` | `name` | Always true. | `HasAnimDictLoaded(name)` |
+| `DoesAnimDictExist` | `name` | Always true. | `DoesAnimDictExist(name)` |
+| `RemoveAnimDict` | `name` | Void, does nothing. | `RemoveAnimDict(name)` |
+| `RequestStreamedTextureDict` | `name` | Void, does nothing. | `RequestStreamedTextureDict(name)` |
+| `HasStreamedTextureDictLoaded` | `name` | Always true. | `HasStreamedTextureDictLoaded(name)` |
+| `SetStreamedTextureDictAsNoLongerNeeded` | `name` | Void, does nothing. | `SetStreamedTextureDictAsNoLongerNeeded(name)` |
+| `IsControlPressed` | `group, control` | Boolean: the key GTA V gives `control` on a keyboard by default is held (38 and 51 `E`, 166 `F5`, 172 the up arrow, ...). False for a mouse control, an unknown number, or while the chat, console or a page has the keys. | `IsControlPressed(0, 21)` |
+| `IsControlJustPressed` | `group, control` | Boolean: that key went down this frame. | `IsControlJustPressed(0, 38)` |
+| `IsControlJustReleased` | `group, control` | Boolean: that key went up, seen one frame after. | `IsControlJustReleased(0, 38)` |
+| `IsControlReleased` | `group, control` | Boolean: not `IsControlPressed`. | `IsControlReleased(0, 38)` |
+| `IsDisabledControlPressed` | `group, control` | As `IsControlPressed`. | `IsDisabledControlPressed(0, 24)` |
+| `IsDisabledControlJustPressed` | `group, control` | As `IsControlJustPressed`. | `IsDisabledControlJustPressed(0, 38)` |
+| `IsDisabledControlJustReleased` | `group, control` | As `IsControlJustReleased`. | `IsDisabledControlJustReleased(0, 38)` |
+| `IsDisabledControlReleased` | `group, control` | As `IsControlReleased`. | `IsDisabledControlReleased(0, 38)` |
+| `DisableControlAction` | `group, control` | Void. `input.block` for jump (22), enter (23), attack (24, 257), aim (25), punch (140-142, 263, 264) and the weapon wheel (37), kept while the script asks every frame and given back a frame after it stops. Other controls stay on. | `DisableControlAction(0, 24, true)` |
+| `EnableControlAction` | `group, control` | Void. Gives a block from `DisableControlAction` back at once. | `EnableControlAction(0, 24, true)` |
+
 ## Logical areas (native Luau server only)
 
 These do **not** draw anything. A server can count arrivals even for old clients.

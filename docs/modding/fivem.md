@@ -53,6 +53,10 @@ Before you start, some scripts won't work whatever you do:
 | Pages | `SendNUIMessage`, `RegisterNUICallback`, `SetNuiFocus`, jQuery |
 | Text | `chat:addMessage`; `chat:addSuggestion`, `chat:removeSuggestion` and `chat:clear` for the chat box ([reference](reference.md#bundled-resource-events)); help text and notifications come as FasterMP notices |
 | Looking at the game | `GetEntityCoords`, `GetEntityHeading`, `GetEntitySpeed`, `GetEntityHealth`, `GetEntityMaxHealth`, `GetPedMaxHealth`, `GetEntityModel`, `GetVehiclePedIsIn`, `GetPedInVehicleSeat`, `IsPedInAnyVehicle`, shape tests and their like |
+| Your own character | `SetEntityCoords`, `SetPedIntoVehicle`, `TaskLeaveVehicle`, `SetEntityHealth`, `NetworkResurrectLocalPlayer`, `GetSelectedPedWeapon`, `RemoveWeaponFromPed`, the ammo ones and their kin, for `PlayerPedId()` only, made from FasterMP's functions in section 3. A seat only in a car the server shares |
+| The map | `RequestIpl` and its kin, `SetNewWaypoint`, `SetWaypointOff`, `IsWaypointActive`, and the waypoint as `GetFirstBlipInfoId(8)` |
+| Controls | `IsControlJustPressed` and its kin: the key GTA V gives the control on a keyboard, so `38` is `E`. Mouse controls are never pressed. `DisableControlAction` for jump, enter, attack, aim, punches and the weapon wheel |
+| Loading | `RequestModel`, `HasModelLoaded` and the animation and texture ones: loaded at once, so waits end |
 | A shared car's ID | `VehToNet`, `NetworkGetNetworkIdFromEntity` and `NetToVeh`, `NetworkGetEntityFromNetworkId`: the object ID the server uses, and back. 0 for a street car or one not bound here |
 
 Some answers are fixed: `GetPlayerEndpoint` is empty, a
@@ -64,6 +68,11 @@ and give your default for a name the host did not set. A script in the game
 sees only `[convars_players]`: a name from `[convars]` gives your default there. `SetConvar` is ignored.
 
 ## 3. What to use instead
+
+The first rows also work under their FiveM names, for the player's own
+character ([reference](reference.md#client-changes-and-controls)). The
+FasterMP function says more: why a move or a seat was refused, and options
+FiveM's don't have.
 
 | FiveM | FasterMP |
 |---|---|
@@ -81,7 +90,7 @@ sees only `[convars_players]`: a name from `[convars]` gives your default there.
 | `weaponDamageEvent` + `CancelEvent` | `on("impact", ...)` and return `false` |
 | `IsControlJustPressed` | `input.pressed("e")` in the game, or `RegisterKeyMapping` |
 | `DrawText`, `AddTextEntry` | `ui.show`, `ui.notify`, or a page |
-| `GiveWeaponToPed`, `SetEntityHealth`, `SetPedComponentVariation`, `AddBlipForCoord`, `CreatePed`, `CreateObject` | nothing yet |
+| `GiveWeaponToPed`, `SetPedComponentVariation`, `AddBlipForCoord`, `CreatePed`, `CreateObject` | nothing yet |
 
 **Models are different.** This is another game: `sultan` isn't in it, and
 hashes are 64 bits. Take one from the [`car`](../../apps/sixm-server/resources/car/server.luau)

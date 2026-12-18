@@ -1064,3 +1064,144 @@ fn a_player_id_that_is_nobody_finds_nobody() {
     );
     assert_eq!(found.unwrap(), json!([-1, -1, false, "**Invalid**", 7]));
 }
+
+/// sixm's own functions as a game gives them, each call written down.
+const GAME_MOCKS: &str = r#"
+local function log(name) return function(...) __log(name, ...) end end
+teleport = { to = log("teleport.to"), busy = function() return false end }
+seat = { put = log("seat.put"), leave = log("seat.leave") }
+map = { load = log("map.load"), unload = log("map.unload"), loaded = function(n) return n == "shown" end, waypoint = log("map.waypoint") }
+waypoint = function() if wp then return 10, 20, 30 end return nil end
+weapon = { current = function() return "362c337e" end, remove = log("weapon.remove") }
+ammo = { count = function() return 12, 250 end, fill = log("ammo.fill") }
+health = { set = log("health.set"), revive = function(...) __log("health.revive", ...) return false end }
+input.block = log("input.block")
+__fivem.game = {
+    PlayerPedId = function() return 11 end,
+    VehToNet = function(v) return if v == 22 then 900 else 0 end,
+    DoesBlipExist = function(b) return b == 5 end,
+    RemoveBlip = log("RemoveBlip"),
+}
+"#;
+
+fn game_vm() -> (Vm, Said) {
+    vm_with("radar", false, &Info::default(), None, |vm, said| {
+        let s = said.clone();
+        vm.function("", "__log", move |lua, (name, args): (String, Variadic<Value>)| {
+            s.borrow_mut().push((name, to_json(lua, args)?));
+            Ok(())
+        })
+        .unwrap();
+        vm.function("input", "has_key", |_, _: String| Ok(true)).unwrap();
+        vm.load("mocks", GAME_MOCKS).unwrap();
+    })
+}
+
+/// Only the calls the mocks wrote down, in order.
+fn logged(said: &Said) -> Vec<(String, Vec<Json>)> {
+    said.borrow().iter().filter(|(name, _)| !name.contains(' ') && name != "notice").cloned().collect()
+}
+
+/// What FiveM scripts change in the game goes through sixm's own functions,
+/// and only for the player's own character.
+#[test]
+fn game_calls_go_through_sixms_own_functions() {
+    let (vm, said) = game_vm();
+    vm.load_fivem(
+        "c.lua",
+        r#"
+        local me = PlayerPedId()
+        SetEntityCoords(me, 1.5, 2, 3, false, false, false, true)
+        SetEntityCoords(99, 4, 5, 6)
+        SetPedIntoVehicle(me, 22, -1)
+        TaskWarpPedIntoVehicle(me, 22, -2)
+        TaskEnterVehicle(me, 22, 10000, 1, 1.0, 1, 0)
+        SetPedIntoVehicle(me, 33, 0)
+        SetPedIntoVehicle(99, 22, 0)
+        TaskLeaveVehicle(me, 22, 0)
+        RequestIpl("int_ufo_1")
+        RemoveIpl("int_ufo_1")
+        RequestModel(GetHashKey("adder"))
+        got = { IsIplActive("shown"), IsIplActive("hidden"), GetSelectedPedWeapon(me), GetSelectedPedWeapon(99),
+            GetAmmoInPedWeapon(me, 0x362c337e), GetAmmoInPedWeapon(me, 1), HasModelLoaded(GetHashKey("adder")),
+            IsWaypointActive(), GetFirstBlipInfoId(8), DoesBlipExist(5), DoesBlipExist(6) }
+        RemoveWeaponFromPed(me, -1)
+        SetPedAmmo(me, GetSelectedPedWeapon(me), 40)
+        AddAmmoToPed(me, 0x362c337e, 5)
+        AddAmmoToPed(me, 1, 5)
+        SetEntityHealth(me, 150)
+        SetEntityHealth(99, 0)
+        NetworkResurrectLocalPlayer(7, 8, 9, 0, true, false)
+        SetNewWaypoint(100, 200)
+        SetWaypointOff()
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return got").unwrap(), json!([true, false, 908866430, 0, 12, 0, true, false, 0, true, false]));
+    let exact = json!({"exact": true});
+    assert_eq!(
+        logged(&said),
+        vec![
+            ("teleport.to".into(), vec![json!(1.5), json!(2), json!(3), json!(false), exact.clone()]),
+            ("seat.put".into(), vec![json!(900), json!(-1)]),
+            ("seat.put".into(), vec![json!(900), Json::Null]),
+            ("seat.put".into(), vec![json!(900), json!(1)]),
+            ("seat.leave".into(), vec![]),
+            ("map.load".into(), vec![json!("int_ufo_1")]),
+            ("map.unload".into(), vec![json!("int_ufo_1")]),
+            ("weapon.remove".into(), vec![json!("ffffffff")]),
+            ("ammo.fill".into(), vec![json!(40)]),
+            ("ammo.fill".into(), vec![json!(17)]),
+            ("health.set".into(), vec![json!(150)]),
+            ("health.revive".into(), vec![json!(7), json!(8), json!(9)]),
+            ("teleport.to".into(), vec![json!(7), json!(8), json!(9), json!(false), exact]),
+            ("map.waypoint".into(), vec![json!(100), json!(200), json!(0)]),
+            ("map.waypoint".into(), vec![]),
+        ]
+    );
+
+    // The waypoint is the blip FiveM's scripts look for.
+    said.borrow_mut().clear();
+    vm.load("t", "wp = true").unwrap();
+    assert_eq!(
+        vm.eval("local b = GetFirstBlipInfoId(8) return { b, DoesBlipExist(b), GetBlipInfoIdCoord(b), IsWaypointActive() }").unwrap(),
+        json!([0x7ffffff8, true, {"x": 10, "y": 20, "z": 30}, true])
+    );
+    vm.load("t", "RemoveBlip(GetFirstBlipInfoId(8)) RemoveBlip(5)").unwrap();
+    assert_eq!(logged(&said), vec![("map.waypoint".into(), vec![]), ("RemoveBlip".into(), vec![json!(5)])]);
+    assert_eq!(vm.fivem_missing(["SetEntityCoords(a) GetSelectedPedWeapon(a) IsControlJustPressed(0, 38) CreateVehicle(a)"].into_iter()), ["CreateVehicle"]);
+}
+
+/// A control is the key GTA V gives it on a keyboard: pressed, held and let
+/// go a frame later. Turning one off holds sixm's block while the script asks.
+#[test]
+fn controls_are_their_keyboard_keys() {
+    let (vm, said) = game_vm();
+    let press = |key: &str| vm.lua().set_named_registry_value("pressed", key).unwrap();
+    press("e");
+    assert_eq!(
+        vm.eval("return { IsControlJustPressed(0, 38), IsControlPressed(0, 51), IsControlJustPressed(0, 24), IsControlPressed(0, 999), IsDisabledControlJustPressed(0, 38), IsControlReleased(0, 38) }").unwrap(),
+        json!([true, true, false, false, true, false])
+    );
+    let released = || vm.eval("return IsControlJustReleased(0, 38)").unwrap();
+    assert!(vm.fire("tick", &[]).is_empty());
+    assert!(vm.fire("tick", &[]).is_empty());
+    assert_eq!(released(), json!(false));
+    press("none");
+    vm.fire("tick", &[]);
+    assert_eq!(released(), json!(true));
+    vm.fire("tick", &[]);
+    assert_eq!(released(), json!(false));
+
+    let off = || vm.load("t", "DisableControlAction(0, 24, true) DisableControlAction(0, 999, true)").unwrap();
+    off();
+    vm.fire("tick", &[]);
+    off();
+    vm.fire("tick", &[]);
+    assert_eq!(logged(&said), vec![("input.block".into(), vec![json!("attack"), json!(true)])]);
+    vm.fire("tick", &[]);
+    assert_eq!(
+        logged(&said),
+        vec![("input.block".into(), vec![json!("attack"), json!(true)]), ("input.block".into(), vec![json!("attack"), json!(false)])]
+    );
+}

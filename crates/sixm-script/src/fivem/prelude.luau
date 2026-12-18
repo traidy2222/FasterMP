@@ -1118,6 +1118,125 @@ local function get_mark(default)
 end
 DecorGetBool, DecorGetInt, DecorGetFloat = get_mark(false), get_mark(0), get_mark(0)
 
+-- What FiveM scripts ask of the game that sixm does its own way. Each takes
+-- FiveM's arguments and calls sixm's function for it; what sixm can't do is
+-- left out, so the missing-function check still names it.
+do
+    local sixm_map, sixm_waypoint = map, waypoint
+
+    -- Map parts (IPLs): sixm's map.load takes the same names.
+    if sixm_map then
+        function RequestIpl(name) sixm_map.load(tostring(name)) end
+        function RemoveIpl(name) sixm_map.unload(tostring(name)) end
+        function IsIplActive(name) return sixm_map.loaded(tostring(name)) == true end
+        -- The waypoint on the map. FiveM's has no height: the map's own is used.
+        function SetNewWaypoint(x, y) sixm_map.waypoint(tonumber(x) or 0, tonumber(y) or 0, 0) end
+        function SetWaypointOff() sixm_map.waypoint() end
+    end
+    if sixm_waypoint then
+        function IsWaypointActive() return sixm_waypoint() ~= nil end
+    end
+
+    -- Loading a model, an animation or a texture is the game's business here:
+    -- what a script waits for is there at once, so `while not HasModelLoaded`
+    -- ends. What the script then does with it is checked as usual.
+    local function no() end
+    local function yes() return true end
+    RequestModel, SetModelAsNoLongerNeeded = no, no
+    HasModelLoaded, IsModelValid, IsModelInCdimage = yes, yes, yes
+    RequestAnimDict, RemoveAnimDict, HasAnimDictLoaded, DoesAnimDictExist = no, no, yes, yes
+    RequestStreamedTextureDict, SetStreamedTextureDictAsNoLongerNeeded, HasStreamedTextureDictLoaded = no, no, yes
+
+    if sixm_input then
+        -- Controls: a GTA V control number stands for the key it has by default
+        -- on a keyboard. A control on the mouse, or one sixm has no key for, is
+        -- never pressed.
+        local CONTROLS = {
+            [0] = "v", [10] = "pageup", [11] = "pagedown", [18] = "enter", [19] = "lalt", [20] = "z", [21] = "shift",
+            [22] = "space", [23] = "f", [26] = "c", [27] = "up", [29] = "b", [32] = "w", [33] = "s", [34] = "a", [35] = "d",
+            [36] = "ctrl", [37] = "tab", [38] = "e", [44] = "q", [45] = "r", [46] = "e", [47] = "g", [48] = "z", [49] = "f",
+            [51] = "e", [52] = "q", [56] = "f9", [57] = "f10", [58] = "g", [63] = "a", [64] = "d", [71] = "w", [72] = "s",
+            [73] = "x", [74] = "h", [75] = "f", [81] = "period", [82] = "comma", [83] = "equals", [84] = "minus", [85] = "q",
+            [86] = "e", [101] = "h", [104] = "h", [137] = "capital", [140] = "r", [157] = "1", [158] = "2", [159] = "6",
+            [160] = "3", [161] = "7", [162] = "8", [163] = "9", [164] = "4", [165] = "5", [166] = "f5", [167] = "f6",
+            [168] = "f7", [169] = "f8", [170] = "f3", [172] = "up", [173] = "down", [174] = "left", [175] = "right",
+            [176] = "enter", [177] = "backspace", [178] = "delete", [179] = "space", [182] = "l", [183] = "g", [184] = "e",
+            [187] = "down", [188] = "up", [189] = "left", [190] = "right", [191] = "enter", [194] = "backspace", [199] = "p",
+            [200] = "escape", [201] = "enter", [202] = "backspace", [203] = "space", [204] = "tab", [205] = "q", [206] = "e",
+            [207] = "pagedown", [208] = "pageup", [209] = "shift", [210] = "ctrl", [211] = "tab", [212] = "home", [213] = "home",
+            [214] = "delete", [215] = "enter", [217] = "capital", [243] = "grave", [244] = "m", [245] = "t", [246] = "y",
+            [249] = "n", [288] = "f1", [289] = "f2", [303] = "u", [311] = "k", [322] = "escape", [344] = "f11",
+        }
+        local function key(control)
+            local name = CONTROLS[tonumber(control) or -1]
+            return if name and sixm_input.has_key(name) then name else nil
+        end
+        -- Held now and at the frame before, for the keys scripts have asked about.
+        local held, before = {}, {}
+        sixm_on("tick", function()
+            local busy = sixm_input.overlay_busy()
+            for name in next, held do
+                before[name] = held[name]
+                held[name] = not busy and sixm_input.down(name)
+            end
+        end)
+        local function down(control)
+            local name = key(control)
+            if not name then return false, nil end
+            if held[name] == nil then held[name], before[name] = false, false end
+            return not sixm_input.overlay_busy() and sixm_input.down(name), name
+        end
+        function IsControlPressed(_, control) return (down(control)) end
+        function IsControlJustPressed(_, control)
+            local name = key(control)
+            return name ~= nil and not sixm_input.overlay_busy() and sixm_input.pressed(name)
+        end
+        function IsControlJustReleased(_, control)
+            local _, name = down(control)
+            return name ~= nil and before[name] == true and held[name] == false
+        end
+        function IsControlReleased(_, control) return not (down(control)) end
+        function IsDisabledControlPressed(group, control) return IsControlPressed(group, control) end
+        function IsDisabledControlJustPressed(group, control) return IsControlJustPressed(group, control) end
+        function IsDisabledControlJustReleased(group, control) return IsControlJustReleased(group, control) end
+        function IsDisabledControlReleased(group, control) return IsControlReleased(group, control) end
+
+        -- Turning a control off lasts a frame in FiveM, so scripts ask every
+        -- frame: sixm's block is kept while they do and given back once they stop.
+        -- Only the controls sixm can block; the rest stay on.
+        local BLOCKS = { [22] = "jump", [23] = "enter", [24] = "attack", [25] = "aim", [140] = "punch", [141] = "punch",
+            [142] = "punch", [257] = "attack", [263] = "punch", [264] = "punch", [37] = "wheel" }
+        local blocked, asked = {}, {}
+        if sixm_input.block then
+            function DisableControlAction(_, control)
+                local name = BLOCKS[tonumber(control) or -1]
+                if not name then return end
+                asked[name] = true
+                if not blocked[name] then
+                    blocked[name] = true
+                    sixm_input.block(name, true)
+                end
+            end
+            function EnableControlAction(_, control)
+                local name = BLOCKS[tonumber(control) or -1]
+                if name and blocked[name] then
+                    blocked[name], asked[name] = nil, nil
+                    sixm_input.block(name, false)
+                end
+            end
+            sixm_on("tick", function()
+                for name in next, blocked do
+                    if not asked[name] then
+                        blocked[name] = nil
+                        sixm_input.block(name, false)
+                    end
+                end
+                asked = {}
+            end)
+        end
+    end
+end
+
 -- The game's own functions, given by the host when it has them: plain
 -- numbers in and out, made into FiveM's shapes here.
 local game = host.game
@@ -1172,3 +1291,136 @@ end
 FindFirstVehicle, FindNextVehicle, EndFindVehicle = walk("CVehicle")
 FindFirstPed, FindNextPed, EndFindPed = walk("CPed")
 FindFirstObject, FindNextObject, EndFindObject = walk("CObject")
+
+-- What FiveM scripts change on the player's own character, done with sixm's
+-- functions. Another entity is left as it is, as on FiveM a script can't
+-- move what its game doesn't own; it is said once in the console.
+do
+    local sixm_teleport, sixm_seat, sixm_weapon, sixm_ammo, sixm_health = teleport, seat, weapon, ammo, health
+    local player_ped, to_net = game.PlayerPedId, game.VehToNet
+    local said = {}
+    local function only_mine(what)
+        if said[what] then return end
+        said[what] = true
+        sixm_print(`{what}: sixm does this for the player's own character only`)
+    end
+    local function mine(ped, what)
+        if player_ped and ped ~= nil and ped ~= 0 and ped == player_ped() then return true end
+        only_mine(what)
+        return false
+    end
+
+    if sixm_teleport then
+        -- At once, where it says, as FiveM puts an entity.
+        local function put(what, ped, x, y, z)
+            if mine(ped, what) then sixm_teleport.to(x, y, z, false, { exact = true }) end
+        end
+        function SetEntityCoords(ped, x, y, z) put("SetEntityCoords", ped, x, y, z) end
+        function SetEntityCoordsNoOffset(ped, x, y, z) put("SetEntityCoordsNoOffset", ped, x, y, z) end
+        function SetPedCoordsKeepVehicle(ped, x, y, z) put("SetPedCoordsKeepVehicle", ped, x, y, z) end
+        -- A trip: the game loads the place first.
+        function StartPlayerTeleport(_, x, y, z) sixm_teleport.to(x, y, z, false, { direct = true }) end
+        function IsPlayerTeleportActive() return sixm_teleport.busy() == true end
+    end
+    if sixm_health then
+        -- Back on their feet where it says, the way FiveM's spawn scripts bring a player back.
+        function NetworkResurrectLocalPlayer(x, y, z)
+            if sixm_health.revive(x, y, z) then return end
+            if sixm_teleport then sixm_teleport.to(x, y, z, false, { exact = true }) end
+        end
+        function SetEntityHealth(ped, n)
+            if mine(ped, "SetEntityHealth") then sixm_health.set(math.clamp(tonumber(n) or 0, 0, 100000)) end
+        end
+    end
+
+    -- Seats: only a car the server shares can be sat in this way. FiveM's -2
+    -- is any free seat.
+    if sixm_seat and to_net then
+        local function sit(what, ped, car, seat)
+            if not mine(ped, what) then return end
+            local id = to_net(car)
+            if not id or id == 0 then
+                if not said[what .. " car"] then
+                    said[what .. " car"] = true
+                    sixm_print(`{what}: sixm seats a player only in a car the server shares (spawn_car on the server)`)
+                end
+                return
+            end
+            seat = tonumber(seat)
+            sixm_seat.put(id, if seat == nil or seat < -1 then nil else seat)
+        end
+        function SetPedIntoVehicle(ped, car, seat) sit("SetPedIntoVehicle", ped, car, seat) end
+        function TaskWarpPedIntoVehicle(ped, car, seat) sit("TaskWarpPedIntoVehicle", ped, car, seat) end
+        function TaskEnterVehicle(ped, car, _, seat) sit("TaskEnterVehicle", ped, car, seat) end
+        local function leave(what, ped) if mine(ped, what) then sixm_seat.leave() end end
+        function TaskLeaveVehicle(ped) leave("TaskLeaveVehicle", ped) end
+        function TaskLeaveAnyVehicle(ped) leave("TaskLeaveAnyVehicle", ped) end
+    end
+
+    -- Weapons: sixm names one as hex text, FiveM as a number.
+    local function hex(hash)
+        hash = tonumber(hash)
+        if not hash or hash % 1 ~= 0 then return nil end
+        if hash < 0 then hash += 0x100000000 end
+        return string.format("%08x", hash)
+    end
+    local function in_hand()
+        local w = sixm_weapon and sixm_weapon.current()
+        return if w then tonumber(w, 16) else nil
+    end
+    if sixm_weapon then
+        function GetSelectedPedWeapon(ped)
+            return if mine(ped, "GetSelectedPedWeapon") then in_hand() or 0 else 0
+        end
+        function RemoveWeaponFromPed(ped, hash)
+            local w = hex(hash)
+            if w and mine(ped, "RemoveWeaponFromPed") then sixm_weapon.remove(w) end
+        end
+    end
+    -- Ammo is known for the weapon in the player's hands only, and only goes up.
+    if sixm_ammo and sixm_weapon then
+        local function holding(ped, hash, what)
+            local w = in_hand()
+            return mine(ped, what) and w ~= nil and hex(hash) == hex(w)
+        end
+        function GetAmmoInPedWeapon(ped, hash)
+            if not holding(ped, hash, "GetAmmoInPedWeapon") then return 0 end
+            return sixm_ammo.count() or 0
+        end
+        function SetPedAmmo(ped, hash, n)
+            if holding(ped, hash, "SetPedAmmo") then sixm_ammo.fill(math.clamp(math.floor(tonumber(n) or 0), 0, 9999)) end
+        end
+        function AddAmmoToPed(ped, hash, n)
+            if not holding(ped, hash, "AddAmmoToPed") then return end
+            local have = sixm_ammo.count() or 0
+            sixm_ammo.fill(math.clamp(math.floor(have + (tonumber(n) or 0)), 0, 9999))
+        end
+    end
+
+    -- The waypoint as FiveM's scripts find it: the first blip of sprite 8.
+    local WAYPOINT = 0x7ffffff8
+    local sixm_waypoint, blip_exists, remove_blip = waypoint, game.DoesBlipExist, game.RemoveBlip
+    if sixm_waypoint then
+        function GetFirstBlipInfoId(sprite)
+            return if tonumber(sprite) == 8 and sixm_waypoint() ~= nil then WAYPOINT else 0
+        end
+        function GetBlipInfoIdCoord(blip)
+            if blip ~= WAYPOINT then return vector3(0, 0, 0) end
+            local x, y, z = sixm_waypoint()
+            return vector3(x or 0, y or 0, z or 0)
+        end
+        function DoesBlipExist(blip)
+            if blip == WAYPOINT then return sixm_waypoint() ~= nil end
+            return blip_exists ~= nil and blip_exists(blip)
+        end
+        if remove_blip then
+            function RemoveBlip(blip)
+                if blip == WAYPOINT then
+                    if SetWaypointOff then SetWaypointOff() end
+                    return
+                end
+                return remove_blip(blip)
+            end
+        end
+    end
+end
