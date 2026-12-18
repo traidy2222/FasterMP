@@ -704,6 +704,34 @@ pub(crate) fn fit_model(m: &larp_mod_api::Mod, key: u64) {
     }
 }
 
+/// A stock model a map file places solid gets collision from its own parts' boxes before its first
+/// object ([`bounds::stock_pieces`]): placed objects have none otherwise. A grown model got its
+/// own from its shape in [`fit_model`] already, and one with collision of its own keeps it. Tried
+/// once per model a run; the outcome is logged once.
+pub(crate) fn solid_stock(m: &larp_mod_api::Mod, key: u64) {
+    static TRIED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+    if !collision::ON.load(Relaxed) {
+        return;
+    }
+    let Some(base) = crate::pool::title_at_hand() else { return };
+    let (info, drawable, pieces) = bounds::stock_pieces(base, key);
+    if drawable == 0 || pieces.is_empty() {
+        return;
+    }
+    {
+        let mut tried = TRIED.lock().unwrap_or_else(|e| e.into_inner());
+        if tried.contains(&key) {
+            return;
+        }
+        tried.push(key);
+    }
+    match collision::install(base, key, info, drawable, &pieces) {
+        Ok(what) => m.log(&format!("models: {key:016x} collision from its stock boxes: {what}")),
+        Err("off" | "done") => {}
+        Err(why) => m.log(&format!("models: {key:016x} {why}")),
+    }
+}
+
 pub(super) fn stop() {
     UNLOADING.store(true, Release);
     // No search thread may run in this DLL after it is gone: joined, or the DLL is pinned.

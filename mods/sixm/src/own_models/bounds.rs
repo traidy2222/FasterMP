@@ -157,6 +157,47 @@ fn shape_at(v: usize, shapes: &[Shape]) -> Option<&Shape> {
     })
 }
 
+/// A stock model placed solid by a map file: its info, drawable, and collision pieces from its own
+/// boxes. Its drawable carries no bound (see [`super::collision`]) and its triangles are gone once
+/// it has loaded, but each finest-level part's corner buffer keeps its box (+50/+60, in the
+/// model's own space): one piece per part, the same box once. The drawable's box (+30/+40) when no
+/// part has one. Empty when the model isn't found or loaded.
+pub(super) fn stock_pieces(base: usize, key: u64) -> (usize, usize, Vec<super::collision::Piece>) {
+    use super::collision::{thick, Piece, MOST_PIECES};
+    let Some(info) = index_of(base, key).and_then(|i| info(base, i)) else { return (0, 0, Vec::new()) };
+    let Some(d) = drawable(base, info) else { return (info, 0, Vec::new()) };
+    let read = |at: usize| -> Option<Piece> {
+        if !holds_box(at) {
+            return None;
+        }
+        let lane = |o: usize| get::<f32>(at + o).filter(|v| v.is_finite() && v.abs() <= super::format::MOST_REACH);
+        let low = [lane(0)?, lane(4)?, lane(8)?];
+        let high = [lane(0x10)?, lane(0x14)?, lane(0x18)?];
+        Some(thick(Piece { low, high }))
+    };
+    let mut out: Vec<Piece> = Vec::new();
+    if let Some(list) = ptr(d + 0x50)
+        && let (Some(models), Some(count)) = (ptr(list), get::<u16>(list + 8))
+    {
+        for i in 0..usize::from(count).min(64) {
+            let Some(model) = ptr(models + 8 * i) else { continue };
+            let (Some(n), Some(parts)) = (get::<u16>(model + 0x36), ptr(model + 8)) else { continue };
+            for j in 0..usize::from(n).min(256) {
+                let Some(p) = ptr(parts + 8 * j).and_then(|p| ptr(p + 8)).and_then(|v| read(v + 0x50)) else { continue };
+                if !out.contains(&p) && out.len() < MOST_PIECES {
+                    out.push(p);
+                }
+            }
+        }
+    }
+    if out.is_empty()
+        && let Some(p) = read(d + 0x30)
+    {
+        out.push(p);
+    }
+    (info, d, out)
+}
+
 /// What [`fit`] did for one model.
 #[derive(Debug, Default, PartialEq)]
 pub(super) struct Fitted {

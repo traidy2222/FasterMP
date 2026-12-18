@@ -93,7 +93,7 @@ pub(super) fn pieces(triangles: &[[[f32; 3]; 3]]) -> Vec<Piece> {
     out.unwrap_or_else(|| vec![thick(Piece { low: lo, high: hi })])
 }
 
-fn thick(mut p: Piece) -> Piece {
+pub(super) fn thick(mut p: Piece) -> Piece {
     for a in 0..3 {
         let (c, h) = ((p.low[a] + p.high[a]) / 2., ((p.high[a] - p.low[a]) / 2.).max(THINNEST));
         p.low[a] = c - h;
