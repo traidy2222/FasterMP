@@ -69,6 +69,11 @@ def plan(server_only, dry):
     if len(notes) < 80:
         stop('Write the release notes in .github/release-notes.md (in a pull request) first.')
     last_notes = run('gh', 'release', 'view', last['tagName'], '--repo', REPO, '--json', 'body', '--jq', '.body')
+    # The published page starts with the download guide (.github/release-download.md): compare the notes only.
+    guide_path = os.path.join(ROOT, '.github', 'release-download.md')
+    guide = open(guide_path, encoding='utf-8').read().strip() if os.path.exists(guide_path) else ''
+    if guide and last_notes.strip().startswith(guide):
+        last_notes = last_notes.strip()[len(guide):]
     if notes == last_notes.strip():
         stop(f'.github/release-notes.md still holds the notes of {last["tagName"]}. Write the new ones first.')
     output('tag', tag)
