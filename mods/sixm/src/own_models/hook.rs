@@ -208,6 +208,16 @@ fn note_place(v: usize, stock: u32) -> Option<(usize, usize)> {
 /// the hook: no pointer to them, and no distance, is in reach when it runs.)
 const PART_LINK: usize = 0x48;
 const TABLE_LINK: (usize, usize) = (0x28, 0x20);
+/// Where the corner buffer holds its planes' address: written after the corner half's hook, and
+/// there by the triangle half's (read live 2026-12-18, every pair). Nothing is written to a
+/// part's table or planes until it names the planes [`locate`] found.
+const PLANES_LINK: usize = 0x40;
+
+/// The planes the corner buffer `v` names, if it does by now.
+fn linked_planes(v: usize) -> Option<usize> {
+    // SAFETY: the title's writable memory, checked first.
+    writable(v + PLANES_LINK, 8).then(|| unsafe { ((v + PLANES_LINK) as *const usize).read_unaligned() })
+}
 
 /// The table the corner buffer `v` links to, if `v` is a part's buffer (its part links back).
 fn linked_table(v: usize) -> Option<usize> {
@@ -900,7 +910,13 @@ fn grow_inner(buffer: usize, stride: usize, g: &Grown, in_flight: bool) -> usize
         }
         Half::Triangles { stock, new, corners, corner_len } => {
             let [id, v, table, planes] = LAST.with(std::cell::Cell::get);
-            if id != corners || !crate::pool::readable(v, 16) || read_table(table, planes).is_none_or(|t| t != Table::of(stock) && t != Table::of(new)) {
+            // Both halves this part's, and the planes proven its own (the buffer names them now),
+            // before anything of the part's table or planes changes.
+            if id != corners
+                || !crate::pool::readable(v, 16)
+                || linked_planes(v) != Some(planes)
+                || read_table(table, planes).is_none_or(|t| t != Table::of(stock) && t != Table::of(new))
+            {
                 return 0;
             }
             let texture = TEXTURE.with(std::cell::Cell::get);
@@ -1213,6 +1229,7 @@ mod tests {
                 ((planes + 0x60) as *mut u32).write_unaligned(0x80 + 48);
                 ((v - PART_LINK) as *mut usize).write_unaligned(v);
                 ((v + TABLE_LINK.0) as *mut usize).write_unaligned(table + TABLE_LINK.1);
+                ((v + PLANES_LINK) as *mut usize).write_unaligned(planes);
             }
         };
         stock_table();
@@ -1256,6 +1273,16 @@ mod tests {
         std::thread::scope(|s| {
             s.spawn(|| assert_eq!(made(triangles, &mut [5; 32]), 3005));
         });
+        // Planes the buffer doesn't name (yet): nothing of the table or planes changes.
+        // SAFETY: inside `part`.
+        unsafe { ((v + PLANES_LINK) as *mut usize).write_unaligned(0) };
+        made(triangles, &mut [5; 32]);
+        assert_eq!(read(), Some(Table::of([1, 2, 4])), "unproven planes: the part's table stays stock");
+        // SAFETY: inside `part`.
+        unsafe { ((v + PLANES_LINK) as *mut usize).write_unaligned(planes) };
+        buffer_at(v, 64);
+        assert_eq!(made(v, &mut [7; 64]), 3009);
+        buffer_at(triangles, 32);
         // Then triangles: ours, and the part's counts go in.
         assert_eq!(made(triangles, &mut [5; 32]), 3008);
         assert_eq!((count(triangles), read()), (12, Some(Table::of([2, 9, 30]))));

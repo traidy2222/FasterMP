@@ -176,27 +176,6 @@ const INCLUDE_FLAGS: u32 = 0x1000;
 /// Held on our bounds: the game takes and gives back one per user, never this many.
 const HELD: i32 = 1 << 24;
 
-/// A model's collision this run.
-struct Done {
-    key: u64,
-    /// Which shape it is ([`generation`]): a new one replaces it.
-    generation: u64,
-    /// The composite on the drawable (held, never freed: objects made with it keep it).
-    comp: usize,
-    /// Its archetype, with our flags; 0 if the game made none (then it isn't tried again for
-    /// this shape).
-    arch: usize,
-}
-
-/// Models given collision this run.
-static DONE: Mutex<Vec<Done>> = Mutex::new(Vec::new());
-
-/// Which shape `pieces` are: equal pieces, equal generation.
-pub(super) fn generation(pieces: &[Piece]) -> u64 {
-    // FNV-1a over the boxes' bits.
-    pieces.iter().flat_map(|p| p.low.iter().chain(&p.high)).fold(0xCBF2_9CE4_8422_2325, |h, v| (h ^ u64::from(v.to_bits())).wrapping_mul(0x100_0000_01B3))
-}
-
 /// The bytes of a box bound holding `p`, centred on its own origin (placed by its matrix).
 fn box_bytes(base: usize, p: &Piece) -> [u8; 0x70] {
     let mut b = [0u8; 0x70];
@@ -222,7 +201,7 @@ fn box_bytes(base: usize, p: &Piece) -> [u8; 0x70] {
 
 /// A composite bound of `pieces`, as one block: header, child list, the two matrix lists, boxes.
 /// The block's address is the composite's.
-fn composite(base: usize, pieces: &[Piece]) -> Option<&'static mut [u8]> {
+fn composite(base: usize, pieces: &[Piece]) -> Option<Block> {
     let n = pieces.len();
     if n == 0 || n > MOST_PIECES {
         return None;
@@ -231,15 +210,9 @@ fn composite(base: usize, pieces: &[Piece]) -> Option<&'static mut [u8]> {
     let before = before + now + 0x40 * n;
     let boxes = boxes + before + 0x40 * n;
     let size = boxes + 0x70 * n;
-    let layout = std::alloc::Layout::from_size_align(size, 16).ok()?;
-    // SAFETY: a non-zero size; the block is never freed (the game holds it as a bound).
-    let at = unsafe { std::alloc::alloc_zeroed(layout) };
-    if at.is_null() {
-        return None;
-    }
-    // SAFETY: just allocated, `size` bytes, ours alone.
-    let block: &'static mut [u8] = unsafe { std::slice::from_raw_parts_mut(at, size) };
-    let start = at as usize;
+    let mut owned = Block::new(size)?;
+    let start = owned.as_ptr() as usize;
+    let block: &mut [u8] = &mut owned;
     let put = |b: &mut [u8], at: usize, v: &[u8]| b[at..at + v.len()].copy_from_slice(v);
     let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
     for (i, p) in pieces.iter().enumerate() {
@@ -275,28 +248,134 @@ fn composite(base: usize, pieces: &[Piece]) -> Option<&'static mut [u8]> {
     put(block, 0x98, &(n as u16).to_le_bytes());
     put(block, 0x9A, &(n as u16).to_le_bytes());
     block[0x9C] = 4;
-    Some(block)
+    Some(owned)
 }
+
+/// A composite's memory: ours until [`Block::publish`] hands it to the game for good; dropped
+/// before that (an install refused), it is given back.
+pub(super) struct Block {
+    at: std::ptr::NonNull<u8>,
+    layout: std::alloc::Layout,
+}
+
+/// Blocks made and neither published nor given back yet (for tests).
+static UNPUBLISHED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+impl Block {
+    fn new(size: usize) -> Option<Block> {
+        if size == 0 {
+            return None;
+        }
+        let layout = std::alloc::Layout::from_size_align(size, 16).ok()?;
+        // SAFETY: a non-zero size.
+        let at = std::ptr::NonNull::new(unsafe { std::alloc::alloc_zeroed(layout) })?;
+        UNPUBLISHED.fetch_add(1, Ordering::Relaxed);
+        Some(Block { at, layout })
+    }
+    /// The block given to the game: never given back (its bound is held far above what the
+    /// game takes), so objects made with it keep it after a newer shape replaces it.
+    fn publish(self) -> usize {
+        let at = self.at.as_ptr() as usize;
+        UNPUBLISHED.fetch_sub(1, Ordering::Relaxed);
+        std::mem::forget(self);
+        at
+    }
+}
+
+impl std::ops::Deref for Block {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        // SAFETY: `layout.size()` bytes, allocated in `new`, ours alone until published.
+        unsafe { std::slice::from_raw_parts(self.at.as_ptr(), self.layout.size()) }
+    }
+}
+
+impl std::ops::DerefMut for Block {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        // SAFETY: as `deref`.
+        unsafe { std::slice::from_raw_parts_mut(self.at.as_ptr(), self.layout.size()) }
+    }
+}
+
+impl Drop for Block {
+    fn drop(&mut self) {
+        UNPUBLISHED.fetch_sub(1, Ordering::Relaxed);
+        // SAFETY: allocated in `new` with this layout, never published (publish forgets it).
+        unsafe { std::alloc::dealloc(self.at.as_ptr(), self.layout) };
+    }
+}
+
+// SAFETY: plain bytes, owned alone.
+unsafe impl Send for Block {}
 
 fn read<T: Copy>(at: usize) -> Option<T> {
     // SAFETY: readable just now; read only.
     crate::pool::readable(at, size_of::<T>()).then(|| unsafe { (at as *const T).read_unaligned() })
 }
 
-/// Gives the model (`info`, its `drawable`) the collision `pieces`, if it has none of its own.
-/// A shape already given stays; a new shape of the model replaces it for objects made from then
-/// on (the old one stays held for the objects that have it). What happened, for the log.
+/// A composite we put on a model's drawable: which model, which shape, and the archetype the
+/// game made with it (0: none yet). Every one is kept, the replaced ones too: what is on a
+/// drawable is ours only if it is one of these, by address.
+struct Published {
+    key: u64,
+    /// Which shape it is ([`generation`]).
+    generation: u64,
+    comp: usize,
+    arch: usize,
+    /// Times the game's maker ran for it and made no archetype.
+    failed: u32,
+}
+
+/// Everything we put on the game this run.
+static PUBLISHED: Mutex<Vec<Published>> = Mutex::new(Vec::new());
+
+/// Times the maker may run for one composite and make no archetype before it is left alone.
+const MOST_TRIES: u32 = 3;
+
+/// Which shape `pieces` are: equal pieces, equal generation.
+pub(super) fn generation(pieces: &[Piece]) -> u64 {
+    // FNV-1a over the boxes' bits.
+    pieces.iter().flat_map(|p| p.low.iter().chain(&p.high)).fold(0xCBF2_9CE4_8422_2325, |h, v| (h ^ u64::from(v.to_bits())).wrapping_mul(0x100_0000_01B3))
+}
+
+/// What to do with a model, from what is on it now (`on`: its drawable's bound, `arch`: its
+/// archetype, `bound`: the bound that archetype holds) and what we put on the game before.
+#[derive(Debug, PartialEq)]
+enum Step {
+    /// Nothing on it: put a new composite on and make its archetype. (A model the game streamed
+    /// out and in again comes back like this, and gets its collision again.)
+    Fresh,
+    /// Ours, this shape, with its archetype: nothing to do.
+    Done,
+    /// Ours, an older shape, with its archetype: a new composite on both.
+    Swap,
+    /// Ours, with no archetype (the maker made none, or the install stopped half way): the
+    /// maker again, with this composite (`Some`) or a new one for a new shape (`None`).
+    Retry(Option<usize>),
+    /// Not ours, or ours and given up on: left as it is.
+    Keep(&'static str),
+}
+
+fn step(published: &[Published], key: u64, generation: u64, on: usize, arch: usize, bound: usize) -> Step {
+    let ours = published.iter().rev().find(|p| p.key == key && p.comp == on && on != 0);
+    match (on, arch, ours) {
+        (0, 0, _) => Step::Fresh,
+        (0, _, _) => Step::Keep("the model's physics is made already: no collision for it this run"),
+        (_, _, None) => Step::Keep("the model has collision of its own: kept"),
+        (_, 0, Some(p)) if p.failed >= MOST_TRIES => Step::Keep("the game made no archetype for it: left alone"),
+        (_, 0, Some(p)) => Step::Retry((p.generation == generation).then_some(p.comp)),
+        (_, _, Some(_)) if bound != on => Step::Keep("its archetype holds a bound not ours: kept"),
+        (_, _, Some(p)) if p.generation == generation => Step::Done,
+        (_, _, Some(_)) => Step::Swap,
+    }
+}
+
+/// Gives the model (`info`, its `drawable`) the collision `pieces`, if it has none of its own:
+/// once per shape on what the model has now, again on a model streamed back in, a new shape for
+/// objects made from then on (the old stays held for the objects that have it). What happened.
 pub(super) fn install(base: usize, key: u64, info: usize, drawable: usize, pieces: &[Piece]) -> Result<String, &'static str> {
     if !ON.load(Ordering::Relaxed) || pieces.is_empty() {
         return Err("off");
-    }
-    let generation = generation(pieces);
-    let mut done = DONE.lock().unwrap_or_else(|e| e.into_inner());
-    let before = done.iter().position(|d| d.key == key);
-    if let Some(d) = before.map(|i| &done[i])
-        && d.generation == generation
-    {
-        return Err(if d.arch == 0 { "the game made no archetype for this shape: not tried again" } else { "done" });
     }
     if !(crate::pool::title() == Some(base) && [&MAKE_ARCHETYPE, &LOCK, &UNLOCK].into_iter().all(holds)) {
         return Err("not this game build: no collision");
@@ -309,106 +388,100 @@ pub(super) fn install(base: usize, key: u64, info: usize, drawable: usize, piece
     if !crate::pool::readable(base + NATIVE_LOCK, 0x20) {
         return Err("not this game build: no collision");
     }
-    let comp = composite(base, pieces).ok_or("no memory for its collision")?.as_ptr() as usize;
+    let generation = generation(pieces);
+    let mut published = PUBLISHED.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: every function was checked against its bytes for this build; the drawable, the
     // model info and the archetype are the title's writable memory (checked), read and written
     // only with the native lock held, as the game's own object setup does.
-    let r = unsafe {
+    unsafe {
         let lock: extern "system" fn(usize) = std::mem::transmute(base + LOCK.rva);
         let unlock: extern "system" fn(usize) = std::mem::transmute(base + UNLOCK.rva);
         let make: extern "system" fn(usize, u32) -> u8 = std::mem::transmute(base + MAKE_ARCHETYPE.rva);
         lock(base + NATIVE_LOCK);
-        let r = put_on(base, before.map(|i| &done[i]), info, slot, comp, make);
+        let r = locked(base, &mut published, key, generation, info, slot, pieces, make);
         unlock(base + NATIVE_LOCK);
         r
-    };
-    let arch = match r {
-        Ok(arch) => arch,
-        // Nothing of ours went on: the composite is only ours, kept (never handed out).
-        Err(Put::Untouched(e)) => return Err(e),
-        Err(Put::NoArchetype) => 0,
-    };
-    let d = Done { key, generation, comp, arch };
-    match before {
-        Some(i) => done[i] = d,
-        None => done.push(d),
     }
-    if arch == 0 {
-        return Err("the game made no archetype for it: collision may not hold the player");
-    }
-    Ok(format!("{} box(es){}", pieces.len(), if before.is_some() { ", a new shape: objects made from now on have it" } else { "" }))
 }
 
-enum Put {
-    /// Nothing written.
-    Untouched(&'static str),
-    /// The bound is on the drawable, but the game made no archetype with it.
-    NoArchetype,
-}
-
-/// With the native lock held: `comp` on the drawable and its archetype, the archetype made if
-/// there is none, and our flags on it. The archetype, with its flags set.
+/// [`install`], with the native lock held.
 ///
 /// # Safety
 /// The native lock held; `slot` (the drawable's +C8) and `info` + 8 writable; `make` the checked
 /// archetype maker.
-unsafe fn put_on(base: usize, before: Option<&Done>, info: usize, slot: usize, comp: usize, make: extern "system" fn(usize, u32) -> u8) -> Result<usize, Put> {
-    let ours = |arch: usize| read::<usize>(arch) == Some(base + ARCHETYPE_VTABLE) && super::hook::writable(arch + 0x20, 0x10);
-    let now = (read::<usize>(slot), read::<usize>(info + 8));
-    match (before, now) {
-        // A new shape where ours is: swap the bound on both (the old stays held for the objects
-        // made with it).
-        (Some(d), (Some(on), Some(arch))) if d.arch != 0 && on == d.comp && arch == d.arch && ours(arch) => {
-            if read::<usize>(arch + 0x20) != Some(d.comp) {
-                return Err(Put::Untouched("its archetype holds a bound not ours: kept"));
+#[allow(clippy::too_many_arguments)]
+unsafe fn locked(
+    base: usize,
+    published: &mut Vec<Published>,
+    key: u64,
+    generation: u64,
+    info: usize,
+    slot: usize,
+    pieces: &[Piece],
+    make: extern "system" fn(usize, u32) -> u8,
+) -> Result<String, &'static str> {
+    let on = read::<usize>(slot).unwrap_or(usize::MAX);
+    let arch = read::<usize>(info + 8).unwrap_or(usize::MAX);
+    let archetype = |a: usize| a != 0 && read::<usize>(a) == Some(base + ARCHETYPE_VTABLE) && super::hook::writable(a + 0x20, 0x10);
+    let bound = if archetype(arch) { read::<usize>(arch + 0x20).unwrap_or(0) } else { 0 };
+    let new = || composite(base, pieces).ok_or("no memory for its collision");
+    let made = |published: &mut Vec<Published>, comp: usize| -> Result<String, &'static str> {
+        // SAFETY: the caller's: under the native lock, writable, the checked maker.
+        unsafe { (slot as *mut usize).write_volatile(comp) };
+        make(info, 1);
+        let a = read::<usize>(info + 8).unwrap_or(0);
+        let held = archetype(a) && read::<usize>(a + 0x20) == Some(comp) && flags(a);
+        match published.iter_mut().rev().find(|p| p.comp == comp) {
+            Some(p) => {
+                p.arch = if held { a } else { 0 };
+                p.failed += u32::from(!held);
             }
-            // SAFETY: the caller's; checked writable just above.
+            None => published.push(Published { key, generation, comp, arch: if held { a } else { 0 }, failed: u32::from(!held) }),
+        }
+        if held { Ok(format!("{} box(es)", pieces.len())) } else { Err("the game made no archetype for it: collision may not hold the player") }
+    };
+    match step(published, key, generation, on, arch, bound) {
+        Step::Done => Err("done"),
+        Step::Keep(why) => Err(why),
+        Step::Fresh | Step::Retry(None) => {
+            let comp = new()?.publish();
+            made(published, comp)
+        }
+        Step::Retry(Some(comp)) => made(published, comp),
+        Step::Swap => {
+            let comp = new()?.publish();
+            // SAFETY: the caller's; the archetype checked writable just above.
             unsafe {
                 (slot as *mut usize).write_volatile(comp);
                 ((arch + 0x20) as *mut usize).write_volatile(comp);
             }
-            flags(arch)
+            let held = flags(arch);
+            published.push(Published { key, generation, comp, arch: if held { arch } else { 0 }, failed: u32::from(!held) });
+            if held { Ok(format!("{} box(es), a new shape: objects made from now on have it", pieces.len())) } else { Err("its flags didn't hold") }
         }
-        // A new shape where the game made no archetype with the old one: try again with it.
-        (Some(d), (Some(on), Some(0))) if d.arch == 0 && on == d.comp => made(base, info, slot, comp, make),
-        (Some(_), _) => Err(Put::Untouched("the model changed since its collision went on: kept")),
-        (None, (Some(0), Some(0))) => made(base, info, slot, comp, make),
-        (None, (Some(0), _)) => Err(Put::Untouched("the model's physics is made already: no collision for it this run")),
-        (None, _) => Err(Put::Untouched("the model has collision of its own: kept")),
     }
-}
-
-/// `comp` on the drawable, then the game's maker for the model; the archetype it made, flagged.
-fn made(base: usize, info: usize, slot: usize, comp: usize, make: extern "system" fn(usize, u32) -> u8) -> Result<usize, Put> {
-    // SAFETY: as [`put_on`]: under the native lock, writable, the checked maker.
-    unsafe { (slot as *mut usize).write_volatile(comp) };
-    make(info, 1);
-    let arch = read::<usize>(info + 8).unwrap_or(0);
-    if arch == 0 || read::<usize>(arch) != Some(base + ARCHETYPE_VTABLE) || read::<usize>(arch + 0x20) != Some(comp) {
-        return Err(Put::NoArchetype);
-    }
-    flags(arch)
 }
 
 /// Our type and include flags on the archetype, read back: without them the player passes through.
-fn flags(arch: usize) -> Result<usize, Put> {
+fn flags(arch: usize) -> bool {
     if !super::hook::writable(arch + 0x28, 8) {
-        return Err(Put::NoArchetype);
+        return false;
     }
     // SAFETY: the archetype's, writable (checked), under the caller's native lock.
     unsafe {
         ((arch + 0x28) as *mut u32).write_volatile(TYPE_FLAGS);
         ((arch + 0x2C) as *mut u32).write_volatile(INCLUDE_FLAGS);
     }
-    if read::<[u32; 2]>(arch + 0x28) != Some([TYPE_FLAGS, INCLUDE_FLAGS]) {
-        return Err(Put::NoArchetype);
-    }
-    Ok(arch)
+    read::<[u32; 2]>(arch + 0x28) == Some([TYPE_FLAGS, INCLUDE_FLAGS])
 }
 
-/// Models given collision so far.
+/// Models with collision on now, by their newest composite.
 pub(super) fn count() -> usize {
-    DONE.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|d| d.arch != 0).count()
+    let published = PUBLISHED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut keys: Vec<u64> = published.iter().filter(|p| p.arch != 0).map(|p| p.key).collect();
+    keys.sort_unstable();
+    keys.dedup();
+    keys.len()
 }
 
 #[cfg(test)]
@@ -517,5 +590,59 @@ mod tests {
         assert!(install(0x1_4000_0000, 1, info, drawable, &p).is_err());
         assert!(model.iter().all(|&v| v == 0));
         assert_eq!(count(), 0);
+    }
+
+    fn record(key: u64, generation: u64, comp: usize, arch: usize, failed: u32) -> Published {
+        Published { key, generation, comp, arch, failed }
+    }
+
+    #[test]
+    fn each_model_state_gets_its_step() {
+        let p = [record(7, 1, 0x100, 0x200, 0), record(7, 2, 0x300, 0, 1), record(7, 3, 0x500, 0, MOST_TRIES)];
+        // Streamed out and back in: nothing on it, whatever we put on the old one.
+        assert_eq!(step(&p, 7, 1, 0, 0, 0), Step::Fresh, "the same shape on a fresh model goes on again");
+        assert_eq!(step(&p, 7, 9, 0, 0, 0), Step::Fresh, "a new shape on a fresh model goes on");
+        assert_eq!(step(&p, 7, 1, 0x100, 0x200, 0x100), Step::Done);
+        assert_eq!(step(&p, 7, 9, 0x100, 0x200, 0x100), Step::Swap);
+        assert_eq!(step(&p, 7, 2, 0x300, 0, 0), Step::Retry(Some(0x300)), "half made: the maker again, same composite");
+        assert_eq!(step(&p, 7, 9, 0x300, 0, 0), Step::Retry(None), "half made, a new shape: a new composite");
+        assert!(matches!(step(&p, 7, 3, 0x500, 0, 0), Step::Keep(_)), "tried enough");
+        assert!(matches!(step(&p, 7, 1, 0x900, 0, 0), Step::Keep(_)), "a bound not ours");
+        assert!(matches!(step(&p, 8, 1, 0x100, 0x200, 0x100), Step::Keep(_)), "ours, but another model's");
+        assert!(matches!(step(&p, 7, 1, 0x100, 0x200, 0x999), Step::Keep(_)), "its archetype holds another bound");
+        assert!(matches!(step(&p, 7, 1, 0, 0x200, 0), Step::Keep(_)), "physics made without us");
+    }
+
+    extern "system" fn makes_nothing(_info: usize, _x: u32) -> u8 {
+        0
+    }
+
+    #[test]
+    fn refusals_give_their_memory_back_and_retries_stop() {
+        // Blocks made and dropped unpublished are given back.
+        for _ in 0..1000 {
+            drop(composite(0x1000, &[Piece { low: [0.; 3], high: [1.; 3] }]).unwrap());
+        }
+        assert!(UNPUBLISHED.load(Ordering::Relaxed) <= 1, "dropped blocks are given back");
+        // A model whose maker makes nothing: one composite on it, tried MOST_TRIES times, then
+        // left alone; a refusal with a bound not ours makes no block at all.
+        let mut model = vec![0usize; 0x40];
+        let (info, slot) = (model.as_mut_ptr() as usize, model.as_mut_ptr() as usize + 0x100);
+        let ps = [Piece { low: [0.; 3], high: [1.; 3] }];
+        let mut published = Vec::new();
+        for _ in 0..MOST_TRIES + 2 {
+            // SAFETY: `model` is ours and writable; no game lock in tests.
+            let r = unsafe { locked(0x1000, &mut published, 5, generation(&ps), info, slot, &ps, makes_nothing) };
+            assert!(r.is_err());
+        }
+        assert_eq!(published.len(), 1, "one composite, retried, never a second");
+        assert_eq!(published[0].failed, MOST_TRIES);
+        let mut other = vec![0usize; 0x40];
+        other[0x20] = 0xDEAD_0000;
+        let (info, slot) = (other.as_mut_ptr() as usize, other.as_mut_ptr() as usize + 0x100);
+        let before = UNPUBLISHED.load(Ordering::Relaxed);
+        // SAFETY: as above.
+        let r = unsafe { locked(0x1000, &mut published, 6, generation(&ps), info, slot, &ps, makes_nothing) };
+        assert!(r.is_err() && published.len() == 1 && UNPUBLISHED.load(Ordering::Relaxed) <= before.max(1));
     }
 }
