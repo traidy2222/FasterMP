@@ -170,7 +170,8 @@ add). Start the resource: the server puts the model on a donor and every player 
 - `--name` sets the model's name (default: the file's name, in `a-z`, `0-9` and `_`).
   `--not-solid` places it for people to walk through, `--distance` sets how far it shows from
   (default 150 m), and `--replace` writes over this model's own files from an earlier run (it
-  never does without).
+  never does without). A run that fails part way puts back what it replaced; one it can't
+  put back is named with the backup file that holds its earlier copy.
 
 ### On a donor you pick
 

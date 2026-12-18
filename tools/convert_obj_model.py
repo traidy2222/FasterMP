@@ -285,27 +285,48 @@ def convert(obj_text, name, up="y", scale=1.0, keep_origin=False, flip=False):
     return text, report
 
 
+class Unrestored(OSError):
+    """A rollback could not put a file back: its copy is kept, named in the message."""
+
+
 def publish(outputs, replaceable):
-    """Writes every file of `outputs` ({path: text}) or none. Each is staged beside its place
-    first. A path in `replaceable` that is there is set aside and put back if any later step
-    fails; every other path is created only if it is still not there (checked as it is made),
-    so nothing appearing since the caller looked is written over."""
+    """Writes every file of `outputs` ({path: text}), or undoes what it wrote. Each is staged
+    beside its place first (a new `.part` name). A path in `replaceable` that is there is moved
+    to a new backup name (`.old-<n>`, never one that is there: a backup from an earlier run is
+    left alone) and moved back if any later step fails; every other path is created only if it is
+    still not there, so nothing appearing since the caller looked is written over.
+
+    This is a rollback, not one atomic step: a crash part way leaves the backups beside their
+    files. A file that can't be put back raises Unrestored naming its backup."""
+    def fresh(path, tag):
+        for n in range(1000):
+            p = path.with_name(f"{path.name}.{tag}" + (f"-{n}" if n else ""))
+            try:
+                return p, open(p, "x", encoding="utf-8")
+            except FileExistsError:
+                continue
+        raise Refused(f"no free {tag} name beside {path}")
+
     staged, done = [], []
     try:
         for path, body in outputs.items():
             path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_name(path.name + ".part")
-            with open(tmp, "x", encoding="utf-8") as f:
-                f.write(body)
+            tmp, f = fresh(path, "part")
             staged.append((tmp, path))
+            with f:
+                f.write(body)
         for tmp, path in staged:
             if path in replaceable:
-                old = path.with_name(path.name + ".old")
+                old = None
                 if path.exists():
-                    os.replace(path, old)
-                    done.append((path, old))
-                else:
-                    done.append((path, None))
+                    old, f = fresh(path, "old")
+                    f.close()
+                    try:
+                        os.replace(path, old)
+                    except OSError:
+                        old.unlink(missing_ok=True)
+                        raise
+                done.append((path, old))
                 os.replace(tmp, path)
             else:
                 try:
@@ -316,17 +337,21 @@ def publish(outputs, replaceable):
                 with f:
                     f.write(outputs[path])
                 tmp.unlink()
-    except BaseException:
-        # Back as it was: ours taken out, set-aside files put back, staging gone.
+    except BaseException as e:
+        # Back as it was: ours taken out, backups moved back, staging gone.
+        lost = []
         for path, old in reversed(done):
             try:
-                path.unlink(missing_ok=True)
                 if old is not None:
                     os.replace(old, path)
-            except OSError:
-                pass
+                else:
+                    path.unlink(missing_ok=True)
+            except OSError as why:
+                lost.append(f"{path} (its earlier copy is {old})" if old else f"{path} ({why})")
         for tmp, _ in staged:
             tmp.unlink(missing_ok=True)
+        if lost:
+            raise Unrestored(f"{e}; and these could not be put back: " + "; ".join(lost)) from e
         raise
     for _, old in done:
         if old is not None:

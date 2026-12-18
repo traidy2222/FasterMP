@@ -190,6 +190,40 @@ class Convert(unittest.TestCase):
             self.assertEqual((model.read_text(), map_.read_text(), toml.read_text()), ("new model", "new map", "t"))
             self.assertEqual(sorted(p.name for p in res.rglob("*") if p.is_file()), ["a.map.json", "a.model.json", "resource.toml"])
 
+    def test_backups_from_before_are_kept_and_a_failed_restore_is_named(self):
+        from unittest import mock
+        publish, Unrestored = tool["publish"], tool["Unrestored"]
+        with tempfile.TemporaryDirectory() as d:
+            res = Path(d)
+            model, map_ = res / "a.model.json", res / "a.map.json"
+            model.write_text("old model")
+            map_.write_text("old map")
+            # Left by an earlier run: never written over nor deleted.
+            for leftover in ("a.model.json.old", "a.model.json.part"):
+                (res / leftover).write_text("recovery")
+            publish({model: "new model"}, replaceable={model})
+            self.assertEqual(model.read_text(), "new model")
+            self.assertEqual(sorted(p.name for p in res.iterdir()),
+                             ["a.map.json", "a.model.json", "a.model.json.old", "a.model.json.part"])
+            self.assertEqual((res / "a.model.json.old").read_text(), "recovery")
+            # The map's move fails, then the model can't be put back: the error names its backup,
+            # and that backup holds the earlier model.
+            real = os.replace
+
+            def broken(src, dst):
+                if str(src).endswith(".part") and str(dst).endswith("a.map.json"):
+                    raise PermissionError("locked")
+                if "a.model.json.old-" in str(src):
+                    raise PermissionError("in use")
+                return real(src, dst)
+
+            with mock.patch("os.replace", side_effect=broken), self.assertRaises(Unrestored) as e:
+                publish({model: "newer model", map_: "new map"}, replaceable={model, map_})
+            backup = next(p for p in res.iterdir() if p.name.startswith("a.model.json.old-"))
+            self.assertIn(str(backup), str(e.exception))
+            self.assertEqual(backup.read_text(), "new model")
+            self.assertEqual(map_.read_text(), "old map")
+
 
 if __name__ == "__main__":
     unittest.main()
