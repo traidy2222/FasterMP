@@ -521,7 +521,7 @@ Without `resource.toml`, the loader looks for `fxmanifest.lua` then `__resource.
 | `ui_page` | First entry, local HTML only. | `ui_page "ui/index.html"` |
 | `export` | Client global callable within this resource. | `export "count"` |
 | `server_export` | Server counterpart, same restriction. | `server_export "count"` |
-| `dependency` | Diagnostic only. Plural `dependencies` is read as `dependencie`. | `dependency "other"` |
+| `dependency` | Startup order (started before dependents when autostarted); notes when missing. Plural `dependencies` normalizes to `dependency`. | `dependency "other"` |
 
 ## Compatibility events
 

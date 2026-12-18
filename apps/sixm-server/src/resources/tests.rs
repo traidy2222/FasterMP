@@ -1294,7 +1294,7 @@ fn a_fivem_folder_becomes_a_bundle_without_its_server_code() {
     assert!(b.files.contains_key("locale.json") && b.files.contains_key("ui/img/a.png"));
     assert!(!b.files.contains_key("server.lua"), "{:?}", b.files.keys());
     let notes = fx.notes.join("\n");
-    for n in ["@other/lib.lua", "client/*.lua", "other: exports"] {
+    for n in ["@other/lib.lua", "client/*.lua", "depends on other"] {
         assert!(notes.contains(n), "{n} in {notes}");
     }
     let (page, assets) = sixm_script::nui::unpack(&b.files, &b.scripts).unwrap().unwrap();
@@ -2915,6 +2915,70 @@ fn resources_call_each_other_while_they_run() {
         "{:?}",
         lines.lock().unwrap()
     );
+    drop((r, server));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn start_order_respects_dependencies_ties_and_cycles() {
+    let entries = vec![
+        ("app_jobs".into(), true, vec!["z_core".into(), "oxmysql".into()]),
+        ("late_off".into(), false, vec![]),
+        ("mid_ui".into(), true, vec!["z_core".into(), "late_off".into()]),
+        ("z_core".into(), true, vec![]),
+    ];
+    let (order, warnings) = start_order(&entries);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(order, ["z_core", "app_jobs", "mid_ui"]);
+
+    let cyclic = vec![
+        ("a".into(), true, vec!["b".into()]),
+        ("b".into(), true, vec!["a".into()]),
+        ("c".into(), true, vec![]),
+    ];
+    let (order, warnings) = start_order(&cyclic);
+    assert_eq!(order, ["c", "a", "b"]);
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].contains("a, b"), "{warnings:?}");
+}
+
+#[test]
+fn autostart_runs_dependencies_before_dependents() {
+    let root = std::env::temp_dir().join(format!("sixm-deps-order-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let write = |name: &str, manifest: &str, file: &str, body: &str| {
+        let dir = root.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("fxmanifest.lua"), manifest).unwrap();
+        std::fs::write(dir.join(file), body).unwrap();
+    };
+    write(
+        "app_jobs",
+        "fx_version 'cerulean'\ngame 'gta5'\ndependencies { 'z_core', 'oxmysql' }\nserver_script 's.lua'\n",
+        "s.lua",
+        "local v = exports.z_core:version()\nRegisterCommand('dep_ver', function() print('DEP:' .. v) end)",
+    );
+    write(
+        "z_core",
+        "fx_version 'cerulean'\ngame 'gta5'\nserver_script 's.lua'\n",
+        "s.lua",
+        "exports('version', function() return 'core-9' end)",
+    );
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let options = ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), max_players: 4, ..Default::default() };
+    let server = rt.block_on(start(options, |_| {})).unwrap();
+    let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let l = lines.clone();
+    let r = Resources::start(&server, root.clone(), Admins::default(), move |line| l.lock().unwrap().push(line));
+    until("both start", || {
+        lines.lock().unwrap().iter().any(|l| l.starts_with("app_jobs ") && l.contains("started"))
+    });
+    lines.lock().unwrap().clear();
+    r.console("dep_ver");
+    let out = lines.lock().unwrap().join("\n");
+    assert!(out.contains("DEP:core-9"), "{out}");
+
     drop((r, server));
     let _ = std::fs::remove_dir_all(root);
 }

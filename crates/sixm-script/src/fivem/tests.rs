@@ -135,6 +135,8 @@ fn a_manifest_is_read_in_order() {
     assert_eq!(m.scripts("server"), ["config.lua", "s.lua"]);
     assert_eq!(m.info("server").exports, ["Lock"]);
     assert_eq!(m.info("client").exports, ["One", "Two"]);
+    let deps = Manifest::read("dependencies { 'core', 'oxmysql' }\ndependency 'extra'").unwrap();
+    assert_eq!(deps.list("dependency"), ["core", "oxmysql", "extra"]);
     assert!(Manifest::read("while true do end").unwrap_err().contains("took longer"));
     assert!(Manifest::read("this is not lua").is_err());
 }
