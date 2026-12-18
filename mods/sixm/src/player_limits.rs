@@ -83,7 +83,7 @@ pub fn apply(m: &Mod, entity: Guid, drain: Option<f32>, no_focus: bool) {
         let actual = ped::get_stamina_depletion_multiplier(m, entity);
         let enabled = [0, 1].map(|slot| player::is_special_ability_enabled(m, entity, slot));
         let active = [0, 1].map(|slot| player::is_special_ability_active(m, entity, slot));
-        m.log(&format!("empty world: stamina drain requested={drain} actual={actual:?}, abilities enabled={enabled:?} active={active:?}"));
+        m.log(&format!("stamina drain requested={drain} actual={actual:?}, abilities enabled={enabled:?} active={active:?}"));
         limits.reported = Some(drain);
     }
 }

@@ -108,7 +108,7 @@ hide_map_tabs = false
 | `block_weapon_wheel` | Blocks the weapon wheel control. Off, the wheel shows the weapons the player has. |
 | `block_phone` | Blocks the stock phone control. |
 | `block_shops` | Blocks the stock shop interaction script. |
-| `unlimited_stamina` | Stamina never runs out and its HUD bar is hidden. Resources can set a drain with `SetStaminaDrainMultiplier`. Off, stamina is the game's own and that setting does nothing. |
+| `unlimited_stamina` | Stamina never runs out and its HUD bar is hidden. Resources can set a drain with `SetStaminaDrainMultiplier`. Off, stamina is the game's own until a resource sets a drain. |
 | `disable_focus` | Turns off focus (the player's special ability) and hides its HUD bar. |
 | `unlock_doors` | Registered doors default to unlocked. Off, only doors a resource set with `SixM.SetDoorLocked` or `SixM.SetDoorOpen` change. |
 

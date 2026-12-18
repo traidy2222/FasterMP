@@ -1577,21 +1577,42 @@ fn set_health_keeps_the_cap_or_sets_nothing() {
     assert_eq!(capped_health(0, None), None);
 }
 
+/// The stamina drain to hold: a script's own on any server, else never
+/// tiring in an empty world that keeps `unlimited_stamina`, else the game's.
+fn stamina_target(empty_default: bool, script: Option<f32>) -> Option<f32> {
+    script.or(empty_default.then_some(0.0))
+}
+
+#[cfg(test)]
+#[test]
+fn a_script_stamina_drain_applies_on_any_server() {
+    // A normal server: the game's own stamina until a script asks.
+    assert_eq!(stamina_target(false, None), None);
+    assert_eq!(stamina_target(false, Some(0.0)), Some(0.0));
+    assert_eq!(stamina_target(false, Some(0.5)), Some(0.5));
+    // An empty world keeps its default, and a script still changes it.
+    assert_eq!(stamina_target(true, None), Some(0.0));
+    assert_eq!(stamina_target(true, Some(2.0)), Some(2.0));
+}
+
 /// Every tick while connected: deaths, respawns, the world.
 pub fn tick(m: &Mod, client: &Client, view: &View, wanted: &mut crate::wanted::Sharing) -> Option<Guid> {
     use larp_net::proto::EmptyParts as P;
     let empty = crate::net::empty_world(view) && crate::story::free(m);
     let part = |bit| empty && crate::net::empty_part(view, bit);
     crate::door_probe::tick(m, empty, part(P::UNLOCK_DOORS));
-    let stamina = part(P::UNLIMITED_STAMINA);
     let no_focus = part(P::DISABLE_FOCUS);
-    let drain = stamina.then(crate::resources::stamina_drain);
+    let drain = stamina_target(
+        part(P::UNLIMITED_STAMINA),
+        crate::resources::stamina_drain(),
+    );
+    let stamina = drain.is_some();
     crate::money_hud::update(m, crate::money_hud::Parts {
         cash: part(P::HIDE_CASH),
         tabs: part(P::HIDE_MAP_TABS),
         feeds: part(P::HIDE_STORY_FEEDS),
         focus: no_focus,
-        unlimited: drain == Some(0.0),
+        unlimited: part(P::UNLIMITED_STAMINA) && drain == Some(0.0),
     });
     // The title uses the same mapped controls for keyboard and gamepad.
     const OPEN_WHEEL: u32 = 0xAC4B_D4F1;

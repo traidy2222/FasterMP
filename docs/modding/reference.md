@@ -339,7 +339,7 @@ Keys (case-insensitive): ASCII letters and digits, f1–f12, enter/return, escap
 
 | Function | Arguments | Result and limits | Example |
 | --- | --- | --- | --- |
-| `SetStaminaDrainMultiplier` | `multiplier` | A finite nonnegative number, or nil to release the resource's override. Applies in empty worlds that keep `unlimited_stamina` on. The first active resource by name with an override wins. | `SetStaminaDrainMultiplier(0.5)` |
+| `SetStaminaDrainMultiplier` | `multiplier` | A finite nonnegative number, or nil to release the resource's override. Client. Applies on any server: stamina stays the game's own until a script sets a multiplier. In an empty world that keeps `unlimited_stamina` on, stamina never runs out by default and a multiplier changes that. The first active resource by name with an override wins. Safe to call every frame: it only stores the number, and the game is touched when it changes. Given back when the resource stops. | `SetStaminaDrainMultiplier(0.5)` |
 
 ### Resource-specific bindings
 

@@ -2201,7 +2201,7 @@ fn stamina_override_is_local_to_the_vm_and_releasable() {
 }
 
 // Only live VMs participate. Stopping a script releases its override.
-pub(crate) fn stamina_drain() -> f32 {
+pub(crate) fn stamina_drain() -> Option<f32> {
     with_rt(|rt| {
         rt.running
             .values()
@@ -2212,7 +2212,6 @@ pub(crate) fn stamina_drain() -> f32 {
                     .app_data_ref::<StaminaDrain>()
                     .map(|rate| rate.0)
             })
-            .unwrap_or(0.0)
     })
 }
 
