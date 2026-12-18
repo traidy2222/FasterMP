@@ -1333,11 +1333,74 @@ struct LocalWeather {
     /// (no segment) weather, and when the guard last looked.
     guarded: Option<crate::weather_guard::Target>,
     guard_at: Option<Instant>,
+    /// The guard's own selector -> key map, apart from `aliases`: a key is
+    /// proven only after two separate reads, each right after FasterMP set
+    /// that selector itself, agree (and no other selector holds it). One read
+    /// that another mod's weather won is never used.
+    proven: [Proof; 9],
+}
+
+/// The guard's target when a check may run: the setting on, a server weather
+/// kept, and the timer due. Nothing reads, resolves or sets the weather otherwise.
+fn guard_due(on: bool, guarded: Option<crate::weather_guard::Target>, at: Option<Instant>) -> Option<crate::weather_guard::Target> {
+    if !on { return None; }
+    guarded.filter(|t| at.is_none_or(|at| at.elapsed() >= t.interval()))
+}
+
+#[test]
+fn weather_guard_alias_from_a_wrong_read_is_not_used() {
+    // Our set of A was overwritten: the read is another mod's B. One read proves nothing.
+    let mut p = Proof::EMPTY;
+    p.learn(Some(0xB), false);
+    assert_eq!(p.proven(), None);
+    // The next read is A: the B guess is dropped, A must agree twice.
+    p.learn(Some(0xA), false);
+    assert_eq!(p.proven(), None);
+    p.learn(Some(0xA), false);
+    assert_eq!(p.proven(), Some(0xA));
+    // A key another selector holds is never taken; a failed read resets.
+    let mut q = Proof::EMPTY;
+    q.learn(Some(0xA), true);
+    q.learn(Some(0xA), true);
+    assert_eq!(q.proven(), None);
+    q.learn(Some(0xC), false);
+    q.learn(None, false);
+    assert_eq!(q, Proof::EMPTY);
+}
+
+#[test]
+fn weather_guard_off_or_not_due_resolves_nothing() {
+    let t = crate::weather_guard::Target::new(7);
+    // Off: never a check, so guard_check (resolve + set) is never reached.
+    assert_eq!(guard_due(false, Some(t), None), None);
+    assert_eq!(guard_due(false, Some(t), Some(Instant::now() - Duration::from_secs(60))), None);
+    // On but the timer isn't due: nothing either.
+    assert_eq!(guard_due(true, Some(t), Some(Instant::now())), None);
+    assert_eq!(guard_due(true, None, None), None);
+    // On and due.
+    assert_eq!(guard_due(true, Some(t), None), Some(t));
+}
+
+/// Proof of one selector's canonical key for the weather guard.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Proof { key: Option<u32>, agree: u8 }
+
+impl Proof {
+    const EMPTY: Self = Self { key: None, agree: 0 };
+    fn proven(&self) -> Option<u32> { self.key.filter(|_| self.agree >= 2) }
+    /// Takes one read made right after our own set of the selector.
+    fn learn(&mut self, read: Option<u32>, taken_elsewhere: bool) {
+        match read {
+            Some(k) if !taken_elsewhere && self.key == Some(k) => self.agree = self.agree.saturating_add(1),
+            Some(k) if !taken_elsewhere => *self = Self { key: Some(k), agree: 1 },
+            _ => *self = Self::EMPTY,
+        }
+    }
 }
 
 impl LocalWeather {
     const EMPTY: Self = Self { key: None, canonical: None, aliases: [None; 9], applied_at: None, fallback: false, owns: false,
-        last_type: None, wanted: 0.0, observed: None, offset: 0, guarded: None, guard_at: None };
+        last_type: None, wanted: 0.0, observed: None, offset: 0, guarded: None, guard_at: None, proven: [Proof::EMPTY; 9] };
 
     fn release(&mut self) -> bool {
         let owned = self.owns;
@@ -1354,11 +1417,19 @@ impl LocalWeather {
     }
 
     /// Whether a read-back pair is the plain weather `selector`, by the same
-    /// canonical-key comparison the segment path uses (`weather_agrees`). A
-    /// selector with no known key can't be checked: any readable pair counts.
-    fn guard_check(&mut self, m: &Mod, selector: u32) -> impl Fn((u32,u32)) -> bool + use<> {
-        let want = self.endpoint(m, selector).map(|k| (k, k));
-        move |(a,b)| want.is_none() || weather_agrees(want, 1.0, true, Some((a,b,1.0)))
+    /// canonical-key comparison the segment path uses (`weather_agrees`), with
+    /// a proven key only. Without one the guard waits (`None`) and makes one
+    /// more proof read; it never checks against a key that may have been
+    /// learned from another mod's weather. Call only when the guard is on and due.
+    fn guard_check(&mut self, m: &Mod, selector: u32) -> Option<impl Fn((u32,u32)) -> bool + use<>> {
+        let i = world::weather_index(selector)?;
+        if self.proven[i].proven().is_none() {
+            let read = world::weather_key(m, selector);
+            let elsewhere = read.is_some_and(|k| self.proven.iter().enumerate().any(|(j,p)| j != i && p.key == Some(k)));
+            self.proven[i].learn(read, elsewhere);
+        }
+        let want = self.proven[i].proven()?;
+        Some(move |(a,b)| weather_agrees(Some((want, want)), 1.0, true, Some((a,b,1.0))))
     }
 
     fn apply(&mut self, m: &Mod, w: World, offset: i64) {
@@ -1371,24 +1442,27 @@ impl LocalWeather {
         let Some(s) = w.weather_segment.filter(|s| s.from != 0 && s.to == w.weather) else {
             if self.key.is_some() || self.last_type != Some(w.weather) {
                 world::set_weather(m, w.weather);
-                let mut t = crate::weather_guard::Target::new(w.weather);
-                let is_target = self.guard_check(m, w.weather);
-                t.read_back(world::weather_pair(m).map(|(a,b,_)| (a,b)), is_target);
-                self.guarded = Some(t);
+                self.guarded = Some(crate::weather_guard::Target::new(w.weather));
+                self.guard_at = None;
+            } else if let Some(t) = guard_due(crate::weather_guard::on(), self.guarded, self.guard_at) {
+                // Weather guard: on and due only; nothing is read, resolved or
+                // set before both checks. Another mod changed the weather, or
+                // the read after our last set failed: put the server's back.
                 self.guard_at = Some(Instant::now());
-            } else if let Some(is_target) = self.guarded.is_some().then(|| self.guard_check(m, w.weather))
-                && let Some(t) = self.guarded.as_mut()
-                .filter(|t| self.guard_at.is_none_or(|at| at.elapsed() >= t.interval())) {
-                // Weather guard: another mod changed the weather, or the read
-                // after our last set failed; put the server's weather back.
-                self.guard_at = Some(Instant::now());
+                let Some(is_target) = self.guard_check(m, w.weather) else {
+                    self.last_type = Some(w.weather);
+                    return; // no proven key yet: wait, no confirm, no reapply
+                };
+                let mut t = t;
                 let now = world::weather_pair(m).map(|(a,b,_)| (a,b));
-                if crate::weather_guard::decide(Some(&*t), now, crate::weather_guard::on())
-                    == crate::weather_guard::Step::Reapply {
+                if t.seen.is_none() && now.is_some_and(&is_target) {
+                    t.read_back(now, &is_target); // our set holds: verified
+                } else if crate::weather_guard::decide(Some(&t), now, true) == crate::weather_guard::Step::Reapply {
                     m.log(&format!("weather guard: read {now:x?}, set {:08x} again", w.weather));
                     world::set_weather(m, w.weather);
-                    t.read_back(world::weather_pair(m).map(|(a,b,_)| (a,b)), is_target);
+                    t.read_back(world::weather_pair(m).map(|(a,b,_)| (a,b)), &is_target);
                 }
+                self.guarded = Some(t);
             }
             self.key = None;
             self.last_type = Some(w.weather);
