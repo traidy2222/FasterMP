@@ -303,14 +303,22 @@ def bake(folder, cell=200.0, drop_unused=False):
 def write(folder, out, results):
     """All the resources built in one staging folder beside `out`, then published with one rename:
     `out` appears whole or not at all."""
-    out = Path(os.path.abspath(out))
-    if out.exists() or out.is_symlink():
-        raise Refused(f"{out} exists: name a new output folder")
-    out.parent.mkdir(parents=True, exist_ok=True)
-    stage = Path(tempfile.mkdtemp(prefix=f".{out.name}.bake-", dir=out.parent))
+    folder = folder.resolve(strict=True)
+    resource_name = folder.name
+    requested = Path(os.path.abspath(out))
+    parent = requested.parent.resolve()
+    out = requested.resolve()
+    if out.is_relative_to(folder) or parent.is_relative_to(folder) or folder.is_relative_to(out):
+        raise Refused("output and staging must be separate from the source resource tree")
+    if requested.is_symlink() or out.exists():
+        raise Refused("output already exists: name a new output folder")
+    # Stage only under the canonical parent validated above. mkdtemp creates
+    # a new directory, so this sibling cannot be an existing source ancestor.
+    parent.mkdir(parents=True, exist_ok=True)
+    stage = Path(tempfile.mkdtemp(prefix=f".{out.name}.bake-", dir=parent))
     try:
         for suffix, mtext, files in results:
-            s = stage / (folder.name + suffix)
+            s = stage / (resource_name + suffix)
             if suffix == "":
                 check_tree(folder)
                 shutil.copytree(folder, s, symlinks=False, ignore=shutil.ignore_patterns("*.model.json", "*.map.json"))

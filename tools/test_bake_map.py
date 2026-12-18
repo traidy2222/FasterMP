@@ -163,6 +163,51 @@ class Bake(unittest.TestCase):
             self.assertEqual(main([str(r), str(out)]), 1)  # never over an earlier result
 
 
+class OutputSeparation(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(dir=os.environ.get("SIXM_BAKE_TEST_TMP"))
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.source = resource(self.root, [obj("tri", [0, 0, 0])])
+        self.results, _ = bake(self.source, 200)
+
+    def refused_without_writing(self, out):
+        before = sorted(p.relative_to(self.root) for p in self.root.rglob("*"))
+        with self.assertRaisesRegex(tool["Refused"], "separate from the source"):
+            tool["write"](self.source, out, self.results)
+        self.assertEqual(sorted(p.relative_to(self.root) for p in self.root.rglob("*")), before)
+
+    def test_output_parent_inside_source_is_rejected_before_mkdir(self):
+        self.refused_without_writing(self.source / "missing-parent" / "out")
+
+    def test_output_is_the_source(self):
+        self.refused_without_writing(self.source)
+
+    def test_source_is_inside_output(self):
+        self.refused_without_writing(self.source.parent)
+
+    def test_linked_output_parent_inside_source(self):
+        link = self.root / "link"
+        try:
+            link.symlink_to(self.source, target_is_directory=True)
+        except OSError:
+            if os.name != "nt":
+                self.skipTest("directory links unavailable")
+            import _winapi
+            try:
+                _winapi.CreateJunction(str(self.source), str(link))
+            except (AttributeError, OSError):
+                self.skipTest("directory links and junctions unavailable")
+        self.refused_without_writing(link / "out")
+        self.assertFalse((self.source / "out").exists())
+
+    def test_sibling_output_still_publishes(self):
+        out = self.root / "out"
+        tool["write"](self.source, out, self.results)
+        self.assertTrue((out / "res" / "resource.toml").is_file())
+        self.assertFalse(list(self.root.glob(".out.bake-*")))
+
+
 class ReviewPoints(unittest.TestCase):
     def test_copies_far_apart_in_height_split_so_every_corner_is_in_reach(self):
         with tempfile.TemporaryDirectory() as d:
