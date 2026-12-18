@@ -22,6 +22,9 @@ const MOST_CLUSTERS: usize = 2048;
 const MOST_START: usize = 65_535;
 /// The most neighbours a growing cluster weighs at once: each step's work stays bounded.
 const MOST_NEAR: usize = 256;
+/// The most of a corner's triangles looked at past its taken ones when it joins a cluster: a
+/// corner of thousands of triangles (a fan's middle) costs no more than an ordinary one.
+const MOST_LOOKED: usize = 4 * MOST_NEAR;
 
 /// A part cut into clusters: which part corner each slot is, and each cluster's triangles as
 /// slots local to it. Made once from the part alone.
@@ -116,6 +119,9 @@ pub(super) fn plan(p: &Part) -> R<Plan> {
     let mut in_cluster = vec![0u32; p.corners.len()];
     let mut slot_of = vec![0u8; p.corners.len()];
     let mut queued = vec![0u32; p.triangles.len()];
+    // Per corner: how many of its triangles from the start are taken (taken stays taken), so
+    // none is looked at twice for that.
+    let mut from = vec![0u32; p.corners.len()];
     let mut plan = Plan::default();
     let mut near: Vec<u32> = Vec::new();
     let mut seed = 0;
@@ -149,8 +155,17 @@ pub(super) fn plan(p: &Part) -> R<Plan> {
                     corners += 1;
                     let q = p.corners[i].position;
                     (0..3).for_each(|k| sum[k] += f64::from(q[k]));
-                    for &m in &at[i] {
-                        if !taken[m as usize] && queued[m as usize] != cluster && near.len() < MOST_NEAR {
+                    let list = &at[i];
+                    let mut c = from[i] as usize;
+                    while c < list.len() && taken[list[c] as usize] {
+                        c += 1;
+                    }
+                    from[i] = c as u32;
+                    for &m in list[c..].iter().take(MOST_LOOKED) {
+                        if near.len() >= MOST_NEAR {
+                            break;
+                        }
+                        if !taken[m as usize] && queued[m as usize] != cluster {
                             queued[m as usize] = cluster;
                             near.push(m);
                         }
@@ -181,8 +196,14 @@ pub(super) fn plan(p: &Part) -> R<Plan> {
                 .map(|&m| (new_in(&in_cluster, &p.triangles[m as usize]), away(&p.triangles[m as usize]), m))
                 .filter(|&(new, d, _)| new <= room && d.is_finite())
                 .min_by(|a, b| (a.0, a.1, a.2).partial_cmp(&(b.0, b.1, b.2)).unwrap_or(std::cmp::Ordering::Equal))
-                .map(|(_, _, m)| m as usize)
-                .or_else(|| (seed..taken.len()).find(|&m| !taken[m]).filter(|&m| new_in(&in_cluster, &p.triangles[m]) <= room));
+                .map(|(_, _, m)| m as usize);
+            if next.is_none() {
+                // The first free triangle: `seed` only moves on, past ones taken for good.
+                while seed < taken.len() && taken[seed] {
+                    seed += 1;
+                }
+                next = (seed < taken.len() && new_in(&in_cluster, &p.triangles[seed]) <= room).then_some(seed);
+            }
         }
         plan.close(first, faces);
     }
@@ -603,6 +624,35 @@ mod tests {
         own.sort_unstable();
         assert_eq!(back, own);
         assert_eq!(plan.counts(), [plan.clusters.len() as u32, 7200, plan.slots.len() as u32]);
+    }
+
+    #[test]
+    fn a_fan_of_sixty_thousand_triangles_on_one_corner_plans_whole() {
+        // One corner in every triangle: its list is looked at past its taken triangles once, and
+        // at most MOST_LOOKED of the rest per cluster, never all 60,000 again.
+        let n = 60_000u32;
+        let mut corners = vec![Corner { position: [0., 0., 0.5], normal: [0., 0., 1.], rgba: [255; 4] }];
+        for i in 0..=n {
+            let a = i as f32 / n as f32 * std::f32::consts::TAU;
+            corners.push(Corner { position: [a.cos(), a.sin(), 0.5], normal: [0., 0., 1.], rgba: [255; 4] });
+        }
+        let triangles: Vec<[u32; 3]> = (1..=n).map(|i| [0, i, i + 1]).collect();
+        let p = Part { target: box_stock().target, corners, triangles };
+        let t = std::time::Instant::now();
+        let plan = plan(&p).unwrap();
+        let took = t.elapsed();
+        let (mut vi, mut ti, mut back) = (0, 0, Vec::new());
+        for &(nv, nt) in &plan.clusters {
+            assert!((4..=126).contains(&nv) && (1..=76).contains(&nt));
+            back.extend(plan.faces[ti..ti + nt].iter().map(|f| f.map(|l| plan.slots[vi + l as usize])));
+            vi += nv;
+            ti += nt;
+        }
+        let mut own = p.triangles.clone();
+        back.sort_unstable();
+        own.sort_unstable();
+        assert_eq!(back, own, "every triangle once");
+        assert!(took.as_secs() < 20, "planning took {took:?}");
     }
 
     #[test]

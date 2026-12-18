@@ -47,7 +47,7 @@ pub mod tls;
 
 /// The FasterMP build shipped with this server and its bot, not the wire version.
 /// Keep in step with the mod's update::BUILD (checked by the mod's tests).
-pub const BUILD: u32 = 194;
+pub const BUILD: u32 = 195;
 
 pub use client::{Client, Event, Farewell, HISTORY, View};
 pub use identity::Identity;
@@ -921,6 +921,50 @@ mod tests {
             got.len() >= n
         });
         got
+    }
+
+    /// Each listener hears a frame as the channel that carried it to them: over the radio,
+    /// over the phone, or plain for those only near. A game from before
+    /// [`world::VOICE_EFFECTS`] hears the same frames, plain.
+    #[test]
+    fn a_listener_hears_a_frame_as_the_channel_that_carried_it() {
+        use proto::VoiceEffect::{Phone as OverPhone, Radio as OverRadio};
+        use server::VoiceHow::{Phone, Radio};
+        let (_rt, server, addr) = serve();
+        let handle = server.handle();
+        handle.set_voice_policy(server::VoicePolicy::new(8.0, 30.0, 60.0));
+        let ((a_client, a), (near, _), (net, n), (call, c)) = (
+            place(&addr, &handle, "a", 0.0),
+            place(&addr, &handle, "near a", 10.0),
+            place(&addr, &handle, "on the net", 100.0),
+            place(&addr, &handle, "on the call", 200.0),
+        );
+        let old = Client::connect_without_voice_effects(&addr, "old", Identity::generate().unwrap()).unwrap();
+        let o = id_of(&old);
+        old.send_state(PlayerState { seq: 1, pos: [300.0, 0.0, 0.0], ..PlayerState::default() });
+        until(|| handle.player(o).is_some_and(|p| p.1.is_some()));
+        assert!(handle.join_voice_channel_as(a, 1, Radio) && handle.join_voice_channel_as(n, 1, Radio));
+        assert!(handle.join_voice_channel_as(a, 2, Phone) && handle.join_voice_channel_as(c, 2, Phone));
+        assert!(handle.join_voice_channel_as(o, 2, Phone));
+        let heard = |cl: &Client, n: usize| {
+            let mut got = Vec::new();
+            until(|| {
+                got.extend(cl.take_voice().into_iter().map(|v| (v.1, v.4)));
+                got.len() >= n
+            });
+            got
+        };
+        a_client.send_voice(1, vec![1]);
+        a_client.send_voice_radio(2, vec![2]);
+        assert_eq!(heard(&near, 2), [(1, None), (2, None)], "near only: plain");
+        assert_eq!(heard(&net, 1), [(2, Some(OverRadio))]);
+        assert_eq!(heard(&call, 2), [(1, Some(OverPhone)), (2, Some(OverPhone))], "a call hears without the key");
+        assert_eq!(heard(&old, 2), [(1, None), (2, None)], "an older game on the call hears it plain");
+        // The call hears its other members over the phone too, whatever their word on other channels.
+        call.send_voice(3, vec![3]);
+        assert_eq!(heard(&a_client, 1), [(3, Some(OverPhone))]);
+        assert_eq!(heard(&old, 1), [(3, None)]);
+        assert!(net.take_voice().is_empty() && near.take_voice().is_empty());
     }
 
     /// A radio channel carries a frame sent with the Radio key held and no
@@ -2718,7 +2762,7 @@ mod tests {
         let legacy = Client::connect_with_mod_bits(&addr, "legacy-off", Identity::generate().unwrap(), Some(legacy_offer)).unwrap();
         let lv = wait_for(&legacy, |v| v.id.is_some());
         assert_eq!(lv.mod_bits & world::SHARED_WANTED, 0, "legacy game keeps the police away");
-        assert_eq!(lv.mod_bits, world::SHOVE | world::COMPACT_POSE | world::COMPACT_STATE | world::CAR_LOOKS | world::LARGE_LOOKS | world::COMPACT_VOICE | world::RADIO_VOICE | world::RADIO2_VOICE | world::EMPTY_WORLD | world::STATION_AUDIO | world::PHONE_HELD | world::LOCAL_POPULATION | world::GRAPPLE | world::GRAPPLE_RENEW | world::GESTURES | world::GESTURE_READY | world::BIG_BUNDLES, "the other features stay");
+        assert_eq!(lv.mod_bits, world::SHOVE | world::COMPACT_POSE | world::COMPACT_STATE | world::CAR_LOOKS | world::LARGE_LOOKS | world::COMPACT_VOICE | world::RADIO_VOICE | world::RADIO2_VOICE | world::EMPTY_WORLD | world::STATION_AUDIO | world::PHONE_HELD | world::LOCAL_POPULATION | world::GRAPPLE | world::GRAPPLE_RENEW | world::GESTURES | world::GESTURE_READY | world::VOICE_EFFECTS | world::BIG_BUNDLES, "the other features stay");
 
         // Build 194+ client (offers WANTED): keeps SHARED_WANTED negotiated so dynamic wanted
         // enabling or leaving a quiet start zone can still share vehicle stars; World::wanted=false

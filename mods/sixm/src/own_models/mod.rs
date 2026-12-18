@@ -227,6 +227,75 @@ fn unqueue(jobs: &mut std::collections::VecDeque<Job>, owner: Option<&str>) {
 }
 /// The one worker, while it runs: joined before the mod goes.
 static WORKER: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
+
+/// The player's own models (`models on` without a full watch), read and planned off the game's
+/// thread: the latest `models on`'s number (0: none wanted), its result once done, its thread.
+static LOCAL_WANTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+type LocalParts = Result<Vec<Served>, String>;
+static LOCAL_READY: Mutex<Option<(u64, LocalParts)>> = Mutex::new(None);
+static LOCAL_WORKER: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
+
+/// Reads and plans the player's own models in `dir` on a thread of its own; the tick takes them
+/// up ([`take_local`]) unless a newer `models on` or a `models off` came first.
+fn plan_local(dir: std::path::PathBuf) -> Result<(), String> {
+    let n = NEXT_ASK.fetch_add(1, AcqRel);
+    LOCAL_WANTED.store(n, Release);
+    let mut worker = LOCAL_WORKER.lock().unwrap_or_else(|e| e.into_inner());
+    // An earlier one stops at its next part (it's no longer wanted).
+    if let Some(h) = worker.take() {
+        let _ = h.join();
+    }
+    let h = std::thread::Builder::new()
+        .name("sixm-models-own".into())
+        .spawn(move || {
+            let live = || !UNLOADING.load(Acquire) && LOCAL_WANTED.load(Acquire) == n;
+            let mut parts = Vec::new();
+            let r = load(&dir, |p, st| {
+                if !live() {
+                    return Err("no longer wanted".into());
+                }
+                parts.push((p.clone(), st, grow::plan(p)));
+                Ok(())
+            });
+            if live() {
+                *LOCAL_READY.lock().unwrap_or_else(|e| e.into_inner()) = Some((n, r.map(|()| parts)));
+                BUSY.store(true, Release);
+            }
+        })
+        .map_err(|_| "no thread to read your models on")?;
+    *worker = Some(h);
+    Ok(())
+}
+
+/// The player's own models, planned: in use from now on, if still wanted and nothing else is.
+fn take_local(m: &larp_mod_api::Mod, s: &mut State) {
+    let Some((n, r)) = LOCAL_READY.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+    if LOCAL_WANTED.load(Acquire) != n {
+        return;
+    }
+    LOCAL_WANTED.store(0, Release);
+    let parts = match r {
+        Ok(p) => p,
+        Err(e) => return m.log(&format!("models: yours can't be used: {e}")),
+    };
+    if s.active.is_some() || s.observing || !allowed(m) {
+        return m.log("models: yours were read, but the server's models, a watch or leaving free roam came first; models on again");
+    }
+    let mut lazy = swaps::Lazy::default();
+    for (p, st, plan) in &parts {
+        if let Err(e) = lazy.add_planned(p, *st, plan.clone()) {
+            return m.log(&format!("models: yours can't be used: {e}"));
+        }
+    }
+    let a: Arc<dyn Live> = Arc::new(lazy);
+    match hook::set(Some(a.clone() as Arc<dyn hook::Find>)) {
+        Ok(()) => {
+            s.active = Some(a);
+            m.log(&format!("models: yours are on for loads from now on ({} part(s))", parts.len()));
+        }
+        Err(e) => m.log(&format!("models: yours can't be used: {e}")),
+    }
+}
 /// A worker takes jobs: set and cleared only with [`JOBS`] held, so no job waits without one.
 static RUNNING: AtomicBool = AtomicBool::new(false);
 
@@ -382,6 +451,8 @@ pub(super) fn command(m: &larp_mod_api::Mod, line: &str) -> Result<String, Strin
             ));
         }
         Command::Enable(false) => {
+            // Your models still being read: no longer wanted.
+            LOCAL_WANTED.store(0, Release);
             // The server's models in use: off means the server's too, or the tick would bring them
             // straight back.
             let server = s.from_server;
@@ -448,9 +519,10 @@ pub(super) fn command(m: &larp_mod_api::Mod, line: &str) -> Result<String, Strin
             let a: Arc<dyn Live> = match captured {
                 Some(x) => x,
                 None => {
-                    let mut x = swaps::Lazy::default();
-                    load(&dir, |p, st| x.add(p, st).map_err(String::from))?;
-                    Arc::new(x)
+                    // Planning a large part takes a while: never on the game's thread.
+                    plan_local(dir)?;
+                    BUSY.store(true, Release);
+                    return Ok("reading your models off the game's thread; they're used for loads once ready (see the log)".into());
                 }
             };
             if !allowed(m) {
@@ -483,6 +555,7 @@ pub(super) fn tick(m: &larp_mod_api::Mod) {
     }
     let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
     take_ready(m, &mut s);
+    take_local(m, &mut s);
     if WOKEN.swap(false, AcqRel) {
         s.stuck = false;
     }
@@ -568,12 +641,13 @@ pub(super) fn stop() {
     // Nor the worker reading resources' models: nothing more is taken, and what it reads now
     // stops at the next file or part.
     JOBS.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    let worker = WORKER.lock().unwrap_or_else(|e| e.into_inner()).take();
-    if let Some(h) = worker
-        && let Err(h) = hook::join_within(h, std::time::Duration::from_secs(2))
-        && !hook::pin_this_dll()
-    {
-        let _ = h.join();
+    let workers = [WORKER.lock().unwrap_or_else(|e| e.into_inner()).take(), LOCAL_WORKER.lock().unwrap_or_else(|e| e.into_inner()).take()];
+    for h in workers.into_iter().flatten() {
+        if let Err(h) = hook::join_within(h, std::time::Duration::from_secs(2))
+            && !hook::pin_this_dll()
+        {
+            let _ = h.join();
+        }
     }
     let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
     // Calling stop directly consumes the page even on timeout. First detach

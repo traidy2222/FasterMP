@@ -557,6 +557,10 @@ impl State {
         });
         done |= ui.add_enabled(p.enabled,
             egui::Checkbox::new(&mut p.hot_mic, "Hot mic (talk without a key)")).changed();
+        done |= ui
+            .add_enabled(p.enabled, egui::Checkbox::new(&mut p.effects, "Radio and phone sound"))
+            .on_hover_text("Voices heard over a radio or a phone call sound like one. Off: every voice sounds plain")
+            .changed();
         microphones(ui, voice, p.enabled, actions);
         for (label, value, levels) in [
             ("Microphone", &mut p.mic, MIC_LEVELS),
@@ -1147,7 +1151,7 @@ mod tests {
             let rows: Vec<Setting> = ["menu", "console", "ride", "spawn", "chat", "command_chat", "roster", "talk", "up", "down", "left", "right", "accept", "back", "secondary", "tertiary", "page_up", "page_down", "hotmic"]
                 .into_iter().enumerate().map(|(i, id)| { let mut r = row(id, if id == "chat" { "T" } else { "Some key" }); r.menu_control = (8..18).contains(&i); r }).collect();
             let pads = crate::keys::pad_choices();
-            let on = Preferences { enabled: true, hot_mic: false, noise_suppression: true, mic: 100, output: 100 };
+            let on = Preferences { enabled: true, hot_mic: false, noise_suppression: true, mic: 100, output: 100, effects: true };
             let voice = Voice { now: self.voice.unwrap_or(on), defaults: on, running: true, microphone: self.microphone.clone(), microphones: Some(self.microphones.clone()) };
             let general = General { discord: None, discord_servers: None, name: "Player", autojoin: true, updates: self.updates, build: 184, update_note: "", nameplates: true, nameplate_range: crate::nameplates::DEFAULT_RANGE, gesture_asks: self.gesture_asks, story: self.story, switching: false };
             let view = View { rows: &rows, pads: &pads, note: None, wheel_waiting: None, back: false, tab: std::mem::take(&mut self.tab), tab_buttons: "LB / RB", first: self.keys_first.then_some(Category::Keybinds), voice, general, step: std::mem::take(&mut self.step), accept: std::mem::take(&mut self.accept), accept_held: self.accept_held, players: self.players.as_deref(), chat_ids: self.chat_ids, chat_filter: self.chat_filter };
@@ -1213,6 +1217,7 @@ mod tests {
             hot_mic: false, noise_suppression: true,
             mic: 100,
             output: 100,
+            effects: true,
         };
         let off = Preferences {
             enabled: false,
