@@ -188,8 +188,8 @@ It writes the baked resource to `baked/mymap` (and `baked/mymap_2`, ... when one
 hold it all) and says how many donors it needs. Put those folders in the server's resources in
 place of the original.
 
-- Only copies that are frozen and upright (turned about the vertical only) are baked. Movable
-  or tilted copies, stock models and the named models they use stay as they were.
+- Only frozen copies are baked, turned any way (the game's own rotation order, measured live).
+  Movable copies, stock models and the named models they use stay as they were.
 - Solid and walk-through copies bake apart. A cell over what one part holds (65,535 corners or
   triangles) is split until each piece fits, so heavy models may still take a cell each.
 - A named model no placement uses after baking is left out and takes no donor.

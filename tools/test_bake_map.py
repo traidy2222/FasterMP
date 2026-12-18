@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 
 tool = runpy.run_path(str(Path(__file__).with_name("bake-map.py")))
-bake, main, turn = tool["bake"], tool["main"], tool["turn"]
+bake, main, turn, turning = tool["bake"], tool["main"], tool["turn"], tool["turning"]
 
 # A unit triangle at the model's origin, normal up.
 TRI = {"version": 1, "name": "tri", "parts": [{"lod": 0, "corners": [[0, 0, 0, 0, 0, 1], [1, 0, 0, 0, 0, 1], [0, 1, 0, 0, 0, 1]], "faces": [[0, 1, 2]]}]}
@@ -47,10 +47,20 @@ def model_of(results, name):
 
 class Bake(unittest.TestCase):
     def test_turn_is_counterclockwise_heading(self):
-        x, y, z = turn((1, 0, 2), 90)
+        x, y, z = turn((1, 0, 2), turning([0, 0, 90]))
         self.assertAlmostEqual(x, 0, places=6)
         self.assertAlmostEqual(y, 1, places=6)
-        self.assertEqual(z, 2)
+        self.assertAlmostEqual(z, 2, places=6)
+
+    def test_turning_matches_the_game(self):
+        # Axes the game gave an object set to 30, 20, 45 (GET_OFFSET_FROM_ENTITY_IN_WORLD_COORDS).
+        game = [(0.54354, 0.78540, -0.29620), (-0.61238, 0.61235, 0.5), (0.57407, -0.09040, 0.81380)]
+        m = turning([30, 20, 45])
+        for axis, want in enumerate(game):
+            unit = [0, 0, 0]
+            unit[axis] = 1
+            for k, w in enumerate(turn(unit, m)):
+                self.assertAlmostEqual(w, want[k], places=3)
 
     def test_copies_in_one_cell_become_one_model_where_they_stood(self):
         with tempfile.TemporaryDirectory() as d:
@@ -79,18 +89,18 @@ class Bake(unittest.TestCase):
             _, report = bake(r, 200)
             self.assertEqual(report["cells"], 3)
 
-    def test_tilted_movable_and_stock_copies_stay(self):
+    def test_movable_and_stock_copies_stay_tilted_ones_bake(self):
         stock = {"version": 1, "parts": []}
         with tempfile.TemporaryDirectory() as d:
             r = resource(d, [obj("tri", [0, 0, 0], tilt=20), obj("tri", [1, 0, 0], frozen=False),
                              obj("0x29d36e3922988b3d", [2, 0, 0]), obj("tri", [3, 0, 0])], models=(TRI, stock))
             results, report = bake(r, 200)
-            self.assertEqual(report["baked copies"], 1)
-            self.assertEqual(report["kept named copies"], 2)
+            self.assertEqual(report["baked copies"], 2)
+            self.assertEqual(report["kept named copies"], 1)
             self.assertEqual(report["donors needed"], 2)  # the baked cell and tri itself
             self.assertIsNotNone(model_of(results, "tri"))
             models = [e["model"] for e in entries(results)]
-            self.assertEqual(models.count("tri"), 2)
+            self.assertEqual(models.count("tri"), 1)
             self.assertIn("0x29d36e3922988b3d", models)
 
     def test_a_cell_over_one_part_is_split(self):

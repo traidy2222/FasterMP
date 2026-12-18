@@ -9,9 +9,8 @@ becomes one named model holding every copy in it, where and how it stands, and t
 model once. A map of 500 own props over a few hundred metres then needs a handful of donors, not
 500.
 
-What is baked: placements of this resource's named models that are frozen and upright (turned
-about the vertical only). The rest stays as it is: stock models, movable or tilted copies, and the
-named models they use. Solid and non-solid copies bake apart. A cell over what one part holds
+What is baked: placements of this resource's named models that are frozen, turned any way. The
+rest stays as it is: stock models, movable copies, and the named models they use. Solid and non-solid copies bake apart. A cell over what one part holds
 (65,535 corners or faces) is split in four until each piece fits. Named models no placement uses
 any more are left out, so they take no donor. Only the finest detail level is baked.
 
@@ -33,7 +32,6 @@ MOST_FACES = 65_535
 MOST_FILES = 16
 MOST_BYTES = 16 * 1024 * 1024
 MOST_REACH = 1000.0
-UPRIGHT = 0.01  # degrees: a copy turned more than this about x or y is tilted
 NAME = re.compile(r"^[a-z0-9_]{1,48}$")
 
 
@@ -41,11 +39,21 @@ class Refused(Exception):
     pass
 
 
-def turn(v, yaw):
-    """`v` turned `yaw` degrees about the vertical, as the game turns an object of that heading."""
-    r = math.radians(yaw)
-    c, s = math.cos(r), math.sin(r)
-    return (v[0] * c - v[1] * s, v[0] * s + v[1] * c, v[2])
+def turning(rotation):
+    """The matrix the game turns an object of map `rotation` (degrees about x, y, z) by. Map
+    entries are set with rotation order 2, which is Rz . Rx . Ry: measured live 2026-12-18 (an
+    object at 30, 20, 45: its axes matched this order exactly and no other within 0.12)."""
+    x, y, z = (math.radians(a) for a in rotation)
+    cx, sx, cy, sy, cz, sz = math.cos(x), math.sin(x), math.cos(y), math.sin(y), math.cos(z), math.sin(z)
+    return (
+        (cz * cy - sz * sx * sy, -sz * cx, cz * sy + sz * sx * cy),
+        (sz * cy + cz * sx * sy, cz * cx, sz * sy - cz * sx * cy),
+        (-cx * sy, sx, cx * cy),
+    )
+
+
+def turn(v, m):
+    return tuple(m[i][0] * v[0] + m[i][1] * v[1] + m[i][2] * v[2] for i in range(3))
 
 
 def finest(model):
@@ -53,8 +61,7 @@ def finest(model):
 
 
 def bakeable(o, named):
-    return (o["model"] in named and o["frozen"]
-            and abs(o["rotation"][0]) <= UPRIGHT and abs(o["rotation"][1]) <= UPRIGHT)
+    return o["model"] in named and o["frozen"]
 
 
 def merge(copies, named, anchor):
@@ -62,10 +69,10 @@ def merge(copies, named, anchor):
     corners, faces = [], []
     for o in copies:
         part = finest(named[o["model"]])
-        yaw, pos = o["rotation"][2], o["pos"]
+        m, pos = turning(o["rotation"]), o["pos"]
         base = len(corners)
         for c in part["corners"]:
-            p, n = turn(c[:3], yaw), turn(c[3:], yaw)
+            p, n = turn(c[:3], m), turn(c[3:], m)
             corners.append([round(p[k] + pos[k] - anchor[k], 4) for k in range(3)] + [round(x, 5) for x in n])
         faces.extend([a + base, b + base, c + base] for a, b, c in part["faces"])
     return corners, faces
