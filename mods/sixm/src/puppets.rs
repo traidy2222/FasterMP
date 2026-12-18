@@ -36,16 +36,24 @@
 use std::collections::{BTreeMap, VecDeque};
 #[path = "vehicle_binding.rs"]
 mod vehicle_binding;
-use vehicle_binding::Choice;
 use std::sync::Mutex;
-#[path="ped_identity.rs"] pub(crate) mod ped_identity;
-#[path="ped_request.rs"] mod ped_request;
-#[path="fight_contacts.rs"] mod fight_contacts;
-#[path="receipt.rs"] mod receipt;
-#[path="unseen.rs"] pub(crate) mod unseen;
-#[path="ped_admission.rs"] pub(crate) mod ped_admission;
-#[path="model_swap.rs"] mod model_swap;
-#[path="peer_delay.rs"] mod peer_delay;
+use vehicle_binding::Choice;
+#[path = "fight_contacts.rs"]
+mod fight_contacts;
+#[path = "model_swap.rs"]
+mod model_swap;
+#[path = "ped_admission.rs"]
+pub(crate) mod ped_admission;
+#[path = "ped_identity.rs"]
+pub(crate) mod ped_identity;
+#[path = "ped_request.rs"]
+mod ped_request;
+#[path = "peer_delay.rs"]
+mod peer_delay;
+#[path = "receipt.rs"]
+mod receipt;
+#[path = "unseen.rs"]
+pub(crate) mod unseen;
 use std::time::{Duration, Instant};
 
 use larp_mod_api::{Guid, Mod, Vector3, game};
@@ -64,7 +72,11 @@ const PLAYER_STALE_RETIRE: Duration = Duration::from_secs(10);
 const PED_ABSENCE_GRACE: Duration = Duration::from_millis(300);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PlayerFreshness { Update, Hold, Retire }
+enum PlayerFreshness {
+    Update,
+    Hold,
+    Retire,
+}
 
 fn player_freshness(far: bool, age: Duration) -> PlayerFreshness {
     if far || age > PLAYER_STALE_RETIRE {
@@ -77,7 +89,11 @@ fn player_freshness(far: bool, age: Duration) -> PlayerFreshness {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PlayerPedPresence { Present, Wait, Gone }
+enum PlayerPedPresence {
+    Present,
+    Wait,
+    Gone,
+}
 
 fn player_ped_presence(
     missing_since: &mut Option<Instant>,
@@ -120,7 +136,11 @@ pub(crate) const SHOWN_KEEP: f32 = 520.0;
 /// back: across any one line once a second.
 pub(crate) fn by_now(s: &PlayerState, age: Duration) -> Vector3 {
     let secs = age.min(Duration::from_millis(1500)).as_secs_f32();
-    Vector3::new(s.pos[0] + s.velocity[0] * secs, s.pos[1] + s.velocity[1] * secs, s.pos[2] + s.velocity[2] * secs)
+    Vector3::new(
+        s.pos[0] + s.velocity[0] * secs,
+        s.pos[1] + s.velocity[1] * secs,
+        s.pos[2] + s.velocity[2] * secs,
+    )
 }
 
 /// Whether a player `off` metres from us is too far to show: past [`SHOWN`]
@@ -132,13 +152,21 @@ fn past_shown(off: f32, here_already: bool) -> bool {
 #[test]
 fn a_player_is_made_within_one_distance_and_kept_to_a_farther_one() {
     assert!(!past_shown(SHOWN, false) && past_shown(SHOWN + 1.0, false));
-    assert!(!past_shown(SHOWN + 1.0, true) && !past_shown(SHOWN_KEEP, true) && past_shown(SHOWN_KEEP + 1.0, true));
+    assert!(
+        !past_shown(SHOWN + 1.0, true)
+            && !past_shown(SHOWN_KEEP, true)
+            && past_shown(SHOWN_KEEP + 1.0, true)
+    );
     assert!(!past_shown(f32::NAN, false) && !past_shown(f32::NAN, true));
     // A racer 480 m ahead at 60 m/s, heard once a second, and us behind at
     // the same speed: by where they were, 480 m down to 420 m and back each
     // second; by where they are by now, 480 m all along.
     let us = |t: f32| Vector3::new(60.0 * t, 0.0, 0.0);
-    let state = PlayerState { pos: [480.0, 0.0, 0.0], velocity: [60.0, 0.0, 0.0], ..PlayerState::default() };
+    let state = PlayerState {
+        pos: [480.0, 0.0, 0.0],
+        velocity: [60.0, 0.0, 0.0],
+        ..PlayerState::default()
+    };
     for ms in [0u64, 250, 500, 750, 990] {
         let age = Duration::from_millis(ms);
         let off = by_now(&state, age).distance(us(age.as_secs_f32()));
@@ -173,11 +201,21 @@ const FELLED_AFTER: Duration = Duration::from_millis(1500);
 /// Since when a copy has been down, and whether our blows put it there: it
 /// went down within [`FELLED_AFTER`] of one. `blow` is our last blow before
 /// now. One down from our blows has our next blow tell its owner so.
-fn felled(was: Option<(Instant, bool)>, down: bool, blow: Option<Instant>, now: Instant) -> Option<(Instant, bool)> {
+fn felled(
+    was: Option<(Instant, bool)>,
+    down: bool,
+    blow: Option<Instant>,
+    now: Instant,
+) -> Option<(Instant, bool)> {
     if !down {
         return None;
     }
-    Some(was.unwrap_or_else(|| (now, blow.is_some_and(|at| now.saturating_duration_since(at) <= FELLED_AFTER))))
+    Some(was.unwrap_or_else(|| {
+        (
+            now,
+            blow.is_some_and(|at| now.saturating_duration_since(at) <= FELLED_AFTER),
+        )
+    }))
 }
 
 #[test]
@@ -211,7 +249,13 @@ const LEFT_FOR: Duration = Duration::from_millis(300);
 /// Whether a copy `flat` metres off has been so for `wait`, and is put in
 /// its place. `free` is false while something else explains the distance (a
 /// jump, a fall, a hit, a swing): the wait starts again after it.
-fn caught(since: &mut Option<Instant>, now: Instant, flat: f32, free: bool, wait: Duration) -> bool {
+fn caught(
+    since: &mut Option<Instant>,
+    now: Instant,
+    flat: f32,
+    free: bool,
+    wait: Duration,
+) -> bool {
     if !free || flat <= CAUGHT_M {
         *since = None;
         return false;
@@ -256,14 +300,24 @@ const PLAYER_FLOOR_RETRY: Duration = Duration::from_secs(2);
 const REFUSED_MOVE_RETRY: Duration = Duration::from_millis(250);
 
 fn player_airborne(flags: u16, vertical_speed: f32) -> bool {
-    !vertical_speed.is_finite() || vertical_speed.abs() > 0.8
-        || flags & (flags::JUMPING | flags::CLIMBING | flags::VAULTING | flags::IN_AIR | flags::RAGDOLL) != 0
+    !vertical_speed.is_finite()
+        || vertical_speed.abs() > 0.8
+        || flags
+            & (flags::JUMPING | flags::CLIMBING | flags::VAULTING | flags::IN_AIR | flags::RAGDOLL)
+            != 0
 }
 
-fn player_floor_candidate(player_replica: bool, xy: f32, dz: f32, grounded: bool, stable: bool) -> bool {
-    if !player_replica { return false; }
-    grounded && stable && xy <= PLAYER_FLOOR_MAX_XY
-        && (0.4..=PLAYER_FLOOR_MAX_Z).contains(&dz)
+fn player_floor_candidate(
+    player_replica: bool,
+    xy: f32,
+    dz: f32,
+    grounded: bool,
+    stable: bool,
+) -> bool {
+    if !player_replica {
+        return false;
+    }
+    grounded && stable && xy <= PLAYER_FLOOR_MAX_XY && (0.4..=PLAYER_FLOOR_MAX_Z).contains(&dz)
 }
 
 fn player_vertical_snap_delay(xy: f32, dz: f32, grounded: bool, stable: bool) -> Option<Duration> {
@@ -282,7 +336,11 @@ fn player_vertical_snap_delay(xy: f32, dz: f32, grounded: bool, stable: bool) ->
     }
 }
 
-fn player_floor_retry_ready(last: Option<(Instant, Vector3)>, now: Instant, target: Vector3) -> bool {
+fn player_floor_retry_ready(
+    last: Option<(Instant, Vector3)>,
+    now: Instant,
+    target: Vector3,
+) -> bool {
     last.is_none_or(|(at, last_target)| {
         now.saturating_duration_since(at) >= PLAYER_FLOOR_RETRY
             && ((target.z - last_target.z).abs() >= 0.75
@@ -337,10 +395,15 @@ fn weapon_up(kept: &mut Option<AimKept>, s: &PlayerState, now: Instant) -> Optio
         *kept = Some((now, s.aim, s.weapon));
         return Some(s.aim);
     }
-    let lowered = s.vehicle != 0 || s.health <= 0
+    let lowered = s.vehicle != 0
+        || s.health <= 0
         || s.flags & (flags::RELOADING | flags::RAGDOLL | flags::DEAD | flags::IN_VEHICLE) != 0;
     match *kept {
-        Some((at, aim, weapon)) if !lowered && weapon == s.weapon && now.saturating_duration_since(at) < AIM_HOLD => Some(aim),
+        Some((at, aim, weapon))
+            if !lowered && weapon == s.weapon && now.saturating_duration_since(at) < AIM_HOLD =>
+        {
+            Some(aim)
+        }
         _ => {
             *kept = None;
             None
@@ -353,20 +416,51 @@ fn a_copy_keeps_its_weapon_up_through_the_gaps_in_its_owners_aiming() {
     let t = Instant::now();
     let ms = Duration::from_millis;
     let aim = [10.0, 20.0, 1.0];
-    let state = |flags: u16, aim: [f32; 3]| PlayerState { flags, aim, weapon: 7, health: 200, ..Default::default() };
+    let state = |flags: u16, aim: [f32; 3]| PlayerState {
+        flags,
+        aim,
+        weapon: 7,
+        health: 200,
+        ..Default::default()
+    };
     let mut kept = None;
     // Nothing before the first word of it.
-    assert_eq!(weapon_up(&mut kept, &state(flags::WALKING, [0.0; 3]), t), None);
-    assert_eq!(weapon_up(&mut kept, &state(flags::AIMING | flags::WALKING, aim), t), Some(aim));
+    assert_eq!(
+        weapon_up(&mut kept, &state(flags::WALKING, [0.0; 3]), t),
+        None
+    );
+    assert_eq!(
+        weapon_up(&mut kept, &state(flags::AIMING | flags::WALKING, aim), t),
+        Some(aim)
+    );
     // The frame of a shot comes without the aiming bit: the weapon is up all the same.
     let shot = [11.0, 20.0, 1.0];
-    assert_eq!(weapon_up(&mut kept, &state(flags::SHOOTING | flags::WALKING, shot), t + ms(50)), Some(shot));
+    assert_eq!(
+        weapon_up(
+            &mut kept,
+            &state(flags::SHOOTING | flags::WALKING, shot),
+            t + ms(50)
+        ),
+        Some(shot)
+    );
     // A state with neither, as the game gives between two that aim: the last point holds.
-    assert_eq!(weapon_up(&mut kept, &state(flags::WALKING, [0.0; 3]), t + ms(100)), Some(shot));
-    assert_eq!(weapon_up(&mut kept, &state(flags::WALKING, [0.0; 3]), t + ms(549)), Some(shot));
+    assert_eq!(
+        weapon_up(&mut kept, &state(flags::WALKING, [0.0; 3]), t + ms(100)),
+        Some(shot)
+    );
+    assert_eq!(
+        weapon_up(&mut kept, &state(flags::WALKING, [0.0; 3]), t + ms(549)),
+        Some(shot)
+    );
     // Really lowered: down after the hold, and it stays down.
-    assert_eq!(weapon_up(&mut kept, &state(flags::WALKING, [0.0; 3]), t + ms(550)), None);
-    assert_eq!(weapon_up(&mut kept, &state(flags::WALKING, [0.0; 3]), t + ms(560)), None);
+    assert_eq!(
+        weapon_up(&mut kept, &state(flags::WALKING, [0.0; 3]), t + ms(550)),
+        None
+    );
+    assert_eq!(
+        weapon_up(&mut kept, &state(flags::WALKING, [0.0; 3]), t + ms(560)),
+        None
+    );
     assert_eq!(kept, None);
 }
 
@@ -375,15 +469,38 @@ fn a_reload_another_weapon_or_a_fall_lowers_the_weapon_at_once() {
     let t = Instant::now();
     let later = t + Duration::from_millis(50);
     let aim = [10.0, 20.0, 1.0];
-    let up = PlayerState { flags: flags::AIMING, aim, weapon: 7, health: 200, ..Default::default() };
-    let gap = PlayerState { flags: 0, aim: [0.0; 3], ..up };
+    let up = PlayerState {
+        flags: flags::AIMING,
+        aim,
+        weapon: 7,
+        health: 200,
+        ..Default::default()
+    };
+    let gap = PlayerState {
+        flags: 0,
+        aim: [0.0; 3],
+        ..up
+    };
     for lowered in [
-        PlayerState { flags: flags::RELOADING, ..gap },
-        PlayerState { flags: flags::RAGDOLL, ..gap },
-        PlayerState { flags: flags::DEAD, ..gap },
+        PlayerState {
+            flags: flags::RELOADING,
+            ..gap
+        },
+        PlayerState {
+            flags: flags::RAGDOLL,
+            ..gap
+        },
+        PlayerState {
+            flags: flags::DEAD,
+            ..gap
+        },
         PlayerState { health: 0, ..gap },
         PlayerState { weapon: 8, ..gap },
-        PlayerState { vehicle: 5, flags: flags::IN_VEHICLE, ..gap },
+        PlayerState {
+            vehicle: 5,
+            flags: flags::IN_VEHICLE,
+            ..gap
+        },
     ] {
         let mut kept = None;
         assert_eq!(weapon_up(&mut kept, &up, t), Some(aim));
@@ -392,10 +509,17 @@ fn a_reload_another_weapon_or_a_fall_lowers_the_weapon_at_once() {
     }
     // A car's aim is not a point in the world: never taken for one.
     let mut kept = None;
-    let seated = PlayerState { vehicle: 5, flags: flags::AIMING | flags::IN_VEHICLE, ..up };
+    let seated = PlayerState {
+        vehicle: 5,
+        flags: flags::AIMING | flags::IN_VEHICLE,
+        ..up
+    };
     assert_eq!(weapon_up(&mut kept, &seated, t), None);
     // Aiming while reloading is still aiming: the owner's word wins.
-    let both = PlayerState { flags: flags::AIMING | flags::RELOADING, ..up };
+    let both = PlayerState {
+        flags: flags::AIMING | flags::RELOADING,
+        ..up
+    };
     assert_eq!(weapon_up(&mut kept, &both, t), Some(aim));
 }
 /// How long a swing its player threw is left to play before the steering
@@ -434,8 +558,14 @@ const SHOTS_A_TICK: usize = 3;
 /// says `SHOOTING` once for the shots since the state before, so each one
 /// that says so is one shot, whatever the frame rate here: automatic fire
 /// keeps the pace its player fired at, to the 50 ms between two states.
-fn due_shots(seen: &mut Option<u32>, history: &VecDeque<(PlayerState, Instant)>, upto: u32) -> Vec<([f32; 3], u64, u32)> {
-    let Some((newest, _)) = history.back() else { return Vec::new() };
+fn due_shots(
+    seen: &mut Option<u32>,
+    history: &VecDeque<(PlayerState, Instant)>,
+    upto: u32,
+) -> Vec<([f32; 3], u64, u32)> {
+    let Some((newest, _)) = history.back() else {
+        return Vec::new();
+    };
     let newer = |a: u32, b: u32| (a.wrapping_sub(b) as i32) > 0;
     let reached = |time: u32| (upto.wrapping_sub(time) as i32) >= 0;
     // A player just met, or one that started counting again: from here on.
@@ -454,7 +584,11 @@ fn due_shots(seen: &mut Option<u32>, history: &VecDeque<(PlayerState, Instant)>,
             break;
         }
         last = s.seq;
-        if s.flags & flags::SHOOTING != 0 && s.vehicle == 0 && s.aim != [0.0; 3] && upto.wrapping_sub(s.time) <= SHOT_STALE {
+        if s.flags & flags::SHOOTING != 0
+            && s.vehicle == 0
+            && s.aim != [0.0; 3]
+            && upto.wrapping_sub(s.time) <= SHOT_STALE
+        {
             shots.push((s.aim, s.weapon, s.seq));
         }
     }
@@ -473,20 +607,42 @@ const DUCK_FOR: Duration = Duration::from_millis(2000);
 const MADE_WITHIN: f32 = 8.0;
 
 /// Identity scope is server-defined; no local handle or player name is logged.
-#[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub(crate) enum VehicleKey { Player(u32), Npc(u32), Shared(u32), Manual(u32) }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VehicleKey {
+    Player(u32),
+    Npc(u32),
+    Shared(u32),
+    Manual(u32),
+}
 impl VehicleKey {
-    fn live(self, view:&View)->bool {match self {Self::Player(id)=>view.players.contains_key(&id),Self::Npc(id)|Self::Shared(id)|Self::Manual(id)=>view.objects.contains_key(&id)}}
-    fn bind_window(self) -> Duration {
-        if matches!(self, Self::Manual(_)) { Duration::from_secs(18) } else { SPAWN_WAIT * 2 }
+    fn live(self, view: &View) -> bool {
+        match self {
+            Self::Player(id) => view.players.contains_key(&id),
+            Self::Npc(id) | Self::Shared(id) | Self::Manual(id) => view.objects.contains_key(&id),
+        }
     }
-    fn diag(self,m:&Mod, reason:usize){
+    fn bind_window(self) -> Duration {
+        if matches!(self, Self::Manual(_)) {
+            Duration::from_secs(18)
+        } else {
+            SPAWN_WAIT * 2
+        }
+    }
+    fn diag(self, m: &Mod, reason: usize) {
         // At most one local log per reason every five seconds, regardless of population.
-        static LAST: Mutex<[Option<Instant>;10]>=Mutex::new([None;10]);
-        let mut last=LAST.lock().unwrap_or_else(|e|e.into_inner()); let t=Instant::now();
-        if last[reason].is_some_and(|at|t.duration_since(at)<Duration::from_secs(5)){return}
-        last[reason]=Some(t);drop(last);
-        let (kind,id)=match self{Self::Player(id)=>(1,id),Self::Npc(id)=>(2,id),Self::Shared(id)|Self::Manual(id)=>(3,id)};
+        static LAST: Mutex<[Option<Instant>; 10]> = Mutex::new([None; 10]);
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let t = Instant::now();
+        if last[reason].is_some_and(|at| t.duration_since(at) < Duration::from_secs(5)) {
+            return;
+        }
+        last[reason] = Some(t);
+        drop(last);
+        let (kind, id) = match self {
+            Self::Player(id) => (1, id),
+            Self::Npc(id) => (2, id),
+            Self::Shared(id) | Self::Manual(id) => (3, id),
+        };
         m.log(&format!("vehicle_bind kind={kind} id={id} reason={reason}"));
     }
 }
@@ -494,8 +650,11 @@ impl VehicleKey {
 /// for this logical identity/model. A late stream reload reuses the active request.
 struct Awaited {
     probe: vehicle_binding::ProbeState,
-    key: VehicleKey, model: u64, at: Vector3, since: Instant,
-    before: Option<std::collections::HashSet<(u64,u64)>>,
+    key: VehicleKey,
+    model: u64,
+    at: Vector3,
+    since: Instant,
+    before: Option<std::collections::HashSet<(u64, u64)>>,
     /// The title's request id when the car was asked for directly
     /// ([`crate::direct_car`]): it is handed back, not searched for.
     direct: Option<u32>,
@@ -515,12 +674,22 @@ const DIRECT_IN_FLIGHT: usize = 3;
 /// them stuck waiting to be made (2026-12-16 logs, 76 of 372).
 fn blocking_pending(waits: &[Awaited], direct: bool, priority: bool) -> usize {
     let pending = waits.iter().filter(|w| w.before.is_some()).count();
-    let searching = waits.iter().any(|w| w.before.is_some() && w.direct.is_none());
+    let searching = waits
+        .iter()
+        .any(|w| w.before.is_some() && w.direct.is_none());
     direct_budget(pending, searching, direct, priority)
 }
 fn direct_budget(pending: usize, searching: bool, direct: bool, priority: bool) -> usize {
-    let most = if priority { DIRECT_IN_FLIGHT } else { DIRECT_IN_FLIGHT - 1 };
-    if !direct || searching { pending } else { usize::from(pending >= most) }
+    let most = if priority {
+        DIRECT_IN_FLIGHT
+    } else {
+        DIRECT_IN_FLIGHT - 1
+    };
+    if !direct || searching {
+        pending
+    } else {
+        usize::from(pending >= most)
+    }
 }
 const BACKGROUND_MAX_REQUESTS: usize = 3;
 
@@ -535,7 +704,14 @@ const BACKGROUND_MAX_REQUESTS: usize = 3;
 /// background, and its parked cars took every 0.4 s slot first in the frame
 /// (13,171 refusals in 10 s): a friend saw none of the cars spawned beside
 /// him, his own included.
-fn vehicle_spawn_ready(key: VehicleKey, background: bool, pending: usize, since_any: Option<Duration>, since_background: Option<Duration>, priority_waiting: bool) -> bool {
+fn vehicle_spawn_ready(
+    key: VehicleKey,
+    background: bool,
+    pending: usize,
+    since_any: Option<Duration>,
+    since_background: Option<Duration>,
+    priority_waiting: bool,
+) -> bool {
     // One request in flight at a time, for every kind: the game makes one
     // asked-for car at a time. Of the spawned cars asked for while one or two
     // other copies were still pending, none was ever found (2026-12-11); the
@@ -557,7 +733,11 @@ fn vehicle_spawn_ready(key: VehicleKey, background: bool, pending: usize, since_
     };
     // Drive-by traffic has a shorter useful window than a parked car.
     // Keep the global cooldown and all in-flight limits intact.
-    let room = if matches!(key, VehicleKey::Npc(_)) { Duration::from_millis(600) } else { Duration::from_secs(1) };
+    let room = if matches!(key, VehicleKey::Npc(_)) {
+        Duration::from_millis(600)
+    } else {
+        Duration::from_secs(1)
+    };
     !priority_waiting
         && pending < cap
         && since_any.is_none_or(|age| age >= Duration::from_millis(400))
@@ -567,11 +747,19 @@ fn vehicle_spawn_ready(key: VehicleKey, background: bool, pending: usize, since_
 /// Whether the spawned car `key` has waited [`MANUAL_SITE_WAIT`] for its
 /// spot (counted from its first wait; forgotten a minute after).
 fn manual_overdue(key: Option<VehicleKey>) -> bool {
-    let Some(VehicleKey::Manual(id)) = key else { return false };
+    let Some(VehicleKey::Manual(id)) = key else {
+        return false;
+    };
     static SINCE: Mutex<Vec<(u32, Instant)>> = Mutex::new(Vec::new());
     let mut since = SINCE.lock().unwrap_or_else(|e| e.into_inner());
     since.retain(|(_, t)| t.elapsed() < Duration::from_secs(60));
-    let t = match since.iter().find(|(i, _)| *i == id) { Some((_, t)) => *t, None => { since.push((id, Instant::now())); Instant::now() } };
+    let t = match since.iter().find(|(i, _)| *i == id) {
+        Some((_, t)) => *t,
+        None => {
+            since.push((id, Instant::now()));
+            Instant::now()
+        }
+    };
     t.elapsed() >= MANUAL_SITE_WAIT
 }
 const MANUAL_SITE_WAIT: Duration = Duration::from_secs(2);
@@ -580,11 +768,18 @@ const MANUAL_SITE_WAIT: Duration = Duration::from_secs(2);
 /// copy, not a mission or protected car, nobody at the wheel, not the
 /// player's.
 fn plain_local_car(m: &Mod, car: Guid) -> bool {
-    !is_puppet(car) && !retired(car) && !crate::objects::is_object(car) && !crate::is_ours(car)
+    !is_puppet(car)
+        && !retired(car)
+        && !crate::objects::is_object(car)
+        && !crate::is_ours(car)
         && !crate::parked::protected_car(car)
         && game::player_ped(m).is_some_and(|p| world::vehicle_of(m, p) != Some(car))
         && world::seat_occupant(m, car, -1) == Some(None)
-        && m.call(larp_mod_api::natives::IS_ENTITY_A_MISSION_ENTITY, &larp_mod_api::Args::new().guid(car)).is_some_and(|r| !r.bool())
+        && m.call(
+            larp_mod_api::natives::IS_ENTITY_A_MISSION_ENTITY,
+            &larp_mod_api::Args::new().guid(car),
+        )
+        .is_some_and(|r| !r.bool())
 }
 
 /// A car a player asked for or sits in: [`VehicleKey::Manual`] or
@@ -595,11 +790,16 @@ fn plain_local_car(m: &Mod, car: Guid) -> bool {
 static ROOM_WANTED: Mutex<Option<Instant>> = Mutex::new(None);
 const ROOM_WANTED_FOR: Duration = Duration::from_secs(4);
 
-fn want_room() { *ROOM_WANTED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now()); }
+fn want_room() {
+    *ROOM_WANTED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+}
 
 /// Whether a player's car was refused for want of room just now.
 pub(crate) fn room_wanted() -> bool {
-    ROOM_WANTED.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|at| at.elapsed() < ROOM_WANTED_FOR)
+    ROOM_WANTED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some_and(|at| at.elapsed() < ROOM_WANTED_FOR)
 }
 
 fn priority(key: VehicleKey) -> bool {
@@ -608,10 +808,19 @@ fn priority(key: VehicleKey) -> bool {
 
 #[test]
 fn gate_counts_pass_the_servers_stats_filter() {
-    gate(2); gate(5); gate(5);
+    gate(2);
+    gate(5);
+    gate(5);
     let line = gates_line();
-    assert!(line.contains("gate_site=1") && line.contains("gate_budget=2"), "{line}");
-    assert!(line.chars().all(|c| c.is_ascii_alphanumeric() || "_=. -".contains(c)), "{line}");
+    assert!(
+        line.contains("gate_site=1") && line.contains("gate_budget=2"),
+        "{line}"
+    );
+    assert!(
+        line.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_=. -".contains(c)),
+        "{line}"
+    );
 }
 
 #[test]
@@ -633,18 +842,74 @@ fn background_vehicle_spawn_backpressure_keeps_room_for_player_cars() {
     assert!(vehicle_spawn_ready(moving, true, 0, ready, ready, false));
     // One in flight at a time, for every kind.
     for key in [parked, moving, manual, player] {
-        assert!(!vehicle_spawn_ready(key, key == parked || key == moving, 1, ready, ready, false));
+        assert!(!vehicle_spawn_ready(
+            key,
+            key == parked || key == moving,
+            1,
+            ready,
+            ready,
+            false
+        ));
     }
-    assert!(!vehicle_spawn_ready(moving, true, 0, ready, Some(D::from_millis(599)), false));
-    assert!(vehicle_spawn_ready(moving, true, 0, ready, Some(D::from_millis(600)), false));
-    assert!(!vehicle_spawn_ready(moving, true, 0, Some(D::from_millis(399)), ready, false));
-    assert!(!vehicle_spawn_ready(parked, true, 0, ready, Some(D::from_millis(999)), false));
+    assert!(!vehicle_spawn_ready(
+        moving,
+        true,
+        0,
+        ready,
+        Some(D::from_millis(599)),
+        false
+    ));
+    assert!(vehicle_spawn_ready(
+        moving,
+        true,
+        0,
+        ready,
+        Some(D::from_millis(600)),
+        false
+    ));
+    assert!(!vehicle_spawn_ready(
+        moving,
+        true,
+        0,
+        Some(D::from_millis(399)),
+        ready,
+        false
+    ));
+    assert!(!vehicle_spawn_ready(
+        parked,
+        true,
+        0,
+        ready,
+        Some(D::from_millis(999)),
+        false
+    ));
     // A traffic driver's car counts as background even when not marked so.
-    assert!(!vehicle_spawn_ready(moving, false, 0, ready, Some(D::from_millis(599)), false));
+    assert!(!vehicle_spawn_ready(
+        moving,
+        false,
+        0,
+        ready,
+        Some(D::from_millis(599)),
+        false
+    ));
     // Spawned and players' cars: their own 150 ms spacing, and while one
     // waits, nothing else goes.
-    assert!(vehicle_spawn_ready(manual, false, 0, Some(D::from_millis(150)), Some(D::from_millis(10)), false));
-    assert!(!vehicle_spawn_ready(manual, false, 0, Some(D::from_millis(149)), None, false));
+    assert!(vehicle_spawn_ready(
+        manual,
+        false,
+        0,
+        Some(D::from_millis(150)),
+        Some(D::from_millis(10)),
+        false
+    ));
+    assert!(!vehicle_spawn_ready(
+        manual,
+        false,
+        0,
+        Some(D::from_millis(149)),
+        None,
+        false
+    ));
     assert!(vehicle_spawn_ready(player, false, 0, None, None, true));
     assert!(!vehicle_spawn_ready(parked, true, 0, ready, ready, true));
     assert!(!vehicle_spawn_ready(moving, true, 0, ready, ready, true));
@@ -658,10 +923,12 @@ fn a_spawned_car_is_overdue_for_its_spot_after_two_seconds_only() {
     assert!(manual_overdue(Some(VehicleKey::Manual(77))));
     assert!(!manual_overdue(Some(VehicleKey::Manual(78))));
 }
-static AWAITED: Mutex<Vec<Awaited>>=Mutex::new(Vec::new());
+static AWAITED: Mutex<Vec<Awaited>> = Mutex::new(Vec::new());
 pub(crate) fn forget_requests() {
-    for w in AWAITED.lock().unwrap_or_else(|e|e.into_inner()).drain(..) {
-        if let Some(id) = w.direct { crate::direct_car::abandon(id); }
+    for w in AWAITED.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
+        if let Some(id) = w.direct {
+            crate::direct_car::abandon(id);
+        }
     }
 }
 
@@ -676,64 +943,124 @@ pub(crate) fn forget_session() {
         replica.riding = None;
     }
     drop(p);
-    RETIRED.lock().unwrap_or_else(|e| e.into_inner()).retain(|r| !r.2);
+    RETIRED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|r| !r.2);
     crate::direct_car::forget_session();
 }
 
-fn awaited()->std::sync::MutexGuard<'static,Vec<Awaited>> {
-    let mut a=AWAITED.lock().unwrap_or_else(|e|e.into_inner());
+fn awaited() -> std::sync::MutexGuard<'static, Vec<Awaited>> {
+    let mut a = AWAITED.lock().unwrap_or_else(|e| e.into_inner());
     a.retain_mut(|w| {
-        if w.since.elapsed()<w.key.bind_window() { return true; }
+        if w.since.elapsed() < w.key.bind_window() {
+            return true;
+        }
         // Asked for directly: a car that still comes is known by its id and
         // taken away (`direct_car::tick`), so it may be asked for again.
-        if let Some(id)=w.direct { crate::direct_car::abandon(id); return false; }
-        w.before=None;
+        if let Some(id) = w.direct {
+            crate::direct_car::abandon(id);
+            return false;
+        }
+        w.before = None;
         true
     });
     a
 }
 /// Whether the title still owes `key` its `model`. Not after it answered a
 /// direct request with no car, nor once one ran out of time.
-fn asked_for(key:VehicleKey,model:u64)->bool{awaited().iter().any(|w|w.key==key && w.model==model)}
+fn asked_for(key: VehicleKey, model: u64) -> bool {
+    awaited().iter().any(|w| w.key == key && w.model == model)
+}
 
 #[test]
 fn a_direct_request_without_a_car_is_asked_for_again() {
-    let old=Instant::now()-Duration::from_secs(30);
-    let wait=|key,direct|Awaited{probe:vehicle_binding::ProbeState::new(old),key,model:77,at:Vector3::default(),since:old,before:Some(Default::default()),direct};
-    let (direct,search)=(VehicleKey::Manual(900_001),VehicleKey::Manual(900_002));
-    AWAITED.lock().unwrap_or_else(|e|e.into_inner()).extend([wait(direct,Some(5)),wait(search,None)]);
-    assert!(!asked_for(direct,77));
+    let old = Instant::now() - Duration::from_secs(30);
+    let wait = |key, direct| Awaited {
+        probe: vehicle_binding::ProbeState::new(old),
+        key,
+        model: 77,
+        at: Vector3::default(),
+        since: old,
+        before: Some(Default::default()),
+        direct,
+    };
+    let (direct, search) = (VehicleKey::Manual(900_001), VehicleKey::Manual(900_002));
+    AWAITED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .extend([wait(direct, Some(5)), wait(search, None)]);
+    assert!(!asked_for(direct, 77));
     // One searched for may have been made unseen: never asked for twice.
-    assert!(asked_for(search,77) && awaited().iter().any(|w|w.key==search && w.before.is_none()));
-    forget_held(search,77);
-    assert!(!asked_for(search,77));
+    assert!(
+        asked_for(search, 77)
+            && awaited()
+                .iter()
+                .any(|w| w.key == search && w.before.is_none())
+    );
+    forget_held(search, 77);
+    assert!(!asked_for(search, 77));
 }
-pub fn on_its_way(model:u64, at:Vector3)->bool {
-    awaited().iter().any(|w|w.model==model && w.since.elapsed()<w.key.bind_window() && w.at.distance(at)<MADE_WITHIN)
+pub fn on_its_way(model: u64, at: Vector3) -> bool {
+    awaited().iter().any(|w| {
+        w.model == model
+            && w.since.elapsed() < w.key.bind_window()
+            && w.at.distance(at) < MADE_WITHIN
+    })
 }
 /// Drops the request held for `key`'s `model`, so a new one may go out.
-fn forget_held(key:VehicleKey,model:u64){awaited().retain(|w|{
-    let drop=w.key==key && w.model==model && w.before.is_none();
-    if drop && let Some(id)=w.direct { crate::direct_car::dropped(id,"forget_held"); }
-    !drop
-});}
-fn hold_vehicle(key:VehicleKey,model:u64){if let Some(w)=awaited().iter_mut().find(|w|w.key==key && w.model==model){w.before=None;}}
+fn forget_held(key: VehicleKey, model: u64) {
+    awaited().retain(|w| {
+        let drop = w.key == key && w.model == model && w.before.is_none();
+        if drop && let Some(id) = w.direct {
+            crate::direct_car::dropped(id, "forget_held");
+        }
+        !drop
+    });
+}
+fn hold_vehicle(key: VehicleKey, model: u64) {
+    if let Some(w) = awaited()
+        .iter_mut()
+        .find(|w| w.key == key && w.model == model)
+    {
+        w.before = None;
+    }
+}
 // Counts only, never coordinates; sent to the server with the gates below.
-static WORK:[std::sync::atomic::AtomicU32;6]=[const {std::sync::atomic::AtomicU32::new(0)};6];
-fn workload(index:usize){WORK[index].fetch_add(1,std::sync::atomic::Ordering::Relaxed);}
+static WORK: [std::sync::atomic::AtomicU32; 6] =
+    [const { std::sync::atomic::AtomicU32::new(0) }; 6];
+fn workload(index: usize) {
+    WORK[index].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
 /// Why a car copy was not asked for this tick (counts only): model not in,
 /// someone on the spot, a car on the spot, our own car there, another
 /// request for the spot, over the request budget, no pool read, refused.
 /// `site` is a car read on the spot; `site_noread` no answer to the search,
 /// `site_nocoords` a car found whose place could not be read.
 /// `full`: the places left are kept for players' cars.
-const GATES:[&str;11]=["model","someone","site","own_car","one_at_a_time","budget","pool","refused","site_noread","site_nocoords","full"];
-static GATE:[std::sync::atomic::AtomicU32;11]=[const {std::sync::atomic::AtomicU32::new(0)};11];
-fn gate(i:usize){GATE[i].fetch_add(1,std::sync::atomic::Ordering::Relaxed);}
+const GATES: [&str; 11] = [
+    "model",
+    "someone",
+    "site",
+    "own_car",
+    "one_at_a_time",
+    "budget",
+    "pool",
+    "refused",
+    "site_noread",
+    "site_nocoords",
+    "full",
+];
+static GATE: [std::sync::atomic::AtomicU32; 11] =
+    [const { std::sync::atomic::AtomicU32::new(0) }; 11];
+fn gate(i: usize) {
+    GATE[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// The shared car-request budget: (last request, last background one, a
 /// priority car last held back).
-static LAST_CAR: Mutex<(Option<Instant>, Option<Instant>, Option<Instant>)> = Mutex::new((None, None, None));
+static LAST_CAR: Mutex<(Option<Instant>, Option<Instant>, Option<Instant>)> =
+    Mutex::new((None, None, None));
 
 /// Whether a new copy may use the slots kept back for players (theirs, and
 /// the cars they are in).
@@ -762,15 +1089,33 @@ fn drawable_priority_survives_boarding_and_does_not_promote_npc_drivers() {
 /// by the budget, and 100+ of another player's traffic copies waiting at
 /// once took 550 ms a tick, 1 fps for 25 s (2026-12-12).
 pub(crate) fn vehicle_turn_open(key: VehicleKey, background: bool) -> bool {
-    if !crate::crashfix::admits_drawable(player_drawable(Some(key), background)) { return false; }
+    if !crate::crashfix::admits_drawable(player_drawable(Some(key), background)) {
+        return false;
+    }
     // The title makes at most 100 cars for scripts. Copies of the street's
     // once took them all, and no player's car could appear any more.
-    if (background || matches!(key, VehicleKey::Npc(_))) && !crate::direct_car::room_for_street_cars() { gate(10); return false; }
+    if (background || matches!(key, VehicleKey::Npc(_)))
+        && !crate::direct_car::room_for_street_cars()
+    {
+        gate(10);
+        return false;
+    }
     let pending = blocking_pending(&awaited(), crate::direct_car::available(), priority(key));
     let mut last = LAST_CAR.lock().unwrap_or_else(|e| e.into_inner());
-    let waiting = last.2.is_some_and(|at| at.elapsed() < Duration::from_secs(1));
-    let open = vehicle_spawn_ready(key, background, pending, last.0.map(|at| at.elapsed()), last.1.map(|at| at.elapsed()), waiting);
-    if !open && priority(key) { last.2 = Some(Instant::now()); }
+    let waiting = last
+        .2
+        .is_some_and(|at| at.elapsed() < Duration::from_secs(1));
+    let open = vehicle_spawn_ready(
+        key,
+        background,
+        pending,
+        last.0.map(|at| at.elapsed()),
+        last.1.map(|at| at.elapsed()),
+        waiting,
+    );
+    if !open && priority(key) {
+        last.2 = Some(Instant::now());
+    }
     open
 }
 /// Why `key` may not ask for its car now, for the log of a spawned car that
@@ -778,93 +1123,191 @@ pub(crate) fn vehicle_turn_open(key: VehicleKey, background: bool) -> bool {
 /// `in_flight` (requests on their way), `spacing` (asked a moment ago), or
 /// `open`.
 pub(crate) fn vehicle_turn_why(key: VehicleKey, background: bool) -> &'static str {
-    if !crate::crashfix::admits_drawable(player_drawable(Some(key), background)) { return "drawable"; }
-    if blocking_pending(&awaited(), crate::direct_car::available(), priority(key)) > 0 { return "in_flight"; }
+    if !crate::crashfix::admits_drawable(player_drawable(Some(key), background)) {
+        return "drawable";
+    }
+    if blocking_pending(&awaited(), crate::direct_car::available(), priority(key)) > 0 {
+        return "in_flight";
+    }
     let last = LAST_CAR.lock().unwrap_or_else(|e| e.into_inner());
-    if vehicle_spawn_ready(key, background, 0, last.0.map(|at| at.elapsed()), last.1.map(|at| at.elapsed()), false) { "open" } else { "spacing" }
+    if vehicle_spawn_ready(
+        key,
+        background,
+        0,
+        last.0.map(|at| at.elapsed()),
+        last.1.map(|at| at.elapsed()),
+        false,
+    ) {
+        "open"
+    } else {
+        "spacing"
+    }
 }
 /// The gates counted since the last call, `gate_name=count` for each that
 /// held (the server's stats resource takes only `[A-Za-z0-9_=. -]`).
-fn gates_line()->String{
-    GATE.iter().zip(GATES).filter_map(|(n,name)|{let v=n.swap(0,std::sync::atomic::Ordering::Relaxed);(v>0).then(||format!("gate_{name}={v}"))}).collect::<Vec<_>>().join(" ")
+fn gates_line() -> String {
+    GATE.iter()
+        .zip(GATES)
+        .filter_map(|(n, name)| {
+            let v = n.swap(0, std::sync::atomic::Ordering::Relaxed);
+            (v > 0).then(|| format!("gate_{name}={v}"))
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
-fn report_work(m:&Mod,now:Instant) {
-    static LAST:Mutex<Option<Instant>>=Mutex::new(None);
-    let mut t=LAST.lock().unwrap_or_else(|e|e.into_inner());
-    if t.get_or_insert(now).elapsed()<Duration::from_secs(10){return}
-    *t=Some(now);drop(t);
-    let [requested,probes,ambiguous,timed_out,held,at_peak]=std::array::from_fn(|i|WORK[i].swap(0,std::sync::atomic::Ordering::Relaxed));
+fn report_work(m: &Mod, now: Instant) {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    let mut t = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if t.get_or_insert(now).elapsed() < Duration::from_secs(10) {
+        return;
+    }
+    *t = Some(now);
+    drop(t);
+    let [requested, probes, ambiguous, timed_out, held, at_peak] =
+        std::array::from_fn(|i| WORK[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     // How full the game's pools are: a full vehicle pool makes no new car
     // (its own spawns included) and is a crash risk. 700 vehicles, 600 peds.
-    static POOLS:Mutex<Option<Instant>>=Mutex::new(None);
-    let due={let mut p=POOLS.lock().unwrap_or_else(|e|e.into_inner());
-        let due=p.is_none_or(|t|now.duration_since(t)>=Duration::from_secs(30)); if due {*p=Some(now);} due};
+    static POOLS: Mutex<Option<Instant>> = Mutex::new(None);
+    let due = {
+        let mut p = POOLS.lock().unwrap_or_else(|e| e.into_inner());
+        let due = p.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(30));
+        if due {
+            *p = Some(now);
+        }
+        due
+    };
     if due {
-        let n=|v:Option<Vec<Guid>>|v.map_or(-1,|v|v.len() as i64);
-        crate::stats::event(format!("ev=pools vehicles={} peds={}",n(crate::pool::vehicle_snapshot()),n(crate::pool::ped_snapshot())));
+        let n = |v: Option<Vec<Guid>>| v.map_or(-1, |v| v.len() as i64);
+        crate::stats::event(format!(
+            "ev=pools vehicles={} peds={}",
+            n(crate::pool::vehicle_snapshot()),
+            n(crate::pool::ped_snapshot())
+        ));
     }
-    let gates=gates_line();
-    if requested|probes|ambiguous|timed_out|held!=0 || !gates.is_empty(){
+    let gates = gates_line();
+    if requested | probes | ambiguous | timed_out | held != 0 || !gates.is_empty() {
         // To the server too: a game that makes no cars (a friend saw none of
         // the cars spawned beside him, 2026-12-11) says which gate held them.
-        let line=format!("ev=vehicle_window requested={requested} probes={probes} ambiguous={ambiguous} timed_out={timed_out} deferred={held} pending_peak={at_peak} {gates}");
+        let line = format!(
+            "ev=vehicle_window requested={requested} probes={probes} ambiguous={ambiguous} timed_out={timed_out} deferred={held} pending_peak={at_peak} {gates}"
+        );
         m.log(&line);
         crate::stats::event(line);
     }
 }
-fn can_probe(key:VehicleKey,model:u64)->bool{
-    static GLOBAL:Mutex<Option<Instant>>=Mutex::new(None);
-    let now=Instant::now();let mut a=awaited();
-    let Some(i)=a.iter().position(|w|w.key==key&&w.model==model&&w.before.is_some())else{return false};
-    a[i].probe.seen=Some(now);
-    let mut last=GLOBAL.lock().unwrap_or_else(|e|e.into_inner());
-    let rows=a.iter().enumerate().filter(|(_,w)|w.before.is_some()).map(|(i,w)|(i,&w.probe));
-    if vehicle_binding::probe_turn(rows,now,*last)!=Some(i){return false}
-    a[i].probe.last=Some(now);*last=Some(now);
-    WORK[5].fetch_max(a.iter().filter(|w|w.before.is_some()).count() as u32,std::sync::atomic::Ordering::Relaxed);
+fn can_probe(key: VehicleKey, model: u64) -> bool {
+    static GLOBAL: Mutex<Option<Instant>> = Mutex::new(None);
+    let now = Instant::now();
+    let mut a = awaited();
+    let Some(i) = a
+        .iter()
+        .position(|w| w.key == key && w.model == model && w.before.is_some())
+    else {
+        return false;
+    };
+    a[i].probe.seen = Some(now);
+    let mut last = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let rows = a
+        .iter()
+        .enumerate()
+        .filter(|(_, w)| w.before.is_some())
+        .map(|(i, w)| (i, &w.probe));
+    if vehicle_binding::probe_turn(rows, now, *last) != Some(i) {
+        return false;
+    }
+    a[i].probe.last = Some(now);
+    *last = Some(now);
+    WORK[5].fetch_max(
+        a.iter().filter(|w| w.before.is_some()).count() as u32,
+        std::sync::atomic::Ordering::Relaxed,
+    );
     true
 }
 #[derive(Debug, PartialEq)]
-enum DirectHandoff { Protected, Reject, Bind(Guid) }
+enum DirectHandoff {
+    Protected,
+    Reject,
+    Bind(Guid),
+}
 
 // take() consumes the only receipt. Decide once, not again in the generic
 // candidate filter: a second unreadable model used to strand the first match.
-fn direct_handoff(g: Guid, protected: bool, model: u64, read: impl FnOnce(Guid) -> Option<u64>) -> DirectHandoff {
-    if protected { return DirectHandoff::Protected; }
-    if read(g) == Some(model) { DirectHandoff::Bind(g) } else { DirectHandoff::Reject }
+fn direct_handoff(
+    g: Guid,
+    protected: bool,
+    model: u64,
+    read: impl FnOnce(Guid) -> Option<u64>,
+) -> DirectHandoff {
+    if protected {
+        return DirectHandoff::Protected;
+    }
+    if read(g) == Some(model) {
+        DirectHandoff::Bind(g)
+    } else {
+        DirectHandoff::Reject
+    }
 }
 
 #[test]
 fn consumed_direct_answer_has_one_model_decision() {
     let car = Guid { low: 7, high: 9 };
     let mut reads = [Some(77), None].into_iter();
-    assert_eq!(direct_handoff(car, false, 77, |g| {
-        assert_eq!(g, car);
-        reads.next().unwrap()
-    }), DirectHandoff::Bind(car));
+    assert_eq!(
+        direct_handoff(car, false, 77, |g| {
+            assert_eq!(g, car);
+            reads.next().unwrap()
+        }),
+        DirectHandoff::Bind(car)
+    );
     assert_eq!(reads.next(), Some(None));
     for other in [None, Some(78)] {
-        assert_eq!(direct_handoff(car, false, 77, |_| other), DirectHandoff::Reject);
+        assert_eq!(
+            direct_handoff(car, false, 77, |_| other),
+            DirectHandoff::Reject
+        );
     }
-    assert_eq!(direct_handoff(car, true, 77, |_| panic!("already managed")), DirectHandoff::Protected);
+    assert_eq!(
+        direct_handoff(car, true, 77, |_| panic!("already managed")),
+        DirectHandoff::Protected
+    );
 }
 
-fn direct_answer(m: &Mod, key: VehicleKey, id: u32, model: u64, before: Option<Guid>, player: Option<Guid>) -> Option<Guid> {
+fn direct_answer(
+    m: &Mod,
+    key: VehicleKey,
+    id: u32,
+    model: u64,
+    before: Option<Guid>,
+    player: Option<Guid>,
+) -> Option<Guid> {
     let strict = !crate::story::free(m);
     let handoff = |g| {
-        let protected = Some(g) == before || Some(g) == player || is_puppet(g)
-            || crate::objects::is_object(g) || crate::is_ours(g);
+        let protected = Some(g) == before
+            || Some(g) == player
+            || is_puppet(g)
+            || crate::objects::is_object(g)
+            || crate::is_ours(g);
         direct_handoff(g, protected, model, |car| world::model_of(m, car))
     };
     let answer = crate::direct_car::take(id, strict, |g| {
-        crate::story::active(m) && !retired(g)
-            && { let waits = awaited(); waits.iter().any(|w| w.key == key && w.model == model && w.direct == Some(id)) }
-            && world::existence(m,g) == Some(true)
+        crate::story::active(m)
+            && !retired(g)
+            && {
+                let waits = awaited();
+                waits
+                    .iter()
+                    .any(|w| w.key == key && w.model == model && w.direct == Some(id))
+            }
+            && world::existence(m, g) == Some(true)
             && handoff(g) == DirectHandoff::Bind(g)
-            && crate::direct_car::pin(g,key,id,model)
+            && crate::direct_car::pin(g, key, id, model)
     })?;
     if let Some(g) = answer {
-        let accepted = if strict { DirectHandoff::Bind(g) } else { handoff(g) };
+        let accepted = if strict {
+            DirectHandoff::Bind(g)
+        } else {
+            handoff(g)
+        };
         match accepted {
             // Preserve the hold on a conflict. Never register damage proof for another slot.
             DirectHandoff::Protected => {
@@ -888,28 +1331,56 @@ fn direct_answer(m: &Mod, key: VehicleKey, id: u32, model: u64, before: Option<G
 }
 
 /// Only a new, unclaimed full handle may match; a second viable candidate is ambiguity.
-fn searched_car(m:&Mod,key:VehicleKey,model:u64,at:Vector3)->Choice<Guid>{
-    if !can_probe(key,model){return Choice::Wait}
+fn searched_car(m: &Mod, key: VehicleKey, model: u64, at: Vector3) -> Choice<Guid> {
+    if !can_probe(key, model) {
+        return Choice::Wait;
+    }
     workload(1);
-    let Some(all)=crate::pool::vehicle_snapshot() else{return Choice::Wait};
-    let (fresh, radius): (Vec<_>, _) = {
-        let waits=awaited();
-        let Some(request)=waits.iter().find(|w|w.key==key && w.model==model) else {return Choice::Wait};
-        let Some(before)=request.before.as_ref() else {return Choice::Wait};
-        let radius = if request.since.elapsed() >= SPAWN_WAIT * 2 { 3.0 } else { MADE_WITHIN };
-        (all.into_iter().filter(|g|!before.contains(&(g.low,g.high))).collect(), radius)
+    let Some(all) = crate::pool::vehicle_snapshot() else {
+        return Choice::Wait;
     };
-    if fresh.is_empty(){return Choice::Wait}
-    let Some(local)=occupied_by_us(m) else{return Choice::Wait};
-    let candidates=fresh.into_iter().map(|g| {
-        if Some(g)==local || is_puppet(g) || crate::objects::is_object(g) || crate::is_ours(g){return Ok(None)}
-        let model_here=world::model_of(m,g);
-        if model_here.is_some_and(|value|value!=model){return Ok(None)}
-        let loc=game::coords(m,g).map(|v|v.distance(at));
-        match vehicle_binding::candidate(g,model,model_here,loc,radius)? {
-            Some(g) => match world::seat_occupant(m,g,-1) {
-                Some(None) => Ok(Some(g)), Some(Some(_)) => Ok(None), None => Err(()),
-            }, _=>Ok(None)
+    let (fresh, radius): (Vec<_>, _) = {
+        let waits = awaited();
+        let Some(request) = waits.iter().find(|w| w.key == key && w.model == model) else {
+            return Choice::Wait;
+        };
+        let Some(before) = request.before.as_ref() else {
+            return Choice::Wait;
+        };
+        let radius = if request.since.elapsed() >= SPAWN_WAIT * 2 {
+            3.0
+        } else {
+            MADE_WITHIN
+        };
+        (
+            all.into_iter()
+                .filter(|g| !before.contains(&(g.low, g.high)))
+                .collect(),
+            radius,
+        )
+    };
+    if fresh.is_empty() {
+        return Choice::Wait;
+    }
+    let Some(local) = occupied_by_us(m) else {
+        return Choice::Wait;
+    };
+    let candidates = fresh.into_iter().map(|g| {
+        if Some(g) == local || is_puppet(g) || crate::objects::is_object(g) || crate::is_ours(g) {
+            return Ok(None);
+        }
+        let model_here = world::model_of(m, g);
+        if model_here.is_some_and(|value| value != model) {
+            return Ok(None);
+        }
+        let loc = game::coords(m, g).map(|v| v.distance(at));
+        match vehicle_binding::candidate(g, model, model_here, loc, radius)? {
+            Some(g) => match world::seat_occupant(m, g, -1) {
+                Some(None) => Ok(Some(g)),
+                Some(Some(_)) => Ok(None),
+                None => Err(()),
+            },
+            _ => Ok(None),
         }
     });
     vehicle_binding::resolve(candidates)
@@ -921,15 +1392,33 @@ pub(crate) enum Slot {
     #[default]
     None,
     /// Asked for at `at`; `before` was nearest there before.
-    Asked { model: u64, at: Vector3, before: Option<Guid>, since: Instant },
-    Have { guid: Guid, model: u64 },
+    Asked {
+        model: u64,
+        at: Vector3,
+        before: Option<Guid>,
+        since: Instant,
+    },
+    Have {
+        guid: Guid,
+        model: u64,
+    },
     /// Gave up (the model did not load or nothing was made); tried again after a while.
-    Failed { since: Instant },
+    Failed {
+        since: Instant,
+    },
     // Same cooldown, but the local queue did not take this manual request.
-    NotQueued { since: Instant },
+    NotQueued {
+        since: Instant,
+    },
     /// Outcome uncertain: never submit a duplicate for this identity/model.
-    HeldVehicle { model: u64 },
-    VerifyVehicle { guid: Guid, model: u64, next: Instant },
+    HeldVehicle {
+        model: u64,
+    },
+    VerifyVehicle {
+        guid: Guid,
+        model: u64,
+        next: Instant,
+    },
 }
 
 fn can_service(slot: Slot, admit_new: impl FnOnce() -> bool) -> bool {
@@ -940,11 +1429,27 @@ fn can_service(slot: Slot, admit_new: impl FnOnce() -> bool) -> bool {
 fn drawable_pressure_never_blocks_existing_peds_or_inflight_receipts() {
     let now = Instant::now();
     for slot in [
-        Slot::Asked { model: 1, at: Vector3::default(), before: None, since: now },
-        Slot::Have { guid: Guid::NONE, model: 1 }, Slot::VerifyVehicle { guid: Guid::NONE, model: 1, next: now },
-        Slot::HeldVehicle { model: 1 }, Slot::Failed { since: now },
+        Slot::Asked {
+            model: 1,
+            at: Vector3::default(),
+            before: None,
+            since: now,
+        },
+        Slot::Have {
+            guid: Guid::NONE,
+            model: 1,
+        },
+        Slot::VerifyVehicle {
+            guid: Guid::NONE,
+            model: 1,
+            next: now,
+        },
+        Slot::HeldVehicle { model: 1 },
+        Slot::Failed { since: now },
     ] {
-        assert!(can_service(slot, || panic!("queried pressure for existing work")));
+        assert!(can_service(slot, || panic!(
+            "queried pressure for existing work"
+        )));
     }
     assert!(!can_service(Slot::None, || false));
 }
@@ -958,7 +1463,7 @@ impl Slot {
     }
 }
 
-#[derive(Default,Debug)]
+#[derive(Default, Debug)]
 struct PlayerSpawnProof {
     // First observation during this request, not a creation time or ownership proof.
     observed: std::collections::HashMap<Guid, Duration>,
@@ -983,17 +1488,23 @@ struct PlayerSpawnProof {
 /// above the request. Expanded matches must also be script-created.
 fn ped_spawn_distance(origin: Vector3, actual: Vector3) -> Option<(f32, bool)> {
     let d = origin.distance(actual);
-    if !d.is_finite() { return None; }
-    if d < FIND_RADIUS { return Some((d, false)); }
+    if !d.is_finite() {
+        return None;
+    }
+    if d < FIND_RADIUS {
+        return Some((d, false));
+    }
     let down = origin.z - actual.z;
     let flat = (origin.x - actual.x).hypot(origin.y - actual.y);
-    if (0.0..=8.0).contains(&down) && flat < 2.0 { Some((flat, true)) }
-    else { Some((d, false)) }
+    if (0.0..=8.0).contains(&down) && flat < 2.0 {
+        Some((flat, true))
+    } else {
+        Some((d, false))
+    }
 }
 
 fn ped_spawn_sites_overlap(a: Vector3, b: Vector3) -> bool {
-    (a.x - b.x).hypot(a.y - b.y) < 2.0 * FIND_RADIUS
-        && (a.z - b.z).abs() < 8.0 + FIND_RADIUS
+    (a.x - b.x).hypot(a.y - b.y) < 2.0 * FIND_RADIUS && (a.z - b.z).abs() < 8.0 + FIND_RADIUS
 }
 
 /// The count after a round: a free one gives back itself, never earlier ones.
@@ -1002,13 +1513,14 @@ fn tries_after(before: u8, after: u8, free: bool) -> u8 {
 }
 
 /// Whether none of these new people can be one of `model`; unreadable ones can.
-fn unmade(mut new: impl Iterator<Item=Option<u64>>, model: u64) -> bool {
+fn unmade(mut new: impl Iterator<Item = Option<u64>>, model: u64) -> bool {
     !new.any(|v| v.is_none_or(|v| v == 0 || v == model))
 }
 
 fn is_script_spawn(m: &Mod, g: Guid) -> Option<bool> {
     use larp_mod_api::{Args, natives as n};
-    m.call(n::GET_ENTITY_POPULATION_TYPE, &Args::new().guid(g)).map(|r| r.int() == 8)
+    m.call(n::GET_ENTITY_POPULATION_TYPE, &Args::new().guid(g))
+        .map(|r| r.int() == 8)
 }
 
 /// Tries for a still player whose body never shows although nothing waits in
@@ -1023,20 +1535,39 @@ const PLAYER_SITE_HOLD: Duration = Duration::from_secs(600);
 const PLAYER_LATEST: Duration = Duration::from_secs(60);
 
 impl PlayerSpawnProof {
-    fn spent(&self)->bool { self.attempt >= if self.ambiguous { UNCLEAR_TRIES } else { PLAYER_TRIES } }
+    fn spent(&self) -> bool {
+        self.attempt
+            >= if self.ambiguous {
+                UNCLEAR_TRIES
+            } else {
+                PLAYER_TRIES
+            }
+    }
     /// How long this request keeps its spot.
-    fn site_hold(&self)->Duration {
-        if self.legacy || self.ambiguous || self.spent() { PLAYER_SPAWN_PROOF } else { PLAYER_SITE_HOLD }
+    fn site_hold(&self) -> Duration {
+        if self.legacy || self.ambiguous || self.spent() {
+            PLAYER_SPAWN_PROOF
+        } else {
+            PLAYER_SITE_HOLD
+        }
     }
     // Err ends this proof, never the actor. A gap is not an observation.
-    fn poll(&mut self, age:Duration, moved:bool, drained:Option<bool>, busy_ok:impl FnOnce()->bool,
-            claim:impl FnOnce(&mut Self)->Option<Guid>) -> Result<Option<Guid>,()> {
-        if age < PLAYER_SPAWN_PROOF { return Ok(claim(self)); }
+    fn poll(
+        &mut self,
+        age: Duration,
+        moved: bool,
+        drained: Option<bool>,
+        busy_ok: impl FnOnce() -> bool,
+        claim: impl FnOnce(&mut Self) -> Option<Guid>,
+    ) -> Result<Option<Guid>, ()> {
+        if age < PLAYER_SPAWN_PROOF {
+            return Ok(claim(self));
+        }
         if self.legacy || drained.is_none() {
             self.legacy = true;
             self.observations = None;
             self.before.clear();
-            if moved || stationary_retry(age,self.retried_here,self.ambiguous) {
+            if moved || stationary_retry(age, self.retried_here, self.ambiguous) {
                 self.retried_here = !moved;
                 self.attempt = u8::from(!moved);
                 return Err(());
@@ -1044,24 +1575,38 @@ impl PlayerSpawnProof {
             return Ok(None);
         }
         if self.over {
-            if !moved { return Ok(None); }
+            if !moved {
+                return Ok(None);
+            }
             self.attempt = 0;
             self.retried_here = false;
             return Err(());
         }
         let clear = drained == Some(true);
         let start = match self.observations {
-            Some((same,start,last)) if same == clear && age >= last &&
-                (clear || age-last <= Duration::from_secs(1)) => start,
+            Some((same, start, last))
+                if same == clear
+                    && age >= last
+                    && (clear || age - last <= Duration::from_secs(1)) =>
+            {
+                start
+            }
             _ => age,
         };
-        self.observations = Some((clear,start,age));
-        let window = age-start;
+        self.observations = Some((clear, start, age));
+        let window = age - start;
         let spent = !moved && self.spent();
-        if clear && spent && window >= PLAYER_LATEST { self.over = true; return Ok(None); }
+        if clear && spent && window >= PLAYER_LATEST {
+            self.over = true;
+            return Ok(None);
+        }
         let due = if clear {
-            let turn = if moved { 0 } else { u64::from(self.attempt.min(2)) };
-            !spent && window >= Duration::from_secs(1) && age >= Duration::from_secs(14+8*turn)
+            let turn = if moved {
+                0
+            } else {
+                u64::from(self.attempt.min(2))
+            };
+            !spent && window >= Duration::from_secs(1) && age >= Duration::from_secs(14 + 8 * turn)
         } else {
             // One exception only: never exceed main's two stationary submissions while busy.
             !self.retried_here && !self.ambiguous && window >= Duration::from_secs(60) && busy_ok()
@@ -1070,30 +1615,43 @@ impl PlayerSpawnProof {
         let found = claim(self);
         // Throttled, missing or unreadable evidence isn't a negative probe.
         if due && found.is_none() && (self.empty_probe || (clear && self.ambiguous)) {
-            self.attempt = if moved { 0 } else { self.attempt.saturating_add(1) };
+            self.attempt = if moved {
+                0
+            } else {
+                self.attempt.saturating_add(1)
+            };
             self.retried_here = !moved;
             return Err(());
         }
         Ok(found)
     }
-    fn busy_ready()->bool {
-        crate::pool::request_room().is_some_and(|r|r>=2) && ped_admission::progressing()
+    fn busy_ready() -> bool {
+        crate::pool::request_room().is_some_and(|r| r >= 2) && ped_admission::progressing()
     }
     /// Whether nobody of this character appeared since the request, anywhere.
-    fn nobody_new(&self,m:&Mod,model:u64)->bool {
-        crate::pool::ped_snapshot().is_some_and(|all|
-            unmade(ped_identity::new_handles(&self.before,all.into_iter()).map(|g|world::model_of(m,g)),model))
+    fn nobody_new(&self, m: &Mod, model: u64) -> bool {
+        crate::pool::ped_snapshot().is_some_and(|all| {
+            unmade(
+                ped_identity::new_handles(&self.before, all.into_iter())
+                    .map(|g| world::model_of(m, g)),
+                model,
+            )
+        })
     }
     /// `age` of the request: past the first wait, only a script-made ped can be ours.
-    fn claim(&mut self,m:&Mod,model:u64,at:Vector3,age:Duration)->Option<Guid>{
+    fn claim(&mut self, m: &Mod, model: u64, at: Vector3, age: Duration) -> Option<Guid> {
         let late = age >= PLAYER_SPAWN_PROOF;
-        let now=Instant::now();
-        if self.ambiguous || self.next_probe.is_some_and(|t|now<t) {return None;}
-        self.next_probe=Some(now+Duration::from_millis(160));
-        let local=game::player_ped(m)?;
+        let now = Instant::now();
+        if self.ambiguous || self.next_probe.is_some_and(|t| now < t) {
+            return None;
+        }
+        self.next_probe = Some(now + Duration::from_millis(160));
+        let local = game::player_ped(m)?;
         let diagnostic = ped_admission::sample_due(now);
         let Some(all) = crate::pool::ped_snapshot() else {
-            if diagnostic { ped_admission::record(Default::default()); }
+            if diagnostic {
+                ped_admission::record(Default::default());
+            }
             return None;
         };
         let mut sample = ped_admission::Sample::default();
@@ -1101,18 +1659,28 @@ impl PlayerSpawnProof {
         let mut others = Vec::new();
         let observed = &mut self.observed;
         self.received = None;
-        if late || self.mark.as_ref().is_some_and(|r| r.expired(now)) { self.mark = None; }
+        if late || self.mark.as_ref().is_some_and(|r| r.expired(now)) {
+            self.mark = None;
+        }
         let marked = self.mark.is_some();
         let mut scan = receipt::Scan::default();
         let mark = &mut self.mark;
-        let mut eligible=ped_identity::new_handles(&self.before,all.into_iter()).map(|g|{
-            let excluded = local==g || is_puppet(g) || crate::objects::is_object(g) || crate::is_ours(g) || crate::npcs::is_shared(g);
-            if excluded && !marked { return Ok(None); }
-            let live=world::model_of(m,g).filter(|v| *v!=0);
-            let other = live.is_some_and(|v|v!=model);
-            let pos = if other { None } else { game::coords(m,g) };
+        let mut eligible = ped_identity::new_handles(&self.before, all.into_iter()).map(|g| {
+            let excluded = local == g
+                || is_puppet(g)
+                || crate::objects::is_object(g)
+                || crate::is_ours(g)
+                || crate::npcs::is_shared(g);
+            if excluded && !marked {
+                return Ok(None);
+            }
+            let live = world::model_of(m, g).filter(|v| *v != 0);
+            let other = live.is_some_and(|v| v != model);
+            let pos = if other { None } else { game::coords(m, g) };
             if !excluded {
-                if observed.len() < 600 { observed.entry(g).or_insert(age); }
+                if observed.len() < 600 {
+                    observed.entry(g).or_insert(age);
+                }
                 if diagnostic {
                     let seen = observed.get(&g).map(|&start| age.saturating_sub(start));
                     if other && others.len() < 16 {
@@ -1122,16 +1690,22 @@ impl PlayerSpawnProof {
                     }
                 }
             }
-            let site=pos.and_then(|v| ped_spawn_distance(at, v));
-            let evidence=vehicle_binding::candidate(g,model,live,site.map(|(d,_)|d),FIND_RADIUS);
-            let result = if excluded || other { Ok(None) }
-            else if (late || site.is_some_and(|(_, grounded)| grounded)) && !matches!(evidence, Ok(None)) {
+            let site = pos.and_then(|v| ped_spawn_distance(at, v));
+            let evidence =
+                vehicle_binding::candidate(g, model, live, site.map(|(d, _)| d), FIND_RADIUS);
+            let result = if excluded || other {
+                Ok(None)
+            } else if (late || site.is_some_and(|(_, grounded)| grounded))
+                && !matches!(evidence, Ok(None))
+            {
                 match is_script_spawn(m, g) {
                     Some(true) => evidence,
                     Some(false) => Ok(None),
                     None => Err(()),
                 }
-            } else { evidence };
+            } else {
+                evidence
+            };
             if let Some(r) = mark.as_mut() {
                 r.observe(&mut scan, g, live, pos, matches!(result, Ok(Some(_))));
             }
@@ -1140,22 +1714,40 @@ impl PlayerSpawnProof {
         let mut complete = true;
         let choice = vehicle_binding::resolve(eligible.by_ref().inspect(|x| complete &= x.is_ok()));
         // resolve stops at two nearby bodies. A third could be an exact twin.
-        if marked { eligible.for_each(drop); } else { drop(eligible); }
-        let hit = scan.unique().filter(|&g| is_script_spawn(m,g) == Some(true));
+        if marked {
+            eligible.for_each(drop);
+        } else {
+            drop(eligible);
+        }
+        let hit = scan
+            .unique()
+            .filter(|&g| is_script_spawn(m, g) == Some(true));
         let found = self.finish_probe(hit, choice, complete, age, ped_admission::stalled);
         if diagnostic && found.is_none() {
             sample.partial = !marked && self.ambiguous;
             // Only once near a stall, after deciding the claim. Never feed this back.
             for (g, seen) in others {
-                sample.see(game::coords(m, g).map(|p| at.distance(p)), Some(false), seen);
+                sample.see(
+                    game::coords(m, g).map(|p| at.distance(p)),
+                    Some(false),
+                    seen,
+                );
             }
             ped_admission::record(sample);
         }
-        if self.ambiguous { m.log(&format!("player_spawn model={model:016x} result=ambiguous")); }
+        if self.ambiguous {
+            m.log(&format!("player_spawn model={model:016x} result=ambiguous"));
+        }
         found
     }
-    fn finish_probe(&mut self, hit:Option<Guid>, choice:Choice<Guid>, complete:bool,
-                    age:Duration, stalled:impl FnOnce()->Option<bool>)->Option<Guid>{
+    fn finish_probe(
+        &mut self,
+        hit: Option<Guid>,
+        choice: Choice<Guid>,
+        complete: bool,
+        age: Duration,
+        stalled: impl FnOnce() -> Option<bool>,
+    ) -> Option<Guid> {
         if let Some(g) = hit {
             self.received = Some(g);
             self.mark = None;
@@ -1166,24 +1758,29 @@ impl PlayerSpawnProof {
         // A deferred candidate is not an empty probe. Keep the late script-only path intact.
         // Without a mark (another character, say) no receipt can come: nothing to wait for.
         match choice {
-            Choice::Unique(_) if self.mark.is_some() && age < PLAYER_SPAWN_PROOF &&
-                (age < Duration::from_secs(5) || stalled() == Some(true)) => None,
+            Choice::Unique(_)
+                if self.mark.is_some()
+                    && age < PLAYER_SPAWN_PROOF
+                    && (age < Duration::from_secs(5) || stalled() == Some(true)) =>
+            {
+                None
+            }
             Choice::Unique(g) => Some(g),
             Choice::Wait => None,
             Choice::Ambiguous => {
                 // A later departure from the area can't establish which ped was ours.
-                self.ambiguous=true;
+                self.ambiguous = true;
                 None
             }
         }
     }
 }
-fn stationary_retry(age:Duration,retried:bool,ambiguous:bool)->bool {
-    !retried && !ambiguous && age>=PLAYER_SPAWN_PROOF
+fn stationary_retry(age: Duration, retried: bool, ambiguous: bool) -> bool {
+    !retried && !ambiguous && age >= PLAYER_SPAWN_PROOF
 }
 /// An expected player replica must not be exported or retired as ambient
 /// traffic between asynchronous creation and its first successful bind probe.
-pub(crate) fn pending_player_ped(g:Guid,model:u64,at:Vector3)->bool {
+pub(crate) fn pending_player_ped(g: Guid, model: u64, at: Vector3) -> bool {
     puppets().by_player.values().any(|p| {
         matches!(p.ped,
             Slot::Asked{model:m,at:there,since,..} if m==model && since.elapsed()<=p.player_spawn.site_hold() &&
@@ -1194,120 +1791,222 @@ pub(crate) fn pending_player_ped(g:Guid,model:u64,at:Vector3)->bool {
 #[cfg(test)]
 mod player_spawn_recovery_tests {
     use super::*;
-    fn empty(p:&mut PlayerSpawnProof)->Option<Guid>{p.empty_probe=true; None}
-    fn tick(n:u64)->Duration{ Duration::from_millis(n*500) }
-    #[test] fn eight_wait_at_original_site_then_only_dropped_retry(){
-        for dropped in [0,4] {
-            let (mut issued,mut bound)=(8,0);
+    fn empty(p: &mut PlayerSpawnProof) -> Option<Guid> {
+        p.empty_probe = true;
+        None
+    }
+    fn tick(n: u64) -> Duration {
+        Duration::from_millis(n * 500)
+    }
+    #[test]
+    fn eight_wait_at_original_site_then_only_dropped_retry() {
+        for dropped in [0, 4] {
+            let (mut issued, mut bound) = (8, 0);
             for i in 0..8 {
-                let mut p=PlayerSpawnProof::default();
-                let g=Guid{low:i+1,high:0};
-                let (old,target)=(v3([0.;3]),v3([300.,0.,0.]));
-                assert!(ped_spawn_distance(old,old).unwrap().0<FIND_RADIUS);
-                assert!(ped_spawn_distance(target,old).unwrap().0>=FIND_RADIUS);
+                let mut p = PlayerSpawnProof::default();
+                let g = Guid {
+                    low: i + 1,
+                    high: 0,
+                };
+                let (old, target) = (v3([0.; 3]), v3([300., 0., 0.]));
+                assert!(ped_spawn_distance(old, old).unwrap().0 < FIND_RADIUS);
+                assert!(ped_spawn_distance(target, old).unwrap().0 >= FIND_RADIUS);
                 for n in 28..120 {
-                    assert_eq!(p.poll(tick(n),old.distance(target)>2.0*FIND_RADIUS,Some(false),||false,empty),Ok(None));
+                    assert_eq!(
+                        p.poll(
+                            tick(n),
+                            old.distance(target) > 2.0 * FIND_RADIUS,
+                            Some(false),
+                            || false,
+                            empty
+                        ),
+                        Ok(None)
+                    );
                 }
-                if i>=dropped {
-                    assert_eq!(p.poll(tick(120),true,Some(true),||false,|_|Some(g)),Ok(Some(g)));
+                if i >= dropped {
+                    assert_eq!(
+                        p.poll(tick(120), true, Some(true), || false, |_| Some(g)),
+                        Ok(Some(g))
+                    );
                 } else {
                     for n in 120..=122 {
-                        assert_eq!(p.poll(tick(n),true,Some(true),||false,empty).is_err(),n==122);
+                        assert_eq!(
+                            p.poll(tick(n), true, Some(true), || false, empty).is_err(),
+                            n == 122
+                        );
                     }
-                    issued+=1;
-                    assert_eq!(p.poll(tick(1),false,None,||false,|_|Some(g)),Ok(Some(g)));
+                    issued += 1;
+                    assert_eq!(
+                        p.poll(tick(1), false, None, || false, |_| Some(g)),
+                        Ok(Some(g))
+                    );
                 }
-                bound+=1;
+                bound += 1;
             }
-            assert_eq!((issued,bound),(8+dropped,8));
+            assert_eq!((issued, bound), (8 + dropped, 8));
         }
     }
-    #[test] fn only_observed_clear_counts_and_last_probe_wins(){
-        let mut p=PlayerSpawnProof::default();
-        for n in [28,29,30,36,37,38] {
-            assert_eq!(p.poll(tick(n),false,Some(n!=36 && n!=30),||false,empty),Ok(None));
+    #[test]
+    fn only_observed_clear_counts_and_last_probe_wins() {
+        let mut p = PlayerSpawnProof::default();
+        for n in [28, 29, 30, 36, 37, 38] {
+            assert_eq!(
+                p.poll(tick(n), false, Some(n != 36 && n != 30), || false, empty),
+                Ok(None)
+            );
         }
-        assert_eq!(p.poll(tick(39),false,Some(true),||false,|_|None),Ok(None));
-        let g=Guid{low:1,high:0};
-        assert_eq!(p.poll(tick(40),false,Some(true),||false,|_|Some(g)),Ok(Some(g)));
+        assert_eq!(
+            p.poll(tick(39), false, Some(true), || false, |_| None),
+            Ok(None)
+        );
+        let g = Guid { low: 1, high: 0 };
+        assert_eq!(
+            p.poll(tick(40), false, Some(true), || false, |_| Some(g)),
+            Ok(Some(g))
+        );
         // A busy pulse between two reads is indistinguishable from uninterrupted clear.
-        let mut unseen=PlayerSpawnProof::default();
-        for n in [28,30] {assert_eq!(unseen.poll(tick(n),false,Some(true),||false,empty).is_err(),n==30);}
-        let mut sparse=PlayerSpawnProof::default();
-        assert!(sparse.poll(tick(28),false,Some(true),||false,empty).is_ok());
-        assert!(sparse.poll(tick(90),false,Some(true),||false,empty).is_err());
-        p.ambiguous=true;
-        assert!(p.poll(tick(41),false,Some(true),||false,|_|None).is_err());
-        for (attempt,end) in [(1,44),(2,60),(PLAYER_TRIES-1,60)] {
-            let mut q=PlayerSpawnProof{attempt,..Default::default()};
+        let mut unseen = PlayerSpawnProof::default();
+        for n in [28, 30] {
+            assert_eq!(
+                unseen
+                    .poll(tick(n), false, Some(true), || false, empty)
+                    .is_err(),
+                n == 30
+            );
+        }
+        let mut sparse = PlayerSpawnProof::default();
+        assert!(
+            sparse
+                .poll(tick(28), false, Some(true), || false, empty)
+                .is_ok()
+        );
+        assert!(
+            sparse
+                .poll(tick(90), false, Some(true), || false, empty)
+                .is_err()
+        );
+        p.ambiguous = true;
+        assert!(
+            p.poll(tick(41), false, Some(true), || false, |_| None)
+                .is_err()
+        );
+        for (attempt, end) in [(1, 44), (2, 60), (PLAYER_TRIES - 1, 60)] {
+            let mut q = PlayerSpawnProof {
+                attempt,
+                ..Default::default()
+            };
             for n in 28..=end {
-                assert_eq!(q.poll(tick(n),false,Some(true),||false,empty).is_err(),n==end);
+                assert_eq!(
+                    q.poll(tick(n), false, Some(true), || false, empty).is_err(),
+                    n == end
+                );
             }
         }
     }
-    #[test] fn a_still_player_is_not_asked_for_forever(){
-        let g=Guid{low:1,high:0};
-        for (unclear,most) in [(false,PLAYER_TRIES),(true,UNCLEAR_TRIES)] {
-            let mut p=PlayerSpawnProof::default();
-            let mut tries=0;
+    #[test]
+    fn a_still_player_is_not_asked_for_forever() {
+        let g = Guid { low: 1, high: 0 };
+        for (unclear, most) in [(false, PLAYER_TRIES), (true, UNCLEAR_TRIES)] {
+            let mut p = PlayerSpawnProof::default();
+            let mut tries = 0;
             for _ in 0..20 {
-                p.observations=None;
-                p.ambiguous=unclear;
+                p.observations = None;
+                p.ambiguous = unclear;
                 for n in 28..=400 {
-                    if p.poll(tick(n),false,Some(true),||true,|p|if unclear {None} else {empty(p)}).is_err() {tries+=1;break;}
+                    if p.poll(
+                        tick(n),
+                        false,
+                        Some(true),
+                        || true,
+                        |p| if unclear { None } else { empty(p) },
+                    )
+                    .is_err()
+                    {
+                        tries += 1;
+                        break;
+                    }
                 }
             }
-            assert_eq!(tries,most);
+            assert_eq!(tries, most);
             // Long over: whoever turns up there now is somebody else.
             assert!(p.over);
             // Neither a busy queue nor an empty one brings it back.
-            for drained in [true,false,true] {
-                assert_eq!(p.poll(tick(401),false,Some(drained),||true,|_|Some(g)),Ok(None));
+            for drained in [true, false, true] {
+                assert_eq!(
+                    p.poll(tick(401), false, Some(drained), || true, |_| Some(g)),
+                    Ok(None)
+                );
             }
             // Moving on starts over, without matching by the old one first.
-            assert_eq!(p.poll(tick(402),true,Some(true),||false,|_|Some(g)),Err(()));
-            assert_eq!((p.attempt,p.retried_here),(0,false));
+            assert_eq!(
+                p.poll(tick(402), true, Some(true), || false, |_| Some(g)),
+                Err(())
+            );
+            assert_eq!((p.attempt, p.retried_here), (0, false));
         }
     }
-    #[test] fn only_tries_that_made_nobody_are_free(){
-        assert!(unmade([].into_iter(),7));
-        assert!(unmade([Some(8),Some(9)].into_iter(),7));
-        assert!(!unmade([Some(8),Some(7)].into_iter(),7));
-        assert!(!unmade([None].into_iter(),7));
-        assert!(!unmade([Some(0)].into_iter(),7));
+    #[test]
+    fn only_tries_that_made_nobody_are_free() {
+        assert!(unmade([].into_iter(), 7));
+        assert!(unmade([Some(8), Some(9)].into_iter(), 7));
+        assert!(!unmade([Some(8), Some(7)].into_iter(), 7));
+        assert!(!unmade([None].into_iter(), 7));
+        assert!(!unmade([Some(0)].into_iter(), 7));
         // Charged and free rounds in turn: the charged ones add up.
-        let mut n=0;
-        for round in 0..2*PLAYER_TRIES { n=tries_after(n,n+1,round%2==1); }
-        assert_eq!(n,PLAYER_TRIES);
-        // Moving on cleared the count: a free round doesn't bring it back.
-        assert_eq!(tries_after(3,0,true),0);
-    }
-    #[test] fn a_spot_is_kept_only_while_the_request_can_still_come_true(){
-        let hold=|legacy,ambiguous,attempt|PlayerSpawnProof{legacy,ambiguous,attempt,..Default::default()}.site_hold();
-        assert_eq!(hold(false,false,0),PLAYER_SITE_HOLD);
-        assert_eq!(hold(true,false,0),PLAYER_SPAWN_PROOF);
-        assert_eq!(hold(false,true,0),PLAYER_SPAWN_PROOF);
-        assert_eq!(hold(false,false,PLAYER_TRIES),PLAYER_SPAWN_PROOF);
-    }
-    #[test] fn busy_exception_bounded_and_unknown_sticky(){
-        let mut p=PlayerSpawnProof::default();
-        for n in 28..=149 {
-            assert_eq!(p.poll(tick(n),false,Some(false),||n!=148,empty).is_err(),n==149);
+        let mut n = 0;
+        for round in 0..2 * PLAYER_TRIES {
+            n = tries_after(n, n + 1, round % 2 == 1);
         }
-        p.observations=None;
-        for n in 28..=200 {assert!(p.poll(tick(n),false,Some(false),||true,empty).is_ok());}
-        assert!(p.poll(tick(201),false,None,||true,empty).is_ok());
-        assert!(p.poll(tick(202),true,Some(false),||true,empty).is_err());
+        assert_eq!(n, PLAYER_TRIES);
+        // Moving on cleared the count: a free round doesn't bring it back.
+        assert_eq!(tries_after(3, 0, true), 0);
+    }
+    #[test]
+    fn a_spot_is_kept_only_while_the_request_can_still_come_true() {
+        let hold = |legacy, ambiguous, attempt| {
+            PlayerSpawnProof {
+                legacy,
+                ambiguous,
+                attempt,
+                ..Default::default()
+            }
+            .site_hold()
+        };
+        assert_eq!(hold(false, false, 0), PLAYER_SITE_HOLD);
+        assert_eq!(hold(true, false, 0), PLAYER_SPAWN_PROOF);
+        assert_eq!(hold(false, true, 0), PLAYER_SPAWN_PROOF);
+        assert_eq!(hold(false, false, PLAYER_TRIES), PLAYER_SPAWN_PROOF);
+    }
+    #[test]
+    fn busy_exception_bounded_and_unknown_sticky() {
+        let mut p = PlayerSpawnProof::default();
+        for n in 28..=149 {
+            assert_eq!(
+                p.poll(tick(n), false, Some(false), || n != 148, empty)
+                    .is_err(),
+                n == 149
+            );
+        }
+        p.observations = None;
+        for n in 28..=200 {
+            assert!(p.poll(tick(n), false, Some(false), || true, empty).is_ok());
+        }
+        assert!(p.poll(tick(201), false, None, || true, empty).is_ok());
+        assert!(
+            p.poll(tick(202), true, Some(false), || true, empty)
+                .is_err()
+        );
         assert!(!p.retried_here);
     }
-    #[test] fn stationary_retry_is_bounded_and_never_resolves_ambiguity_by_respawning(){
-        assert!(!stationary_retry(SPAWN_WAIT,false,false));
-        assert!(!stationary_retry(SPAWN_WAIT*2,false,false));
-        assert!(stationary_retry(PLAYER_SPAWN_PROOF,false,false));
+    #[test]
+    fn stationary_retry_is_bounded_and_never_resolves_ambiguity_by_respawning() {
+        assert!(!stationary_retry(SPAWN_WAIT, false, false));
+        assert!(!stationary_retry(SPAWN_WAIT * 2, false, false));
+        assert!(stationary_retry(PLAYER_SPAWN_PROOF, false, false));
         assert_eq!(player_spawn_preset(Some(17), false), Some(17));
         assert_eq!(player_spawn_preset(Some(17), true), None);
-        assert!(!stationary_retry(SPAWN_WAIT*10,true,false));
-        assert!(!stationary_retry(SPAWN_WAIT*10,false,true));
+        assert!(!stationary_retry(SPAWN_WAIT * 10, true, false));
+        assert!(!stationary_retry(SPAWN_WAIT * 10, false, true));
     }
 }
 fn player_spawn_preset(preset: Option<u32>, retry: bool) -> Option<u32> {
@@ -1315,11 +2014,15 @@ fn player_spawn_preset(preset: Option<u32>, retry: bool) -> Option<u32> {
     // don't repeat the same creation-only selector; ordinary gear applies later.
     if retry { None } else { preset }
 }
-fn pending_ped_at(model:u64,at:Vector3)->bool{
-    let all=puppets();
-    let near = |p: &Puppet, limit| matches!(p.ped, Slot::Asked{model:m,at:there,since,..}
-        if m==model && since.elapsed()<=limit && ped_spawn_sites_overlap(there, at));
-    all.by_player.values().any(|p| near(p, p.player_spawn.site_hold()) || model_swap::has_pending_at(p, model, at))
+fn pending_ped_at(model: u64, at: Vector3) -> bool {
+    let all = puppets();
+    let near = |p: &Puppet, limit| {
+        matches!(p.ped, Slot::Asked{model:m,at:there,since,..}
+        if m==model && since.elapsed()<=limit && ped_spawn_sites_overlap(there, at))
+    };
+    all.by_player
+        .values()
+        .any(|p| near(p, p.player_spawn.site_hold()) || model_swap::has_pending_at(p, model, at))
         || all.by_object.values().any(|p| near(p, NPC_PROOF_WINDOW))
         || model_swap::orphan_pending_at(model, at)
 }
@@ -1354,7 +2057,7 @@ struct Puppet {
     /// What its player wears, and what it was dressed in.
     look: Option<Vec<u32>>,
     look_epoch: crate::outfit::LookEpoch,
-    look_variants: Vec<(u32,u32)>,
+    look_variants: Vec<(u32, u32)>,
     look_preset: Option<u32>,
     dressed: crate::outfit::Dressed,
     vehicle: Slot,
@@ -1547,12 +2250,142 @@ impl Puppet {
     }
 
     fn new() -> Self {
-        Puppet { bullet_block: None, moves: Default::default(), move_refused_at: None, caught_since: None, fought_at: None, left_since: None, blow_at: None, felled: None, aim_kept: None, seat_deferred: false, player_spawn: Default::default(), npc_spawn: Default::default(), model_swap: model_swap::ModelSwapTracker::new(), pending_swap: None, ped: Slot::None, ped_missing_since: None, look: None, look_epoch: Default::default(), look_variants: Vec::new(), look_preset:None, dressed: Default::default(), vehicle: Slot::None, lights: Default::default(), walk: Default::default(), health: 0, weapon: 0, armed_at: None, phone: None, phone_at: None, phone_checked: None, phone_remade: 0, seated_check: None, copy_renewed: None, held_since: None, boat_freed: None, seat_fails: (None, 0), boat_born: None, road_born: None, road_woken: None, rotor_at: None, doors: 0, engine: None, doing: "new", wanted: None, asked: None, error: 0.0, ticks: 0, error_sum: 0.0, error_max: 0.0, snaps: 0, vehicle_tick: None, cabin_bias: (0.0, 0.0), cabin_track: None, cabin_probe: None, cabin_write_probe: None, cabin_travel: Default::default(), last_at: None, fresh_time: None, seat_miss: None, seat_said: None, prev_target_z: None, sunk_since: None, player_floor_attempt: None, player_hard_floor_since: None, last_rtt_ms: 0.0, still_since: None, freed_at: None, ambient_wake_at: None, ambient_burst: None, yields: 0, air: crate::takeoff::PuppetAirState::new(), jumps: 0, shot_at: None, shot_seen: None, shots: Vec::new(), died_at: None, ducked_at: None, riding: None, last_ride_seat: None, ride_status:"seat unverified", base: None, dead: false, hurt: 0, ped_since: None, held: 0, fights_stopped: 0, swung_at: None, swing_queued: None, local_frame: None, aim: None, fall: Default::default(), distant:true, action: None, firing: None, owner: None, swing_retried: 0, swing_dropped: 0, fight_cleared_at: None, swings: 0, hurt_by_vehicle: false, reaction_level: None, hit_visual: None, struck_at: None, melee_reaction: false, observed: false, eligible_fall: false, stale_knockdown: None, knockdown_repair_at: None, owner_walking_now: false, owner_grounded_now: false, handback: Handback::Idle, impact: None, impacts: 0, events_open: false, aiming: None, boarding: None, occupant_relation: None, friend_check: None, shake: (None, 0.0, 0.0, 0), clock: None, motion_lead: None, steering: None, yaw_track: None, far_since: None, glide: Glide::default(), held_on: None, window: Default::default() }
+        Puppet {
+            bullet_block: None,
+            moves: Default::default(),
+            move_refused_at: None,
+            caught_since: None,
+            fought_at: None,
+            left_since: None,
+            blow_at: None,
+            felled: None,
+            aim_kept: None,
+            seat_deferred: false,
+            player_spawn: Default::default(),
+            npc_spawn: Default::default(),
+            model_swap: model_swap::ModelSwapTracker::new(),
+            pending_swap: None,
+            ped: Slot::None,
+            ped_missing_since: None,
+            look: None,
+            look_epoch: Default::default(),
+            look_variants: Vec::new(),
+            look_preset: None,
+            dressed: Default::default(),
+            vehicle: Slot::None,
+            lights: Default::default(),
+            walk: Default::default(),
+            health: 0,
+            weapon: 0,
+            armed_at: None,
+            phone: None,
+            phone_at: None,
+            phone_checked: None,
+            phone_remade: 0,
+            seated_check: None,
+            copy_renewed: None,
+            held_since: None,
+            boat_freed: None,
+            seat_fails: (None, 0),
+            boat_born: None,
+            road_born: None,
+            road_woken: None,
+            rotor_at: None,
+            doors: 0,
+            engine: None,
+            doing: "new",
+            wanted: None,
+            asked: None,
+            error: 0.0,
+            ticks: 0,
+            error_sum: 0.0,
+            error_max: 0.0,
+            snaps: 0,
+            vehicle_tick: None,
+            cabin_bias: (0.0, 0.0),
+            cabin_track: None,
+            cabin_probe: None,
+            cabin_write_probe: None,
+            cabin_travel: Default::default(),
+            last_at: None,
+            fresh_time: None,
+            seat_miss: None,
+            seat_said: None,
+            prev_target_z: None,
+            sunk_since: None,
+            player_floor_attempt: None,
+            player_hard_floor_since: None,
+            last_rtt_ms: 0.0,
+            still_since: None,
+            freed_at: None,
+            ambient_wake_at: None,
+            ambient_burst: None,
+            yields: 0,
+            air: crate::takeoff::PuppetAirState::new(),
+            jumps: 0,
+            shot_at: None,
+            shot_seen: None,
+            shots: Vec::new(),
+            died_at: None,
+            ducked_at: None,
+            riding: None,
+            last_ride_seat: None,
+            ride_status: "seat unverified",
+            base: None,
+            dead: false,
+            hurt: 0,
+            ped_since: None,
+            held: 0,
+            fights_stopped: 0,
+            swung_at: None,
+            swing_queued: None,
+            local_frame: None,
+            aim: None,
+            fall: Default::default(),
+            distant: true,
+            action: None,
+            firing: None,
+            owner: None,
+            swing_retried: 0,
+            swing_dropped: 0,
+            fight_cleared_at: None,
+            swings: 0,
+            hurt_by_vehicle: false,
+            reaction_level: None,
+            hit_visual: None,
+            struck_at: None,
+            melee_reaction: false,
+            observed: false,
+            eligible_fall: false,
+            stale_knockdown: None,
+            knockdown_repair_at: None,
+            owner_walking_now: false,
+            owner_grounded_now: false,
+            handback: Handback::Idle,
+            impact: None,
+            impacts: 0,
+            events_open: false,
+            aiming: None,
+            boarding: None,
+            occupant_relation: None,
+            friend_check: None,
+            shake: (None, 0.0, 0.0, 0),
+            clock: None,
+            motion_lead: None,
+            steering: None,
+            yaw_track: None,
+            far_since: None,
+            glide: Glide::default(),
+            held_on: None,
+            window: Default::default(),
+        }
     }
 }
 
-#[path="pop_in.rs"] mod pop_in;
-#[path="far_body.rs"] mod far_body;
+#[path = "far_body.rs"]
+mod far_body;
+#[path = "pop_in.rs"]
+mod pop_in;
 struct Puppets {
     far_bodies: BTreeMap<u32, far_body::Watch>,
     // Keyed by owner life, independent of visual replica replacement.
@@ -1571,7 +2404,18 @@ struct Puppets {
     by_object: BTreeMap<u32, Puppet>,
 }
 
-static PUPPETS: Mutex<Puppets> = Mutex::new(Puppets { far_bodies: BTreeMap::new(), contacts: BTreeMap::new(), pose_since: BTreeMap::new(), delays: BTreeMap::new(), last_tick: None, pop: None, watch: unseen::Watch::new(), on: true, by_player: BTreeMap::new(), by_object: BTreeMap::new() });
+static PUPPETS: Mutex<Puppets> = Mutex::new(Puppets {
+    far_bodies: BTreeMap::new(),
+    contacts: BTreeMap::new(),
+    pose_since: BTreeMap::new(),
+    delays: BTreeMap::new(),
+    last_tick: None,
+    pop: None,
+    watch: unseen::Watch::new(),
+    on: true,
+    by_player: BTreeMap::new(),
+    by_object: BTreeMap::new(),
+});
 
 fn puppets() -> std::sync::MutexGuard<'static, Puppets> {
     PUPPETS.lock().unwrap_or_else(|e| e.into_inner())
@@ -1590,7 +2434,11 @@ pub fn peer_rejoined(id: u32) {
 }
 
 pub fn life_changed(id: u32, local: Option<u32>) {
-    if Some(id) == local { local_changed(); } else { forget_swings(id); }
+    if Some(id) == local {
+        local_changed();
+    } else {
+        forget_swings(id);
+    }
 }
 
 pub fn local_changed() {
@@ -1602,9 +2450,14 @@ pub fn local_changed() {
         p.hurt = 0;
         p.hurt_by_vehicle = false;
         p.impact = None;
-        p.fall = Default::default(); p.firing = None;
-        p.hit_visual = None; p.struck_at = None; p.handback = Handback::Idle;
-        if p.swing_queued.is_some_and(|q| !q.nobody && q.peer.is_none()) {
+        p.fall = Default::default();
+        p.firing = None;
+        p.hit_visual = None;
+        p.struck_at = None;
+        p.handback = Handback::Idle;
+        if p.swing_queued
+            .is_some_and(|q| !q.nobody && q.peer.is_none())
+        {
             p.cancel_swing();
         }
     }
@@ -1619,16 +2472,19 @@ pub fn forget_swings(id: u32) {
     forget_pending(&mut all.by_player, id);
 }
 
-pub(crate) fn shove_pose(id:u32, ped:Guid, contact:u32, first:u32, shown:u32) {
-    if let Some(p)=puppets().by_player.get_mut(&id)
-        && p.ped.guid()==Some(ped) {
-        p.fall.shove.receipt(contact,first,shown,Instant::now());
+pub(crate) fn shove_pose(id: u32, ped: Guid, contact: u32, first: u32, shown: u32) {
+    if let Some(p) = puppets().by_player.get_mut(&id)
+        && p.ped.guid() == Some(ped)
+    {
+        p.fall.shove.receipt(contact, first, shown, Instant::now());
     }
 }
 
 pub fn pose_body(id: u32, at: Instant) -> Option<Guid> {
     let all = puppets();
-    all.by_player.get(&id)?.pose_body(at, all.pose_since.get(&id).copied())
+    all.by_player
+        .get(&id)?
+        .pose_body(at, all.pose_since.get(&id).copied())
 }
 
 impl Puppet {
@@ -1639,7 +2495,9 @@ impl Puppet {
     }
 
     fn pose_body(&self, at: Instant, since: Option<Instant>) -> Option<Guid> {
-        if !self.alive_for_pose() || since.is_some_and(|cut| at <= cut) { return None; }
+        if !self.alive_for_pose() || since.is_some_and(|cut| at <= cut) {
+            return None;
+        }
         self.ped.guid()
     }
 }
@@ -1650,7 +2508,10 @@ fn dead_player_bodies_ignore_even_new_poses_until_the_next_life() {
     let next = t + Duration::from_millis(50);
     let ped = Guid { low: 87, high: 1 };
     let mut p = Puppet::new();
-    p.ped = Slot::Have { guid: ped, model: 1 };
+    p.ped = Slot::Have {
+        guid: ped,
+        model: 1,
+    };
     p.dead = true;
     assert_eq!(p.pose_body(next, None), None);
     p.dead = false;
@@ -1666,9 +2527,13 @@ fn forget_pending(players: &mut BTreeMap<u32, Puppet>, id: u32) {
         if actor == id {
             p.cancel_swing();
             p.swung_at = None;
-            p.fall = Default::default(); p.firing = None;
-            p.felled = None; p.blow_at = None;
-            p.hit_visual = None; p.struck_at = None; p.handback = Handback::Idle;
+            p.fall = Default::default();
+            p.firing = None;
+            p.felled = None;
+            p.blow_at = None;
+            p.hit_visual = None;
+            p.struck_at = None;
+            p.handback = Handback::Idle;
         } else if p.swing_queued.is_some_and(|q| q.peer == Some(id)) {
             p.cancel_swing();
         }
@@ -1690,11 +2555,15 @@ pub(crate) use fight_contacts::owner_weight as grab_owner_weight;
 pub(crate) fn grabbed_by(me: Guid) -> Option<(u32, Guid, Option<Duration>)> {
     let now = Instant::now();
     // A real grip always wins over a prior pair still separating.
-    puppets().by_player.iter().filter_map(|(&id, p)| {
-        let ped = p.ped.guid()?;
-        (p.alive_for_pose() && p.fall.playing_grab(me, ped, now))
-            .then(|| (id, ped, p.fall.breakaway_age(me, ped, now)))
-    }).min_by_key(|r| r.2)
+    puppets()
+        .by_player
+        .iter()
+        .filter_map(|(&id, p)| {
+            let ped = p.ped.guid()?;
+            (p.alive_for_pose() && p.fall.playing_grab(me, ped, now))
+                .then(|| (id, ped, p.fall.breakaway_age(me, ped, now)))
+        })
+        .min_by_key(|r| r.2)
 }
 
 fn flinch_age(p: &Puppet, me: Guid, ped: Guid, now: Instant) -> Option<Duration> {
@@ -1706,21 +2575,32 @@ fn flinch_age(p: &Puppet, me: Guid, ped: Guid, now: Instant) -> Option<Duration>
 
 pub(crate) fn hit_by(me: Guid) -> Option<(u32, Guid)> {
     let now = Instant::now();
-    puppets().by_player.iter().filter_map(|(&id, p)| {
-        let ped = p.ped.guid()?;
-        let age = flinch_age(p, me, ped, now)?;
-        p.fall.sending_flinch(age).then_some((age, id, ped))
-    }).min_by_key(|r| r.0).map(|(_, id, ped)| (id, ped))
+    puppets()
+        .by_player
+        .iter()
+        .filter_map(|(&id, p)| {
+            let ped = p.ped.guid()?;
+            let age = flinch_age(p, me, ped, now)?;
+            p.fall.sending_flinch(age).then_some((age, id, ped))
+        })
+        .min_by_key(|r| r.0)
+        .map(|(_, id, ped)| (id, ped))
 }
 
 /// What is kept from tick to tick for a copy of someone's vehicle (a shared
 /// object's): its owner's clock, its wheels, doors and engine.
-pub(crate) struct Copied { stop: OwnerStop, puppet: Puppet, pub(crate) far_tier: Option<(u32, crate::far_cars::Tier)> }
+pub(crate) struct Copied {
+    stop: OwnerStop,
+    puppet: Puppet,
+    pub(crate) far_tier: Option<(u32, crate::far_cars::Tier)>,
+}
 impl Copied {
     pub(crate) fn cabin_track(&self, veh: Guid, now: Instant) -> Option<(f32, bool)> {
         let (g, at, metres, precise) = self.puppet.cabin_track?;
-        (g == veh && now.saturating_duration_since(at) <= Duration::from_millis(150) && metres.is_finite())
-            .then_some((metres, precise))
+        (g == veh
+            && now.saturating_duration_since(at) <= Duration::from_millis(150)
+            && metres.is_finite())
+        .then_some((metres, precise))
     }
 
     pub(crate) fn stop_horn_and_reset_lights(&mut self, m: &Mod, veh: Guid) {
@@ -1738,7 +2618,11 @@ impl Copied {
 
 impl Default for Copied {
     fn default() -> Self {
-        Self { stop: OwnerStop::default(), puppet: Puppet::new(), far_tier: None }
+        Self {
+            stop: OwnerStop::default(),
+            puppet: Puppet::new(),
+            far_tier: None,
+        }
     }
 }
 
@@ -1751,25 +2635,49 @@ impl Copied {
         let (_, flat, up, k) = std::mem::replace(&mut p.shake, (None, 0.0, 0.0, 0));
         let k = k.max(1) as f32;
         let max = std::mem::take(&mut p.error_max);
-        format!("{n} ticks, off {mean:.2} max {max:.2} m, shake {:.2}/{:.2}, {} put in place", flat / k, up / k, std::mem::take(&mut p.snaps))
+        format!(
+            "{n} ticks, off {mean:.2} max {max:.2} m, shake {:.2}/{:.2}, {} put in place",
+            flat / k,
+            up / k,
+            std::mem::take(&mut p.snaps)
+        )
     }
 }
 
 /// Pushes a copy of someone's vehicle along its owner's states the way a
 /// puppet's is pushed: played back on the owner's clock and carried on over
 /// the network's delay (`rtt` to the owner). What it did, in words.
-pub(crate) fn steer_copy(m: &Mod, veh: Guid, id:u32, history: &VecDeque<(PlayerState, Instant)>, rtt: Option<Duration>, ambient: bool, kept: &mut Copied) -> Option<&'static str> {
+pub(crate) fn steer_copy(
+    m: &Mod,
+    veh: Guid,
+    id: u32,
+    history: &VecDeque<(PlayerState, Instant)>,
+    rtt: Option<Duration>,
+    ambient: bool,
+    kept: &mut Copied,
+) -> Option<&'static str> {
     let _freeze = crate::Freeze(m, "steer_copy", Instant::now());
     let now = Instant::now();
     let history = one_sender(history);
     let trim = steady(&mut kept.puppet.clock, &history, now);
-    let compensation = steady_lead(&mut kept.puppet.motion_lead, motion_lead(rtt, true, &history), now);
+    let compensation = steady_lead(
+        &mut kept.puppet.motion_lead,
+        motion_lead(rtt, true, &history),
+        now,
+    );
     let mut s = sample_at(&history, now, compensation, trim)?;
     measure_local_pace(m, now);
     real_time(&mut s, &history, local_pace());
-    note_pace(if ambient { "ambient_shared" } else { "shared" }, id, &history, local_pace(), s.speed);
+    note_pace(
+        if ambient { "ambient_shared" } else { "shared" },
+        id,
+        &history,
+        local_pace(),
+        s.speed,
+    );
     // What moment of the owner's run that was, as `sample_at` worked it out.
-    let cursor = compensation.as_secs_f64() - DELAY.as_secs_f64() - (offset_of(&history, now) + trim);
+    let cursor =
+        compensation.as_secs_f64() - DELAY.as_secs_f64() - (offset_of(&history, now) + trim);
     let me = game::player_ped(m);
     let role = if ambient {
         crate::vehtrace::Role::Traffic
@@ -1778,28 +2686,62 @@ pub(crate) fn steer_copy(m: &Mod, veh: Guid, id:u32, history: &VecDeque<(PlayerS
     } else {
         crate::vehtrace::Role::Watch
     };
-    crate::vehtrace::note(id, role, veh, &history, cursor, game::coords(m, veh), s.pos, rtt, me.and_then(|g| game::coords(m, g)));
+    crate::vehtrace::note(
+        id,
+        role,
+        veh,
+        &history,
+        cursor,
+        game::coords(m, veh),
+        s.pos,
+        rtt,
+        me.and_then(|g| game::coords(m, g)),
+    );
     kept.puppet.last_rtt_ms = rtt.map_or(-1.0, |d| d.as_secs_f32() * 1000.0);
     let close_timing = rtt.is_some_and(|r| r <= Duration::from_millis(120))
         && history.len() >= 3
-        && history.back().is_some_and(|(_, rx)| now.saturating_duration_since(*rx) <= Duration::from_millis(125));
+        && history.back().is_some_and(|(_, rx)| {
+            now.saturating_duration_since(*rx) <= Duration::from_millis(125)
+        });
     let mut place = None;
     if let Some((owner, crate::far_cars::Tier::Driven)) = kept.far_tier {
         let (latest, rx) = history.back()?;
-        let ready = kept.stop.observe((veh, owner), latest, *rx, owner_fresh(&history, now));
+        let ready = kept
+            .stop
+            .observe((veh, owner), latest, *rx, owner_fresh(&history, now));
         if ready && latest.vehicle == s.vehicle && v3(latest.pos).distance(v3(s.pos)) < 1.0 {
             place = Some(&mut kept.stop.placed);
         }
-    } else { kept.stop.run = None; }
-    steer_vehicle(m, place, &mut kept.puppet, veh, &s, confirmed_stationary(&history, now), owner_fresh(&history, now), close_timing, if ambient { "ambient_shared" } else { "shared" }, id, kept.far_tier.map(|(owner, tier)| (EntityRef::Object(id), owner, tier)), latest_motion(&history, &s, now));
+    } else {
+        kept.stop.run = None;
+    }
+    steer_vehicle(
+        m,
+        place,
+        &mut kept.puppet,
+        veh,
+        &s,
+        confirmed_stationary(&history, now),
+        owner_fresh(&history, now),
+        close_timing,
+        if ambient { "ambient_shared" } else { "shared" },
+        id,
+        kept.far_tier
+            .map(|(owner, tier)| (EntityRef::Object(id), owner, tier)),
+        latest_motion(&history, &s, now),
+    );
     Some(kept.puppet.doing)
 }
 
 /// The newest run of states on one clock: after a vehicle changes hands the
 /// older ones are on the last owner's, which says nothing about this one's.
 fn one_sender(history: &VecDeque<(PlayerState, Instant)>) -> VecDeque<(PlayerState, Instant)> {
-    let clock = |(s, at): &(PlayerState, Instant), newest: Instant| f64::from(s.time) / 1000.0 + newest.saturating_duration_since(*at).as_secs_f64();
-    let Some(last) = history.back() else { return VecDeque::new() };
+    let clock = |(s, at): &(PlayerState, Instant), newest: Instant| {
+        f64::from(s.time) / 1000.0 + newest.saturating_duration_since(*at).as_secs_f64()
+    };
+    let Some(last) = history.back() else {
+        return VecDeque::new();
+    };
     let mut from = history.len() - 1;
     while from > 0 {
         let (a, b) = (&history[from - 1], &history[from]);
@@ -1814,7 +2756,11 @@ fn one_sender(history: &VecDeque<(PlayerState, Instant)>) -> VecDeque<(PlayerSta
 /// A local explicit Ride temporarily writes the legacy entry profile. Forget
 /// our cached write for that exact player body, not for any ambient driver.
 pub(crate) fn entry_profile_written(ped: Guid) {
-    if let Some(p) = puppets().by_player.values_mut().find(|p| p.ped.guid() == Some(ped)) {
+    if let Some(p) = puppets()
+        .by_player
+        .values_mut()
+        .find(|p| p.ped.guid() == Some(ped))
+    {
         p.occupant_relation = Some((world::OccupantRelation::Entry, false));
         p.friend_check = None;
     }
@@ -1822,7 +2768,11 @@ pub(crate) fn entry_profile_written(ped: Guid) {
 
 /// The player whose puppet `ped` is.
 pub fn player_of(ped: Guid) -> Option<u32> {
-    puppets().by_player.iter().find(|(_, p)| p.ped.guid() == Some(ped)).map(|(id, _)| *id)
+    puppets()
+        .by_player
+        .iter()
+        .find(|(_, p)| p.ped.guid() == Some(ped))
+        .map(|(id, _)| *id)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1839,14 +2789,22 @@ struct PendingSwing {
 
 impl PendingSwing {
     fn bind(&mut self, current: Option<Guid>) -> bool {
-        if self.nobody { return current.is_none(); }
-        if self.target.is_some() && self.target != current { return false; }
+        if self.nobody {
+            return current.is_none();
+        }
+        if self.target.is_some() && self.target != current {
+            return false;
+        }
         self.target = current;
         true
     }
 
     fn probe_due(&mut self, now: Instant, distant: bool) -> bool {
-        if distant && self.probe.is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(100)) {
+        if distant
+            && self
+                .probe
+                .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(100))
+        {
             return false;
         }
         self.probe = Some(now);
@@ -1863,7 +2821,10 @@ impl Puppet {
         if self.swing_queued.take().is_some_and(|q| !q.shown) {
             self.swing_dropped += 1;
             if crate::pvplog::on() {
-                crate::pvplog::line("swing_drop", &format!("id={}", self.owner.map_or(-1, i64::from)));
+                crate::pvplog::line(
+                    "swing_drop",
+                    &format!("id={}", self.owner.map_or(-1, i64::from)),
+                );
             }
         }
     }
@@ -1872,14 +2833,27 @@ impl Puppet {
 #[test]
 fn missing_target_may_arrive_but_must_not_change_or_be_invented() {
     let target = Guid { low: 5, high: 4 };
-    let mut q = PendingSwing { probe: None, body: None, target: None, peer: Some(7),
-        shown: false, nobody: false, at: Instant::now(), tries: 0 };
+    let mut q = PendingSwing {
+        probe: None,
+        body: None,
+        target: None,
+        peer: Some(7),
+        shown: false,
+        nobody: false,
+        at: Instant::now(),
+        tries: 0,
+    };
     assert!(q.bind(None));
     assert_eq!(q.target, None);
     assert!(q.bind(Some(target)));
     assert!(!q.bind(Some(Guid { low: 9, high: 1 })));
     assert!(!q.bind(None));
-    let mut miss = PendingSwing { peer: None, nobody: true, target: None, ..q };
+    let mut miss = PendingSwing {
+        peer: None,
+        nobody: true,
+        target: None,
+        ..q
+    };
     assert!(miss.bind(None));
     assert!(!miss.bind(Some(target)));
     assert_eq!(miss.target, None);
@@ -1890,7 +2864,16 @@ fn swing_retry_is_bound_to_body_deadline_and_session() {
     let at = Instant::now();
     let a = Guid { low: 1, high: 1 };
     let b = Guid { low: 2, high: 1 };
-    let q = PendingSwing { probe: None, body: Some(a), target: Some(b), shown:false, nobody:false, peer: Some(2), at, tries: 0 };
+    let q = PendingSwing {
+        probe: None,
+        body: Some(a),
+        target: Some(b),
+        shown: false,
+        nobody: false,
+        peer: Some(2),
+        at,
+        tries: 0,
+    };
     let mut missing = PendingSwing { body: None, ..q };
     assert!(missing.probe_due(at, true));
     assert!(!missing.probe_due(at + Duration::from_millis(40), true));
@@ -1903,7 +2886,11 @@ fn swing_retry_is_bound_to_body_deadline_and_session() {
     let mut players = BTreeMap::new();
     for id in 1..=3 {
         let mut p = Puppet::new();
-        p.swing_queued = Some(if id == 1 { q } else { PendingSwing { peer: None, ..q } });
+        p.swing_queued = Some(if id == 1 {
+            q
+        } else {
+            PendingSwing { peer: None, ..q }
+        });
         players.insert(id, p);
     }
     forget_pending(&mut players, 2);
@@ -1918,35 +2905,71 @@ fn swing_retry_is_bound_to_body_deadline_and_session() {
 /// Player `player` swung (at `target`, a ped here): their puppet plays the
 /// attack. Its damage here is nothing (the AI's melee damage is off while
 /// connected); the hit, if it lands in their game, comes as a hit event.
-pub fn swing(m: &Mod, view: &View, player: u32, target: Option<u32>, at: Option<Guid>) -> Result<&'static str, &'static str> {
+pub fn swing(
+    m: &Mod,
+    view: &View,
+    player: u32,
+    target: Option<u32>,
+    at: Option<Guid>,
+) -> Result<&'static str, &'static str> {
     if !view.players.contains_key(&player) || target == Some(player) {
         return Err("retired");
     }
     let peer = target.filter(|t| Some(*t) != view.id);
     let now = Instant::now();
     let here = game::player_ped(m).and_then(|me| game::coords(m, me));
-    let far = view.states.get(&player).is_some_and(|(s,_)| here.is_some_and(|h| h.distance(v3(s.pos)) > SHOWN));
-    let fitted = view.poses.get(&player).and_then(|(_,_,at)| pose_body(player,*at))
-        .filter(|&ped| crate::pose::fitting(m,view,player,ped));
+    let far = view
+        .states
+        .get(&player)
+        .is_some_and(|(s, _)| here.is_some_and(|h| h.distance(v3(s.pos)) > SHOWN));
+    let fitted = view
+        .poses
+        .get(&player)
+        .and_then(|(_, _, at)| pose_body(player, *at))
+        .filter(|&ped| crate::pose::fitting(m, view, player, ped));
     let mut all = puppets();
-    if !all.on { return Err("retired"); }
+    if !all.on {
+        return Err("retired");
+    }
     let p = all.by_player.entry(player).or_insert_with(Puppet::new);
     p.cancel_swing();
-    if far { return Err("too-far"); }
-    if p.dead || view.states.get(&player).is_some_and(|(s,_)| s.flags & flags::DEAD != 0) {
+    if far {
+        return Err("too-far");
+    }
+    if p.dead
+        || view
+            .states
+            .get(&player)
+            .is_some_and(|(s, _)| s.flags & flags::DEAD != 0)
+    {
         return Err("retired");
     }
     let body = p.ped.guid();
     let shown = body.is_some() && body == fitted;
-    p.swing_queued = Some(PendingSwing { probe: None, body, target: at, peer, at: now, tries: 0, shown, nobody: target.is_none() });
+    p.swing_queued = Some(PendingSwing {
+        probe: None,
+        body,
+        target: at,
+        peer,
+        at: now,
+        tries: 0,
+        shown,
+        nobody: target.is_none(),
+    });
     if shown {
         p.swing_queued = None;
         p.swings += 1;
         return Ok("bones");
     }
-    if target.is_none() { return Err("nobody"); }
-    if body.is_none() { return Err("not-made"); }
-    if at.is_none() { return Err("target-not-made"); }
+    if target.is_none() {
+        return Err("nobody");
+    }
+    if body.is_none() {
+        return Err("not-made");
+    }
+    if at.is_none() {
+        return Err("target-not-made");
+    }
     Ok("queued")
 }
 
@@ -1962,9 +2985,16 @@ fn swung(p: &mut Puppet) {
 /// tasks the ped this tick.
 fn throw_queued(m: &Mod, p: &mut Puppet, ped: Guid, me: Option<Guid>) {
     let Some(mut q) = p.swing_queued else { return };
-    if p.owner.is_none() { p.cancel_swing(); return }
+    if p.owner.is_none() {
+        p.cancel_swing();
+        return;
+    }
     if !q.valid(ped, Instant::now()) {
-        if q.shown { p.swing_queued = None } else { p.cancel_swing() }
+        if q.shown {
+            p.swing_queued = None
+        } else {
+            p.cancel_swing()
+        }
         return;
     }
     q.body = Some(ped);
@@ -1979,7 +3009,10 @@ fn throw_queued(m: &Mod, p: &mut Puppet, ped: Guid, me: Option<Guid>) {
             other.and_then(|other| other.ped.guid())
         }
         None if q.nobody => None,
-        None if crate::combat::dead() => { p.cancel_swing(); return; }
+        None if crate::combat::dead() => {
+            p.cancel_swing();
+            return;
+        }
         None => me,
     };
     if !q.bind(current) {
@@ -1989,58 +3022,100 @@ fn throw_queued(m: &Mod, p: &mut Puppet, ped: Guid, me: Option<Guid>) {
     // Current-view fitting was checked before removing this puppet from the map.
     p.swing_queued = Some(q);
     let Some(target) = current else { return };
-    if !q.probe_due(Instant::now(), p.distant) { return; }
+    if !q.probe_due(Instant::now(), p.distant) {
+        return;
+    }
     p.swing_queued = Some(q);
     // One native validation on acquisition or an actual attempt only.
-    if !world::can_take_task(m, ped) { return; }
+    if !world::can_take_task(m, ped) {
+        return;
+    }
     if !world::exists(m, target) || world::health(m, target).is_none_or(|hp| hp <= 0) {
         p.cancel_swing();
         return;
     }
     let tasked = world::melee(m, ped, target).is_some();
     if crate::pvplog::on() {
-        let apart = game::coords(m, ped).zip(game::coords(m, target)).map_or(-1.0, |(a, b)| a.distance(b));
-        crate::pvplog::line("swing_play", &format!("id={} ok={} tries={} waited={} target={} apart={apart:.2}",
-            p.owner.map_or(-1, i64::from), u8::from(tasked), q.tries, q.at.elapsed().as_millis(),
-            q.peer.map_or("us".to_owned(), |t| t.to_string())));
+        let apart = game::coords(m, ped)
+            .zip(game::coords(m, target))
+            .map_or(-1.0, |(a, b)| a.distance(b));
+        crate::pvplog::line(
+            "swing_play",
+            &format!(
+                "id={} ok={} tries={} waited={} target={} apart={apart:.2}",
+                p.owner.map_or(-1, i64::from),
+                u8::from(tasked),
+                q.tries,
+                q.at.elapsed().as_millis(),
+                q.peer.map_or("us".to_owned(), |t| t.to_string())
+            ),
+        );
     }
     if tasked {
         crate::protection::accepted(me, target, q.peer.is_some());
         swung(p);
-        if q.shown { p.swings -= 1; }
+        if q.shown {
+            p.swings -= 1;
+        }
         p.swing_retried += u32::from(q.tries > 0);
     } else {
-        p.swing_queued = Some(PendingSwing { tries: q.tries.saturating_add(1), ..q });
+        p.swing_queued = Some(PendingSwing {
+            tries: q.tries.saturating_add(1),
+            ..q
+        });
     }
 }
 
 /// Whether `g` is a puppet's ped or vehicle (an NPC clone's too).
 pub(crate) fn retired(g: Guid) -> bool {
-    RETIRED.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(r, _, _, _)| *r == g)
+    RETIRED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|(r, _, _, _)| *r == g)
 }
 
 /// The cars of players' puppets here (not NPC clones'), for the registry audit.
 pub(crate) fn player_cars() -> Vec<Guid> {
-    puppets().by_player.values().filter_map(|p| p.vehicle.guid()).collect()
+    puppets()
+        .by_player
+        .values()
+        .filter_map(|p| p.vehicle.guid())
+        .collect()
 }
 
 /// A pending spawn or an unverified handle is not proof that a driver
 /// has a private car. Proximity can veto a trip, never authorize one.
 pub(crate) fn possible_copy(g: Guid, model: u64, pos: Vector3) -> bool {
-    if is_puppet(g) { return true; }
+    if is_puppet(g) {
+        return true;
+    }
     {
         let p = puppets();
-        if p.by_player.values().chain(p.by_object.values()).any(|p|
-            matches!(p.vehicle, Slot::VerifyVehicle { guid, .. } if guid == g)) { return true; }
+        if p.by_player
+            .values()
+            .chain(p.by_object.values())
+            .any(|p| matches!(p.vehicle, Slot::VerifyVehicle { guid, .. } if guid == g))
+        {
+            return true;
+        }
     }
-    awaited().iter().any(|w| w.model == model && w.at.distance(pos) <= MADE_WITHIN
-        && w.before.as_ref().is_none_or(|known| !known.contains(&(g.low, g.high))))
+    awaited().iter().any(|w| {
+        w.model == model
+            && w.at.distance(pos) <= MADE_WITHIN
+            && w.before
+                .as_ref()
+                .is_none_or(|known| !known.contains(&(g.low, g.high)))
+    })
 }
 
 pub(crate) fn verifying_car(g: Guid) -> bool {
     let p = puppets();
-    let found = p.by_player.values().chain(p.by_object.values()).any(|p|
-        matches!(p.vehicle, Slot::VerifyVehicle { guid, .. } if guid == g));
+    let found = p
+        .by_player
+        .values()
+        .chain(p.by_object.values())
+        .any(|p| matches!(p.vehicle, Slot::VerifyVehicle { guid, .. } if guid == g));
     found
 }
 
@@ -2059,7 +3134,10 @@ pub fn is_puppet(g: Guid) -> bool {
         return true;
     }
     let p = puppets();
-    p.by_player.values().chain(p.by_object.values()).any(|p| p.ped.guid() == Some(g) || p.vehicle.guid() == Some(g))
+    p.by_player
+        .values()
+        .chain(p.by_object.values())
+        .any(|p| p.ped.guid() == Some(g) || p.vehicle.guid() == Some(g))
 }
 
 /// Whether `g` is currently an active (non-retired) player or NPC ped replica
@@ -2077,19 +3155,25 @@ pub(crate) fn is_active_ped_puppet(g: Guid, model: u64) -> bool {
 
 /// NPC object `id`'s clone here, taken out of the puppets and left standing:
 /// the object became ours, so its clone is now the real one.
-pub(crate) fn known_npc(id:u32)->bool { puppets().by_object.contains_key(&id) }
+pub(crate) fn known_npc(id: u32) -> bool {
+    puppets().by_object.contains_key(&id)
+}
 
 /// Only bound network NPCs can replace the local crowd.
 pub(crate) fn bound_npc_guids() -> Vec<(u32, Guid, Option<Guid>)> {
-    puppets().by_object.iter().filter_map(|(&id, p)| {
-        Some((id, p.ped.guid()?, p.vehicle.guid()))
-    }).collect()
+    puppets()
+        .by_object
+        .iter()
+        .filter_map(|(&id, p)| Some((id, p.ped.guid()?, p.vehicle.guid())))
+        .collect()
 }
 
 /// Its copy's driver and car, no longer ours to move. The car is the one we
 /// made: asking the game what the driver sits in found none at a hand-over.
 pub fn take_npc(m: &Mod, id: u32) -> (Option<Guid>, Option<Guid>) {
-    let Some(mut p) = puppets().by_object.remove(&id) else { return (None, None) };
+    let Some(mut p) = puppets().by_object.remove(&id) else {
+        return (None, None);
+    };
     let (ped, car) = (p.ped.guid(), p.vehicle.guid());
     if let Some(g) = ped {
         crate::outfit::retire_look(g);
@@ -2133,23 +3217,41 @@ pub(crate) fn purge_streamed_but(m: &Mod, car: Option<Guid>) {
     let (players, objects) = {
         let mut p = puppets();
         p.watch.stop();
-        if let Some(meter) = &mut p.pop { meter.purge(); }
+        if let Some(meter) = &mut p.pop {
+            meter.purge();
+        }
         p.contacts.clear();
         p.pose_since.clear();
-        (std::mem::take(&mut p.by_player), std::mem::take(&mut p.by_object))
+        (
+            std::mem::take(&mut p.by_player),
+            std::mem::take(&mut p.by_object),
+        )
     };
-    let (aboard, players): (BTreeMap<_, _>, BTreeMap<_, _>) = players.into_iter().partition(|(_, p)| {
-        car.is_some_and(|car| p.vehicle.guid() == Some(car)
-            || p.ped.guid().is_some_and(|ped| world::vehicle_of(m, ped) == Some(car)))
-    });
+    let (aboard, players): (BTreeMap<_, _>, BTreeMap<_, _>) =
+        players.into_iter().partition(|(_, p)| {
+            car.is_some_and(|car| {
+                p.vehicle.guid() == Some(car)
+                    || p.ped
+                        .guid()
+                        .is_some_and(|ped| world::vehicle_of(m, ped) == Some(car))
+            })
+        });
     puppets().by_player.extend(aboard);
-    for (id, mut p) in players { remove_player(m, id, &mut p); }
-    for mut p in objects.into_values() { remove_object(m, &mut p); }
+    for (id, mut p) in players {
+        remove_player(m, id, &mut p);
+    }
+    for mut p in objects.into_values() {
+        remove_object(m, &mut p);
+    }
 }
 
 fn remove_object(m: &Mod, p: &mut Puppet) {
-    if let Some(g) = p.ped.guid() { retire(m, g); }
-    if let Some(g) = p.vehicle.guid() && (crate::story::free(m) || story_car(m,g)) {
+    if let Some(g) = p.ped.guid() {
+        retire(m, g);
+    }
+    if let Some(g) = p.vehicle.guid()
+        && (crate::story::free(m) || story_car(m, g))
+    {
         p.lights.stop_horn_and_reset(m, g);
         retire_car(m, g);
     }
@@ -2158,7 +3260,10 @@ fn remove_object(m: &Mod, p: &mut Puppet) {
 /// Owned by one remote player body. The shared retirement queue also
 /// contains NPCs, which must never be cleared indiscriminately.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct BulletBlock { ped: Guid, model: u64 }
+struct BulletBlock {
+    ped: Guid,
+    model: u64,
+}
 
 impl BulletBlock {
     fn matches(self, current: Option<Self>, local: Option<Guid>, own: bool) -> bool {
@@ -2166,19 +3271,30 @@ impl BulletBlock {
     }
 
     fn verified(self, m: &Mod) -> bool {
-        if !world::exists(m, self.ped) { return false; }
-        let current = world::model_of(m, self.ped).map(|model| Self { ped: self.ped, model });
+        if !world::exists(m, self.ped) {
+            return false;
+        }
+        let current = world::model_of(m, self.ped).map(|model| Self {
+            ped: self.ped,
+            model,
+        });
         self.matches(current, game::player_ped(m), crate::skin::is_own(self.ped))
     }
 
     // Game-thread only. Reserve space before SET, never evict a live obligation.
     fn install(self, m: &Mod) -> bool {
-        if !self.verified(m) { return false; }
+        if !self.verified(m) {
+            return false;
+        }
         {
             let mut list = BULLET_BLOCKS.lock().unwrap_or_else(|e| e.into_inner());
-            if !reserve_block(&mut list, self) { return false; }
+            if !reserve_block(&mut list, self) {
+                return false;
+            }
         }
-        if world::bullet_block(m, self.ped, true) { return true; }
+        if world::bullet_block(m, self.ped, true) {
+            return true;
+        }
         forget_block(self.ped);
         false
     }
@@ -2188,26 +3304,39 @@ const MAX_BLOCKS: usize = 512;
 static BULLET_BLOCKS: Mutex<Vec<BulletBlock>> = Mutex::new(Vec::new());
 
 fn reserve_block(list: &mut Vec<BulletBlock>, block: BulletBlock) -> bool {
-    if list.len() >= MAX_BLOCKS || list.iter().any(|b| b.ped == block.ped) { return false; }
+    if list.len() >= MAX_BLOCKS || list.iter().any(|b| b.ped == block.ped) {
+        return false;
+    }
     list.push(block);
     true
 }
 
 fn forget_block(ped: Guid) {
-    BULLET_BLOCKS.lock().unwrap_or_else(|e| e.into_inner()).retain(|b| b.ped != ped);
+    BULLET_BLOCKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|b| b.ped != ped);
 }
 
 // Drop the obligation only on successful CLEAR or confirmed loss of the body.
 // A transient failure during retirement gets one more chance at unload.
 fn restore_block(m: &Mod, ped: Guid) -> bool {
-    let block = BULLET_BLOCKS.lock().unwrap_or_else(|e| e.into_inner())
-        .iter().copied().find(|b| b.ped == ped);
+    let block = BULLET_BLOCKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .copied()
+        .find(|b| b.ped == ped);
     let Some(block) = block else { return true };
     let exists = world::existence(m, ped);
-    let model = (exists == Some(true)).then(|| world::model_of(m, ped)).flatten();
+    let model = (exists == Some(true))
+        .then(|| world::model_of(m, ped))
+        .flatten();
     let local = game::player_ped(m);
     let own = crate::skin::is_own(ped);
-    if exists == Some(false) || own || local == Some(ped)
+    if exists == Some(false)
+        || own
+        || local == Some(ped)
         || model.is_some_and(|v| v != 0 && v != block.model)
     {
         // The original body is gone or no longer ours. Do not retain a
@@ -2216,7 +3345,9 @@ fn restore_block(m: &Mod, ped: Guid) -> bool {
         return false;
     }
     let current = model.map(|model| BulletBlock { ped, model });
-    if !block.matches(current, local, own) || !world::bullet_block(m, ped, false) { return false; }
+    if !block.matches(current, local, own) || !world::bullet_block(m, ped, false) {
+        return false;
+    }
     forget_block(ped);
     true
 }
@@ -2243,7 +3374,9 @@ fn restore_only_the_marked_player_body() {
 }
 
 fn remove_player(m: &Mod, id: u32, p: &mut Puppet) {
-    if let Some(old) = p.bullet_block.take() { restore_block(m, old.ped); }
+    if let Some(old) = p.bullet_block.take() {
+        restore_block(m, old.ped);
+    }
     p.dressed.clear_hat(m);
     let _freeze = crate::Freeze(m, "remove_player", Instant::now());
     crate::ride::release_driver(m, id);
@@ -2252,19 +3385,27 @@ fn remove_player(m: &Mod, id: u32, p: &mut Puppet) {
     if let Slot::Have { guid, model } = p.ped {
         crate::outfit::retire_look(guid);
         if world::existence(m, guid) == Some(true)
-            && ped_identity::bound(model, model, world::model_of(m, guid), game::player_ped(m) == Some(guid)) == ped_identity::Bound::Keep
+            && ped_identity::bound(
+                model,
+                model,
+                world::model_of(m, guid),
+                game::player_ped(m) == Some(guid),
+            ) == ped_identity::Bound::Keep
         {
             retire_ped(m, guid, true, PedExit::Player);
         }
     }
-    if let Some(g) = p.vehicle.guid() && (crate::story::free(m) || story_car(m,g)) {
+    if let Some(g) = p.vehicle.guid()
+        && (crate::story::free(m) || story_car(m, g))
+    {
         p.lights.stop_horn_and_reset(m, g);
         retire_car(m, g);
     }
 }
 
 /// Peds on their way out, and since when.
-static RETIRED: Mutex<Vec<(Guid, Option<Instant>, bool, Option<(u64,u64)>)>> = Mutex::new(Vec::new());
+static RETIRED: Mutex<Vec<(Guid, Option<Instant>, bool, Option<(u64, u64)>)>> =
+    Mutex::new(Vec::new());
 const RETIRE_FOR: Duration = Duration::from_secs(2);
 /// A dead vehicle copy is made again at most this often per player.
 const COPY_RENEW_EVERY: Duration = Duration::from_secs(5);
@@ -2287,14 +3428,22 @@ pub(super) fn retire_for_swap(m: &Mod, ped: Guid) {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum PedExit { Other, Player, Swap }
+enum PedExit {
+    Other,
+    Player,
+    Swap,
+}
 
 fn retire_ped(m: &Mod, ped: Guid, interrupt_tasks: bool, exit: PedExit) {
     use larp_mod_api::{Args, natives as n};
     crate::outfit::retire_look(ped);
-    if retired(ped) { return; }
+    if retired(ped) {
+        return;
+    }
     let local = game::player_ped(m);
-    if local == Some(ped) || crate::skin::is_own(ped) || !world::exists(m, ped) { return; }
+    if local == Some(ped) || crate::skin::is_own(ped) || !world::exists(m, ped) {
+        return;
+    }
     let combat = world::combat_read(m, ped).unwrap_or(exit == PedExit::Player);
     let _ = world::detach_for_retirement(m, ped, false);
     // The native may leave a combat task alive while the removal is pending.
@@ -2307,47 +3456,71 @@ fn retire_ped(m: &Mod, ped: Guid, interrupt_tasks: bool, exit: PedExit) {
     } else {
         world::end_tasks(m, ped);
     }
-    m.call(n::SET_ENTITY_COLLISION, &Args::new().guid(ped).bool(false).bool(false));
+    m.call(
+        n::SET_ENTITY_COLLISION,
+        &Args::new().guid(ped).bool(false).bool(false),
+    );
     // Re-entry or recovery can bind a new body before the deletion grace
     // expires. Hide only the retiring replica, never a nearby lookalike.
     // Only model swaps move combat peds; recovery may involve a limp ped.
     if !combat && (exit == PedExit::Swap || (exit == PedExit::Player && local.is_some())) {
-        m.call(n::SET_ENTITY_VISIBLE, &Args::new().guid(ped).bool(false).bool(false));
-    } else if combat && exit == PedExit::Swap && let Some(at) = game::coords(m, ped) {
+        m.call(
+            n::SET_ENTITY_VISIBLE,
+            &Args::new().guid(ped).bool(false).bool(false),
+        );
+    } else if combat
+        && exit == PedExit::Swap
+        && let Some(at) = game::coords(m, ped)
+    {
         let _ = world::set_coords(m, ped, Vector3::new(at.x, at.y, at.z + 200.0));
     }
     m.call(n::FREEZE_ENTITY_POSITION, &Args::new().guid(ped).bool(true));
-    RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push((ped, Some(Instant::now()), false, None));
+    RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push((
+        ped,
+        Some(Instant::now()),
+        false,
+        None,
+    ));
 }
 
 /// Takes a car away the same way: hidden and frozen now, deleted a little
 /// later, a few at a time. Deleted at once among a burst of others the game's
 /// worker threads read a freed car and faulted (2026-12-09, in a city drive).
 pub(crate) fn story_car(m: &Mod, car: Guid) -> bool {
-    let Some((_,model)) = crate::direct_car::receipt(car) else { return false };
-    if world::existence(m,car) == Some(true) && world::model_of(m,car) == Some(model) {
+    let Some((_, model)) = crate::direct_car::receipt(car) else {
+        return false;
+    };
+    if world::existence(m, car) == Some(true) && world::model_of(m, car) == Some(model) {
         return true;
     }
-    crate::direct_car::disposition(car,"identity_lost",true);
+    crate::direct_car::disposition(car, "identity_lost", true);
     false
 }
 
 fn car_event(m: &Mod, car: Guid, phase: &str) {
-    if crate::story::free(m) { return; }
-    if let Some((seq,model)) = crate::direct_car::receipt(car) {
+    if crate::story::free(m) {
+        return;
+    }
+    if let Some((seq, model)) = crate::direct_car::receipt(car) {
         let age = crate::scene::scene_age().map_or(-1.0, |d| d.as_secs_f32());
-        crate::stats::event(format!("ev=story_car phase={phase} model={model:016x} proof=direct request={seq} story=1 scene_secs={age:.2}"));
+        crate::stats::event(format!(
+            "ev=story_car phase={phase} model={model:016x} proof=direct request={seq} story=1 scene_secs={age:.2}"
+        ));
     }
 }
 
 pub(crate) fn retire_car(m: &Mod, car: Guid) {
-    if !crate::story::free(m) && !story_car(m,car) { return; }
+    if !crate::story::free(m) && !story_car(m, car) {
+        return;
+    }
     crate::far_cars::forget(m, car);
     crate::drive::release(m, car, false);
     crate::vehicle_lights::forget_vehicle(car);
-    if retired(car) { return; }
+    if retired(car) {
+        return;
+    }
     if !world::exists(m, car) {
-        crate::direct_car::disposition(car,"retirement_missing",true);
+        crate::direct_car::disposition(car, "retirement_missing", true);
         return;
     }
     let hidden = if car_is_clear(m, car) {
@@ -2357,21 +3530,38 @@ pub(crate) fn retire_car(m: &Mod, car: Guid) {
         // Keep tracking the exact handle, but do not touch the player's vehicle.
         None
     };
-    RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push((car, hidden, true, crate::direct_car::receipt(car)));
+    RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push((
+        car,
+        hidden,
+        true,
+        crate::direct_car::receipt(car),
+    ));
     car_event(m, car, "retired");
-    crate::direct_car::disposition(car,"retirement_queued",false);
+    crate::direct_car::disposition(car, "retirement_queued", false);
 }
 
 fn retired_hidden(m: &Mod, car: Guid, hidden: bool) {
     use larp_mod_api::{Args, natives as n};
-    m.call(n::SET_ENTITY_VISIBLE, &Args::new().guid(car).bool(!hidden).bool(false));
-    m.call(n::SET_ENTITY_COLLISION, &Args::new().guid(car).bool(!hidden).bool(false));
-    m.call(n::FREEZE_ENTITY_POSITION, &Args::new().guid(car).bool(hidden));
+    m.call(
+        n::SET_ENTITY_VISIBLE,
+        &Args::new().guid(car).bool(!hidden).bool(false),
+    );
+    m.call(
+        n::SET_ENTITY_COLLISION,
+        &Args::new().guid(car).bool(!hidden).bool(false),
+    );
+    m.call(
+        n::FREEZE_ENTITY_POSITION,
+        &Args::new().guid(car).bool(hidden),
+    );
 }
 
 fn hide_car(m: &Mod, car: Guid) {
     use larp_mod_api::{Args, natives as n};
-    m.call(n::SET_ENTITY_AS_MISSION_ENTITY, &Args::new().guid(car).bool(true).bool(true));
+    m.call(
+        n::SET_ENTITY_AS_MISSION_ENTITY,
+        &Args::new().guid(car).bool(true).bool(true),
+    );
     let _ = world::detach_for_retirement(m, car, true);
     retired_hidden(m, car, true);
     car_event(m, car, "hidden");
@@ -2380,7 +3570,9 @@ fn hide_car(m: &Mod, car: Guid) {
 /// None means that the player's seat could not be read, not that the vehicle is empty.
 fn occupied_by_us(m: &Mod) -> Option<Option<Guid>> {
     let me = game::player_ped(m)?;
-    if !game::in_any_vehicle(m, me)? { return Some(None); }
+    if !game::in_any_vehicle(m, me)? {
+        return Some(None);
+    }
     world::vehicle_of(m, me).map(Some)
 }
 
@@ -2392,12 +3584,28 @@ pub(crate) fn car_is_clear(m: &Mod, car: Guid) -> bool {
 const BURY_MOST: usize = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Disposal { Wait, Restore, Hide, Delete }
+enum Disposal {
+    Wait,
+    Restore,
+    Hide,
+    Delete,
+}
 
-fn disposal(clear: Option<bool>, hidden_for: Option<Duration>, deleted: usize, unloading: bool) -> Disposal {
+fn disposal(
+    clear: Option<bool>,
+    hidden_for: Option<Duration>,
+    deleted: usize,
+    unloading: bool,
+) -> Disposal {
     // No future ticks after unload: restore and hand off pending entities.
     // Never turn unloading into an immediate/bulk deletion bypass.
-    if unloading { return if hidden_for.is_some() { Disposal::Restore } else { Disposal::Wait }; }
+    if unloading {
+        return if hidden_for.is_some() {
+            Disposal::Restore
+        } else {
+            Disposal::Wait
+        };
+    }
     match (clear, hidden_for) {
         (Some(false), Some(_)) => Disposal::Restore,
         (None | Some(false), _) => Disposal::Wait,
@@ -2427,34 +3635,42 @@ pub(crate) fn finish_unload(m: &Mod) {
     bury(m, true);
 }
 
-fn same_retirement(old: Option<(u64,u64)>, live: Option<(u64,u64)>) -> bool {
+fn same_retirement(old: Option<(u64, u64)>, live: Option<(u64, u64)>) -> bool {
     old.is_some() && old == live
 }
 
 #[test]
 fn later_receipt_never_authorizes_old_queue_entry() {
-    assert!(!same_retirement(None,None));
-    assert!(!same_retirement(None,Some((1,77))));
-    assert!(!same_retirement(Some((1,77)),Some((2,77))));
-    assert!(!same_retirement(Some((1,77)),Some((1,78))));
-    assert!(same_retirement(Some((1,77)),Some((1,77))));
+    assert!(!same_retirement(None, None));
+    assert!(!same_retirement(None, Some((1, 77))));
+    assert!(!same_retirement(Some((1, 77)), Some((2, 77))));
+    assert!(!same_retirement(Some((1, 77)), Some((1, 78))));
+    assert!(same_retirement(Some((1, 77)), Some((1, 77))));
 }
 
 fn bury(m: &Mod, unloading: bool) {
     let _freeze = crate::Freeze(m, "bury", Instant::now());
     let old = std::mem::take(&mut *RETIRED.lock().unwrap_or_else(|e| e.into_inner()));
-    if old.is_empty() { return; }
+    if old.is_empty() {
+        return;
+    }
     let occupied = occupied_by_us(m);
     let mut wait = Vec::new();
     let mut retry = Vec::new();
     let mut deleted = 0;
     let mut inspected = 0;
     for (g, mut hidden, car, proof) in old {
-        if car && !crate::story::free(m) && !same_retirement(proof,crate::direct_car::receipt(g)) { continue; }
-        let clear = if car { occupied.map(|v| v != Some(g)) } else { Some(true) };
+        if car && !crate::story::free(m) && !same_retirement(proof, crate::direct_car::receipt(g)) {
+            continue;
+        }
+        let clear = if car {
+            occupied.map(|v| v != Some(g))
+        } else {
+            Some(true)
+        };
         let action = disposal(clear, hidden.map(|at| at.elapsed()), deleted, unloading);
-        if car && action != Disposal::Wait && !crate::story::free(m) && !story_car(m,g) {
-            crate::direct_car::disposition(g,"proof_lost",true);
+        if car && action != Disposal::Wait && !crate::story::free(m) && !story_car(m, g) {
+            crate::direct_car::disposition(g, "proof_lost", true);
             continue;
         }
         // Bound seat scans too. Retried entries go to the back, behind any
@@ -2468,8 +3684,12 @@ fn bury(m: &Mod, unloading: bool) {
         }
         // Most entries are just waiting for their grace. Do not poll every handle each frame.
         if action != Disposal::Wait && !world::exists(m, g) {
-            if !car && world::existence(m, g) == Some(false) { forget_block(g); }
-            if car { crate::direct_car::disposition(g,"retirement_lost_or_unreadable",true); }
+            if !car && world::existence(m, g) == Some(false) {
+                forget_block(g);
+            }
+            if car {
+                crate::direct_car::disposition(g, "retirement_lost_or_unreadable", true);
+            }
             continue;
         }
         match action {
@@ -2477,8 +3697,17 @@ fn bury(m: &Mod, unloading: bool) {
                 if let Some(gone) = world::try_delete(m, g, car) {
                     deleted += 1;
                     if gone {
-                        if !car { forget_block(g); }
-                        if car { car_event(m,g,"deleted"); crate::direct_car::disposition(g,"taken_away evidence=delete_ack",true); }
+                        if !car {
+                            forget_block(g);
+                        }
+                        if car {
+                            car_event(m, g, "deleted");
+                            crate::direct_car::disposition(
+                                g,
+                                "taken_away evidence=delete_ack",
+                                true,
+                            );
+                        }
                         continue;
                     }
                 }
@@ -2492,20 +3721,31 @@ fn bury(m: &Mod, unloading: bool) {
                 }
                 retired_hidden(m, g, false);
                 if unloading && clear == Some(true) {
-                    if !car { world::block_events(m, g, false); }
+                    if !car {
+                        world::block_events(m, g, false);
+                    }
                     crate::leftovers::note(m, g, car);
                     world::release(m, g);
                 }
                 hidden = None;
             }
-            Disposal::Hide => { hide_car(m, g); hidden = Some(Instant::now()); }
+            Disposal::Hide => {
+                hide_car(m, g);
+                hidden = Some(Instant::now());
+            }
             Disposal::Wait => {}
         }
-        if !unloading { wait.push((g, hidden, car, proof)); }
-        else if car { crate::direct_car::disposition(g,"unloaded",true); }
+        if !unloading {
+            wait.push((g, hidden, car, proof));
+        } else if car {
+            crate::direct_car::disposition(g, "unloaded", true);
+        }
     }
     wait.extend(retry);
-    RETIRED.lock().unwrap_or_else(|e| e.into_inner()).extend(wait);
+    RETIRED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .extend(wait);
 }
 
 /// How far ahead to show a player whose ping round trip is `rtt`: the one
@@ -2516,30 +3756,49 @@ fn lead(rtt: Option<Duration>, driving: bool) -> Duration {
 }
 
 /// Bound prediction at high RTT; back off when packets arrive unevenly.
-fn motion_lead(rtt: Option<Duration>, driving: bool, history: &VecDeque<(PlayerState, Instant)>) -> Duration {
-    lead_parts(rtt, driving, history).0.saturating_sub(slow_sender(history))
+fn motion_lead(
+    rtt: Option<Duration>,
+    driving: bool,
+    history: &VecDeque<(PlayerState, Instant)>,
+) -> Duration {
+    lead_parts(rtt, driving, history)
+        .0
+        .saturating_sub(slow_sender(history))
 }
 
 /// [`motion_lead`] before the cut for slow senders (players steered by
 /// [`peer_delay`] get that from there), and how much of it was taken off
 /// because states came unevenly.
-fn lead_parts(rtt: Option<Duration>, driving: bool, history: &VecDeque<(PlayerState, Instant)>) -> (Duration, Duration) {
+fn lead_parts(
+    rtt: Option<Duration>,
+    driving: bool,
+    history: &VecDeque<(PlayerState, Instant)>,
+) -> (Duration, Duration) {
     let requested = lead(rtt, driving);
     if history.len() < 5 {
-        return (requested.min(Duration::from_millis(if driving { 110 } else { 80 })), Duration::ZERO);
+        return (
+            requested.min(Duration::from_millis(if driving { 110 } else { 80 })),
+            Duration::ZERO,
+        );
     }
     let (reference, first) = history[0];
-    let mut offsets: Vec<_> = history.iter().map(|(s, at)| {
-        let arrival = at.checked_duration_since(first).map_or_else(
-            || -first.duration_since(*at).as_secs_f64(), |d| d.as_secs_f64()
-        );
-        arrival - (i64::from(s.time) - i64::from(reference.time)) as f64 / 1000.0
-    }).collect();
+    let mut offsets: Vec<_> = history
+        .iter()
+        .map(|(s, at)| {
+            let arrival = at.checked_duration_since(first).map_or_else(
+                || -first.duration_since(*at).as_secs_f64(),
+                |d| d.as_secs_f64(),
+            );
+            arrival - (i64::from(s.time) - i64::from(reference.time)) as f64 / 1000.0
+        })
+        .collect();
     offsets.sort_by(f64::total_cmp);
     let spread_ms = (offsets[offsets.len() * 3 / 4] - offsets[offsets.len() / 4]) * 1000.0;
     let cap_ms = if driving { 185.0 } else { 110.0 };
     let even = requested.min(Duration::from_millis(cap_ms as u64));
-    let lead = requested.min(Duration::from_millis((cap_ms - spread_ms * 1.5).max(35.0) as u64));
+    let lead = requested.min(Duration::from_millis(
+        (cap_ms - spread_ms * 1.5).max(35.0) as u64
+    ));
     (lead, even.saturating_sub(lead))
 }
 
@@ -2550,11 +3809,15 @@ fn lead_parts(rtt: Option<Duration>, driving: bool, history: &VecDeque<(PlayerSt
 /// its copy was guessed most of the time and jumped back at each state.
 /// Played this much later it is shown between real states instead.
 fn slow_sender(history: &VecDeque<(PlayerState, Instant)>) -> Duration {
-    let mut gaps: Vec<u32> = history.iter().zip(history.iter().skip(1))
+    let mut gaps: Vec<u32> = history
+        .iter()
+        .zip(history.iter().skip(1))
         .map(|((a, _), (b, _))| b.time.saturating_sub(a.time))
         .filter(|g| *g > 0 && *g < 2000)
         .collect();
-    if gaps.len() < 4 { return Duration::ZERO; }
+    if gaps.len() < 4 {
+        return Duration::ZERO;
+    }
     gaps.sort_unstable();
     Duration::from_millis(u64::from(gaps[gaps.len() / 2].saturating_sub(50)))
 }
@@ -2708,10 +3971,17 @@ fn measure_local_pace(m: &Mod, now: Instant) {
     }
 }
 // Don't move the playback clock by the size of a sudden jitter estimate.
-fn steady_lead(kept: &mut Option<(Instant, Duration)>, desired: Duration, now: Instant) -> Duration {
+fn steady_lead(
+    kept: &mut Option<(Instant, Duration)>,
+    desired: Duration,
+    now: Instant,
+) -> Duration {
     let next = match *kept {
         Some((at, old)) => {
-            let step = now.saturating_duration_since(at).min(Duration::from_millis(50)) / 4;
+            let step = now
+                .saturating_duration_since(at)
+                .min(Duration::from_millis(50))
+                / 4;
             desired.clamp(old.saturating_sub(step), old + step)
         }
         None => desired,
@@ -2721,13 +3991,19 @@ fn steady_lead(kept: &mut Option<(Instant, Duration)>, desired: Duration, now: I
 }
 
 fn same_motion(a: &PlayerState, b: &PlayerState) -> bool {
-    a.model == b.model && a.vehicle == b.vehicle && a.seat_parent == b.seat_parent
+    a.model == b.model
+        && a.vehicle == b.vehicle
+        && a.seat_parent == b.seat_parent
         && (a.vehicle == 0 || (a.seat == b.seat && (a.flags ^ b.flags) & flags::DRIVER == 0))
 }
 
 /// The state `player` should show now: [`DELAY`] behind the newest on its
 /// clock, less `lead` for what the network held it back.
-pub fn sample(history: &VecDeque<(PlayerState, Instant)>, now: Instant, lead: Duration) -> Option<PlayerState> {
+pub fn sample(
+    history: &VecDeque<(PlayerState, Instant)>,
+    now: Instant,
+    lead: Duration,
+) -> Option<PlayerState> {
     sample_at(history, now, lead, 0.0)
 }
 
@@ -2739,7 +4015,9 @@ pub fn sample(history: &VecDeque<(PlayerState, Instant)>, now: Instant, lead: Du
 fn offset_of(history: &VecDeque<(PlayerState, Instant)>, now: Instant) -> f64 {
     let mut offsets: Vec<f64> = history
         .iter()
-        .map(|(s, at)| -(now.saturating_duration_since(*at).as_secs_f64()) - f64::from(s.time) / 1000.0)
+        .map(|(s, at)| {
+            -(now.saturating_duration_since(*at).as_secs_f64()) - f64::from(s.time) / 1000.0
+        })
         .collect();
     if offsets.is_empty() {
         return f64::INFINITY;
@@ -2769,24 +4047,43 @@ fn steady(kept: &mut Option<f64>, history: &VecDeque<(PlayerState, Instant)>, no
 
 const SLEW: f64 = 0.001;
 
-fn sample_body(view: &View, npc: bool, id: u32, history: &VecDeque<(PlayerState, Instant)>, now: Instant, lead: Duration, trim: f64) -> Option<PlayerState> {
+fn sample_body(
+    view: &View,
+    npc: bool,
+    id: u32,
+    history: &VecDeque<(PlayerState, Instant)>,
+    now: Instant,
+    lead: Duration,
+    trim: f64,
+) -> Option<PlayerState> {
     let newest = &history.back()?.0;
     // Death is a discrete handoff even if there is no stamped pose stream.
     if !npc && foot_sample(newest) && newest.flags & flags::DEAD != 0 {
         crate::pose::playback::reset(false, id);
         return Some(*newest);
     }
-    let stamped = newest.vehicle == 0 && view.pose_windows.get(&(npc, id)).and_then(|q| q.back())
-        .is_some_and(|p| crate::pose::playback::read(&p.1).is_some());
+    let stamped = newest.vehicle == 0
+        && view
+            .pose_windows
+            .get(&(npc, id))
+            .and_then(|q| q.back())
+            .is_some_and(|p| crate::pose::playback::read(&p.1).is_some());
     // A distant player can arrive by /tp before their first pose. A spawn
     // request keeps its original site, so even one frame at the old site matters.
     let mut start = 0;
     for i in (1..history.len()).rev() {
         let (a, b) = (&history[i - 1].0, &history[i].0);
-        if !stamped && (npc || !foot_sample(a) || !foot_sample(b)) { break; }
+        if !stamped && (npc || !foot_sample(a) || !foot_sample(b)) {
+            break;
+        }
         let jumped = b.vehicle == 0 && (0..3).any(|k| (b.pos[k] - a.pos[k]).abs() > 6.0);
-        if jumped || stamped && (!same_motion(a, b) || (a.flags ^ b.flags) & (flags::DEAD | flags::RAGDOLL) != 0
-            || b.time < a.time || b.time.wrapping_sub(a.time) > 500) {
+        if jumped
+            || stamped
+                && (!same_motion(a, b)
+                    || (a.flags ^ b.flags) & (flags::DEAD | flags::RAGDOLL) != 0
+                    || b.time < a.time
+                    || b.time.wrapping_sub(a.time) > 500)
+        {
             start = i;
             break;
         }
@@ -2796,23 +4093,41 @@ fn sample_body(view: &View, npc: bool, id: u32, history: &VecDeque<(PlayerState,
     let history = if start != 0 {
         recent = history.range(start..).copied().collect::<VecDeque<_>>();
         &recent
-    } else { history };
+    } else {
+        history
+    };
     if !stamped {
         crate::pose::playback::reset(npc, id);
         return sample_at(history, now, lead, trim);
     }
     let cut = (start != 0).then_some(history[0].1);
     let offset = offset_of(history, now);
-    let cursor = crate::pose::playback::cursor(view,npc,id,now, -offset * 1000., newest.vehicle != 0, cut);
+    let cursor = crate::pose::playback::cursor(
+        view,
+        npc,
+        id,
+        now,
+        -offset * 1000.,
+        newest.vehicle != 0,
+        cut,
+    );
     match cursor {
         Some(ms) => {
             // A discrete event must not rewind the body or fire again when
             // the delayed cursor reaches this state.
-            let mut s=sample_at(history, now, Duration::ZERO, -offset - DELAY.as_secs_f64() - ms / 1000.)?;
-            s.flags=(s.flags & !flags::SHOOTING) | (newest.flags & flags::SHOOTING);
-            if newest.flags & flags::SHOOTING != 0 {s.aim=newest.aim; s.weapon=newest.weapon;}
+            let mut s = sample_at(
+                history,
+                now,
+                Duration::ZERO,
+                -offset - DELAY.as_secs_f64() - ms / 1000.,
+            )?;
+            s.flags = (s.flags & !flags::SHOOTING) | (newest.flags & flags::SHOOTING);
+            if newest.flags & flags::SHOOTING != 0 {
+                s.aim = newest.aim;
+                s.weapon = newest.weapon;
+            }
             Some(s)
-        },
+        }
         None => sample_at(history, now, lead, trim),
     }
 }
@@ -2820,15 +4135,40 @@ fn sample_body(view: &View, npc: bool, id: u32, history: &VecDeque<(PlayerState,
 #[test]
 fn dead_player_state_cuts_off_the_last_walk_without_a_pose_clock() {
     let now = Instant::now();
-    let live = PlayerState { time: 1000, health: 80, ..Default::default() };
-    let dead = PlayerState { time: 1050, health: 0, flags: flags::DEAD, ..live };
+    let live = PlayerState {
+        time: 1000,
+        health: 80,
+        ..Default::default()
+    };
+    let dead = PlayerState {
+        time: 1050,
+        health: 0,
+        flags: flags::DEAD,
+        ..live
+    };
     let history = VecDeque::from([(live, now - Duration::from_millis(50)), (dead, now)]);
-    let sample = |npc| sample_body(&View::default(), npc, 19300, &history, now, Duration::ZERO, 0.).unwrap();
+    let sample = |npc| {
+        sample_body(
+            &View::default(),
+            npc,
+            19300,
+            &history,
+            now,
+            Duration::ZERO,
+            0.,
+        )
+        .unwrap()
+    };
     assert_eq!(sample(false).flags & flags::DEAD, flags::DEAD);
     assert_eq!(sample(true).flags & flags::DEAD, 0);
 }
 
-fn sample_at(history: &VecDeque<(PlayerState, Instant)>, now: Instant, lead: Duration, trim: f64) -> Option<PlayerState> {
+fn sample_at(
+    history: &VecDeque<(PlayerState, Instant)>,
+    now: Instant,
+    lead: Duration,
+    trim: f64,
+) -> Option<PlayerState> {
     let newest = history.back()?;
     let offset = offset_of(history, now) + trim;
     let t = lead.as_secs_f64() - DELAY.as_secs_f64() - offset; // the sender's time to show
@@ -2838,7 +4178,9 @@ fn sample_at(history: &VecDeque<(PlayerState, Instant)>, now: Instant, lead: Dur
     }
     if history.len() == 1 {
         let mut s = newest.0;
-        if s.vehicle != 0 { predict_vehicle(&mut s, history, t - time(&newest.0)); }
+        if s.vehicle != 0 {
+            predict_vehicle(&mut s, history, t - time(&newest.0));
+        }
         return Some(s);
     }
     let i = history.iter().position(|(s, _)| time(s) >= t);
@@ -2846,7 +4188,16 @@ fn sample_at(history: &VecDeque<(PlayerState, Instant)>, now: Instant, lead: Dur
         Some(i) => {
             let (a, b) = (&history[i - 1].0, &history[i].0);
             let span = time(b) - time(a);
-            (a, b, span, if span > 0.0 { (t - time(a)) / span } else { 1.0 })
+            (
+                a,
+                b,
+                span,
+                if span > 0.0 {
+                    (t - time(a)) / span
+                } else {
+                    1.0
+                },
+            )
         }
         None => {
             // Past the newest: go on along the last step, a little.
@@ -2869,21 +4220,33 @@ fn sample_at(history: &VecDeque<(PlayerState, Instant)>, now: Instant, lead: Dur
     let mut s = if k < 0.5 { *a } else { *b };
     s.driver_inputs = crate::drive::blend(a.driver_inputs, b.driver_inputs, k);
     if a.vehicle == 0 && b.vehicle == 0 {
-        let (pos, vel) = crate::walk::interpolate_on_foot(a.pos, a.velocity, b.pos, b.velocity, span as f32, k);
+        let (pos, vel) =
+            crate::walk::interpolate_on_foot(a.pos, a.velocity, b.pos, b.velocity, span as f32, k);
         s.pos = pos;
         s.velocity = vel;
         s.speed = (a.speed + (b.speed - a.speed) * k.clamp(0.0, 1.0)).max(0.0);
     } else {
-        s.pos = [lerp(a.pos[0], b.pos[0]), lerp(a.pos[1], b.pos[1]), lerp(a.pos[2], b.pos[2])];
+        s.pos = [
+            lerp(a.pos[0], b.pos[0]),
+            lerp(a.pos[1], b.pos[1]),
+            lerp(a.pos[2], b.pos[2]),
+        ];
         s.speed = lerp(a.speed, b.speed);
-        s.velocity = [lerp(a.velocity[0], b.velocity[0]), lerp(a.velocity[1], b.velocity[1]), lerp(a.velocity[2], b.velocity[2])];
+        s.velocity = [
+            lerp(a.velocity[0], b.velocity[0]),
+            lerp(a.velocity[1], b.velocity[1]),
+            lerp(a.velocity[2], b.velocity[2]),
+        ];
     }
     let turn = ((b.heading - a.heading + 540.0) % 360.0) - 180.0;
     s.heading = (a.heading + turn * k.min(1.0) + 360.0) % 360.0;
     // Aim is a world point on foot but unrelated vehicle payload in a car.
     // Never blend through the origin on a reversal or predict unseen turns.
-    if s.flags & flags::SHOOTING == 0 && a.vehicle == 0 && b.vehicle == 0
-        && (a.flags & b.flags & flags::AIMING) != 0 && a.model == b.model
+    if s.flags & flags::SHOOTING == 0
+        && a.vehicle == 0
+        && b.vehicle == 0
+        && (a.flags & b.flags & flags::AIMING) != 0
+        && a.model == b.model
     {
         if let Some(point) = visual_aim::between(a.pos, a.aim, b.pos, b.aim, k) {
             s.aim = point;
@@ -2901,12 +4264,16 @@ fn sample_at(history: &VecDeque<(PlayerState, Instant)>, now: Instant, lead: Dur
 }
 
 fn predict_vehicle(s: &mut PlayerState, history: &VecDeque<(PlayerState, Instant)>, age: f64) {
-    let Some((newest, _)) = history.back() else { return; };
+    let Some((newest, _)) = history.back() else {
+        return;
+    };
     carry(s, history, age.min(EXTRAPOLATE) as f32);
     // After the prediction horizon, stop pushing the car against its frozen target.
     let weight = (1.0 - ((age - EXTRAPOLATE) / 0.15).clamp(0.0, 1.0)) as f32;
     s.speed = newest.speed * weight;
-    for axis in &mut s.velocity { *axis *= weight; }
+    for axis in &mut s.velocity {
+        *axis *= weight;
+    }
 }
 
 /// How long a stretch the turning is measured over (s): shorter is noisy,
@@ -2923,15 +4290,23 @@ fn carry(s: &mut PlayerState, history: &VecDeque<(PlayerState, Instant)>, past: 
     let (speed, start) = (level(n), along(n));
     // Per second of the sender's clock: a game below real time goes less far
     // than its velocity says, and the road is walked in that clock.
-    let pace = if real_time_on() { pace_of(history) } else { 1.0 };
+    let pace = if real_time_on() {
+        pace_of(history)
+    } else {
+        1.0
+    };
     let mut turn = 0.0;
-    let older = history.iter().rev().take_while(|(o, _)| same_motion(o, n))
+    let older = history
+        .iter()
+        .rev()
+        .take_while(|(o, _)| same_motion(o, n))
         .find(|(o, _)| f64::from(n.time.saturating_sub(o.time)) / 1000.0 >= TREND);
     if let Some((o, _)) = older.filter(|(o, _)| o.vehicle == n.vehicle) {
         let dt = n.time.saturating_sub(o.time) as f32 / 1000.0;
         // Hardly moving, the velocity's direction means nothing.
         if speed > 2.0 && level(o) > 2.0 {
-            let by = (along(n) - along(o) + 3.0 * std::f32::consts::PI) % std::f32::consts::TAU - std::f32::consts::PI;
+            let by = (along(n) - along(o) + 3.0 * std::f32::consts::PI) % std::f32::consts::TAU
+                - std::f32::consts::PI;
             turn = (by / dt).clamp(-1.5, 1.5);
         }
     }
@@ -2956,9 +4331,17 @@ fn v3(p: [f32; 3]) -> Vector3 {
 
 const INPUT_ENTER: u32 = 0xCEFD_9220;
 
-fn occupant_intent(gun_drawn: bool, enter: Option<bool>, boarding: Option<bool>, seat: Option<i32>) -> world::OccupantRelation {
+fn occupant_intent(
+    gun_drawn: bool,
+    enter: Option<bool>,
+    boarding: Option<bool>,
+    seat: Option<i32>,
+) -> world::OccupantRelation {
     let trying = seat.is_some_and(|i| (-2..world::MAX_PASSENGERS).contains(&i));
-    if !gun_drawn || enter == Some(true) || boarding == Some(true) || trying
+    if !gun_drawn
+        || enter == Some(true)
+        || boarding == Some(true)
+        || trying
         || (enter.is_none() && boarding.is_none() && seat.is_none())
     {
         world::OccupantRelation::Entry
@@ -2969,42 +4352,70 @@ fn occupant_intent(gun_drawn: bool, enter: Option<bool>, boarding: Option<bool>,
 
 fn read_occupant_intent(m: &Mod, local: Option<Guid>) -> world::OccupantRelation {
     use larp_mod_api::{Args, natives as n, script::pad};
-    if !crate::story::free(m) || crate::combat::dead() { return world::OccupantRelation::Entry; }
-    let Some(local) = local else { return world::OccupantRelation::Entry };
+    if !crate::story::free(m) || crate::combat::dead() {
+        return world::OccupantRelation::Entry;
+    }
+    let Some(local) = local else {
+        return world::OccupantRelation::Entry;
+    };
     let weapon = world::weapon(m, local);
-    if weapon == 0 || weapon == world::UNARMED
-        || !m.call(n::IS_WEAPON_A_GUN, &Args::new().uint(weapon as u32)).is_some_and(|r| r.bool())
-    { return world::OccupantRelation::Entry; }
+    if weapon == 0
+        || weapon == world::UNARMED
+        || !m
+            .call(n::IS_WEAPON_A_GUN, &Args::new().uint(weapon as u32))
+            .is_some_and(|r| r.bool())
+    {
+        return world::OccupantRelation::Entry;
+    }
     // A drawn firearm selects the shooting profile BEFORE we see aim or
     // firing. Waiting for those reads left the old friend state in the reticle.
-    let enter = if crate::console::is_open() || crate::menu::is_open() || crate::nui::captures_game_input() {
-        // A key in an open UI isn't proof of entry. Keep honoring a live task.
-        Some(false)
+    let enter =
+        if crate::console::is_open() || crate::menu::is_open() || crate::nui::captures_game_input()
+        {
+            // A key in an open UI isn't proof of entry. Keep honoring a live task.
+            Some(false)
+        } else {
+            let player = crate::control_actions::PLAYER;
+            let action = INPUT_ENTER as i32;
+            let down = pad::is_control_pressed(m, player, action);
+            if down == Some(true) || pad::is_control_just_pressed(m, player, action) == Some(true) {
+                return world::OccupantRelation::Entry;
+            }
+            down
+        };
+    let boarding = m
+        .call(n::IS_PED_GETTING_INTO_A_VEHICLE, &Args::new().guid(local))
+        .map(|r| r.bool());
+    let seat = if boarding == Some(true) {
+        None
     } else {
-        let player = crate::control_actions::PLAYER;
-        let action = INPUT_ENTER as i32;
-        let down = pad::is_control_pressed(m, player, action);
-        if down == Some(true) || pad::is_control_just_pressed(m, player, action) == Some(true) {
-            return world::OccupantRelation::Entry;
-        }
-        down
-    };
-    let boarding = m.call(n::IS_PED_GETTING_INTO_A_VEHICLE, &Args::new().guid(local)).map(|r| r.bool());
-    let seat = if boarding == Some(true) { None } else {
-        m.call(n::GET_SEAT_PED_IS_TRYING_TO_ENTER, &Args::new().guid(local)).map(|r| r.int())
+        m.call(n::GET_SEAT_PED_IS_TRYING_TO_ENTER, &Args::new().guid(local))
+            .map(|r| r.int())
     };
     occupant_intent(true, enter, boarding, seat)
 }
 
 fn occupant_writes(
-    players: &BTreeMap<u32, Puppet>, local: Option<Guid>, relation: world::OccupantRelation,
+    players: &BTreeMap<u32, Puppet>,
+    local: Option<Guid>,
+    relation: world::OccupantRelation,
 ) -> Vec<(u32, Guid, u64)> {
-    players.iter().filter_map(|(&id, p)| {
-        let Slot::Have { guid, model } = p.ped else { return None };
-        let state = p.occupant_relation?;
-        (p.owner == Some(id) && !p.dead && p.died_at.is_none() && Some(guid) != local
-            && model != 0 && state != (relation, true)).then_some((id, guid, model))
-    }).collect()
+    players
+        .iter()
+        .filter_map(|(&id, p)| {
+            let Slot::Have { guid, model } = p.ped else {
+                return None;
+            };
+            let state = p.occupant_relation?;
+            (p.owner == Some(id)
+                && !p.dead
+                && p.died_at.is_none()
+                && Some(guid) != local
+                && model != 0
+                && state != (relation, true))
+                .then_some((id, guid, model))
+        })
+        .collect()
 }
 
 fn set_existing_occupant_profiles(m: &Mod, local: Option<Guid>, relation: world::OccupantRelation) {
@@ -3013,9 +4424,13 @@ fn set_existing_occupant_profiles(m: &Mod, local: Option<Guid>, relation: world:
     // including held snapshots. This does not order them before game input,
     // flush the game's caches, or make several native writes atomic.
     for (id, ped, expected) in batch {
-        if world::existence(m, ped) != Some(true) || world::model_of(m, ped) != Some(expected) { continue; }
+        if world::existence(m, ped) != Some(true) || world::model_of(m, ped) != Some(expected) {
+            continue;
+        }
         let applied = world::set_occupant(m, ped, relation);
-        if let Some(p) = puppets().by_player.get_mut(&id) && p.ped.guid() == Some(ped) {
+        if let Some(p) = puppets().by_player.get_mut(&id)
+            && p.ped.guid() == Some(ped)
+        {
             p.occupant_relation = Some((relation, applied));
             p.friend_check = None;
         }
@@ -3032,7 +4447,9 @@ fn drawn_is_shootable_without_waiting_for_aim_and_entry_wins() {
     assert_eq!(occupant_intent(false, no, no, Some(-3)), Entry);
     assert_eq!(occupant_intent(true, yes, no, Some(-3)), Entry);
     assert_eq!(occupant_intent(true, no, yes, Some(-3)), Entry);
-    for seat in [-2, -1, 0, 2] { assert_eq!(occupant_intent(true, no, no, Some(seat)), Entry); }
+    for seat in [-2, -1, 0, 2] {
+        assert_eq!(occupant_intent(true, no, no, Some(seat)), Entry);
+    }
     assert_eq!(occupant_intent(true, None, None, None), Entry);
 }
 
@@ -3040,20 +4457,32 @@ fn drawn_is_shootable_without_waiting_for_aim_and_entry_wins() {
 fn existing_remote_occupants_share_one_profile_without_touching_other_bodies() {
     use world::OccupantRelation::{Entry, Shootable};
     let make = |id: u32, vehicle: bool, dead: bool| {
-        let ped = Guid { low: u64::from(id), high: 1 };
+        let ped = Guid {
+            low: u64::from(id),
+            high: 1,
+        };
         let mut p = Puppet::new();
-        p.ped = Slot::Have { guid: ped, model: 7 };
+        p.ped = Slot::Have {
+            guid: ped,
+            model: 7,
+        };
         p.owner = Some(id);
         p.dead = dead;
         p.occupant_relation = vehicle.then_some((Entry, true));
         (id, p)
     };
     let players = BTreeMap::from([
-        make(1, true, false), make(2, true, false), make(3, false, false),
-        make(4, true, true), make(5, true, false),
+        make(1, true, false),
+        make(2, true, false),
+        make(3, false, false),
+        make(4, true, true),
+        make(5, true, false),
     ]);
     let local = Some(Guid { low: 5, high: 1 });
-    let mut ids: Vec<_> = occupant_writes(&players, local, Shootable).into_iter().map(|w| w.0).collect();
+    let mut ids: Vec<_> = occupant_writes(&players, local, Shootable)
+        .into_iter()
+        .map(|w| w.0)
+        .collect();
     ids.sort_unstable();
     assert_eq!(ids, [1, 2]);
     assert!(occupant_writes(&players, local, Entry).is_empty());
@@ -3066,14 +4495,26 @@ pub fn tick(m: &Mod, view: &View, model: u64, shared: &[(u32, Guid, u64)]) -> Ve
     fighting_tick(m, view, model, shared, None, false, None).0
 }
 
-pub fn fighting_tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Guid, u64)], action: Option<u64>, firing: bool, aim: Option<(Guid, Guid)>) -> (Vec<Impact>, Vec<(Guid, u32)>) {
+pub fn fighting_tick(
+    m: &Mod,
+    view: &View,
+    _local_model: u64,
+    shared: &[(u32, Guid, u64)],
+    action: Option<u64>,
+    firing: bool,
+    aim: Option<(Guid, Guid)>,
+) -> (Vec<Impact>, Vec<(Guid, u32)>) {
     crate::far_cars::reconcile(m, view);
-    report_work(m,Instant::now());
-    if view.id.is_some() { awaited().retain(|w| {
-        let keep=w.key.live(view);
-        if !keep && let Some(id)=w.direct { crate::direct_car::dropped(id,"left_view"); }
-        keep
-    }); }
+    report_work(m, Instant::now());
+    if view.id.is_some() {
+        awaited().retain(|w| {
+            let keep = w.key.live(view);
+            if !keep && let Some(id) = w.direct {
+                crate::direct_car::dropped(id, "left_view");
+            }
+            keep
+        });
+    }
     let mut hits = Vec::new();
     let mut throws = Vec::new();
     // Close old windows even while the model or pose is unavailable.
@@ -3082,14 +4523,26 @@ pub fn fighting_tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Gu
         let mut all = puppets();
         all.pose_since.retain(|id, _| view.players.contains_key(id));
         peer_delay::forget_gone(&mut all.delays, |id| view.players.contains_key(&id));
-        let Puppets { contacts, by_player, .. } = &mut *all;
+        let Puppets {
+            contacts,
+            by_player,
+            ..
+        } = &mut *all;
         contacts.retain(|id, contact| {
-            if !view.players.contains_key(id) { return false; }
+            if !view.players.contains_key(id) {
+                return false;
+            }
             let hp = view.states.get(id).map_or(i32::MAX, |(s, _)| {
-                if s.flags & flags::DEAD != 0 { 0 } else { i32::from(s.health).max(1) }
+                if s.flags & flags::DEAD != 0 {
+                    0
+                } else {
+                    i32::from(s.health).max(1)
+                }
             });
             contact.finish_frame(now, action, hp, hits);
-            if let Some(p) = by_player.get_mut(id) && let Some(hit) = p.hit_visual {
+            if let Some(p) = by_player.get_mut(id)
+                && let Some(hit) = p.hit_visual
+            {
                 p.fall.track(hit, contact, now);
             }
             hp > 0
@@ -3104,8 +4557,9 @@ pub fn fighting_tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Gu
     let now = Instant::now();
     crate::pvplog::received(view, now, STALE);
     // Our last frame, if this one comes a hitch after it.
-    let hitch = puppets().last_tick.replace(now)
-        .filter(|at| now.saturating_duration_since(*at) >= Duration::from_millis(peer_delay::HITCH_MS));
+    let hitch = puppets().last_tick.replace(now).filter(|at| {
+        now.saturating_duration_since(*at) >= Duration::from_millis(peer_delay::HITCH_MS)
+    });
     measure_local_pace(m, now);
 
     let mut watches = std::mem::take(&mut puppets().far_bodies);
@@ -3113,8 +4567,15 @@ pub fn fighting_tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Gu
     // Players gone: their puppets go.
     let gone: Vec<(u32, Puppet)> = {
         let mut p = puppets();
-        let ids: Vec<u32> = p.by_player.keys().copied().filter(|id| !view.players.contains_key(id)).collect();
-        ids.iter().filter_map(|id| p.by_player.remove(id).map(|p| (*id, p))).collect()
+        let ids: Vec<u32> = p
+            .by_player
+            .keys()
+            .copied()
+            .filter(|id| !view.players.contains_key(id))
+            .collect();
+        ids.iter()
+            .filter_map(|id| p.by_player.remove(id).map(|p| (*id, p)))
+            .collect()
     };
     for (id, mut p) in gone {
         remove_player(m, id, &mut p);
@@ -3124,12 +4585,15 @@ pub fn fighting_tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Gu
     let here = local_frame.and_then(|me| game::coords(m, me));
     // Use the same local intent for the existing batch and any new bodies.
     // Sample lazily when the first occupant streams in, not every idle frame.
-    let already_occupied = puppets().by_player.values().any(|p| p.occupant_relation.is_some());
+    let already_occupied = puppets()
+        .by_player
+        .values()
+        .any(|p| p.occupant_relation.is_some());
     let mut occupant_intent = already_occupied.then(|| read_occupant_intent(m, local_frame));
     if let Some(relation) = occupant_intent {
         set_existing_occupant_profiles(m, local_frame, relation);
     }
-    let unbound=crate::objects::unbound_cars(view);
+    let unbound = crate::objects::unbound_cars(view);
     // Nearest first: the next ped the game makes goes to the player beside us.
     let order = nearest_first(
         here,
@@ -3147,9 +4611,16 @@ pub fn fighting_tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Gu
         if !view.players.contains_key(id) {
             continue;
         }
-        let Some((newest, received)) = history.back() else { continue };
+        let Some((newest, received)) = history.back() else {
+            continue;
+        };
         let here_already = puppets().by_player.contains_key(id);
-        let far = here.is_some_and(|here| past_shown(by_now(newest, now.saturating_duration_since(*received)).distance(here), here_already));
+        let far = here.is_some_and(|here| {
+            past_shown(
+                by_now(newest, now.saturating_duration_since(*received)).distance(here),
+                here_already,
+            )
+        });
         match player_freshness(far, now.saturating_duration_since(*received)) {
             PlayerFreshness::Update => {}
             PlayerFreshness::Hold => {
@@ -3163,38 +4634,73 @@ pub fn fighting_tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Gu
             PlayerFreshness::Retire => {
                 let old = puppets().by_player.remove(id);
                 if let Some(mut p) = old {
-                    m.log(&format!("puppet: #{id} {}, taken away until they are", if far { "far off" } else { "not heard from" }));
+                    m.log(&format!(
+                        "puppet: #{id} {}, taken away until they are",
+                        if far { "far off" } else { "not heard from" }
+                    ));
                     remove_player(m, *id, &mut p);
                 }
                 continue;
             }
         }
         let driving = history.back().is_some_and(|(s, _)| s.vehicle != 0);
-        let trim = puppets().by_player.get_mut(id).map_or(0.0, |p| steady(&mut p.clock, history, now));
+        let trim = puppets()
+            .by_player
+            .get_mut(id)
+            .map_or(0.0, |p| steady(&mut p.clock, history, now));
         let rtt = view.player_rtt.get(id).copied();
         // Played `later` than DELAY by their own measured delay; turned off,
         // the old timing with #452's cut for slow senders.
         let (desired, later) = if peer_delay::on() {
             let (lead, taken) = lead_parts(rtt, driving, history);
-            (lead, puppets().delays.entry(*id).or_default().update(history, now, hitch, taken))
+            (
+                lead,
+                puppets()
+                    .delays
+                    .entry(*id)
+                    .or_default()
+                    .update(history, now, hitch, taken),
+            )
         } else {
             (motion_lead(rtt, driving, history), Duration::ZERO)
         };
         let trim = trim + later.as_secs_f64();
-        let compensation = puppets().by_player.get_mut(id)
+        let compensation = puppets()
+            .by_player
+            .get_mut(id)
             .map_or(desired, |p| steady_lead(&mut p.motion_lead, desired, now));
-        let Some(mut s) = sample_body(view, false, *id, history, now, compensation, trim) else { continue };
+        let Some(mut s) = sample_body(view, false, *id, history, now, compensation, trim) else {
+            continue;
+        };
         real_time(&mut s, history, local_pace());
-        if s.vehicle != 0 { note_pace("player", *id, history, local_pace(), s.speed); }
+        if s.vehicle != 0 {
+            note_pace("player", *id, history, local_pace(), s.speed);
+        }
         let contact = crate::pose::grapple::position(m, pair_frame, view, *id);
         if driving {
             // The same measurement as a shared car's (vehtrace), for the car
             // a player's puppet drives here.
-            let cursor = compensation.as_secs_f64() - DELAY.as_secs_f64() - (offset_of(history, now) + trim);
+            let cursor =
+                compensation.as_secs_f64() - DELAY.as_secs_f64() - (offset_of(history, now) + trim);
             if let Some(car) = puppets().by_player.get(id).and_then(|p| p.vehicle.guid()) {
-                let rider = game::player_ped(m).is_some_and(|me| world::vehicle_of(m, me) == Some(car));
-                let role = if rider { crate::vehtrace::Role::Rider } else { crate::vehtrace::Role::Watch };
-                crate::vehtrace::note(crate::vehtrace::PLAYER_CAR | *id, role, car, history, cursor, game::coords(m, car), s.pos, rtt, here);
+                let rider =
+                    game::player_ped(m).is_some_and(|me| world::vehicle_of(m, me) == Some(car));
+                let role = if rider {
+                    crate::vehtrace::Role::Rider
+                } else {
+                    crate::vehtrace::Role::Watch
+                };
+                crate::vehtrace::note(
+                    crate::vehtrace::PLAYER_CAR | *id,
+                    role,
+                    car,
+                    history,
+                    cursor,
+                    game::coords(m, car),
+                    s.pos,
+                    rtt,
+                    here,
+                );
             }
         }
         // Other puppets' vehicles: a passenger's puppet rides in its driver's.
@@ -3203,49 +4709,104 @@ pub fn fighting_tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Gu
             .iter()
             .filter(|(other, _)| *other != id)
             .filter_map(|(other, q)| match q.vehicle {
-                Slot::Have { guid, model } => Some(Host { player: *other, vehicle: guid, model, shared: false }),
+                Slot::Have { guid, model } => Some(Host {
+                    player: *other,
+                    vehicle: guid,
+                    model,
+                    shared: false,
+                }),
                 _ => None,
             })
             .collect();
-        hosts.extend(shared.iter().map(|&(player, vehicle, model)| Host { player, vehicle, model, shared: true }));
+        hosts.extend(shared.iter().map(|&(player, vehicle, model)| Host {
+            player,
+            vehicle,
+            model,
+            shared: true,
+        }));
         // The car our player is in: someone riding with us sits in it.
         if let Some(car) = game::player_ped(m).and_then(|me| world::vehicle_of(m, me))
             && !hosts.iter().any(|h| h.vehicle == car)
             && let Some(model) = world::model_of(m, car)
         {
-            hosts.push(Host { player: view.id.unwrap_or(0), vehicle: car, model, shared: false });
+            hosts.push(Host {
+                player: view.id.unwrap_or(0),
+                vehicle: car,
+                model,
+                shared: false,
+            });
         }
-        let candidate = puppets().by_player.get(id).filter(|p| p.swing_queued.is_some() || p.swung_at.is_some()).and_then(|p|p.ped.guid());
-        let fitted = candidate.is_some_and(|ped|crate::pose::fitting(m,view,*id,ped));
+        let candidate = puppets()
+            .by_player
+            .get(id)
+            .filter(|p| p.swing_queued.is_some() || p.swung_at.is_some())
+            .and_then(|p| p.ped.guid());
+        let fitted = candidate.is_some_and(|ped| crate::pose::fitting(m, view, *id, ped));
         let mut p = puppets().by_player.remove(id).unwrap_or_else(Puppet::new);
         if p.ped.guid().is_none() {
             p.wanted.get_or_insert(now);
         }
         if fitted {
-            if p.swing_queued.take().is_some() { p.swings += 1; }
+            if p.swing_queued.take().is_some() {
+                p.swings += 1;
+            }
             p.swung_at = None;
         }
         if !crate::story::free(m) {
-            hosts.retain(|h| story_car(m,h.vehicle));
-            if p.vehicle.guid().is_some_and(|g| !crate::direct_car::for_slot(g,VehicleKey::Player(*id)) || !story_car(m,g)) { p.vehicle = Slot::None; }
-            if p.riding.is_some_and(|g| !story_car(m,g)) { p.riding = None; }
+            hosts.retain(|h| story_car(m, h.vehicle));
+            if p.vehicle.guid().is_some_and(|g| {
+                !crate::direct_car::for_slot(g, VehicleKey::Player(*id)) || !story_car(m, g)
+            }) {
+                p.vehicle = Slot::None;
+            }
+            if p.riding.is_some_and(|g| !story_car(m, g)) {
+                p.riding = None;
+            }
             if s.vehicle != 0 {
                 // A passenger needs an explicit host. Never substitute the local mission
                 // car. Poll a private driver ticket independently of the rider's body.
-                let has_host = s.seat_parent != 0 && hosts.iter().any(|h| h.shared
-                    && h.model == s.vehicle && Some(h.vehicle) == crate::objects::seat_vehicle(s.seat_parent));
-                if !has_host && s.seat_parent == 0 && s.seat == -1
-                    && s.flags & flags::DRIVER != 0 && s.flags & flags::IN_VEHICLE != 0 {
-                    drive_slot(m,&mut p.vehicle,Some(VehicleKey::Player(*id)),s.vehicle,
-                        v3(s.pos),s.heading,p.ped.guid(),false);
+                let has_host = s.seat_parent != 0
+                    && hosts.iter().any(|h| {
+                        h.shared
+                            && h.model == s.vehicle
+                            && Some(h.vehicle) == crate::objects::seat_vehicle(s.seat_parent)
+                    });
+                if !has_host
+                    && s.seat_parent == 0
+                    && s.seat == -1
+                    && s.flags & flags::DRIVER != 0
+                    && s.flags & flags::IN_VEHICLE != 0
+                {
+                    drive_slot(
+                        m,
+                        &mut p.vehicle,
+                        Some(VehicleKey::Player(*id)),
+                        s.vehicle,
+                        v3(s.pos),
+                        s.heading,
+                        p.ped.guid(),
+                        false,
+                    );
                 }
-                if !has_host && (s.seat_parent != 0 || s.seat != -1 || s.flags & flags::DRIVER == 0
-                    || !p.vehicle.guid().is_some_and(|g| story_car(m,g) && world::model_of(m,g)==Some(s.vehicle))) {
-                    let pending = if s.seat_parent == 0 && s.seat == -1 && s.flags & flags::DRIVER != 0 {
-                        std::mem::replace(&mut p.vehicle, Slot::None)
-                    } else { Slot::None };
-                    if !matches!(p.ped, Slot::None) || p.vehicle.guid().is_some() || p.pending_swap.is_some() {
-                        remove_player(m,*id,&mut p);
+                if !has_host
+                    && (s.seat_parent != 0
+                        || s.seat != -1
+                        || s.flags & flags::DRIVER == 0
+                        || !p.vehicle.guid().is_some_and(|g| {
+                            story_car(m, g) && world::model_of(m, g) == Some(s.vehicle)
+                        }))
+                {
+                    let pending =
+                        if s.seat_parent == 0 && s.seat == -1 && s.flags & flags::DRIVER != 0 {
+                            std::mem::replace(&mut p.vehicle, Slot::None)
+                        } else {
+                            Slot::None
+                        };
+                    if !matches!(p.ped, Slot::None)
+                        || p.vehicle.guid().is_some()
+                        || p.pending_swap.is_some()
+                    {
+                        remove_player(m, *id, &mut p);
                     }
                     let mut waiting = Puppet::new();
                     waiting.vehicle = pending;
@@ -3254,24 +4815,39 @@ pub fn fighting_tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Gu
                     puppets().by_player.insert(*id, waiting);
                     continue;
                 }
-                if !has_host { hosts.clear(); }
+                if !has_host {
+                    hosts.clear();
+                }
             }
         }
-        let _damage = crate::damage::observe(p.vehicle.guid(), view, EntityRef::Player(*id), history);
+        let _damage =
+            crate::damage::observe(p.vehicle.guid(), view, EntityRef::Player(*id), history);
         p.air.ingest_history(history);
         p.owner_walking_now = now.saturating_duration_since(*received) < Duration::from_millis(500)
             && owner_walking(newest);
         contact_state(&mut p, newest, now.saturating_duration_since(*received));
         p.last_rtt_ms = rtt.map_or(-1.0, |r| r.as_secs_f32() * 1000.0);
-        p.window.frame(*id, history, now, (DELAY + later).saturating_sub(compensation), rtt);
-        let Some((model, invalid_advertised)) = model_swap::resolve_remote_model(m, &mut p, *id, s.model) else {
+        p.window.frame(
+            *id,
+            history,
+            now,
+            (DELAY + later).saturating_sub(compensation),
+            rtt,
+        );
+        let Some((model, invalid_advertised)) =
+            model_swap::resolve_remote_model(m, &mut p, *id, s.model)
+        else {
             p.doing = "waiting for remote ped model";
             puppets().by_player.insert(*id, p);
             continue;
         };
         let epoch_model = if invalid_advertised { s.model } else { model };
-        let arriving = history.iter().rev().take_while(|(st, _)| st.model == epoch_model)
-            .last().map_or(now, |(_, at)| *at);
+        let arriving = history
+            .iter()
+            .rev()
+            .take_while(|(st, _)| st.model == epoch_model)
+            .last()
+            .map_or(now, |(_, at)| *at);
         model_swap::update_look_for_model(
             &mut p.look_epoch,
             s.model,
@@ -3285,30 +4861,54 @@ pub fn fighting_tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Gu
             &mut p.look_variants,
             &mut p.look_preset,
         );
-        p.dressed.mark_hat(model, view.look_variants.get(id)
-            .filter(|v| v.model == model && p.look.is_some())
-            .and_then(|v| v.knocked_off.first().copied()));
-        let declared=unbound.get(id).is_some_and(|cars|cars.iter().any(|(model,at)|*model==s.vehicle && at.distance(v3(s.pos))<RIDE_NEAR));
+        p.dressed.mark_hat(
+            model,
+            view.look_variants
+                .get(id)
+                .filter(|v| v.model == model && p.look.is_some())
+                .and_then(|v| v.knocked_off.first().copied()),
+        );
+        let declared = unbound.get(id).is_some_and(|cars| {
+            cars.iter()
+                .any(|(model, at)| *model == s.vehicle && at.distance(v3(s.pos)) < RIDE_NEAR)
+        });
         p.owner = Some(*id);
         p.distant = here.is_none_or(|h| v3(newest.pos).distance(h) > 40.0);
         p.action = action;
         p.observed = false;
         p.eligible_fall = false;
         p.local_frame = local_frame;
-        p.aim = aim.filter(|(actor,_)| Some(*actor) == local_frame);
-        if firing { p.firing = Some(now); }
-        if p.swing_queued.is_some_and(|q| q.peer.is_some_and(|target|
-            !view.players.contains_key(&target) || view.states.get(&target).is_some_and(|(s,_)| s.flags & flags::DEAD != 0))) {
+        p.aim = aim.filter(|(actor, _)| Some(*actor) == local_frame);
+        if firing {
+            p.firing = Some(now);
+        }
+        if p.swing_queued.is_some_and(|q| {
+            q.peer.is_some_and(|target| {
+                !view.players.contains_key(&target)
+                    || view
+                        .states
+                        .get(&target)
+                        .is_some_and(|(s, _)| s.flags & flags::DEAD != 0)
+            })
+        }) {
             p.cancel_swing();
         }
-        if newest.flags & flags::DEAD != 0 { p.cancel_swing(); }
+        if newest.flags & flags::DEAD != 0 {
+            p.cancel_swing();
+        }
         let before = p.ped.guid();
         let previous_block = p.bullet_block;
-        if let Slot::Asked { since, .. } = p.ped && p.wanted.is_some() { p.asked.get_or_insert(since); }
+        if let Slot::Asked { since, .. } = p.ped
+            && p.wanted.is_some()
+        {
+            p.asked.get_or_insert(since);
+        }
         p.shots = due_shots(&mut p.shot_seen, history, s.time);
         let relation = if s.flags & flags::IN_VEHICLE != 0 && s.vehicle != 0 {
             *occupant_intent.get_or_insert_with(|| read_occupant_intent(m, local_frame))
-        } else { occupant_intent.unwrap_or_default() };
+        } else {
+            occupant_intent.unwrap_or_default()
+        };
         let was_alive = p.alive_for_pose();
         // Observe the active reaction before step can reclaim the task.
         // Only a confirmed standing hit on this pair can reach the read.
@@ -3318,12 +4918,30 @@ pub fn fighting_tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Gu
         {
             let busy = p.owner_walking_now || swing_owns_tasks(&p, now);
             p.fall.follow_flinch(me, ped, now, || {
-                if busy || crate::combat::fall::counter(me, *id, ped, now) { return Some(false); }
-                if !world::exists(m, ped) || world::melee_level(m, ped) != Some(true) { return None; }
+                if busy || crate::combat::fall::counter(me, *id, ped, now) {
+                    return Some(false);
+                }
+                if !world::exists(m, ped) || world::melee_level(m, ped) != Some(true) {
+                    return None;
+                }
                 crate::combat::reacting(ped)
             });
         }
-        step(m, &mut p, &s, model, &hosts, *id, EntityRef::Player(*id), declared, confirmed_stationary(history, now), owner_fresh(history, now), latest_motion(history, &s, now), relation, contact);
+        step(
+            m,
+            &mut p,
+            &s,
+            model,
+            &hosts,
+            *id,
+            EntityRef::Player(*id),
+            declared,
+            confirmed_stationary(history, now),
+            owner_fresh(history, now),
+            latest_motion(history, &s, now),
+            relation,
+            contact,
+        );
         // A death or revival can be observed before the reliable event.
         // Never feed samples from the dead body into the replacement.
         if was_alive != p.alive_for_pose() {
@@ -3331,26 +4949,43 @@ pub fn fighting_tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Gu
             puppets().pose_since.insert(*id, Instant::now());
         }
         pvp_trace(m, view, *id, &p, &s, newest, *received, here, compensation);
-        if p.ped.guid().is_some() { crate::low_fps::shown(); }
-        if p.ped.guid().is_some() && let Some(wanted) = p.wanted.take() { shown(m, *id, wanted, p.asked.take(), now); }
+        if p.ped.guid().is_some() {
+            crate::low_fps::shown();
+        }
+        if p.ped.guid().is_some()
+            && let Some(wanted) = p.wanted.take()
+        {
+            shown(m, *id, wanted, p.asked.take(), now);
+        }
         // step can retire the predecessor AND initialise its replacement.
         // Undo the old flag before the retirement queue can release the body.
-        if let Some(old) = previous_block && p.ped.guid() != Some(old.ped) {
+        if let Some(old) = previous_block
+            && p.ped.guid() != Some(old.ped)
+        {
             restore_block(m, old.ped);
-            if p.bullet_block == Some(old) { p.bullet_block = None; }
+            if p.bullet_block == Some(old) {
+                p.bullet_block = None;
+            }
         }
-        let hp = if p.dead || newest.flags & flags::DEAD != 0 { 0 } else { i32::from(newest.health).max(1) };
+        let hp = if p.dead || newest.flags & flags::DEAD != 0 {
+            0
+        } else {
+            i32::from(newest.health).max(1)
+        };
         {
             let mut all = puppets();
             let c = all.contacts.entry(*id).or_default();
             c.seen = p.observed && before.is_some() && before == p.ped.guid();
             if !c.seen || hp <= 0 {
                 p.fall.shove = Default::default();
-                if !c.seen { c.missing(); }
+                if !c.seen {
+                    c.missing();
+                }
             } else if p.fall.shove.finish(*id, p.impact, &mut hits)
-                && let Some(actor) = local_frame {
+                && let Some(actor) = local_frame
+            {
                 // This shove has both a native marker and a confirmed target.
-                throws.push((actor,*id));
+                throws.push((actor, *id));
             }
             if let Some(i) = p.impact.take()
                 && c.record(now, action, hp, Some(i), p.eligible_fall, &mut hits)
@@ -3360,7 +4995,9 @@ pub fn fighting_tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Gu
                     && c.own_blow(action, i, *id)
                 {
                     throws.push((actor, *id));
-                    if !i.ragdoll && let Some(ped) = p.ped.guid() {
+                    if !i.ragdoll
+                        && let Some(ped) = p.ped.guid()
+                    {
                         start_flinch(&mut p, actor, ped, now);
                     }
                 }
@@ -3368,14 +5005,28 @@ pub fn fighting_tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Gu
             }
         }
         if before.is_some() && before != p.ped.guid() {
-            p.fall = Default::default(); p.firing = None;
-            p.felled = None; p.blow_at = None;
-            p.hit_visual = None; p.struck_at = None; p.handback = Handback::Idle;
+            p.fall = Default::default();
+            p.firing = None;
+            p.felled = None;
+            p.blow_at = None;
+            p.hit_visual = None;
+            p.struck_at = None;
+            p.handback = Handback::Idle;
             p.swung_at = None;
         }
-        if far_body::check(m, view, *id, &p, watches.entry(*id).or_default(),
-            before, here, &s, newest, *received, now)
-        {
+        if far_body::check(
+            m,
+            view,
+            *id,
+            &p,
+            watches.entry(*id).or_default(),
+            before,
+            here,
+            &s,
+            newest,
+            *received,
+            now,
+        ) {
             remove_player(m, *id, &mut p);
             // No second creation path. Next frame runs normal model resolution,
             // spawn admission, request and receipt, with a fresh per-body state.
@@ -3395,22 +5046,54 @@ pub fn fighting_tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Gu
 
 /// The fight log's line for one player's copy this frame ([`crate::pvplog`]):
 /// where it is, where it was told to be, and what it is doing. Reads only.
-fn pvp_trace(m: &Mod, view: &View, id: u32, p: &Puppet, s: &PlayerState, newest: &PlayerState, received: Instant, here: Option<Vector3>, lead: Duration) {
-    if !crate::pvplog::on() { return; }
+fn pvp_trace(
+    m: &Mod,
+    view: &View,
+    id: u32,
+    p: &Puppet,
+    s: &PlayerState,
+    newest: &PlayerState,
+    received: Instant,
+    here: Option<Vector3>,
+    lead: Duration,
+) {
+    if !crate::pvplog::on() {
+        return;
+    }
     let Some(ped) = p.ped.guid() else { return };
-    let Some(at) = game::coords(m, ped) else { return };
+    let Some(at) = game::coords(m, ped) else {
+        return;
+    };
     let away = here.map(|h| h.distance(at));
-    if !crate::pvplog::frame_due(id, away) { return; }
+    if !crate::pvplog::frame_due(id, away) {
+        return;
+    }
     let target = v3(s.pos);
     let since = |at: Option<Instant>| at.map_or(-1, |at| at.elapsed().as_millis() as i64);
     let mut text = format!(
         "id={id} at={:.2},{:.2},{:.2} tg={:.2},{:.2},{:.2} err={:.2} flat={:.2} hd={:.1} thd={:.1} spd={:.2} tspd={:.2} do={} fl={:x} tt={} seq={} nt={} age={} lead={} away={:.1} snaps={} held={}",
-        at.x, at.y, at.z, target.x, target.y, target.z,
-        at.distance(target), (target.x - at.x).hypot(target.y - at.y),
-        world::heading(m, ped).unwrap_or(-1.0), s.heading,
-        world::speed(m, ped), s.speed,
-        p.doing.replace(' ', "_"), s.flags, s.time, newest.seq, newest.time,
-        received.elapsed().as_millis(), lead.as_millis(), away.unwrap_or(-1.0), p.snaps, p.held,
+        at.x,
+        at.y,
+        at.z,
+        target.x,
+        target.y,
+        target.z,
+        at.distance(target),
+        (target.x - at.x).hypot(target.y - at.y),
+        world::heading(m, ped).unwrap_or(-1.0),
+        s.heading,
+        world::speed(m, ped),
+        s.speed,
+        p.doing.replace(' ', "_"),
+        s.flags,
+        s.time,
+        newest.seq,
+        newest.time,
+        received.elapsed().as_millis(),
+        lead.as_millis(),
+        away.unwrap_or(-1.0),
+        p.snaps,
+        p.held,
     );
     if s.vehicle != 0 {
         text.push_str(" veh=1");
@@ -3420,13 +5103,28 @@ fn pvp_trace(m: &Mod, view: &View, id: u32, p: &Puppet, s: &PlayerState, newest:
     }
     // The body's own movements: the newest that came, and whether they are on it.
     if let Some((count, _, came)) = view.poses.get(&id) {
-        let bones = match crate::pose::assignment(id, ped, None) { Some(true) => "1", Some(false) => "0", None => "?" };
-        text.push_str(&format!(" pose={count} pose_age={} bones={bones}", came.elapsed().as_millis()));
+        let bones = match crate::pose::assignment(id, ped, None) {
+            Some(true) => "1",
+            Some(false) => "0",
+            None => "?",
+        };
+        text.push_str(&format!(
+            " pose={count} pose_age={} bones={bones}",
+            came.elapsed().as_millis()
+        ));
     }
     // A fight is within arm's reach: its state only where one can be.
     if s.vehicle == 0 && away.is_some_and(|d| d < 2.0 * REACT_RANGE) {
-        let level = match world::melee_level(m, ped) { Some(true) => "1", Some(false) => "0", None => "?" };
-        let handback = match p.handback { Handback::Idle => 0, Handback::Pending => 1, Handback::Returned(_) => 2 };
+        let level = match world::melee_level(m, ped) {
+            Some(true) => "1",
+            Some(false) => "0",
+            None => "?",
+        };
+        let handback = match p.handback {
+            Handback::Idle => 0,
+            Handback::Pending => 1,
+            Handback::Returned(_) => 2,
+        };
         text.push_str(&format!(
             " mel={level} cmb={} swq={} swung={} struck={} hb={handback} ev={} aimt={} hp={} ohp={} body={}",
             u8::from(world::in_combat(m, ped)), u8::from(p.swing_queued.is_some()), since(p.swung_at), since(p.struck_at),
@@ -3592,8 +5290,13 @@ fn players_still_waiting_are_listed_longest_first() {
 /// queries while the puppets lock is held.
 pub(crate) fn plate_guids() -> Vec<(u32, Guid)> {
     let p = puppets();
-    if !p.on { return Vec::new(); }
-    p.by_player.iter().filter_map(|(&id, actor)| actor.ped.guid().map(|guid| (id, guid))).collect()
+    if !p.on {
+        return Vec::new();
+    }
+    p.by_player
+        .iter()
+        .filter_map(|(&id, actor)| actor.ped.guid().map(|guid| (id, guid)))
+        .collect()
 }
 
 pub(super) fn player_car(id: u32) -> Option<Guid> {
@@ -3610,50 +5313,96 @@ pub(super) fn driver_car(id: u32) -> Option<Guid> {
 /// Migrate only an already managed driver's replica. No world search, native
 /// creation, ejection or move is performed by this handoff. A live cabin is
 /// admissible only when the exact driver puppet is observed in its wheel.
-pub(crate) fn promote_driver_car(m:&Mod,id:u32,object:u32,model:u64,declared:bool)->Result<Option<Slot>,()>{
-    let mut ps=puppets();
-    let mut aw=awaited();
-    let mut ticket=aw.iter_mut().find(|w|w.key==VehicleKey::Player(id));
-    let Some(p)=ps.by_player.get_mut(&id) else{return if ticket.is_none(){Ok(None)}else{Err(())}};
-    if matches!(p.vehicle,Slot::None|Slot::Failed{..}) && ticket.is_none(){return Ok(None)}
-    if !declared{return Err(())}
+pub(crate) fn promote_driver_car(
+    m: &Mod,
+    id: u32,
+    object: u32,
+    model: u64,
+    declared: bool,
+) -> Result<Option<Slot>, ()> {
+    let mut ps = puppets();
+    let mut aw = awaited();
+    let mut ticket = aw.iter_mut().find(|w| w.key == VehicleKey::Player(id));
+    let Some(p) = ps.by_player.get_mut(&id) else {
+        return if ticket.is_none() { Ok(None) } else { Err(()) };
+    };
+    if matches!(p.vehicle, Slot::None | Slot::Failed { .. }) && ticket.is_none() {
+        return Ok(None);
+    }
+    if !declared {
+        return Err(());
+    }
     match p.vehicle {
-        Slot::Have{guid,model:had}|Slot::VerifyVehicle{guid,model:had,..} => {
-            if world::existence(m,guid)==Some(false){
+        Slot::Have { guid, model: had }
+        | Slot::VerifyVehicle {
+            guid, model: had, ..
+        } => {
+            if world::existence(m, guid) == Some(false) {
                 crate::far_cars::forget(m, guid);
-                p.vehicle=Slot::None;return Ok(None)
+                p.vehicle = Slot::None;
+                return Ok(None);
             }
-            if had!=model || world::model_of(m,guid)!=Some(model) || !p.ped.guid().is_some_and(|d|
-                world::seat_occupant(m,guid,-1)==Some(Some(d))) {return Err(())}
-            if ticket.is_some(){return Err(())}
+            if had != model
+                || world::model_of(m, guid) != Some(model)
+                || !p
+                    .ped
+                    .guid()
+                    .is_some_and(|d| world::seat_occupant(m, guid, -1) == Some(Some(d)))
+            {
+                return Err(());
+            }
+            if ticket.is_some() {
+                return Err(());
+            }
             crate::far_cars::forget(m, guid);
-            p.vehicle=Slot::None;p.riding=Some(guid);p.lights.reset();
-            return Ok(Some(Slot::Have{guid,model}))
+            p.vehicle = Slot::None;
+            p.riding = Some(guid);
+            p.lights.reset();
+            return Ok(Some(Slot::Have { guid, model }));
         }
-        Slot::Asked{model:had,..}|Slot::HeldVehicle{model:had} if had==model => {
-            let w=ticket.as_mut().filter(|w|w.model==model).ok_or(())?;
-            w.key=VehicleKey::Shared(object);
-            return Ok(Some(std::mem::take(&mut p.vehicle)))
+        Slot::Asked { model: had, .. } | Slot::HeldVehicle { model: had } if had == model => {
+            let w = ticket.as_mut().filter(|w| w.model == model).ok_or(())?;
+            w.key = VehicleKey::Shared(object);
+            return Ok(Some(std::mem::take(&mut p.vehicle)));
         }
-        _=>{}
+        _ => {}
     }
     Err(())
 }
 
 /// The vehicles of other players' puppets here.
 pub fn vehicles() -> Vec<Guid> {
-    puppets().by_player.values().filter_map(|p| p.vehicle.guid()).collect()
+    puppets()
+        .by_player
+        .values()
+        .filter_map(|p| p.vehicle.guid())
+        .collect()
 }
 
 /// Other players' private puppet vehicles paired with their owning player id.
 pub fn player_vehicles() -> Vec<(u32, Guid)> {
-    puppets().by_player.iter().filter_map(|(&id, p)| p.vehicle.guid().map(|g| (id, g))).collect()
+    puppets()
+        .by_player
+        .iter()
+        .filter_map(|(&id, p)| p.vehicle.guid().map(|g| (id, g)))
+        .collect()
 }
 
 /// New ambient replicas should not consume spawn slots outside the local scene.
-fn ambient_replica_rank(continuing: bool, distance: Option<f32>, driving: bool, age: Duration) -> Option<f32> {
-    if continuing { return Some(-1.0); }
-    let reach = if driving { larp_net::server::RELEVANT } else { 120.0 };
+fn ambient_replica_rank(
+    continuing: bool,
+    distance: Option<f32>,
+    driving: bool,
+    age: Duration,
+) -> Option<f32> {
+    if continuing {
+        return Some(-1.0);
+    }
+    let reach = if driving {
+        larp_net::server::RELEVANT
+    } else {
+        120.0
+    };
     distance.filter(|d| (0.0..=reach).contains(d) && age <= Duration::from_secs(2))
 }
 
@@ -3669,37 +5418,72 @@ fn only_walkers_out_of_reach_give_way() {
     assert!(gives_way(500.0, false));
     assert!(!gives_way(500.0, true) && !gives_way(200.0, false) && !gives_way(f32::NAN, false));
     // One that gave way is not asked for again where it stands.
-    assert_eq!(ambient_replica_rank(false, Some(200.1), false, Duration::ZERO), None);
+    assert_eq!(
+        ambient_replica_rank(false, Some(200.1), false, Duration::ZERO),
+        None
+    );
 }
 
 #[test]
 fn ambient_admission_prioritizes_fresh_nearby_replicas_without_abandoning_pending() {
     let fresh = Duration::from_millis(200);
-    assert!(ambient_replica_rank(false, Some(10.0), false, fresh).unwrap()
-        < ambient_replica_rank(false, Some(90.0), false, fresh).unwrap());
+    assert!(
+        ambient_replica_rank(false, Some(10.0), false, fresh).unwrap()
+            < ambient_replica_rank(false, Some(90.0), false, fresh).unwrap()
+    );
     assert_eq!(ambient_replica_rank(false, Some(135.0), false, fresh), None);
-    assert_eq!(ambient_replica_rank(false, Some(135.0), true, fresh), Some(135.0));
-    assert_eq!(ambient_replica_rank(false, Some(400.0), true, fresh), Some(400.0));
+    assert_eq!(
+        ambient_replica_rank(false, Some(135.0), true, fresh),
+        Some(135.0)
+    );
+    assert_eq!(
+        ambient_replica_rank(false, Some(400.0), true, fresh),
+        Some(400.0)
+    );
     assert_eq!(ambient_replica_rank(false, Some(400.1), true, fresh), None);
-    assert_eq!(ambient_replica_rank(false, Some(10.0), true, Duration::from_secs(3)), None);
-    assert_eq!(ambient_replica_rank(false, Some(f32::NAN), true, fresh), None);
-    assert_eq!(ambient_replica_rank(true, None, false, Duration::from_secs(10)), Some(-1.0));
+    assert_eq!(
+        ambient_replica_rank(false, Some(10.0), true, Duration::from_secs(3)),
+        None
+    );
+    assert_eq!(
+        ambient_replica_rank(false, Some(f32::NAN), true, fresh),
+        None
+    );
+    assert_eq!(
+        ambient_replica_rank(true, None, false, Duration::from_secs(10)),
+        Some(-1.0)
+    );
 }
 
 fn traffic_warm_model(state: &PlayerState, distance: f32, age: Duration) -> Option<u64> {
     let driving = flags::IN_VEHICLE | flags::DRIVER;
-    (state.vehicle != 0 && state.seat == -1 && state.flags & driving == driving
-        && state.flags & flags::DEAD == 0 && (0.0..=larp_net::server::RELEVANT).contains(&distance)
-        && age <= Duration::from_millis(700)).then_some(state.vehicle)
+    (state.vehicle != 0
+        && state.seat == -1
+        && state.flags & driving == driving
+        && state.flags & flags::DEAD == 0
+        && (0.0..=larp_net::server::RELEVANT).contains(&distance)
+        && age <= Duration::from_millis(700))
+    .then_some(state.vehicle)
 }
 
 #[test]
 fn preloads_models_only_for_nearby_fresh_living_drivers() {
-    let mut s = PlayerState { vehicle: 9, seat: -1, flags: flags::IN_VEHICLE | flags::DRIVER, ..PlayerState::default() };
-    assert_eq!(traffic_warm_model(&s, 150.0, Duration::from_millis(600)), Some(9));
+    let mut s = PlayerState {
+        vehicle: 9,
+        seat: -1,
+        flags: flags::IN_VEHICLE | flags::DRIVER,
+        ..PlayerState::default()
+    };
+    assert_eq!(
+        traffic_warm_model(&s, 150.0, Duration::from_millis(600)),
+        Some(9)
+    );
     assert_eq!(traffic_warm_model(&s, 400.0, Duration::ZERO), Some(9));
     assert_eq!(traffic_warm_model(&s, 400.1, Duration::ZERO), None);
-    assert_eq!(traffic_warm_model(&s, 150.0, Duration::from_millis(701)), None);
+    assert_eq!(
+        traffic_warm_model(&s, 150.0, Duration::from_millis(701)),
+        None
+    );
     s.seat = 0;
     assert_eq!(traffic_warm_model(&s, 150.0, Duration::ZERO), None);
     s.seat = -1;
@@ -3716,25 +5500,47 @@ pub fn tick_npcs(m: &Mod, view: &View) -> Vec<Impact> {
         return hits;
     }
     let me = view.id;
-    let theirs = |id: &u32| view.objects.get(id).is_some_and(|o| o.kind == ObjectKind::Ped && Some(o.owner) != me);
+    let theirs = |id: &u32| {
+        view.objects
+            .get(id)
+            .is_some_and(|o| o.kind == ObjectKind::Ped && Some(o.owner) != me)
+    };
     let mut gone: Vec<Puppet> = {
         let mut p = puppets();
         // One handed to us is left for `crate::npcs` to take over later this
         // tick: removed here, the person vanished at every change of hands
         // and was shared anew, over and over.
-        let handed = |id: &u32| view.objects.get(id).is_some_and(|o| o.kind == ObjectKind::Ped && Some(o.owner) == me);
-        let ids: Vec<u32> = p.by_object.keys().copied().filter(|id| !theirs(id) && !handed(id)).collect();
+        let handed = |id: &u32| {
+            view.objects
+                .get(id)
+                .is_some_and(|o| o.kind == ObjectKind::Ped && Some(o.owner) == me)
+        };
+        let ids: Vec<u32> = p
+            .by_object
+            .keys()
+            .copied()
+            .filter(|id| !theirs(id) && !handed(id))
+            .collect();
         ids.iter().filter_map(|id| p.by_object.remove(id)).collect()
     };
     let now = Instant::now();
     let here = game::player_ped(m).and_then(|g| game::coords(m, g));
-    if let Some(here) = here && crate::crashfix::people_short() {
+    if let Some(here) = here
+        && crate::crashfix::people_short()
+    {
         let mut p = puppets();
-        let far: Vec<u32> = p.by_object.iter().filter(|(id, p)| {
-            let latest = view.object_history.get(id).and_then(|h| h.back());
-            matches!(p.ped, Slot::Have { .. }) && matches!(p.vehicle, Slot::None)
-                && latest.is_some_and(|(s, _)| gives_way(here.distance(v3(s.pos)), s.vehicle != 0))
-        }).map(|(id, _)| *id).collect();
+        let far: Vec<u32> = p
+            .by_object
+            .iter()
+            .filter(|(id, p)| {
+                let latest = view.object_history.get(id).and_then(|h| h.back());
+                matches!(p.ped, Slot::Have { .. })
+                    && matches!(p.vehicle, Slot::None)
+                    && latest
+                        .is_some_and(|(s, _)| gives_way(here.distance(v3(s.pos)), s.vehicle != 0))
+            })
+            .map(|(id, _)| *id)
+            .collect();
         gone.extend(far.iter().filter_map(|id| p.by_object.remove(id)));
     }
     for p in &mut gone {
@@ -3751,34 +5557,86 @@ pub fn tick_npcs(m: &Mod, view: &View) -> Vec<Impact> {
     {
         let p = puppets();
         for (id, object) in &view.objects {
-            if !theirs(id) { continue; }
-            let Some(history) = view.object_history.get(id) else { continue; };
-            let Some((latest, received)) = history.back() else { continue; };
+            if !theirs(id) {
+                continue;
+            }
+            let Some(history) = view.object_history.get(id) else {
+                continue;
+            };
+            let Some((latest, received)) = history.back() else {
+                continue;
+            };
             // Do not abandon a submitted request: it still needs proof and may
             // result in a live entity. New work competes for the same budget,
             // so admit fresh local traffic first, not the oldest network IDs.
-            let continuing = p.by_object.get(id).is_some_and(|p| !matches!(p.ped, Slot::None));
+            let continuing = p
+                .by_object
+                .get(id)
+                .is_some_and(|p| !matches!(p.ped, Slot::None));
             let distance = here.map(|pos| pos.distance(v3(latest.pos)));
-            pop.state(*id, latest, distance, now.saturating_duration_since(*received), now);
-            let Some(rank) = ambient_replica_rank(continuing, distance, latest.vehicle != 0, now.saturating_duration_since(*received)) else { continue; };
+            pop.state(
+                *id,
+                latest,
+                distance,
+                now.saturating_duration_since(*received),
+                now,
+            );
+            let Some(rank) = ambient_replica_rank(
+                continuing,
+                distance,
+                latest.vehicle != 0,
+                now.saturating_duration_since(*received),
+            ) else {
+                continue;
+            };
             let outer = latest.vehicle != 0 && distance.is_some_and(|d| d > INNER_TRAFFIC_RING);
-            if outer && continuing { outer_live += 1; }
-            let car_waiting = latest.vehicle != 0 && p.by_object.get(id).is_some_and(|p|
-                matches!(p.ped, Slot::Have { .. }) && matches!(p.vehicle, Slot::None));
-            let car_bound = p.by_object.get(id).is_some_and(|p| p.vehicle.guid().is_some());
+            if outer && continuing {
+                outer_live += 1;
+            }
+            let car_waiting = latest.vehicle != 0
+                && p.by_object.get(id).is_some_and(|p| {
+                    matches!(p.ped, Slot::Have { .. }) && matches!(p.vehicle, Slot::None)
+                });
+            let car_bound = p
+                .by_object
+                .get(id)
+                .is_some_and(|p| p.vehicle.guid().is_some());
             // Retain submitted proofs and live work before *all* new work. Only
             // reorder admissions, including a bound driver still waiting for a car.
-            let class = if !continuing { 2u8 } else if car_waiting { 1 } else { 0 };
-            let rank = if class == 0 { rank } else {
+            let class = if !continuing {
+                2u8
+            } else if car_waiting {
+                1
+            } else {
+                0
+            };
+            let rank = if class == 0 {
+                rank
+            } else {
                 distance.zip(here).map_or(f32::INFINITY, |(d, at)| {
-                    if now.saturating_duration_since(*received) > Duration::from_millis(700) { d }
-                    else { crate::arrival::score(at, motion, latest.pos, latest.velocity, d) }
+                    if now.saturating_duration_since(*received) > Duration::from_millis(700) {
+                        d
+                    } else {
+                        crate::arrival::score(at, motion, latest.pos, latest.velocity, d)
+                    }
                 })
             };
-            candidates.push((class, rank, outer && !continuing, id, object, history, car_bound));
+            candidates.push((
+                class,
+                rank,
+                outer && !continuing,
+                id,
+                object,
+                history,
+                car_bound,
+            ));
         }
     }
-    candidates.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)).then(a.3.cmp(b.3)));
+    candidates.sort_unstable_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.total_cmp(&b.1))
+            .then(a.3.cmp(b.3))
+    });
     // Warm the model before waiting for the driver replica to materialize.
     // Limit this to two distinct, nearby models per window, and never create
     // a vehicle until drive_slot can prove identity and a clear spawn site.
@@ -3788,46 +5646,104 @@ pub fn tick_npcs(m: &Mod, view: &View) -> Vec<Impact> {
         if last.is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_millis(250)) {
             *last = Some(now);
             true
-        } else { false }
-    } else { false };
+        } else {
+            false
+        }
+    } else {
+        false
+    };
     if warm && let Some(here) = here {
-        let mut upcoming: Vec<_> = candidates.iter().filter_map(|(_, _, _, _, _, history, bound)| {
-            if *bound { return None; }
-            let (s, received) = history.back()?;
-            let distance = here.distance(v3(s.pos));
-            traffic_warm_model(s, distance, now.saturating_duration_since(*received))
-                .map(|model| (crate::arrival::score(here, motion, s.pos, s.velocity, distance), model))
-        }).collect();
+        let mut upcoming: Vec<_> = candidates
+            .iter()
+            .filter_map(|(_, _, _, _, _, history, bound)| {
+                if *bound {
+                    return None;
+                }
+                let (s, received) = history.back()?;
+                let distance = here.distance(v3(s.pos));
+                traffic_warm_model(s, distance, now.saturating_duration_since(*received)).map(
+                    |model| {
+                        (
+                            crate::arrival::score(here, motion, s.pos, s.velocity, distance),
+                            model,
+                        )
+                    },
+                )
+            })
+            .collect();
         upcoming.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-        static RECENT: Mutex<crate::arrival::WarmHistory> = Mutex::new(crate::arrival::WarmHistory::new());
-        let models = RECENT.lock().unwrap_or_else(|e| e.into_inner())
+        static RECENT: Mutex<crate::arrival::WarmHistory> =
+            Mutex::new(crate::arrival::WarmHistory::new());
+        let models = RECENT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .choose(now, upcoming.into_iter().map(|(_, model)| model));
         for model in models.into_iter().flatten() {
-            if world::model_valid(m, model) { let _ = world::load_model(m, model); }
+            if world::model_valid(m, model) {
+                let _ = world::load_model(m, model);
+            }
         }
     }
     for (_, _, outer_new, id, o, history, _) in candidates {
         if outer_new {
-            if outer_live >= OUTER_TRAFFIC_SLOTS { pop.outer(*id); continue; }
+            if outer_live >= OUTER_TRAFFIC_SLOTS {
+                pop.outer(*id);
+                continue;
+            }
             outer_live += 1;
         }
         let rtt = view.player_rtt.get(&o.owner).copied();
         let ahead = lead(rtt, history.back().is_some_and(|(s, _)| s.vehicle != 0));
-        let Some(s) = sample_body(view, true, *id, history, now, ahead, 0.0) else { continue };
-        let model = if world::model_valid(m, o.model) { o.model } else { continue };
+        let Some(s) = sample_body(view, true, *id, history, now, ahead, 0.0) else {
+            continue;
+        };
+        let model = if world::model_valid(m, o.model) {
+            o.model
+        } else {
+            continue;
+        };
         let mut p = puppets().by_object.remove(id).unwrap_or_else(Puppet::new);
-        let _damage = crate::damage::observe(p.vehicle.guid(), view, EntityRef::Object(*id), history);
+        let _damage =
+            crate::damage::observe(p.vehicle.guid(), view, EntityRef::Object(*id), history);
         // Observe the previous body before step can replace it. No seating or motion calls.
         if let Some(car) = p.vehicle.guid().filter(|_| s.vehicle != 0)
-            && !retired(car) && world::exists(m, car) && world::model_of(m, car) == Some(s.vehicle)
+            && !retired(car)
+            && world::exists(m, car)
+            && world::model_of(m, car) == Some(s.vehicle)
         {
             let cursor = ahead.as_secs_f64() - DELAY.as_secs_f64() - offset_of(history, now);
             let at = game::coords(m, car);
-            if let Some(at) = at { pop.observed(*id, car, at, v3(s.pos), here, now); }
-            crate::vehtrace::note(*id, crate::vehtrace::Role::Npc, car, history, cursor, at, s.pos, rtt, here);
+            if let Some(at) = at {
+                pop.observed(*id, car, at, v3(s.pos), here, now);
+            }
+            crate::vehtrace::note(
+                *id,
+                crate::vehtrace::Role::Npc,
+                car,
+                history,
+                cursor,
+                at,
+                s.pos,
+                rtt,
+                here,
+            );
         }
         p.air.ingest_history(history);
-        step(m, &mut p, &s, model, &[], o.owner, EntityRef::Object(*id), false, confirmed_stationary(history, now), owner_fresh(history, now), latest_motion(history, &s, now).filter(|_| view.players.contains_key(&o.owner)), world::OccupantRelation::Entry, None);
+        step(
+            m,
+            &mut p,
+            &s,
+            model,
+            &[],
+            o.owner,
+            EntityRef::Object(*id),
+            false,
+            confirmed_stationary(history, now),
+            owner_fresh(history, now),
+            latest_motion(history, &s, now).filter(|_| view.players.contains_key(&o.owner)),
+            world::OccupantRelation::Entry,
+            None,
+        );
         if let Some(i) = p.impact.take() {
             hits.push(i);
         }
@@ -3840,8 +5756,11 @@ pub fn tick_npcs(m: &Mod, view: &View) -> Vec<Impact> {
 }
 
 fn contact_tick(p: &Puppet, now: Instant, blame: Option<Option<bool>>) -> bool {
-    p.owner.is_some() && blame == Some(Some(false)) && p.action.is_some()
-        && p.firing.is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_millis(400))
+    p.owner.is_some()
+        && blame == Some(Some(false))
+        && p.action.is_some()
+        && p.firing
+            .is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_millis(400))
 }
 
 #[test]
@@ -3871,15 +5790,29 @@ fn a_new_blow_precedes_task_reclaim_on_the_damage_tick() {
 /// A player replica measures local hit deltas with a health reserve: its NPC
 /// injury threshold must not decide that a living player is dead. NPC replicas
 /// retain their original health behavior; only player replicas use the reserve.
-fn fight(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, npc: bool, on_foot: bool, occupant: Option<world::OccupantRelation>) -> bool {
-    let local = if npc { game::player_ped(m) } else { p.local_frame };
+fn fight(
+    m: &Mod,
+    p: &mut Puppet,
+    ped: Guid,
+    s: &PlayerState,
+    npc: bool,
+    on_foot: bool,
+    occupant: Option<world::OccupantRelation>,
+) -> bool {
+    let local = if npc {
+        game::player_ped(m)
+    } else {
+        p.local_frame
+    };
     let owner_hp = i32::from(s.health).max(1);
     let want = replica_health(owner_hp, npc);
     if s.flags & flags::DEAD != 0 {
         p.cancel_swing();
         if !p.dead {
             m.log("puppet: its player died");
-            if !npc { p.died_at = None; }
+            if !npc {
+                p.died_at = None;
+            }
             world::set_health(m, ped, 0);
             p.dead = true;
         }
@@ -3890,7 +5823,12 @@ fn fight(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, npc: bool, on_foot
         // Respawned: a new ped, where the player is now.
         m.log("puppet: its player respawned; a new ped");
         p.dressed.clear_hat(m);
-        retire_ped(m, ped, true, if npc { PedExit::Other } else { PedExit::Player });
+        retire_ped(
+            m,
+            ped,
+            true,
+            if npc { PedExit::Other } else { PedExit::Player },
+        );
         p.ped = Slot::None;
         p.dead = false;
         p.base = None;
@@ -3898,9 +5836,14 @@ fn fight(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, npc: bool, on_foot
         p.doing = "respawning";
         return false;
     }
-    let proxy_dead = if npc { world::is_dead(m, ped) } else {
+    let proxy_dead = if npc {
+        world::is_dead(m, ped)
+    } else {
         // A player replica can still get up; DEAD_OR_DYING conflates the two.
-        match m.call(larp_mod_api::natives::IS_ENTITY_DEAD, &larp_mod_api::Args::new().guid(ped)) {
+        match m.call(
+            larp_mod_api::natives::IS_ENTITY_DEAD,
+            &larp_mod_api::Args::new().guid(ped),
+        ) {
             Some(result) => result.bool(),
             None => return false,
         }
@@ -3912,9 +5855,13 @@ fn fight(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, npc: bool, on_foot
         // dies again and again (traffic, a fire) was deleted and made many
         // times a second, and the game faulted on the churn.
         let died = *p.died_at.get_or_insert_with(Instant::now);
-        if p.base.is_some() && let Some(by_car) = local_source(m, ped, local) {
+        if p.base.is_some()
+            && let Some(by_car) = local_source(m, ped, local)
+        {
             p.hurt_by_vehicle = by_car;
-            let lost = world::health(m,ped).zip(p.base.take()).map_or(0, |(hp,base)| base.saturating_sub(hp).max(0));
+            let lost = world::health(m, ped)
+                .zip(p.base.take())
+                .map_or(0, |(hp, base)| base.saturating_sub(hp).max(0));
             // A confirmed loss on this dying body is a real sample, not an
             // observation gap before the final blow of a combo.
             p.observed = lost > 0;
@@ -3926,7 +5873,12 @@ fn fight(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, npc: bool, on_foot
         p.died_at = None;
         m.log("puppet: died here, its player did not; a new ped");
         p.dressed.clear_hat(m);
-        retire_ped(m, ped, npc, if npc { PedExit::Other } else { PedExit::Player });
+        retire_ped(
+            m,
+            ped,
+            npc,
+            if npc { PedExit::Other } else { PedExit::Player },
+        );
         p.ped = Slot::None;
         p.base = None;
         p.walk.reset(m, None);
@@ -3940,15 +5892,18 @@ fn fight(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, npc: bool, on_foot
     // clearing a ped's tasks at once mid-melee with the player crashed the
     // game in the player's melee update (title+0x8119FD, 2026-12-07).
     let me = if on_foot { local } else { None };
-    let apart = me.and_then(|me| game::coords(m, me).zip(game::coords(m, ped)))
+    let apart = me
+        .and_then(|me| game::coords(m, me).zip(game::coords(m, ped)))
         .map(|(a, b)| a.distance(b));
     let near = apart.is_some_and(|d| d < REACT_RANGE);
     let now = Instant::now();
     let grounded = on_foot && grounded_owner(s) && p.owner_grounded_now && !p.air.is_active();
     // Keep counting damage during a grab, but leave the pair's tasks alone.
-    let can_finish = apart.is_some_and(|d| d <= 3.0)
-        && p.aim.is_none_or(|(_, target)| target == ped);
-    if !npc && !near { p.fall.end_contact(); }
+    let can_finish =
+        apart.is_some_and(|d| d <= 3.0) && p.aim.is_none_or(|(_, target)| target == ped);
+    if !npc && !near {
+        p.fall.end_contact();
+    }
     let pair = me.filter(|&me| near && (p.owner_grounded_now || p.fall.playing_grab(me, ped, now)));
     if let Some((me, id)) = pair.zip(p.owner)
         && p.fall.playing_grab(me, ped, now)
@@ -3963,21 +5918,38 @@ fn fight(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, npc: bool, on_foot
     // The contact window opens after step. On the damage tick a task clear
     // would otherwise happen before we even read the loss that proves the hit.
     let read = p.base.and_then(|_| world::health(m, ped));
-    let blame = read.zip(p.base).filter(|(hp, base)| hp < base).map(|_| local_source(m, ped, local));
+    let blame = read
+        .zip(p.base)
+        .filter(|(hp, base)| hp < base)
+        .map(|_| local_source(m, ped, local));
     let struck_now = near && grounded && contact_tick(p, now, blame);
     let active = grabbed || struck_now || reaction(p, ped);
     let reclaim = advance_melee(p, now, grounded, active);
     if on_foot {
         // Give steering this tick; a still-valid counter can run next tick.
-        if !reclaim && !active { throw_queued(m, p, ped, me); }
+        if !reclaim && !active {
+            throw_queued(m, p, ped, me);
+        }
     } else if p.swing_queued.take().is_some() {
         p.swing_dropped += 1;
     }
     let swinging = swing_owns_tasks(p, Instant::now());
     // Sample contact independently of whether local AI can react.
-    let (near, rise) = fight_reactions(p, now, near && !grabbed, ped, me,
+    let (near, rise) = fight_reactions(
+        p,
+        now,
+        near && !grabbed,
+        ped,
+        me,
         |block| world::block_events(m, ped, block),
-        || if npc { None } else { world::melee_level(m, ped) });
+        || {
+            if npc {
+                None
+            } else {
+                world::melee_level(m, ped)
+            }
+        },
+    );
     if rise && p.struck_at.is_none() && p.action.is_some() {
         begin_melee(p, now);
     }
@@ -3985,12 +5957,24 @@ fn fight(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, npc: bool, on_foot
     finish_hit(p, reacting, Instant::now());
     // One gentle clear even for a non-combat stumble. Never interrupt
     // the owner's knockdown, or a real seat/air task for this handback.
-    let ordinary = on_foot && !grabbed && !swinging && !reacting && p.handback != Handback::Pending
+    let ordinary = on_foot
+        && !grabbed
+        && !swinging
+        && !reacting
+        && p.handback != Handback::Pending
         && (npc || s.flags & flags::RAGDOLL == 0)
-        && p.fight_cleared_at.is_none_or(|at| at.elapsed() >= FIGHT_CLEAR_EVERY);
+        && p.fight_cleared_at
+            .is_none_or(|at| at.elapsed() >= FIGHT_CLEAR_EVERY);
     if reclaim || (ordinary && world::in_combat(m, ped)) {
         if !npc && crate::pvplog::on() {
-            crate::pvplog::line("fight_clear", &format!("id={} reclaim={}", p.owner.map_or(-1, i64::from), u8::from(reclaim)));
+            crate::pvplog::line(
+                "fight_clear",
+                &format!(
+                    "id={} reclaim={}",
+                    p.owner.map_or(-1, i64::from),
+                    u8::from(reclaim)
+                ),
+            );
         }
         p.aiming = None;
         world::end_tasks(m, ped);
@@ -4000,16 +5984,23 @@ fn fight(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, npc: bool, on_foot
     }
     // Retry independently of the health baseline: a missing local ped or
     // failed SET must not disable this copy for its entire lifetime.
-    if !npc && let Slot::Have { guid, model } = p.ped
-        && guid == ped && model != 0
+    if !npc
+        && let Slot::Have { guid, model } = p.ped
+        && guid == ped
+        && model != 0
     {
         let block = BulletBlock { ped, model };
-        if p.bullet_block != Some(block) && block.install(m) { p.bullet_block = Some(block); }
+        if p.bullet_block != Some(block) && block.install(m) {
+            p.bullet_block = Some(block);
+        }
     }
     // Another model punches and aims like the story character it stands for,
     // as its player's game has it (`crate::moves`). Tried once a second, also
     // before the health baseline, until they go on (its sex may not read yet).
-    if !npc && let Slot::Have { guid, .. } = p.ped && guid == ped {
+    if !npc
+        && let Slot::Have { guid, .. } = p.ped
+        && guid == ped
+    {
         let now = Instant::now();
         if p.moves.due(ped, now) {
             let on = crate::moves::apply_copy(m, ped);
@@ -4020,16 +6011,30 @@ fn fight(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, npc: bool, on_foot
         // Initial spawn or recreation takes this frame's profile too. An
         // armed shooter's replacement must not briefly re-enter as liked.
         p.occupant_relation = occupant.map(|r| (r, world::set_occupant(m, ped, r)));
-        if occupant.is_none() { world::make_fightable(m, ped); }
+        if occupant.is_none() {
+            world::make_fightable(m, ped);
+        }
         // A player's puppet has our player's max (the same kind of
         // character); an NPC its own health, as its owner's game has it.
-        let max = if npc { want } else { replica_health(local.and_then(|me| world::max_health(m, me)).unwrap_or(200).max(owner_hp), false) };
+        let max = if npc {
+            want
+        } else {
+            replica_health(
+                local
+                    .and_then(|me| world::max_health(m, me))
+                    .unwrap_or(200)
+                    .max(owner_hp),
+                false,
+            )
+        };
         world::set_max_health(m, ped, max);
         world::set_health(m, ped, want);
         world::clear_damage(m, ped);
         let got = world::health(m, ped).unwrap_or(0);
         if got > 0 {
-            m.log(&format!("puppet: owner_hp={owner_hp} proxy_hp={got} proxy_max={max}"));
+            m.log(&format!(
+                "puppet: owner_hp={owner_hp} proxy_hp={got} proxy_max={max}"
+            ));
             p.base = Some(got);
         }
         return true;
@@ -4037,25 +6042,37 @@ fn fight(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, npc: bool, on_foot
     p.observed = read.is_some();
     let health = read.unwrap_or(base);
     if !npc {
-        let actor = me.filter(|_| near && !swinging && read == Some(base) && health > 0
-            && p.firing.is_none_or(|at| at.elapsed() >= Duration::from_millis(400))
-            && s.flags & (flags::DEAD | flags::RAGDOLL) == 0);
+        let actor = me.filter(|_| {
+            near && !swinging
+                && read == Some(base)
+                && health > 0
+                && p.firing
+                    .is_none_or(|at| at.elapsed() >= Duration::from_millis(400))
+                && s.flags & (flags::DEAD | flags::RAGDOLL) == 0
+        });
         let now = Instant::now();
-        if let (Some(actor),Some(id)) = (actor,p.owner) {
-            p.fall.shove.observe(m,now,actor,ped,id,p.action,p.aim);
+        if let (Some(actor), Some(id)) = (actor, p.owner) {
+            p.fall
+                .shove
+                .observe(m, now, actor, ped, id, p.action, p.aim);
             p.fall.shove.bind(p.struck_at.filter(|_| p.melee_reaction));
         } else {
             p.fall.shove.stop(now);
         }
     }
-    let eligible = crate::combat::falls() && !npc && on_foot && !p.distant
-        && p.firing.is_none_or(|t| t.elapsed() >= Duration::from_millis(400))
+    let eligible = crate::combat::falls()
+        && !npc
+        && on_foot
+        && !p.distant
+        && p.firing
+            .is_none_or(|t| t.elapsed() >= Duration::from_millis(400))
         && s.flags & (flags::RAGDOLL | flags::DEAD) == 0;
     p.eligible_fall = eligible && p.aim.is_some_and(|(_, target)| target == ped);
     if let Some(delta) = p.fall.loss.sample(m, ped, p.action, p.aim, eligible, blame)
-        && let Some(id) = p.owner && let Some(at) = game::coords(m, ped)
+        && let Some(id) = p.owner
+        && let Some(at) = game::coords(m, ped)
     {
-        let mut push = Impact::hit(id, ImpactKind::Melee, 0, world::UNARMED, [at.x,at.y,at.z]);
+        let mut push = Impact::hit(id, ImpactKind::Melee, 0, world::UNARMED, [at.x, at.y, at.z]);
         push.ragdoll = true;
         push.impulse = delta;
         p.impact = Some(push);
@@ -4064,7 +6081,10 @@ fn fight(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, npc: bool, on_foot
     // and for a while after one, and until it is up again.
     let now = Instant::now();
     let ours = blame == Some(Some(false));
-    let watched = ours || p.felled.is_some() || p.blow_at.is_some_and(|at| now.saturating_duration_since(at) <= FELLED_AFTER);
+    let watched = ours
+        || p.felled.is_some()
+        || p.blow_at
+            .is_some_and(|at| now.saturating_duration_since(at) <= FELLED_AFTER);
     let down = eligible && watched && (world::is_ragdoll(m, ped) || world::getting_up(m, ped));
     p.felled = felled(p.felled, down, p.blow_at, now);
     if down && me.is_some_and(|me| p.fall.flinch_age(me, ped, now).is_some()) {
@@ -4092,61 +6112,123 @@ fn fight(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, npc: bool, on_foot
 }
 
 /// Moves `slot` on toward having an entity of `model` near `at`.
-pub(crate) fn drive_slot(m: &Mod, slot: &mut Slot, key: Option<VehicleKey>, model: u64, at: Vector3, heading: f32, driver: Option<Guid>, background: bool) {
+pub(crate) fn drive_slot(
+    m: &Mod,
+    slot: &mut Slot,
+    key: Option<VehicleKey>,
+    model: u64,
+    at: Vector3,
+    heading: f32,
+    driver: Option<Guid>,
+    background: bool,
+) {
     let prior = slot.guid();
-    drive_slot_with_player(m,slot,key,model,at,heading,driver,None,background);
+    drive_slot_with_player(m, slot, key, model, at, heading, driver, None, background);
     // VerifyVehicle deliberately hides its handle from every teardown path.
-    if let Some(old) = prior && slot.guid() != prior { crate::far_cars::forget(m, old); }
+    if let Some(old) = prior
+        && slot.guid() != prior
+    {
+        crate::far_cars::forget(m, old);
+    }
 }
-fn drive_slot_with_player(m:&Mod,slot:&mut Slot,key:Option<VehicleKey>,model:u64,at:Vector3,heading:f32,driver:Option<Guid>,mut proof:Option<(&mut PlayerSpawnProof,Option<u32>)>,background:bool){
+fn drive_slot_with_player(
+    m: &Mod,
+    slot: &mut Slot,
+    key: Option<VehicleKey>,
+    model: u64,
+    at: Vector3,
+    heading: f32,
+    driver: Option<Guid>,
+    mut proof: Option<(&mut PlayerSpawnProof, Option<u32>)>,
+    background: bool,
+) {
     let _freeze = crate::Freeze(m, "drive_slot", Instant::now());
     let vehicle = key.is_some();
     let story_vehicle = vehicle && !crate::story::free(m);
     if story_vehicle {
         if let Slot::Have { guid, .. } | Slot::VerifyVehicle { guid, .. } = *slot
-            && (!key.is_some_and(|k| crate::direct_car::for_slot(guid,k)) || !story_car(m,guid)) {
-                *slot = Slot::None;
-                return;
-            }
-        if !crate::story::active(m) {
-            if let Some(g) = slot.guid() { crate::direct_car::disposition(g,"unknown_mode",true); }
+            && (!key.is_some_and(|k| crate::direct_car::for_slot(guid, k)) || !story_car(m, guid))
+        {
             *slot = Slot::None;
             return;
         }
-        if matches!(*slot, Slot::None) && (crate::scene::hold_cars() || !crate::direct_car::available()) { return; }
+        if !crate::story::active(m) {
+            if let Some(g) = slot.guid() {
+                crate::direct_car::disposition(g, "unknown_mode", true);
+            }
+            *slot = Slot::None;
+            return;
+        }
+        if matches!(*slot, Slot::None)
+            && (crate::scene::hold_cars() || !crate::direct_car::available())
+        {
+            return;
+        }
     }
-    let admits = if vehicle { crate::crashfix::admits_drawable } else { crate::crashfix::admits_person };
-    if !can_service(*slot, || admits(player_drawable(key, background))) { return; }
+    let admits = if vehicle {
+        crate::crashfix::admits_drawable
+    } else {
+        crate::crashfix::admits_person
+    };
+    if !can_service(*slot, || admits(player_drawable(key, background))) {
+        return;
+    }
     let closest = |m: &Mod, at: Vector3| world::closest_ped(m, at, FIND_RADIUS);
     match *slot {
-        Slot::VerifyVehicle {guid,model:had,next} if vehicle => {
-            if Instant::now()<next{return}
-            *slot=match world::existence(m,guid) {
-                Some(false)=>Slot::None,
-                Some(true) => match world::model_of(m,guid){
-                    Some(current) if current==had=>Slot::Have{guid,model:had},
-                    Some(_)=>Slot::None, // foreign handle; do not retire it
-                    None=>Slot::VerifyVehicle{guid,model:had,next:Instant::now()+Duration::from_millis(500)},
+        Slot::VerifyVehicle {
+            guid,
+            model: had,
+            next,
+        } if vehicle => {
+            if Instant::now() < next {
+                return;
+            }
+            *slot = match world::existence(m, guid) {
+                Some(false) => Slot::None,
+                Some(true) => match world::model_of(m, guid) {
+                    Some(current) if current == had => Slot::Have { guid, model: had },
+                    Some(_) => Slot::None, // foreign handle; do not retire it
+                    None => Slot::VerifyVehicle {
+                        guid,
+                        model: had,
+                        next: Instant::now() + Duration::from_millis(500),
+                    },
                 },
-                None=>Slot::VerifyVehicle{guid,model:had,next:Instant::now()+Duration::from_millis(500)},
+                None => Slot::VerifyVehicle {
+                    guid,
+                    model: had,
+                    next: Instant::now() + Duration::from_millis(500),
+                },
             };
             // If the requested model changed, never expose the previous model
             // to this frame's steering/seat path.
-            if matches!(*slot,Slot::Have{..}) && had!=model{retire_car(m,guid);*slot=Slot::None;}
-        }
-        Slot::VerifyVehicle {..} => return,
-        Slot::Have {guid,model:had} if vehicle => {
-            match world::existence(m,guid){
-                Some(true) if had==model=>{},
-                Some(true)=>{if world::model_of(m,guid)==Some(had){retire_car(m,guid);}*slot=Slot::None;},
-                Some(false) | None if story_vehicle => {
-                    crate::direct_car::disposition(guid,"existence_lost",true);
-                    *slot=Slot::None;
-                }
-                Some(false)=>*slot=Slot::None,
-                None=>*slot=Slot::VerifyVehicle{guid,model:had,next:Instant::now()+Duration::from_millis(500)},
+            if matches!(*slot, Slot::Have { .. }) && had != model {
+                retire_car(m, guid);
+                *slot = Slot::None;
             }
         }
+        Slot::VerifyVehicle { .. } => return,
+        Slot::Have { guid, model: had } if vehicle => match world::existence(m, guid) {
+            Some(true) if had == model => {}
+            Some(true) => {
+                if world::model_of(m, guid) == Some(had) {
+                    retire_car(m, guid);
+                }
+                *slot = Slot::None;
+            }
+            Some(false) | None if story_vehicle => {
+                crate::direct_car::disposition(guid, "existence_lost", true);
+                *slot = Slot::None;
+            }
+            Some(false) => *slot = Slot::None,
+            None => {
+                *slot = Slot::VerifyVehicle {
+                    guid,
+                    model: had,
+                    next: Instant::now() + Duration::from_millis(500),
+                }
+            }
+        },
         Slot::Have { guid, model: had } => {
             if had != model || !world::exists(m, guid) {
                 if world::exists(m, guid) {
@@ -4161,7 +6243,9 @@ fn drive_slot_with_player(m:&Mod,slot:&mut Slot,key:Option<VehicleKey>,model:u64
         }
         Slot::None => {
             if !world::load_model(m, model) {
-                if vehicle { gate(0); }
+                if vehicle {
+                    gate(0);
+                }
                 return;
             }
             // A vehicle is not made on top of someone: it waits until the
@@ -4172,10 +6256,23 @@ fn drive_slot_with_player(m:&Mod,slot:&mut Slot,key:Option<VehicleKey>,model:u64
             // there gives way. A friend's game held back every spawned car
             // for a car or a person on its spot (2026-12-11).
             // The budget first: it costs nothing, the searches below do.
-            if vehicle && let Some(key) = key && !vehicle_turn_open(key, background) { gate(5); return; }
+            if vehicle
+                && let Some(key) = key
+                && !vehicle_turn_open(key, background)
+            {
+                gate(5);
+                return;
+            }
             let overdue = vehicle && !story_vehicle && manual_overdue(key);
-            if vehicle && !overdue && someone_at(m, at, 3.0, driver) { gate(1); return; }
-            let site = if vehicle { world::closest_vehicle_read(m, at, 2.5, 0) } else { Some(None) };
+            if vehicle && !overdue && someone_at(m, at, 3.0, driver) {
+                gate(1);
+                return;
+            }
+            let site = if vehicle {
+                world::closest_vehicle_read(m, at, 2.5, 0)
+            } else {
+                Some(None)
+            };
             let read = site.map(|maybe| maybe.map(|car| game::coords(m, car)));
             if vehicle && !spawn_site_clear(at, read) {
                 // No answer, or a car whose place cannot be read, is no car
@@ -4184,52 +6281,114 @@ fn drive_slot_with_player(m:&Mod,slot:&mut Slot,key:Option<VehicleKey>,model:u64
                 // every kind, ~90,000 times in 10 s (2026-12-11).
                 let unknown = matches!(read, None | Some(Some(None)));
                 if !(overdue && unknown) {
-                    if overdue && let Some(Some(local)) = site && plain_local_car(m, local) {
+                    if overdue
+                        && let Some(Some(local)) = site
+                        && plain_local_car(m, local)
+                    {
                         crate::stats::event(format!("ev=spawn_site_cleared model={model:016x}"));
                         crate::npcs::delete_car(m, local);
                     }
-                    gate(match read { None => 8, Some(Some(None)) => 9, _ => 2 });
+                    gate(match read {
+                        None => 8,
+                        Some(Some(None)) => 9,
+                        _ => 2,
+                    });
                     return;
                 }
-                crate::stats::event(format!("ev=spawn_site_unknown model={model:016x} noread={}", u8::from(read.is_none())));
+                crate::stats::event(format!(
+                    "ev=spawn_site_unknown model={model:016x} noread={}",
+                    u8::from(read.is_none())
+                ));
             }
             // A streamed-out replica may now be the player's car. Never replace that
             // protected, still-physical car with another copy at the same site.
-            if vehicle && let Some(Some(local)) = occupied_by_us(m)
-                && retired(local) && world::model_of(m, local) == Some(model)
-                && game::coords(m, local).is_none_or(|here| here.distance(at) <= MADE_WITHIN) {
+            if vehicle
+                && let Some(Some(local)) = occupied_by_us(m)
+                && retired(local)
+                && world::model_of(m, local) == Some(model)
+                && game::coords(m, local).is_none_or(|here| here.distance(at) <= MADE_WITHIN)
+            {
                 gate(3);
                 return;
             }
-            if let Some((state,_))=proof.as_mut(){
-                if pending_ped_at(model,at) || !ped_admission::admit() { return; }
-                let Some(full)=crate::pool::ped_snapshot() else { crate::stats::event(format!("ev=player_spawn phase=baseline_unavailable model={model:016x}")); *slot=Slot::Failed{since:Instant::now()};return };
+            if let Some((state, _)) = proof.as_mut() {
+                if pending_ped_at(model, at) || !ped_admission::admit() {
+                    return;
+                }
+                let Some(full) = crate::pool::ped_snapshot() else {
+                    crate::stats::event(format!(
+                        "ev=player_spawn phase=baseline_unavailable model={model:016x}"
+                    ));
+                    *slot = Slot::Failed {
+                        since: Instant::now(),
+                    };
+                    return;
+                };
                 state.observed.clear();
-                state.before=full.into_iter().collect();
-                state.observations=None;
-                state.legacy=false;
-                state.over=false;
-                state.next_probe=None;
-                state.ambiguous=false;
-                state.waiting_reported=false;
+                state.before = full.into_iter().collect();
+                state.observations = None;
+                state.legacy = false;
+                state.over = false;
+                state.next_probe = None;
+                state.ambiguous = false;
+                state.waiting_reported = false;
             }
-            let before = if vehicle || proof.is_some() {None} else {closest(m, at)};
+            let before = if vehicle || proof.is_some() {
+                None
+            } else {
+                closest(m, at)
+            };
             let mut pending = 0;
-            if let Some(key)=key {
+            if let Some(key) = key {
                 // One request for a spot at a time: two could not be told apart.
                 {
-                    let waits=awaited();
+                    let waits = awaited();
                     use vehicle_binding::Admission;
-                    let existing=waits.iter().find(|w|w.key==key && w.model==model);
-                    let direct_ok=crate::direct_car::available();
+                    let existing = waits.iter().find(|w| w.key == key && w.model == model);
+                    let direct_ok = crate::direct_car::available();
                     pending = blocking_pending(&waits, direct_ok, priority(key));
                     // A direct car comes back by its id: a request beside it is no ambiguity.
-                    let overlap=!direct_ok && waits.iter().any(|w|w.before.is_some() && vehicle_binding::overlaps(w.model==model,w.at.distance(at),MADE_WITHIN));
-                    match vehicle_binding::admission(existing.map(|w|w.before.is_some()),overlap,false){
-                        Admission::Resume=>{gate(4);if let Some(w)=existing{*slot=Slot::Asked{model,at:w.at,before:None,since:w.since};}return}
-                        Admission::Hold=>{gate(4);*slot=Slot::HeldVehicle{model};return}
-                        Admission::Wait=>{gate(4);workload(4);key.diag(m,1);*slot=Slot::Failed{since:Instant::now()};return}
-                        Admission::Issue=>{}
+                    let overlap = !direct_ok
+                        && waits.iter().any(|w| {
+                            w.before.is_some()
+                                && vehicle_binding::overlaps(
+                                    w.model == model,
+                                    w.at.distance(at),
+                                    MADE_WITHIN,
+                                )
+                        });
+                    match vehicle_binding::admission(
+                        existing.map(|w| w.before.is_some()),
+                        overlap,
+                        false,
+                    ) {
+                        Admission::Resume => {
+                            gate(4);
+                            if let Some(w) = existing {
+                                *slot = Slot::Asked {
+                                    model,
+                                    at: w.at,
+                                    before: None,
+                                    since: w.since,
+                                };
+                            }
+                            return;
+                        }
+                        Admission::Hold => {
+                            gate(4);
+                            *slot = Slot::HeldVehicle { model };
+                            return;
+                        }
+                        Admission::Wait => {
+                            gate(4);
+                            workload(4);
+                            key.diag(m, 1);
+                            *slot = Slot::Failed {
+                                since: Instant::now(),
+                            };
+                            return;
+                        }
+                        Admission::Issue => {}
                     }
                 }
                 // Share a process-wide budget across all network replica paths.
@@ -4238,85 +6397,184 @@ fn drive_slot_with_player(m:&Mod,slot:&mut Slot,key:Option<VehicleKey>,model:u64
                 {
                     let mut last = LAST_CAR.lock().unwrap_or_else(|e| e.into_inner());
                     let now = Instant::now();
-                    let waiting = last.2.is_some_and(|at| at.elapsed() < Duration::from_secs(1));
-                    if !vehicle_spawn_ready(key, background, pending, last.0.map(|at| at.elapsed()), last.1.map(|at| at.elapsed()), waiting) {
-                        if priority(key) { last.2 = Some(now); }
+                    let waiting = last
+                        .2
+                        .is_some_and(|at| at.elapsed() < Duration::from_secs(1));
+                    if !vehicle_spawn_ready(
+                        key,
+                        background,
+                        pending,
+                        last.0.map(|at| at.elapsed()),
+                        last.1.map(|at| at.elapsed()),
+                        waiting,
+                    ) {
+                        if priority(key) {
+                            last.2 = Some(now);
+                        }
                         gate(5);
                         return;
                     }
                     last.0 = Some(now);
-                    if priority(key) { last.2 = None; }
-                    if background || matches!(key, VehicleKey::Npc(_)) { last.1 = Some(now); }
+                    if priority(key) {
+                        last.2 = None;
+                    }
+                    if background || matches!(key, VehicleKey::Npc(_)) {
+                        last.1 = Some(now);
+                    }
                 }
                 // Asked directly, the car comes back by its request id: no
                 // pool snapshot to tell it from the cars already there.
-                let direct = if vehicle { crate::direct_car::submit(Some(key), model, [at.x, at.y, at.z], heading) } else { None };
+                let direct = if vehicle {
+                    crate::direct_car::submit(Some(key), model, [at.x, at.y, at.z], heading)
+                } else {
+                    None
+                };
                 // Refused: the title makes no car now, for CREATE_VEHICLE
                 // neither. Asked again shortly. Searched for instead, it was
                 // never found, held back every other car for up to 18 s and
                 // was then given up for good: a car its owner drove and one
                 // in seven others never saw (builds 167-183).
-                if vehicle && direct.is_none() && (story_vehicle || crate::direct_car::available()) {
+                if vehicle && direct.is_none() && (story_vehicle || crate::direct_car::available())
+                {
                     gate(7);
                     let since = Instant::now();
                     *slot = if matches!(key, VehicleKey::Manual(_)) {
                         // A player's car: a street car's copy gives way to it.
-                        if crate::direct_car::full() { want_room(); }
+                        if crate::direct_car::full() {
+                            want_room();
+                        }
                         Slot::NotQueued { since }
-                    } else { Slot::Failed { since } };
+                    } else {
+                        Slot::Failed { since }
+                    };
                     return;
                 }
-                let there = if direct.is_some() { std::collections::HashSet::new() } else {
-                    let Some(pool)=crate::pool::vehicle_snapshot() else {
-                        gate(6); workload(4); key.diag(m,0); *slot=Slot::Failed{since:Instant::now()}; return
+                let there = if direct.is_some() {
+                    std::collections::HashSet::new()
+                } else {
+                    let Some(pool) = crate::pool::vehicle_snapshot() else {
+                        gate(6);
+                        workload(4);
+                        key.diag(m, 0);
+                        *slot = Slot::Failed {
+                            since: Instant::now(),
+                        };
+                        return;
                     };
-                    pool.into_iter().map(|g|(g.low,g.high)).collect()
+                    pool.into_iter().map(|g| (g.low, g.high)).collect()
                 };
-                awaited().push(Awaited { probe:vehicle_binding::ProbeState::new(Instant::now()),key,model,at,since:Instant::now(),before:Some(there),direct });
+                awaited().push(Awaited {
+                    probe: vehicle_binding::ProbeState::new(Instant::now()),
+                    key,
+                    model,
+                    at,
+                    since: Instant::now(),
+                    before: Some(there),
+                    direct,
+                });
                 workload(0);
                 if direct.is_some() {
-                    *slot = Slot::Asked { model, at, before, since: Instant::now() };
+                    *slot = Slot::Asked {
+                        model,
+                        at,
+                        before,
+                        since: Instant::now(),
+                    };
                     return;
                 }
             }
-            if !vehicle && proof.is_none() && !ped_admission::admit() {return;}
+            if !vehicle && proof.is_none() && !ped_admission::admit() {
+                return;
+            }
             let asked = if vehicle {
-                world::request_vehicle(m, model, at, heading, if background { "ambient" } else { "priority" }, pending)
+                world::request_vehicle(
+                    m,
+                    model,
+                    at,
+                    heading,
+                    if background { "ambient" } else { "priority" },
+                    pending,
+                )
             } else {
-                let result=if let Some((state,preset))=proof.as_mut(){
+                let result = if let Some((state, preset)) = proof.as_mut() {
                     if state.busy_issue {
-                        if crate::pool::ped_drained()!=Some(false) || !PlayerSpawnProof::busy_ready() {return;}
-                        state.busy_issue=false;
+                        if crate::pool::ped_drained() != Some(false)
+                            || !PlayerSpawnProof::busy_ready()
+                        {
+                            return;
+                        }
+                        state.busy_issue = false;
                     }
                     // Keep the original spot for admission, distance, retries and placement.
                     let (spot, mark) = receipt::issue(at, model, heading);
-                    let (ok,used)=world::request_ped_with_preset(m,model,spot,heading,player_spawn_preset(*preset,state.retried_here));
+                    let (ok, used) = world::request_ped_with_preset(
+                        m,
+                        model,
+                        spot,
+                        heading,
+                        player_spawn_preset(*preset, state.retried_here),
+                    );
                     state.mark = if ok { mark } else { None };
                     state.received = None;
-                    if ok { crate::stats::event(format!("ev=player_spawn phase=issued model={model:016x} preset={} retry={}",u8::from(used.is_some()),u8::from(state.retried_here))); }
+                    if ok {
+                        crate::stats::event(format!(
+                            "ev=player_spawn phase=issued model={model:016x} preset={} retry={}",
+                            u8::from(used.is_some()),
+                            u8::from(state.retried_here)
+                        ));
+                    }
                     ok
-                }else{world::request_ped(m, model, at, heading)};
+                } else {
+                    world::request_ped(m, model, at, heading)
+                };
                 ped_admission::returned(result, model, at, false);
                 result
             };
-            *slot = if asked { Slot::Asked { model, at, before, since: Instant::now() } }
-                else if let Some(key)=key {gate(7);hold_vehicle(key,model);key.diag(m,4);Slot::HeldVehicle{model}}
-                else { Slot::Failed { since: Instant::now() } };
+            *slot = if asked {
+                Slot::Asked {
+                    model,
+                    at,
+                    before,
+                    since: Instant::now(),
+                }
+            } else if let Some(key) = key {
+                gate(7);
+                hold_vehicle(key, model);
+                key.diag(m, 4);
+                Slot::HeldVehicle { model }
+            } else {
+                Slot::Failed {
+                    since: Instant::now(),
+                }
+            };
         }
-        Slot::Asked { model: asked_model, at: asked_at, before, since } => {
+        Slot::Asked {
+            model: asked_model,
+            at: asked_at,
+            before,
+            since,
+        } => {
             // Never move, condition or retire an unidentified late ped from an
             // obsolete request. Failed is a three-second, non-mutating cooldown.
             if !vehicle && ped_request::stale(asked_model, model) {
-                if let Some((state,_))=proof.as_mut(){state.attempt=0;}
-                *slot = Slot::Failed { since: Instant::now() };
+                if let Some((state, _)) = proof.as_mut() {
+                    state.attempt = 0;
+                }
+                *slot = Slot::Failed {
+                    since: Instant::now(),
+                };
                 return;
             }
             // Every resubmission still needs a new complete baseline and admission.
-            if let Some((state,_))=proof.as_mut() {
+            if let Some((state, _)) = proof.as_mut() {
                 let age = since.elapsed();
                 if age >= SPAWN_WAIT && !state.waiting_reported {
                     state.waiting_reported = true;
-                    crate::stats::event(format!("ev=player_spawn phase=awaiting_confirmation model={asked_model:016x} ambiguous={} retry={}",u8::from(state.ambiguous),u8::from(state.retried_here)));
+                    crate::stats::event(format!(
+                        "ev=player_spawn phase=awaiting_confirmation model={asked_model:016x} ambiguous={} retry={}",
+                        u8::from(state.ambiguous),
+                        u8::from(state.retried_here)
+                    ));
                 }
             }
             let player = game::player_ped(m);
@@ -4329,63 +6587,126 @@ fn drive_slot_with_player(m:&Mod,slot:&mut Slot,key:Option<VehicleKey>,model:u64
                     && !crate::is_ours(*g)
                     && world::model_of(m, *g) == Some(asked_model)
             };
-            let found=if let Some(key)=key {
-                if asked_model!=model {hold_vehicle(key,asked_model);*slot=Slot::None;key.diag(m,5);return}
-                let direct=awaited().iter().find(|w|w.key==key && w.model==asked_model).and_then(|w|w.direct);
+            let found = if let Some(key) = key {
+                if asked_model != model {
+                    hold_vehicle(key, asked_model);
+                    *slot = Slot::None;
+                    key.diag(m, 5);
+                    return;
+                }
+                let direct = awaited()
+                    .iter()
+                    .find(|w| w.key == key && w.model == asked_model)
+                    .and_then(|w| w.direct);
                 if let Some(id) = direct {
                     direct_answer(m, key, id, asked_model, before, player)
                 } else if story_vehicle {
                     awaited().retain(|w| w.key != key || w.model != asked_model);
                     None
                 } else {
-                    match searched_car(m,key,asked_model,asked_at){
-                        Choice::Unique(g)=>Some(g).filter(eligible),
-                        Choice::Wait=>None,
-                        Choice::Ambiguous=>{ workload(2);hold_vehicle(key,model);*slot=Slot::HeldVehicle{model};key.diag(m,2);return }
+                    match searched_car(m, key, asked_model, asked_at) {
+                        Choice::Unique(g) => Some(g).filter(eligible),
+                        Choice::Wait => None,
+                        Choice::Ambiguous => {
+                            workload(2);
+                            hold_vehicle(key, model);
+                            *slot = Slot::HeldVehicle { model };
+                            key.diag(m, 2);
+                            return;
+                        }
                     }
                 }
-            } else if let Some((state,_))=proof.as_mut(){
-                let age=since.elapsed();
-                let drained=if age>=PLAYER_SPAWN_PROOF {crate::pool::ped_drained()} else {None};
-                if age>=PLAYER_SPAWN_PROOF && drained.is_none() && !state.legacy {
-                    crate::stats::event(format!("ev=player_spawn phase=unresolved model={asked_model:016x} ambiguous={} retry={}",u8::from(state.ambiguous),u8::from(state.retried_here)));
+            } else if let Some((state, _)) = proof.as_mut() {
+                let age = since.elapsed();
+                let drained = if age >= PLAYER_SPAWN_PROOF {
+                    crate::pool::ped_drained()
+                } else {
+                    None
+                };
+                if age >= PLAYER_SPAWN_PROOF && drained.is_none() && !state.legacy {
+                    crate::stats::event(format!(
+                        "ev=player_spawn phase=unresolved model={asked_model:016x} ambiguous={} retry={}",
+                        u8::from(state.ambiguous),
+                        u8::from(state.retried_here)
+                    ));
                 }
                 // Past the hold, others may ask at this spot. An observed competing
                 // submission freezes this old proof even if it later leaves.
-                if age>=PLAYER_SPAWN_PROOF && drained.is_some() && !state.legacy && pending_ped_at(asked_model,asked_at) {
-                    state.ambiguous=true;
+                if age >= PLAYER_SPAWN_PROOF
+                    && drained.is_some()
+                    && !state.legacy
+                    && pending_ped_at(asked_model, asked_at)
+                {
+                    state.ambiguous = true;
                 }
-                let tries=state.attempt;
-                match state.poll(age,asked_at.distance(at)>2.0*FIND_RADIUS,drained,
+                let tries = state.attempt;
+                match state.poll(
+                    age,
+                    asked_at.distance(at) > 2.0 * FIND_RADIUS,
+                    drained,
                     PlayerSpawnProof::busy_ready,
-                    |s|s.claim(m,asked_model,asked_at,age)) {
-                    Ok(g)=>g,
-                    Err(()) if drained==Some(false) && !state.legacy=>{
+                    |s| s.claim(m, asked_model, asked_at, age),
+                ) {
+                    Ok(g) => g,
+                    Err(()) if drained == Some(false) && !state.legacy => {
                         // One synchronous pass through normal admission. Never
                         // leave a busy retry queued for an unguarded later frame.
-                        let mut next=Slot::None;
-                        let mut fresh=PlayerSpawnProof{busy_issue:true,retried_here:true,attempt:1,..Default::default()};
-                        drive_slot_with_player(m,&mut next,None,model,at,heading,None,Some((&mut fresh,None)),background);
-                        if matches!(next,Slot::Asked{..}) { **state=fresh; *slot=next; }
-                        else if fresh.busy_issue {state.attempt=0;state.retried_here=false;}
-                        return
+                        let mut next = Slot::None;
+                        let mut fresh = PlayerSpawnProof {
+                            busy_issue: true,
+                            retried_here: true,
+                            attempt: 1,
+                            ..Default::default()
+                        };
+                        drive_slot_with_player(
+                            m,
+                            &mut next,
+                            None,
+                            model,
+                            at,
+                            heading,
+                            None,
+                            Some((&mut fresh, None)),
+                            background,
+                        );
+                        if matches!(next, Slot::Asked { .. }) {
+                            **state = fresh;
+                            *slot = next;
+                        } else if fresh.busy_issue {
+                            state.attempt = 0;
+                            state.retried_here = false;
+                        }
+                        return;
                     }
-                    Err(())=>{
+                    Err(()) => {
                         // While the game makes nobody, a try says nothing about us.
                         // A new one of this character may be ours, unrecognised: that counts.
-                        let free=ped_admission::stalled()==Some(true) && !state.ambiguous && state.nobody_new(m,asked_model);
-                        state.attempt=tries_after(tries,state.attempt,free);
-                        *slot=Slot::None;return
+                        let free = ped_admission::stalled() == Some(true)
+                            && !state.ambiguous
+                            && state.nobody_new(m, asked_model);
+                        state.attempt = tries_after(tries, state.attempt, free);
+                        *slot = Slot::None;
+                        return;
                     }
-                }.filter(eligible)
-            } else {closest(m,asked_at).filter(eligible)};
+                }
+                .filter(eligible)
+            } else {
+                closest(m, asked_at).filter(eligible)
+            };
             match found {
                 Some(guid) => {
-                    if !vehicle { ped_admission::matched(); }
-                    if let Some((state,_))=proof.as_mut(){
+                    if !vehicle {
+                        ped_admission::matched();
+                    }
+                    if let Some((state, _)) = proof.as_mut() {
                         let received = state.received.filter(|g| *g == guid);
-                        **state=PlayerSpawnProof { received, ..Default::default() };
-                        crate::stats::event(format!("ev=player_spawn phase=bound model={asked_model:016x}"));
+                        **state = PlayerSpawnProof {
+                            received,
+                            ..Default::default()
+                        };
+                        crate::stats::event(format!(
+                            "ev=player_spawn phase=bound model={asked_model:016x}"
+                        ));
                     }
                     m.log(&format!("puppet: found {guid}; placing"));
                     if !vehicle {
@@ -4395,21 +6716,50 @@ fn drive_slot_with_player(m:&Mod,slot:&mut Slot,key:Option<VehicleKey>,model:u64
                         world::make_obedient(m, guid);
                     }
                     if vehicle {
-                        m.call(larp_mod_api::natives::SET_ENTITY_AS_MISSION_ENTITY, &larp_mod_api::Args::new().guid(guid).bool(true).bool(true));
-                        car_event(m,guid,"adopted");
-                        if let Some(key)=key{awaited().retain(|w| !(w.key==key && w.model==asked_model));key.diag(m,6);}
+                        m.call(
+                            larp_mod_api::natives::SET_ENTITY_AS_MISSION_ENTITY,
+                            &larp_mod_api::Args::new().guid(guid).bool(true).bool(true),
+                        );
+                        car_event(m, guid, "adopted");
+                        if let Some(key) = key {
+                            awaited().retain(|w| !(w.key == key && w.model == asked_model));
+                            key.diag(m, 6);
+                        }
                     }
                     m.log("puppet: settled");
-                    *slot = Slot::Have { guid, model: asked_model };
+                    *slot = Slot::Have {
+                        guid,
+                        model: asked_model,
+                    };
                 }
-                None if key.is_some_and(|k| !asked_for(k, asked_model)) => *slot = Slot::Failed { since: Instant::now() },
-                None if key.is_some_and(|k| since.elapsed() >= k.bind_window()) => { if let Some(key)=key{workload(3);hold_vehicle(key,model);key.diag(m,3);} *slot=Slot::HeldVehicle{model}; }
-                None if !vehicle && proof.is_none() && since.elapsed() > SPAWN_WAIT => { ped_admission::timeout(); *slot = Slot::Failed { since: Instant::now() }; }
+                None if key.is_some_and(|k| !asked_for(k, asked_model)) => {
+                    *slot = Slot::Failed {
+                        since: Instant::now(),
+                    }
+                }
+                None if key.is_some_and(|k| since.elapsed() >= k.bind_window()) => {
+                    if let Some(key) = key {
+                        workload(3);
+                        hold_vehicle(key, model);
+                        key.diag(m, 3);
+                    }
+                    *slot = Slot::HeldVehicle { model };
+                }
+                None if !vehicle && proof.is_none() && since.elapsed() > SPAWN_WAIT => {
+                    ped_admission::timeout();
+                    *slot = Slot::Failed {
+                        since: Instant::now(),
+                    };
+                }
                 None => {}
             }
         }
         // Held only while its request is: a direct one runs out and is asked again.
-        Slot::HeldVehicle { model: held } => {if model!=held || key.is_some_and(|k| !asked_for(k, held)) {*slot=Slot::None}}
+        Slot::HeldVehicle { model: held } => {
+            if model != held || key.is_some_and(|k| !asked_for(k, held)) {
+                *slot = Slot::None
+            }
+        }
         Slot::Failed { since } | Slot::NotQueued { since } => {
             if since.elapsed() > Duration::from_secs(3) {
                 *slot = Slot::None;
@@ -4437,14 +6787,27 @@ static NPC_AFTER: Mutex<Option<(Instant, Option<std::sync::Arc<[Guid]>>)>> = Mut
 
 fn npc_pool_sample(now: Instant) -> Option<NpcPoolSample> {
     let mut cached = NPC_AFTER.lock().unwrap_or_else(|e| e.into_inner());
-    if cached.as_ref().is_none_or(|(when, _)| now.saturating_duration_since(*when) >= NPC_DISCOVERY_EVERY) {
+    if cached
+        .as_ref()
+        .is_none_or(|(when, _)| now.saturating_duration_since(*when) >= NPC_DISCOVERY_EVERY)
+    {
         *cached = Some((now, crate::pool::ped_snapshot().map(Into::into)));
     }
-    cached.as_ref().and_then(|(when, all)| Some((*when, all.clone()?)))
+    cached
+        .as_ref()
+        .and_then(|(when, all)| Some((*when, all.clone()?)))
 }
 
-fn npc_can_submit(unresolved: Option<u64>, failed: Option<(u64, Vector3)>, model: u64, target: Vector3) -> bool {
-    unresolved != Some(model) && failed.is_none_or(|(old_model, old)| old_model != model || old.distance(target) > 2.0 * FIND_RADIUS)
+fn npc_can_submit(
+    unresolved: Option<u64>,
+    failed: Option<(u64, Vector3)>,
+    model: u64,
+    target: Vector3,
+) -> bool {
+    unresolved != Some(model)
+        && failed.is_none_or(|(old_model, old)| {
+            old_model != model || old.distance(target) > 2.0 * FIND_RADIUS
+        })
 }
 
 /// A moving owner does not invalidate the original spawn proof. Keep
@@ -4463,7 +6826,9 @@ fn npc_probe_due(sampled: Instant, submitted: Instant, checked: Option<Instant>)
 }
 
 fn drive_npc_ped(m: &Mod, p: &mut Puppet, model: u64, at: Vector3, heading: f32) {
-    if !can_service(p.ped, || crate::crashfix::admits_person(false)) { return; }
+    if !can_service(p.ped, || crate::crashfix::admits_person(false)) {
+        return;
+    }
     match p.ped {
         Slot::Have { guid, model: had } => {
             match world::existence(m, guid) {
@@ -4484,15 +6849,22 @@ fn drive_npc_ped(m: &Mod, p: &mut Puppet, model: u64, at: Vector3, heading: f32)
             }
         }
         Slot::None => {
-            if !npc_can_submit(p.npc_spawn.unresolved_model, p.npc_spawn.failed, model, at) || pending_ped_at(model, at) {
+            if !npc_can_submit(p.npc_spawn.unresolved_model, p.npc_spawn.failed, model, at)
+                || pending_ped_at(model, at)
+            {
                 return;
             }
             // Copies the game may still be making count until found (crate::create_line).
             let turn = crate::create_line::turn();
-            if turn == crate::create_line::Turn::Hold || !world::load_model(m, model) || !ped_admission::admit_copy() {
+            if turn == crate::create_line::Turn::Hold
+                || !world::load_model(m, model)
+                || !ped_admission::admit_copy()
+            {
                 return;
             }
-            let Some(all) = crate::pool::ped_snapshot() else { return };
+            let Some(all) = crate::pool::ped_snapshot() else {
+                return;
+            };
             p.npc_spawn.before = all.into_iter().collect();
             p.npc_spawn.checked = None;
             let asked = world::request_ped(m, model, at, heading);
@@ -4500,44 +6872,92 @@ fn drive_npc_ped(m: &Mod, p: &mut Puppet, model: u64, at: Vector3, heading: f32)
             if asked {
                 crate::create_line::asked(turn == crate::create_line::Turn::Trickle);
                 p.npc_spawn.unresolved_model = Some(model);
-                p.ped = Slot::Asked { model, at, before: None, since: Instant::now() };
+                p.ped = Slot::Asked {
+                    model,
+                    at,
+                    before: None,
+                    since: Instant::now(),
+                };
             } else {
                 p.npc_spawn.failed = Some((model, at));
                 p.npc_spawn.before.clear();
             }
         }
-        Slot::Asked { model: asked, at: origin, since, .. } => {
+        Slot::Asked {
+            model: asked,
+            at: origin,
+            since,
+            ..
+        } => {
             if !npc_keep_probing(asked, model, since.elapsed()) {
-                if since.elapsed() > SPAWN_WAIT { ped_admission::timeout(); }
+                if since.elapsed() > SPAWN_WAIT {
+                    ped_admission::timeout();
+                }
                 p.npc_spawn.failed = Some((asked, origin));
                 p.npc_spawn.before.clear();
                 p.ped = Slot::None;
                 return;
             }
-            let Some((sampled, all)) = npc_pool_sample(Instant::now()) else { ped_admission::npc_evidence(0); return };
-            if !npc_probe_due(sampled, since, p.npc_spawn.checked) { return }
+            let Some((sampled, all)) = npc_pool_sample(Instant::now()) else {
+                ped_admission::npc_evidence(0);
+                return;
+            };
+            if !npc_probe_due(sampled, since, p.npc_spawn.checked) {
+                return;
+            }
             p.npc_spawn.checked = Some(sampled);
-            let Some(local) = game::player_ped(m) else { return };
+            let Some(local) = game::player_ped(m) else {
+                return;
+            };
             let mut issue = 1;
-            let candidates = ped_identity::new_handles(&p.npc_spawn.before, all.iter().copied()).map(|g| {
-                if g == local || is_puppet(g) || crate::objects::is_object(g) || crate::is_ours(g)
-                    || crate::skin::is_own(g) || crate::npcs::is_shared(g) {
-                    return Ok(None);
-                }
-                let live = world::model_of(m, g).filter(|v| *v != 0);
-                if live.is_some_and(|candidate| candidate != asked) {return Ok(None)}
-                let loc = game::coords(m, g);
-                let site = loc.and_then(|v| ped_spawn_distance(origin, v));
-                let candidate = vehicle_binding::candidate(g, asked, live, site.map(|(d,_)| d), FIND_RADIUS);
-                if matches!(candidate, Ok(None)) { return Ok(None) }
-                if loc.is_some_and(|at| pending_player_ped(g, asked, at)) {return Ok(None)}
-                // Ambient, including a new unrelated one, is not ours.
-                match is_script_spawn(m, g) {
-                    Some(true) => { if candidate.is_err() { issue = issue.max(3); } candidate }
-                    Some(false) => { issue = issue.max(2); Ok(None) }
-                    None => { issue = issue.max(3); Err(()) }
-                }
-            });
+            let candidates = ped_identity::new_handles(&p.npc_spawn.before, all.iter().copied())
+                .map(|g| {
+                    if g == local
+                        || is_puppet(g)
+                        || crate::objects::is_object(g)
+                        || crate::is_ours(g)
+                        || crate::skin::is_own(g)
+                        || crate::npcs::is_shared(g)
+                    {
+                        return Ok(None);
+                    }
+                    let live = world::model_of(m, g).filter(|v| *v != 0);
+                    if live.is_some_and(|candidate| candidate != asked) {
+                        return Ok(None);
+                    }
+                    let loc = game::coords(m, g);
+                    let site = loc.and_then(|v| ped_spawn_distance(origin, v));
+                    let candidate = vehicle_binding::candidate(
+                        g,
+                        asked,
+                        live,
+                        site.map(|(d, _)| d),
+                        FIND_RADIUS,
+                    );
+                    if matches!(candidate, Ok(None)) {
+                        return Ok(None);
+                    }
+                    if loc.is_some_and(|at| pending_player_ped(g, asked, at)) {
+                        return Ok(None);
+                    }
+                    // Ambient, including a new unrelated one, is not ours.
+                    match is_script_spawn(m, g) {
+                        Some(true) => {
+                            if candidate.is_err() {
+                                issue = issue.max(3);
+                            }
+                            candidate
+                        }
+                        Some(false) => {
+                            issue = issue.max(2);
+                            Ok(None)
+                        }
+                        None => {
+                            issue = issue.max(3);
+                            Err(())
+                        }
+                    }
+                });
             match vehicle_binding::resolve(candidates) {
                 Choice::Unique(guid) => {
                     ped_admission::matched();
@@ -4567,7 +6987,9 @@ fn drive_npc_ped(m: &Mod, p: &mut Puppet, model: u64, at: Vector3, heading: f32)
                     p.ped = Slot::None;
                     ped_admission::npc_evidence(5);
                 }
-                Choice::Wait => { ped_admission::npc_evidence(issue); }
+                Choice::Wait => {
+                    ped_admission::npc_evidence(issue);
+                }
             }
         }
         _ => {}
@@ -4580,9 +7002,19 @@ mod npc_discovery_tests {
     #[test]
     fn ground_snap_match_stays_local_and_below_request() {
         let at = Vector3::new(0., 0., 10.);
-        assert_eq!(ped_spawn_distance(at, Vector3::new(1., 0., 4.)), Some((1., true)));
-        for other in [Vector3::new(0., 0., 16.), Vector3::new(0., 0., 1.), Vector3::new(3., 0., 4.)] {
-            assert!(ped_spawn_distance(at, other).is_some_and(|(d, ground)| d >= FIND_RADIUS && !ground));
+        assert_eq!(
+            ped_spawn_distance(at, Vector3::new(1., 0., 4.)),
+            Some((1., true))
+        );
+        for other in [
+            Vector3::new(0., 0., 16.),
+            Vector3::new(0., 0., 1.),
+            Vector3::new(3., 0., 4.),
+        ] {
+            assert!(
+                ped_spawn_distance(at, other)
+                    .is_some_and(|(d, ground)| d >= FIND_RADIUS && !ground)
+            );
         }
         assert!(ped_spawn_sites_overlap(at, Vector3::new(0., 0., 20.)));
         assert!(!ped_spawn_sites_overlap(at, Vector3::new(0., 0., 22.)));
@@ -4591,8 +7023,16 @@ mod npc_discovery_tests {
     fn movement_does_not_cancel_inflight_discovery_or_authorize_an_unbounded_jump() {
         assert!(npc_keep_probing(7, 7, Duration::from_secs(1)));
         assert!(!npc_keep_probing(7, 8, Duration::from_secs(1)));
-        assert!(npc_keep_probing(7, 7, SPAWN_WAIT + Duration::from_millis(1)));
-        assert!(!npc_keep_probing(7, 7, NPC_PROOF_WINDOW + Duration::from_millis(1)));
+        assert!(npc_keep_probing(
+            7,
+            7,
+            SPAWN_WAIT + Duration::from_millis(1)
+        ));
+        assert!(!npc_keep_probing(
+            7,
+            7,
+            NPC_PROOF_WINDOW + Duration::from_millis(1)
+        ));
         assert!(npc_can_place(9.0));
         assert!(!npc_can_place(20.0));
         assert!(!npc_can_place(f32::NAN));
@@ -4602,10 +7042,25 @@ mod npc_discovery_tests {
         let origin = Vector3::new(0., 0., 0.);
         let failed = Some((7, origin));
         assert!(!npc_can_submit(None, failed, 7, origin));
-        assert!(!npc_can_submit(None, failed, 7, Vector3::new(FIND_RADIUS, 0., 0.)));
-        assert!(npc_can_submit(None, failed, 7, Vector3::new(2. * FIND_RADIUS + 1., 0., 0.)));
+        assert!(!npc_can_submit(
+            None,
+            failed,
+            7,
+            Vector3::new(FIND_RADIUS, 0., 0.)
+        ));
+        assert!(npc_can_submit(
+            None,
+            failed,
+            7,
+            Vector3::new(2. * FIND_RADIUS + 1., 0., 0.)
+        ));
         assert!(npc_can_submit(None, failed, 8, origin));
-        assert!(!npc_can_submit(Some(7), failed, 7, Vector3::new(300., 0., 0.)));
+        assert!(!npc_can_submit(
+            Some(7),
+            failed,
+            7,
+            Vector3::new(300., 0., 0.)
+        ));
         assert!(npc_can_submit(Some(7), failed, 8, origin));
     }
     #[test]
@@ -4662,12 +7117,18 @@ fn phone_on_copy(m: &Mod, p: &mut Puppet, ped: Guid, want: Option<i8>) {
     let wait = phone_check_after(p.phone_remade);
     if p.phone.is_some()
         && p.phone_at.is_none_or(|at| now.duration_since(at) >= wait)
-        && p.phone_checked.is_none_or(|at| now.duration_since(at) >= wait)
+        && p.phone_checked
+            .is_none_or(|at| now.duration_since(at) >= wait)
     {
         p.phone_checked = Some(now);
         let read = larp_mod_api::script::mobile::get_mobile_phone_state_for_ped(m, ped);
         if read == Some(-1) {
-            crate::phone_held::copy_log(m, ped, &format!("gone (put {:?}, {} made again)", p.phone, p.phone_remade), read);
+            crate::phone_held::copy_log(
+                m,
+                ped,
+                &format!("gone (put {:?}, {} made again)", p.phone, p.phone_remade),
+                read,
+            );
             p.phone = None;
             p.phone_remade = p.phone_remade.saturating_add(1);
         } else if read.is_some() {
@@ -4677,8 +7138,12 @@ fn phone_on_copy(m: &Mod, p: &mut Puppet, ped: Guid, want: Option<i8>) {
     if want.is_none() {
         p.phone_remade = 0;
     }
-    let Some(act) = crate::phone_held::copy_act(p.phone, want) else { return };
-    if p.phone_at.is_some_and(|at| now.duration_since(at) < PHONE_EVERY) {
+    let Some(act) = crate::phone_held::copy_act(p.phone, want) else {
+        return;
+    };
+    if p.phone_at
+        .is_some_and(|at| now.duration_since(at) < PHONE_EVERY)
+    {
         return;
     }
     p.phone_at = Some(now);
@@ -4692,13 +7157,30 @@ fn phone_on_copy(m: &Mod, p: &mut Puppet, ped: Guid, want: Option<i8>) {
     }
 }
 
-fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], player: u32, entity: EntityRef, pending_host: bool, authority_parked: bool, fresh_owner: bool, motion: Option<Instant>, relation: world::OccupantRelation, contact: Option<crate::pose::grapple::Contact<'_>>) {
+fn step(
+    m: &Mod,
+    p: &mut Puppet,
+    s: &PlayerState,
+    model: u64,
+    hosts: &[Host],
+    player: u32,
+    entity: EntityRef,
+    pending_host: bool,
+    authority_parked: bool,
+    fresh_owner: bool,
+    motion: Option<Instant>,
+    relation: world::OccupantRelation,
+    contact: Option<crate::pose::grapple::Contact<'_>>,
+) {
     let target = v3(s.pos);
     let in_vehicle = s.flags & flags::IN_VEHICLE != 0 && s.vehicle != 0;
     let player_replica = matches!(entity, EntityRef::Player(_));
     let previous_body = p.ped.guid();
     let mut waits = FootWaits::begin(p);
-    if player_replica && !in_vehicle && matches!(p.ped, Slot::None) && p.pending_swap.is_none()
+    if player_replica
+        && !in_vehicle
+        && matches!(p.ped, Slot::None)
+        && p.pending_swap.is_none()
         && player_airborne(s.flags, s.velocity[2])
     {
         p.doing = "waiting for player landing";
@@ -4730,13 +7212,18 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
                 p.model_swap.reset();
             }
             PlayerPedPresence::Present => match ped_identity::bound(
-                had, model, world::model_of(m, guid), game::player_ped(m) == Some(guid),
+                had,
+                model,
+                world::model_of(m, guid),
+                game::player_ped(m) == Some(guid),
             ) {
                 // Late outfit metadata must not make a visible, correctly modeled
                 // replica disappear on vehicle exit. Dress it in place; use a
                 // creation-only preset on its next natural spawn.
                 ped_identity::Bound::Keep => {
-                    model_swap::on_keep(m, p, guid, had, model, target, s, in_vehicle, player, relation);
+                    model_swap::on_keep(
+                        m, p, guid, had, model, target, s, in_vehicle, player, relation,
+                    );
                 }
                 ped_identity::Bound::Wait => {
                     p.doing = "waiting to verify player ped model";
@@ -4749,7 +7236,9 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
                     p.model_swap.reset();
                 }
                 ped_identity::Bound::Retire => {
-                    model_swap::step_model_swap(m, p, guid, had, model, target, s, in_vehicle, player, relation);
+                    model_swap::step_model_swap(
+                        m, p, guid, had, model, target, s, in_vehicle, player, relation,
+                    );
                 }
             },
         }
@@ -4757,19 +7246,29 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
         p.ped_missing_since = None;
         if player_replica {
             if !model_swap::drive_pending_without_old(m, p, model, target, s, player, relation) {
-                let proof = Some((&mut p.player_spawn,p.look_preset));
-                drive_slot_with_player(m, &mut p.ped, None, model, target, s.heading, None,proof,false);
+                let proof = Some((&mut p.player_spawn, p.look_preset));
+                drive_slot_with_player(
+                    m, &mut p.ped, None, model, target, s.heading, None, proof, false,
+                );
             }
         } else {
             drive_npc_ped(m, p, model, target, s.heading);
             if let Slot::Have { guid, model: had } = p.ped
-                && (world::existence(m, guid) != Some(true) || world::model_of(m, guid) != Some(had)) {
+                && (world::existence(m, guid) != Some(true)
+                    || world::model_of(m, guid) != Some(had))
+            {
                 return;
             }
         }
     }
-    let Slot::Have {guid:ped, model:bound}=p.ped else {
-        if let EntityRef::Player(id) = entity { crate::ride::release_driver(m, id); }
+    let Slot::Have {
+        guid: ped,
+        model: bound,
+    } = p.ped
+    else {
+        if let EntityRef::Player(id) = entity {
+            crate::ride::release_driver(m, id);
+        }
         p.doing = "spawning";
         return;
     };
@@ -4795,18 +7294,30 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
         p.phone = None;
         p.phone_remade = 0;
     }
-    if !player_replica && bound != model { p.doing="waiting for changed ped model"; return; }
-    if matches!(entity, EntityRef::Object(_)) && NPC_BARE.load(std::sync::atomic::Ordering::Relaxed) {
+    if !player_replica && bound != model {
+        p.doing = "waiting for changed ped model";
+        return;
+    }
+    if matches!(entity, EntityRef::Object(_)) && NPC_BARE.load(std::sync::atomic::Ordering::Relaxed)
+    {
         p.doing = "bare";
         return;
     }
-    if bound == model && let Some(items) = p.look.as_deref() {
-        crate::timed(m, "dressing a puppet", || crate::outfit::dress(m, &mut p.dressed, ped, model, items, &p.look_variants));
+    if bound == model
+        && let Some(items) = p.look.as_deref()
+    {
+        crate::timed(m, "dressing a puppet", || {
+            crate::outfit::dress(m, &mut p.dressed, ped, model, items, &p.look_variants)
+        });
     }
     // Its player's health is theirs to keep (their game applies the hits):
     // here the puppet only carries the buffer.
     p.health = s.health;
-    let seated = if foot_sample(s) { game::in_any_vehicle(m, ped) } else { None };
+    let seated = if foot_sample(s) {
+        game::in_any_vehicle(m, ped)
+    } else {
+        None
+    };
     let on_foot = foot_tasks_allowed(s, seated);
     if !on_foot {
         // Forget the old task without clearing the new seat task.
@@ -4814,18 +7325,28 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
     }
     let occupant = (player_replica && in_vehicle).then_some(relation);
     if !fight(m, p, ped, s, !player_replica, on_foot, occupant) {
-        if let EntityRef::Player(id) = entity { crate::ride::release_driver(m, id); }
+        if let EntityRef::Player(id) = entity {
+            crate::ride::release_driver(m, id);
+        }
         p.air.reset_active(s.time);
         // Down or dead: the phone goes away at once, as on its player's screen.
         phone_on_copy(m, p, ped, None);
         // A locally lethal hit must be sent from this guid now, not a later replacement.
-        if p.hurt > 0 { struck(m, p, ped, entity); }
+        if p.hurt > 0 {
+            struck(m, p, ped, entity);
+        }
         return;
     }
     struck(m, p, ped, entity);
-    if player_replica && on_foot && let Some(me) = p.local_frame {
+    if player_replica
+        && on_foot
+        && let Some(me) = p.local_frame
+    {
         let now = Instant::now();
-        let local = p.fall.playing_grab(me, ped, now).then(|| p.fall.grabbed(me, ped, now));
+        let local = p
+            .fall
+            .playing_grab(me, ped, now)
+            .then(|| p.fall.grabbed(me, ped, now));
         p.fall.facing.finish(m, me, ped, s, local, contact.as_ref());
         if local.is_some() {
             p.fall.placement = Default::default();
@@ -4851,8 +7372,12 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
     p.fall.placement = Default::default();
     // Preserve this first sample until Contacts decides whether the loss
     // starts a new reaction. The next tick uses the normal contact window.
-    if player_replica && on_foot && p.owner_grounded_now && p.action.is_some()
-        && p.impact.is_some_and(|i| i.kind == ImpactKind::Melee && i.damage > 0 && !i.ragdoll)
+    if player_replica
+        && on_foot
+        && p.owner_grounded_now
+        && p.action.is_some()
+        && p.impact
+            .is_some_and(|i| i.kind == ImpactKind::Melee && i.damage > 0 && !i.ragdoll)
     {
         p.doing = "reacting";
         return;
@@ -4877,13 +7402,18 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
         p.friend_check = None;
     } else if bound == model {
         let now = Instant::now();
-        let previous = p.friend_check.filter(|(g,_,_)| *g == ped);
+        let previous = p.friend_check.filter(|(g, _, _)| *g == ped);
         let (_, start, last) = previous.unwrap_or((ped, now, now));
         let new_driver = repair_driver && now.duration_since(start) < Duration::from_secs(2);
-        if previous.is_none() || new_driver || now.duration_since(last) >= Duration::from_millis(300) {
+        if previous.is_none()
+            || new_driver
+            || now.duration_since(last) >= Duration::from_millis(300)
+        {
             p.friend_check = Some((ped, start, now));
             let mask = world::repair_friend(m, ped, relation);
-            if mask != 0 { crate::stats::event(format!("ev=ride_repaired mask={mask}")); }
+            if mask != 0 {
+                crate::stats::event(format!("ev=ride_repaired mask={mask}"));
+            }
         }
     }
     // A passenger rides in any puppet's or shared vehicle of its model
@@ -4897,37 +7427,76 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
     // If the sender supplied an exact network object, do not search by
     // proximity or create a private driver copy while that object streams in.
     let exact = if player_replica && in_vehicle && s.seat_parent != 0 {
-        let Some(host)=crate::objects::seat_vehicle(s.seat_parent) else {
-            p.doing="waiting for registered seat vehicle"; return;
+        let Some(host) = crate::objects::seat_vehicle(s.seat_parent) else {
+            p.doing = "waiting for registered seat vehicle";
+            return;
         };
-        if !hosts.iter().any(|h|h.shared && h.vehicle==host && h.model==s.vehicle)
-            || world::model_of(m,host)!=Some(s.vehicle) {
-            p.doing="waiting for verified seat vehicle"; return;
+        if !hosts
+            .iter()
+            .any(|h| h.shared && h.vehicle == host && h.model == s.vehicle)
+            || world::model_of(m, host) != Some(s.vehicle)
+        {
+            p.doing = "waiting for verified seat vehicle";
+            return;
         }
         Some(host)
-    } else { None };
+    } else {
+        None
+    };
     let ride = |h: &&Host| {
-        if let Some(host)=exact { return h.shared && h.vehicle==host && h.model==s.vehicle; }
+        if let Some(host) = exact {
+            return h.shared && h.vehicle == host && h.model == s.vehicle;
+        }
         if h.model != s.vehicle || !(passenger || h.shared) {
             return false;
         }
         let theirs = h.player == player;
         let kept = p.riding == Some(h.vehicle);
-        let reach = if kept || (h.shared && theirs) { RIDE_KEPT } else { RIDE_NEAR };
+        let reach = if kept || (h.shared && theirs) {
+            RIDE_KEPT
+        } else {
+            RIDE_NEAR
+        };
         game::coords(m, h.vehicle).is_some_and(|c| c.distance(target) < reach)
-            && (passenger || theirs || kept || world::ped_in_seat(m, h.vehicle, -1).is_none_or(|at| at == ped))
+            && (passenger
+                || theirs
+                || kept
+                || world::ped_in_seat(m, h.vehicle, -1).is_none_or(|at| at == ped))
     };
     if in_vehicle {
         p.walk.reset(m, Some(ped));
     }
-    let key=match entity {EntityRef::Player(id)=>VehicleKey::Player(id),EntityRef::Object(id)=>VehicleKey::Npc(id)};
-    if exact.is_none() && in_vehicle && pending_host && !hosts.iter().any(|h| p.riding==Some(h.vehicle) && ride(&h)){
-        key.diag(m,9);p.doing="waiting for shared vehicle";return
+    let key = match entity {
+        EntityRef::Player(id) => VehicleKey::Player(id),
+        EntityRef::Object(id) => VehicleKey::Npc(id),
+    };
+    if exact.is_none()
+        && in_vehicle
+        && pending_host
+        && !hosts
+            .iter()
+            .any(|h| p.riding == Some(h.vehicle) && ride(&h))
+    {
+        key.diag(m, 9);
+        p.doing = "waiting for shared vehicle";
+        return;
     }
-    let found=if !in_vehicle {None} else if let Some(kept)=hosts.iter().find(|h|p.riding==Some(h.vehicle) && ride(h)){Some(kept)}else{
-        match vehicle_binding::unique(hosts.iter().filter(ride)){
-            Choice::Wait=>None, Choice::Unique(host)=>Some(host),
-            Choice::Ambiguous=>{key.diag(m,8);p.doing="waiting for unambiguous host";return}
+    let found = if !in_vehicle {
+        None
+    } else if let Some(kept) = hosts
+        .iter()
+        .find(|h| p.riding == Some(h.vehicle) && ride(h))
+    {
+        Some(kept)
+    } else {
+        match vehicle_binding::unique(hosts.iter().filter(ride)) {
+            Choice::Wait => None,
+            Choice::Unique(host) => Some(host),
+            Choice::Ambiguous => {
+                key.diag(m, 8);
+                p.doing = "waiting for unambiguous host";
+                return;
+            }
         }
     };
     if in_vehicle && let Some(host) = found {
@@ -4944,18 +7513,29 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
         // Selecting the right object and being safe to board its current physical
         // replica are separate facts. Keep reporting its real residual while
         // the sole object motion writer catches up; never steer from here.
-        let residual=game::coords(m,host.vehicle).map(|c|c.distance(target)).filter(|d|d.is_finite());
-        p.error=residual.unwrap_or(-1.);
-        let check_due = p.seated_check.is_none_or(|at| at.elapsed() >= Duration::from_millis(if exact.is_some(){350}else{1000})) || p.riding != Some(host.vehicle) || p.last_ride_seat != Some(s.seat);
+        let residual = game::coords(m, host.vehicle)
+            .map(|c| c.distance(target))
+            .filter(|d| d.is_finite());
+        p.error = residual.unwrap_or(-1.);
+        let check_due = p.seated_check.is_none_or(|at| {
+            at.elapsed() >= Duration::from_millis(if exact.is_some() { 350 } else { 1000 })
+        }) || p.riding != Some(host.vehicle)
+            || p.last_ride_seat != Some(s.seat);
         if check_due {
             p.seated_check = Some(Instant::now());
             p.last_ride_seat = Some(s.seat);
             let seat = i32::from(s.seat);
-            if !(-1..world::MAX_PASSENGERS).contains(&seat) { return; }
+            if !(-1..world::MAX_PASSENGERS).contains(&seat) {
+                return;
+            }
             let observed = world::seat_occupant(m, host.vehicle, seat);
-            if fresh_owner && exact.is_some() && passenger && seat < world::passenger_seats(m, host.vehicle)
-                && can_reseat(residual,s.speed,p.last_rtt_ms)
-                && let Some(Some(other)) = observed && other != ped
+            if fresh_owner
+                && exact.is_some()
+                && passenger
+                && seat < world::passenger_seats(m, host.vehicle)
+                && can_reseat(residual, s.speed, p.last_rtt_ms)
+                && let Some(Some(other)) = observed
+                && other != ped
             {
                 crate::ride::make_room(m, host.vehicle, seat, other);
                 // Wait for an empty read on a later tick, even if a move was issued.
@@ -4963,18 +7543,26 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
             if observed == Some(Some(ped)) {
                 p.seat_fails = (Some(host.vehicle), 0);
                 hold_on(m, p, ped, host.vehicle);
-                p.ride_status="riding (seat verified)";
+                p.ride_status = "riding (seat verified)";
                 p.boarding = None;
                 p.seat_miss = None;
             } else {
                 let since = *p.seat_miss.get_or_insert_with(Instant::now);
-                if since.elapsed() > Duration::from_secs(4) && p.seat_said.is_none_or(|at| at.elapsed() > Duration::from_secs(20)) {
+                if since.elapsed() > Duration::from_secs(4)
+                    && p.seat_said
+                        .is_none_or(|at| at.elapsed() > Duration::from_secs(20))
+                {
                     p.seat_said = Some(Instant::now());
-                    let near=residual.unwrap_or(-1.);
+                    let near = residual.unwrap_or(-1.);
                     let now_in = world::vehicle_of(m, ped) == Some(host.vehicle);
                     crate::stats::event(format!(
                         "ev=seat_stuck seat={} in_car={} boarding={} speed={:.0} car_m={:.1} secs={:.0}",
-                        s.seat, u8::from(now_in), u8::from(p.boarding.is_some()), s.speed, near, since.elapsed().as_secs_f32()
+                        s.seat,
+                        u8::from(now_in),
+                        u8::from(p.boarding.is_some()),
+                        s.speed,
+                        near,
+                        since.elapsed().as_secs_f32()
                     ));
                 }
                 // Never force a remote ped into another occupant (including the local
@@ -4982,29 +7570,44 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
                 if !crate::ride::may_board(observed) {
                     p.boarding = None;
                     p.riding = Some(host.vehicle);
-                    p.ride_status="waiting for free verified seat";
-                    p.doing=p.ride_status;
+                    p.ride_status = "waiting for free verified seat";
+                    p.doing = p.ride_status;
                     return;
                 }
-                if exact.is_some() && !can_reseat(residual,s.speed,p.last_rtt_ms) {
-                    p.boarding=None;
-                    p.ride_status="waiting for host position";
-                    p.riding=Some(host.vehicle);
-                    p.doing=p.ride_status;
+                if exact.is_some() && !can_reseat(residual, s.speed, p.last_rtt_ms) {
+                    p.boarding = None;
+                    p.ride_status = "waiting for host position";
+                    p.riding = Some(host.vehicle);
+                    p.doing = p.ride_status;
                     return;
                 }
-                p.ride_status="boarding (seat unverified)";
+                p.ride_status = "boarding (seat unverified)";
                 // In by the door while the car stands; put in the seat if it
                 // moves off or the way in does not get there.
                 match p.boarding {
-                    Some((car, since)) if car == host.vehicle && since.elapsed() < if exact.is_some(){Duration::from_millis(650)}else{BOARD_FOR} && s.speed < 1.0 => {}
+                    Some((car, since))
+                        if car == host.vehicle
+                            && since.elapsed()
+                                < if exact.is_some() {
+                                    Duration::from_millis(650)
+                                } else {
+                                    BOARD_FOR
+                                }
+                            && s.speed < 1.0 => {}
                     None if s.speed < 1.0 => {
                         world::board(m, ped, host.vehicle, i32::from(s.seat));
                         p.boarding = Some((host.vehicle, Instant::now()));
                     }
                     _ => {
-                        if seat_or_keep_aboard(m, p, ped, host.vehicle, i32::from(s.seat), owner_falling(s)) {
-                            p.boarding=Some((host.vehicle,Instant::now()));
+                        if seat_or_keep_aboard(
+                            m,
+                            p,
+                            ped,
+                            host.vehicle,
+                            i32::from(s.seat),
+                            owner_falling(s),
+                        ) {
+                            p.boarding = Some((host.vehicle, Instant::now()));
                         }
                     }
                 }
@@ -5012,34 +7615,54 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
         }
         p.riding = Some(host.vehicle);
         let _ = host.player;
-        if let EntityRef::Player(id) = entity { crate::ride::sync_driver(m, id, ped, (!passenger).then_some(host.vehicle), relation); }
+        if let EntityRef::Player(id) = entity {
+            crate::ride::sync_driver(m, id, ped, (!passenger).then_some(host.vehicle), relation);
+        }
         keep_aboard(m, p, ped, host.vehicle);
         p.air.reset_active(s.time);
-        p.doing=p.ride_status;
+        p.doing = p.ride_status;
         return;
     }
     p.riding = None;
     p.boarding = None;
     if in_vehicle && passenger {
         let since = *p.seat_miss.get_or_insert_with(Instant::now);
-        if since.elapsed() > Duration::from_secs(3) && p.seat_said.is_none_or(|at| at.elapsed() > Duration::from_secs(20)) {
+        if since.elapsed() > Duration::from_secs(3)
+            && p.seat_said
+                .is_none_or(|at| at.elapsed() > Duration::from_secs(20))
+        {
             p.seat_said = Some(Instant::now());
-            crate::stats::event(format!("ev=no_host_car seat={} hosts={} speed={:.0} secs={:.0}", s.seat, hosts.len(), s.speed, since.elapsed().as_secs_f32()));
+            crate::stats::event(format!(
+                "ev=no_host_car seat={} hosts={} speed={:.0} secs={:.0}",
+                s.seat,
+                hosts.len(),
+                s.speed,
+                since.elapsed().as_secs_f32()
+            ));
         }
     } else {
         p.seat_miss = None;
     }
     if in_vehicle {
-        if vehicle_binding::without_host(s.seat,s.flags & flags::DRIVER !=0)==vehicle_binding::MissingHost::Wait {
-            key.diag(m,7);p.doing="waiting for vehicle host";return
+        if vehicle_binding::without_host(s.seat, s.flags & flags::DRIVER != 0)
+            == vehicle_binding::MissingHost::Wait
+        {
+            key.diag(m, 7);
+            p.doing = "waiting for vehicle host";
+            return;
         }
         // A copy wrecked here while its owner's is whole (a helicopter copy
         // that brushed wires burned on, 2026-12-12) cannot be mended: a dead
         // vehicle stays dead. It is retired and made again.
         if let Some(old) = p.vehicle.guid()
             && !crate::damage::wrecked(s)
-            && p.copy_renewed.is_none_or(|at| at.elapsed() > COPY_RENEW_EVERY)
-            && m.call(larp_mod_api::natives::IS_ENTITY_DEAD, &larp_mod_api::Args::new().guid(old)).is_some_and(|r| r.bool())
+            && p.copy_renewed
+                .is_none_or(|at| at.elapsed() > COPY_RENEW_EVERY)
+            && m.call(
+                larp_mod_api::natives::IS_ENTITY_DEAD,
+                &larp_mod_api::Args::new().guid(old),
+            )
+            .is_some_and(|r| r.bool())
         {
             p.copy_renewed = Some(Instant::now());
             crate::stats::event(format!("ev=copy_renewed model={:016x}", s.vehicle));
@@ -5068,22 +7691,40 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
             p.engine = None;
             p.lights.reset();
         }
-        drive_slot(m, &mut p.vehicle, Some(key), s.vehicle, target, s.heading, Some(ped), matches!(entity, EntityRef::Object(_)));
+        drive_slot(
+            m,
+            &mut p.vehicle,
+            Some(key),
+            s.vehicle,
+            target,
+            s.heading,
+            Some(ped),
+            matches!(entity, EntityRef::Object(_)),
+        );
         let Some(veh) = p.vehicle.guid() else {
             p.doing = "vehicle spawning";
             return;
         };
         // Off its seat, it is looked at four times as often: a rider thrown
         // off here waited a second or more while the bike went on empty.
-        let every = if p.seat_fails.0 == Some(veh) && p.seat_fails.1 > 0 { Duration::from_millis(250) } else { Duration::from_secs(1) };
+        let every = if p.seat_fails.0 == Some(veh) && p.seat_fails.1 > 0 {
+            Duration::from_millis(250)
+        } else {
+            Duration::from_secs(1)
+        };
         let check_due = p.seated_check.is_none_or(|at| at.elapsed() > every);
         if check_due {
             p.seated_check = Some(Instant::now());
             // A private replica can become locally occupied between snapshots.
             // Do not evict its driver or trust a failed seat lookup.
             match world::seat_occupant(m, veh, -1) {
-                Some(Some(at)) if at == ped => { p.seat_fails = (Some(veh), 0); hold_on(m, p, ped, veh); }
-                observed if crate::ride::may_board(observed) => { seat_or_keep_aboard(m, p, ped, veh, -1, owner_falling(s)); }
+                Some(Some(at)) if at == ped => {
+                    p.seat_fails = (Some(veh), 0);
+                    hold_on(m, p, ped, veh);
+                }
+                observed if crate::ride::may_board(observed) => {
+                    seat_or_keep_aboard(m, p, ped, veh, -1, owner_falling(s));
+                }
                 _ => {}
             }
         }
@@ -5091,15 +7732,40 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
             EntityRef::Object(id) => ("npc_copy", id),
             _ => ("player_copy", 0),
         };
-        steer_vehicle(m, None, p, veh, s, authority_parked, fresh_owner, false, source, object_id, Some((entity, player, if player_replica { crate::far_cars::Tier::Player } else { crate::far_cars::Tier::Traffic })), motion);
-        if let EntityRef::Player(id) = entity { crate::ride::sync_driver(m, id, ped, Some(veh), relation); }
+        steer_vehicle(
+            m,
+            None,
+            p,
+            veh,
+            s,
+            authority_parked,
+            fresh_owner,
+            false,
+            source,
+            object_id,
+            Some((
+                entity,
+                player,
+                if player_replica {
+                    crate::far_cars::Tier::Player
+                } else {
+                    crate::far_cars::Tier::Traffic
+                },
+            )),
+            motion,
+        );
+        if let EntityRef::Player(id) = entity {
+            crate::ride::sync_driver(m, id, ped, Some(veh), relation);
+        }
         keep_aboard(m, p, ped, veh);
         p.air.reset_active(s.time);
         // No phone on a copy in a vehicle (on foot only, for now).
         phone_on_copy(m, p, ped, None);
         return;
     }
-    if let EntityRef::Player(id) = entity { crate::ride::sync_driver(m, id, ped, None, relation); }
+    if let EntityRef::Player(id) = entity {
+        crate::ride::sync_driver(m, id, ped, None, relation);
+    }
     if p.vehicle.guid().is_none() && seated == Some(true) {
         // Was riding, now on foot: out where the player is.
         world::set_coords(m, ped, target);
@@ -5118,7 +7784,9 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
         return;
     }
     // Post-hit physics can strand a crouched owner before steering runs.
-    if player_replica && p.handback != Handback::Idle && recover_knockdown(m, p, ped, s) { return; }
+    if player_replica && p.handback != Handback::Idle && recover_knockdown(m, p, ped, s) {
+        return;
+    }
     if s.weapon != p.weapon && p.armed_at.is_none_or(|at| at.elapsed() >= ARM_EVERY) {
         p.armed_at = Some(Instant::now());
         if world::set_weapon(m, ped, s.weapon) {
@@ -5131,12 +7799,22 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
         // A player's copy: each state's shot once, as its copy reaches it.
         for (aim, weapon, seq) in std::mem::take(&mut p.shots) {
             if crate::pvplog::on() {
-                crate::pvplog::line("shot_play", &format!("id={id} seq={seq} tt={} since={} wpn={weapon:x}", s.time, p.shot_at.map_or(-1, |at| at.elapsed().as_millis() as i64)));
+                crate::pvplog::line(
+                    "shot_play",
+                    &format!(
+                        "id={id} seq={seq} tt={} since={} wpn={weapon:x}",
+                        s.time,
+                        p.shot_at.map_or(-1, |at| at.elapsed().as_millis() as i64)
+                    ),
+                );
             }
             p.shot_at = Some(Instant::now());
             world::shoot(m, ped, v3(aim), weapon);
         }
-    } else if s.flags & flags::SHOOTING != 0 && s.aim != [0.0; 3] && p.shot_at.is_none_or(|at| at.elapsed() >= SHOT_EVERY) {
+    } else if s.flags & flags::SHOOTING != 0
+        && s.aim != [0.0; 3]
+        && p.shot_at.is_none_or(|at| at.elapsed() >= SHOT_EVERY)
+    {
         p.shot_at = Some(Instant::now());
         world::shoot(m, ped, v3(s.aim), s.weapon);
     }
@@ -5151,7 +7829,9 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
         return;
     }
     p.ducked_at = None;
-    if matches!(entity, EntityRef::Object(_)) && !NPC_TASKS.load(std::sync::atomic::Ordering::Relaxed) {
+    if matches!(entity, EntityRef::Object(_))
+        && !NPC_TASKS.load(std::sync::atomic::Ordering::Relaxed)
+    {
         // Put along its path with no tasks of its own (it slides).
         if game::coords(m, ped).is_some_and(|c| c.distance(target) > 0.15) {
             world::set_coords(m, ped, target);
@@ -5184,14 +7864,28 @@ pub fn set_npc_tasks(on: bool) -> String {
 // incapacitation thresholds; a reserve keeps ordinary melee from killing it first.
 // Hit deltas use the measured before/after, never the reserve as player damage.
 fn replica_health(owner: i32, npc: bool) -> i32 {
-    if npc { owner } else { owner.saturating_add(256) }
+    if npc {
+        owner
+    } else {
+        owner.saturating_add(256)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Knockdown { Free, Wait, Repair }
+enum Knockdown {
+    Free,
+    Wait,
+    Repair,
+}
 
-fn knockdown_step(p: &mut Puppet, ped: Guid, s: &PlayerState, now: Instant,
-                  reacting: bool, ragdoll: impl FnOnce() -> bool) -> Knockdown {
+fn knockdown_step(
+    p: &mut Puppet,
+    ped: Guid,
+    s: &PlayerState,
+    now: Instant,
+    reacting: bool,
+    ragdoll: impl FnOnce() -> bool,
+) -> Knockdown {
     let after_hit = p.handback != Handback::Idle;
     let mismatch = if after_hit {
         p.owner_grounded_now && grounded_owner(s)
@@ -5211,9 +7905,15 @@ fn knockdown_step(p: &mut Puppet, ped: Guid, s: &PlayerState, now: Instant,
     }
     // Repeated hits delay retirement, not the start of the discrepancy.
     let (g, since) = *p.stale_knockdown.get_or_insert((ped, now));
-    if g != ped { p.stale_knockdown = Some((ped, now)); }
-    else if !reacting && knockdown_repair_due(now.saturating_duration_since(since),
-        p.knockdown_repair_at.map(|t| now.saturating_duration_since(t))) {
+    if g != ped {
+        p.stale_knockdown = Some((ped, now));
+    } else if !reacting
+        && knockdown_repair_due(
+            now.saturating_duration_since(since),
+            p.knockdown_repair_at
+                .map(|t| now.saturating_duration_since(t)),
+        )
+    {
         return Knockdown::Repair;
     }
     Knockdown::Wait
@@ -5224,7 +7924,7 @@ fn recover_knockdown(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState) -> boo
     let reacting = reaction(p, ped);
     match knockdown_step(p, ped, s, now, reacting, || world::is_ragdoll(m, ped)) {
         Knockdown::Free => return false,
-        Knockdown::Wait => {},
+        Knockdown::Wait => {}
         Knockdown::Repair => {
             // No immediate task clear on an active melee/ragdoll ped.
             p.dressed.clear_hat(m);
@@ -5237,7 +7937,10 @@ fn recover_knockdown(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState) -> boo
             p.stale_knockdown = None;
             p.knockdown_repair_at = Some(now);
             p.doing = "recovering remote knockdown";
-            crate::stats::event(format!("ev=player_knockdown_recovery hp={} speed={:.1}", s.health, s.speed));
+            crate::stats::event(format!(
+                "ev=player_knockdown_recovery hp={} speed={:.1}",
+                s.health, s.speed
+            ));
         }
     }
     true
@@ -5251,33 +7954,63 @@ fn post_hit_repair_requires_continuous_grounded_agreement() {
     for flags in [0, flags::AIMING, flags::CROUCHING, flags::WALKING] {
         let mut p = Puppet::new();
         p.handback = Handback::Returned(now);
-        let mut s = PlayerState { health: 100, flags, ..Default::default() };
+        let mut s = PlayerState {
+            health: 100,
+            flags,
+            ..Default::default()
+        };
         // Stale or down newest sample.
-        assert_eq!(knockdown_step(&mut p, ped, &s, now, false, || true), Knockdown::Free);
+        assert_eq!(
+            knockdown_step(&mut p, ped, &s, now, false, || true),
+            Knockdown::Free
+        );
         p.owner_grounded_now = true;
         s.flags |= flags::RAGDOLL;
-        assert_eq!(knockdown_step(&mut p, ped, &s, now, false, || true), Knockdown::Free);
+        assert_eq!(
+            knockdown_step(&mut p, ped, &s, now, false, || true),
+            Knockdown::Free
+        );
         s.flags &= !flags::RAGDOLL;
-        assert_eq!(knockdown_step(&mut p, ped, &s, now, false, || true), Knockdown::Wait);
+        assert_eq!(
+            knockdown_step(&mut p, ped, &s, now, false, || true),
+            Knockdown::Wait
+        );
         begin_melee(&mut p, later);
-        assert_eq!(knockdown_step(&mut p, ped, &s, later, true, || true), Knockdown::Wait);
-        assert_eq!(knockdown_step(&mut p, ped, &s, later, false, || true), Knockdown::Repair);
-        assert_eq!(knockdown_step(&mut p, ped, &s, later, false, || false), Knockdown::Free);
+        assert_eq!(
+            knockdown_step(&mut p, ped, &s, later, true, || true),
+            Knockdown::Wait
+        );
+        assert_eq!(
+            knockdown_step(&mut p, ped, &s, later, false, || true),
+            Knockdown::Repair
+        );
+        assert_eq!(
+            knockdown_step(&mut p, ped, &s, later, false, || false),
+            Knockdown::Free
+        );
         assert_eq!(p.stale_knockdown, None);
-        assert_eq!(knockdown_step(&mut p, ped, &s, later, false, || true), Knockdown::Wait);
+        assert_eq!(
+            knockdown_step(&mut p, ped, &s, later, false, || true),
+            Knockdown::Wait
+        );
     }
 }
 
 fn grounded_owner(s: &PlayerState) -> bool {
-    s.health > 0 && s.flags & flags::DEAD == 0 && foot_sample(s)
+    s.health > 0
+        && s.flags & flags::DEAD == 0
+        && foot_sample(s)
         && !player_airborne(s.flags, s.velocity[2])
 }
 
 // A vertical velocity sample alone should not interrupt an established
 // pair. Require grounded_owner for entry and stop on real activity changes.
 fn grab_on_foot(s: &PlayerState, age: Duration) -> bool {
-    age < Duration::from_millis(500) && s.health > 0 && foot_sample(s)
-        && s.flags & flags::DEAD == 0 && s.velocity[2].is_finite()
+    age < Duration::from_millis(500)
+        && s.health > 0
+        && foot_sample(s)
+        && s.flags & flags::DEAD == 0
+        && s.velocity[2].is_finite()
         && !player_airborne(s.flags, 0.)
 }
 
@@ -5300,8 +8033,14 @@ fn a_standing_hit_survives_vertical_jitter_without_starting_or_reviving_one() {
     let me = Guid { low: 1, high: 1 };
     let ped = Guid { low: 2, high: 1 };
     let mut p = Puppet::new();
-    let still = PlayerState { health: 200, ..Default::default() };
-    let bump = PlayerState { velocity: [0., 0., 1.], ..still };
+    let still = PlayerState {
+        health: 200,
+        ..Default::default()
+    };
+    let bump = PlayerState {
+        velocity: [0., 0., 1.],
+        ..still
+    };
     contact_state(&mut p, &still, Duration::ZERO);
     start_flinch(&mut p, me, ped, t);
     for (ms, s) in [(300, &still), (350, &bump), (400, &still)] {
@@ -5309,11 +8048,26 @@ fn a_standing_hit_survives_vertical_jitter_without_starting_or_reviving_one() {
         let age = Duration::from_millis(ms);
         assert_eq!(flinch_age(&p, me, ped, t + age), Some(age));
     }
-    for (flag, age) in [(flags::JUMPING, 0), (flags::RAGDOLL, 0), (flags::IN_VEHICLE, 0), (0, 500)] {
+    for (flag, age) in [
+        (flags::JUMPING, 0),
+        (flags::RAGDOLL, 0),
+        (flags::IN_VEHICLE, 0),
+        (0, 500),
+    ] {
         start_flinch(&mut p, me, ped, t);
-        contact_state(&mut p, &PlayerState { flags: flag, ..still }, Duration::from_millis(age));
+        contact_state(
+            &mut p,
+            &PlayerState {
+                flags: flag,
+                ..still
+            },
+            Duration::from_millis(age),
+        );
         contact_state(&mut p, &still, Duration::ZERO);
-        assert_eq!(flinch_age(&p, me, ped, t + Duration::from_millis(500)), None);
+        assert_eq!(
+            flinch_age(&p, me, ped, t + Duration::from_millis(500)),
+            None
+        );
     }
     contact_state(&mut p, &bump, Duration::ZERO);
     start_flinch(&mut p, me, ped, t);
@@ -5323,19 +8077,40 @@ fn a_standing_hit_survives_vertical_jitter_without_starting_or_reviving_one() {
 
 #[test]
 fn a_grip_can_survive_a_vertical_sample_but_not_a_jump_or_stale_owner() {
-    let mut s = PlayerState { health: 200, velocity: [0., 0., 1.], ..Default::default() };
+    let mut s = PlayerState {
+        health: 200,
+        velocity: [0., 0., 1.],
+        ..Default::default()
+    };
     assert!(!grounded_owner(&s));
     assert!(grab_on_foot(&s, Duration::ZERO));
     assert!(!grab_on_foot(&s, Duration::from_millis(500)));
-    for flag in [flags::JUMPING, flags::IN_AIR, flags::RAGDOLL, flags::DEAD, flags::IN_VEHICLE] {
+    for flag in [
+        flags::JUMPING,
+        flags::IN_AIR,
+        flags::RAGDOLL,
+        flags::DEAD,
+        flags::IN_VEHICLE,
+    ] {
         s.flags = flag;
         assert!(!grab_on_foot(&s, Duration::ZERO));
     }
 }
 
 fn owner_walking(s: &PlayerState) -> bool {
-    s.health > 0 && s.flags & (flags::DEAD | flags::RAGDOLL | flags::IN_VEHICLE | flags::JUMPING | flags::CLIMBING | flags::VAULTING | flags::IN_AIR) == 0
-        && s.vehicle == 0 && s.speed > 0.35 && s.velocity[2].abs() < 1.5
+    s.health > 0
+        && s.flags
+            & (flags::DEAD
+                | flags::RAGDOLL
+                | flags::IN_VEHICLE
+                | flags::JUMPING
+                | flags::CLIMBING
+                | flags::VAULTING
+                | flags::IN_AIR)
+            == 0
+        && s.vehicle == 0
+        && s.speed > 0.35
+        && s.velocity[2].abs() < 1.5
         && s.flags & (flags::WALKING | flags::RUNNING | flags::SPRINTING) != 0
 }
 
@@ -5344,7 +8119,11 @@ fn knockdown_repair_due(stuck: Duration, last: Option<Duration>) -> bool {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum FootMove { Lift, HardLift, Snap }
+enum FootMove {
+    Lift,
+    HardLift,
+    Snap,
+}
 
 fn foot_move_ready(refused: Option<Instant>, now: Instant) -> bool {
     refused.is_none_or(|at| now.saturating_duration_since(at) >= REFUSED_MOVE_RETRY)
@@ -5352,13 +8131,27 @@ fn foot_move_ready(refused: Option<Instant>, now: Instant) -> bool {
 
 // Only a completed correction consumes this tick. A waiting or refused
 // copy continues to the normal task safety checks.
-fn corrected_floor(p: &mut Puppet, now: Instant, target: Vector3, collision: impl FnOnce() -> bool, place: impl FnOnce() -> Option<()>) -> bool {
-    foot_move_ready(p.move_refused_at, now) && collision() && try_foot_move(p, FootMove::Lift, now, target, place)
+fn corrected_floor(
+    p: &mut Puppet,
+    now: Instant,
+    target: Vector3,
+    collision: impl FnOnce() -> bool,
+    place: impl FnOnce() -> Option<()>,
+) -> bool {
+    foot_move_ready(p.move_refused_at, now)
+        && collision()
+        && try_foot_move(p, FootMove::Lift, now, target, place)
 }
 
 // A refused move has a short, time-only backoff. The longer floor cooldown
 // requiring a changed target only applies after an accepted correction.
-fn try_foot_move(p: &mut Puppet, kind: FootMove, now: Instant, target: Vector3, place: impl FnOnce() -> Option<()>) -> bool {
+fn try_foot_move(
+    p: &mut Puppet,
+    kind: FootMove,
+    now: Instant,
+    target: Vector3,
+    place: impl FnOnce() -> Option<()>,
+) -> bool {
     if !foot_move_ready(p.move_refused_at, now) {
         return false;
     }
@@ -5374,13 +8167,28 @@ fn try_foot_move(p: &mut Puppet, kind: FootMove, now: Instant, target: Vector3, 
         p.sunk_since = None;
         p.doing = "corrected player floor";
     } else {
-        if kind == FootMove::HardLift { p.player_hard_floor_since = None; }
+        if kind == FootMove::HardLift {
+            p.player_hard_floor_since = None;
+        }
         p.snaps += 1;
         p.doing = "put in place";
     }
     if crate::pvplog::on() {
-        let kind = match kind { FootMove::Lift => "lift", FootMove::HardLift => "hard_lift", FootMove::Snap => "snap" };
-        crate::pvplog::line("snap", &format!("id={} kind={kind} to={:.2},{:.2},{:.2}", p.owner.map_or(-1, i64::from), target.x, target.y, target.z));
+        let kind = match kind {
+            FootMove::Lift => "lift",
+            FootMove::HardLift => "hard_lift",
+            FootMove::Snap => "snap",
+        };
+        crate::pvplog::line(
+            "snap",
+            &format!(
+                "id={} kind={kind} to={:.2},{:.2},{:.2}",
+                p.owner.map_or(-1, i64::from),
+                target.x,
+                target.y,
+                target.z
+            ),
+        );
     }
     true
 }
@@ -5390,8 +8198,13 @@ fn try_foot_move(p: &mut Puppet, kind: FootMove, now: Instant, target: Vector3, 
 /// show them unhurt.
 const REACT_LOCAL: Duration = Duration::from_millis(160);
 
-fn stumble_edge(last: &mut Option<(Guid, bool)>, ped: Guid, level: Option<bool>,
-                me: Option<Guid>, aim: Option<(Guid, Guid)>) -> bool {
+fn stumble_edge(
+    last: &mut Option<(Guid, bool)>,
+    ped: Guid,
+    level: Option<bool>,
+    me: Option<Guid>,
+    aim: Option<(Guid, Guid)>,
+) -> bool {
     let Some(active) = level else { return false };
     let before = last.replace((ped, active));
     active && before == Some((ped, false)) && me.is_some() && me.map(|g| (g, ped)) == aim
@@ -5410,7 +8223,13 @@ fn stumble_only_on_targeted_rise() {
     assert!(!stumble_edge(&mut last, b, None, None, None));
     assert!(!stumble_edge(&mut last, b, Some(true), Some(a), aim));
     assert!(!stumble_edge(&mut last, b, Some(false), Some(a), aim));
-    assert!(!stumble_edge(&mut last, c, Some(true), Some(a), Some((a, c))));
+    assert!(!stumble_edge(
+        &mut last,
+        c,
+        Some(true),
+        Some(a),
+        Some((a, c))
+    ));
     assert!(!stumble_edge(&mut last, c, Some(false), Some(a), aim));
     assert!(!stumble_edge(&mut last, c, Some(true), Some(a), aim));
     assert!(!stumble_edge(&mut last, b, Some(false), Some(a), aim));
@@ -5432,7 +8251,9 @@ impl Handback {
     }
 
     fn advance(&mut self, now: Instant, grounded: bool, active: bool) -> bool {
-        if *self != Self::Pending || !grounded || active { return false; }
+        if *self != Self::Pending || !grounded || active {
+            return false;
+        }
         *self = Self::Returned(now);
         true
     }
@@ -5440,17 +8261,22 @@ impl Handback {
 
 fn swing_owns_tasks(p: &Puppet, now: Instant) -> bool {
     // A retry waiting for its target isn't a running task.
-    p.swung_at.is_some_and(|at| now.saturating_duration_since(at) < SWING_HOLD)
+    p.swung_at
+        .is_some_and(|at| now.saturating_duration_since(at) < SWING_HOLD)
 }
 
 fn advance_melee(p: &mut Puppet, now: Instant, grounded: bool, active: bool) -> bool {
     let reclaim = p.handback.advance(now, grounded, active);
-    if reclaim { p.swung_at = None; }
+    if reclaim {
+        p.swung_at = None;
+    }
     reclaim
 }
 
 fn begin_melee(p: &mut Puppet, now: Instant) {
-    if p.handback == Handback::Pending || p.handback.guarding(now) { return; }
+    if p.handback == Handback::Pending || p.handback.guarding(now) {
+        return;
+    }
     p.handback = Handback::Pending;
     p.struck_at = Some(now);
     p.melee_reaction = true;
@@ -5460,18 +8286,34 @@ fn begin_melee(p: &mut Puppet, now: Instant) {
 fn reaction(p: &Puppet, ped: Guid) -> bool {
     if let Some(me) = p.local_frame
         && flinch_age(p, me, ped, Instant::now()).is_some_and(|age| p.fall.holding_flinch(age))
-    { return true; }
+    {
+        return true;
+    }
     let Some(hit) = p.struck_at else { return false };
     let enabled = p.owner.is_some() && crate::combat::reactions();
     if p.melee_reaction {
-        if enabled && p.fall.shove.holding(hit,Instant::now()) { return true; }
-        let theirs = enabled && p.owner.is_some_and(|id| crate::pose::sends(id,ped));
-        return hold_reaction(theirs, if theirs { p.fall.age(hit, Instant::now()) } else { hit.elapsed() });
+        if enabled && p.fall.shove.holding(hit, Instant::now()) {
+            return true;
+        }
+        let theirs = enabled && p.owner.is_some_and(|id| crate::pose::sends(id, ped));
+        return hold_reaction(
+            theirs,
+            if theirs {
+                p.fall.age(hit, Instant::now())
+            } else {
+                hit.elapsed()
+            },
+        );
     }
     let age = hit.elapsed();
     if enabled {
-        age < Duration::from_millis(300) && !p.owner.is_some_and(|id| crate::pose::posed(id, ped, Some(hit)))
-    } else { age < IMPACT_HOLD }
+        age < Duration::from_millis(300)
+            && !p
+                .owner
+                .is_some_and(|id| crate::pose::posed(id, ped, Some(hit)))
+    } else {
+        age < IMPACT_HOLD
+    }
 }
 
 fn hold_reaction(theirs: bool, age: Duration) -> bool {
@@ -5481,8 +8323,12 @@ fn hold_reaction(theirs: bool, age: Duration) -> bool {
 /// Whether player `id`'s copy is showing a hit of ours.
 // For an unconfirmed stumble the visual can still outlast the task.
 fn finish_hit(p: &mut Puppet, reacting: bool, now: Instant) {
-    if !reacting { p.struck_at = None; }
-    if p.hit_visual.is_some_and(|at| blend_hit(p.fall.age(at,now)) >= 1.) {
+    if !reacting {
+        p.struck_at = None;
+    }
+    if p.hit_visual
+        .is_some_and(|at| blend_hit(p.fall.age(at, now)) >= 1.)
+    {
         p.hit_visual = None;
     }
 }
@@ -5493,17 +8339,19 @@ fn visual_outlives_task() {
     p.hit_visual = Some(now);
     p.struck_at = Some(now);
     finish_hit(&mut p, false, now + Duration::from_millis(200));
-    assert_eq!(p.struck_at,None);
-    assert_eq!(p.hit_visual,Some(now));
+    assert_eq!(p.struck_at, None);
+    assert_eq!(p.hit_visual, Some(now));
     finish_hit(&mut p, false, now + Duration::from_millis(240));
-    assert_eq!(p.hit_visual,None);
+    assert_eq!(p.hit_visual, None);
 }
 fn blend_hit(age: Duration) -> f32 {
     (age.saturating_sub(REACT_LOCAL).as_secs_f32() / 0.080).min(1.)
 }
 pub(crate) fn hit_weight(id: u32, source: Instant) -> f32 {
     let mut all = puppets();
-    let Some(p) = all.by_player.get_mut(&id) else { return 1. };
+    let Some(p) = all.by_player.get_mut(&id) else {
+        return 1.;
+    };
     let now = Instant::now();
     if let Some((me, ped)) = p.local_frame.zip(p.ped.guid())
         && let Some(weight) = p.fall.grab_weight(me, ped, now)
@@ -5512,12 +8360,18 @@ pub(crate) fn hit_weight(id: u32, source: Instant) -> f32 {
     }
     if let Some((me, ped)) = p.local_frame.zip(p.ped.guid())
         && let Some(age) = flinch_age(p, me, ped, now)
-        && let Some(weight) = p.fall.blend_flinch(age, now.saturating_duration_since(source))
+        && let Some(weight) = p
+            .fall
+            .blend_flinch(age, now.saturating_duration_since(source))
     {
         return weight;
     }
-    if !crate::combat::reactions() { return 1. }
-    if !p.melee_reaction { return 1. }
+    if !crate::combat::reactions() {
+        return 1.;
+    }
+    if !p.melee_reaction {
+        return 1.;
+    }
     p.hit_visual.map_or(1., |at| blend_hit(p.fall.age(at, now)))
 }
 
@@ -5549,16 +8403,35 @@ fn targeted_shove_reclaims_even_with_legacy_retries_and_late_poses() {
     let me = Guid { low: 1, high: 1 };
     let ped = Guid { low: 2, high: 1 };
     let mut last = Some((ped, false));
-    assert!(stumble_edge(&mut last, ped, Some(true), Some(me), Some((me, ped))));
+    assert!(stumble_edge(
+        &mut last,
+        ped,
+        Some(true),
+        Some(me),
+        Some((me, ped))
+    ));
     begin_melee(&mut p, start);
     assert!(hold_reaction(false, REACT_LOCAL));
     assert!(!advance_melee(&mut p, start + REACT_LOCAL, true, true));
     let end = start + Duration::from_millis(300);
     assert!(!hold_reaction(true, end.duration_since(start)));
-    for (i, at) in [end, end + Duration::from_millis(100)].into_iter().enumerate() {
-        p.swing_queued = Some(PendingSwing { probe: None, body: Some(ped), target: None,
-            peer: Some(7), shown: false, nobody: false, at, tries: 0 });
-        if i == 0 { p.swung_at = Some(at); }
+    for (i, at) in [end, end + Duration::from_millis(100)]
+        .into_iter()
+        .enumerate()
+    {
+        p.swing_queued = Some(PendingSwing {
+            probe: None,
+            body: Some(ped),
+            target: None,
+            peer: Some(7),
+            shown: false,
+            nobody: false,
+            at,
+            tries: 0,
+        });
+        if i == 0 {
+            p.swung_at = Some(at);
+        }
         assert_eq!(advance_melee(&mut p, at, true, false), i == 0);
         assert!(p.swing_queued.is_some_and(|q| q.valid(ped, at)));
         assert!(!swing_owns_tasks(&p, at));
@@ -5572,9 +8445,18 @@ fn targeted_shove_reclaims_even_with_legacy_retries_and_late_poses() {
 fn handback_waits_for_owner_recovery_not_for_walking() {
     let now = Instant::now();
     for flags in [0, flags::AIMING, flags::WALKING] {
-        let mut s = PlayerState { health: 100, flags, ..Default::default() };
+        let mut s = PlayerState {
+            health: 100,
+            flags,
+            ..Default::default()
+        };
         let mut h = Handback::Pending;
-        for bit in [flags::RAGDOLL, flags::IN_AIR, flags::IN_VEHICLE, flags::DEAD] {
+        for bit in [
+            flags::RAGDOLL,
+            flags::IN_AIR,
+            flags::IN_VEHICLE,
+            flags::DEAD,
+        ] {
             s.flags |= bit;
             assert!(!h.advance(now, grounded_owner(&s), false));
             s.flags &= !bit;
@@ -5588,9 +8470,9 @@ fn handback_waits_for_owner_recovery_not_for_walking() {
 #[test]
 fn a_copy_shows_a_hit_until_its_player_can_have_answered_it() {
     assert!(hold_reaction(true, Duration::from_millis(159)));
-    assert_eq!(blend_hit(REACT_LOCAL),0.);
-    assert_eq!(blend_hit(Duration::from_millis(200)),0.5);
-    assert_eq!(blend_hit(Duration::from_millis(240)),1.);
+    assert_eq!(blend_hit(REACT_LOCAL), 0.);
+    assert_eq!(blend_hit(Duration::from_millis(200)), 0.5);
+    assert_eq!(blend_hit(Duration::from_millis(240)), 1.);
     assert!(!hold_reaction(true, REACT_LOCAL));
     assert!(hold_reaction(false, Duration::from_millis(1199)));
     assert!(!hold_reaction(false, IMPACT_HOLD));
@@ -5598,10 +8480,18 @@ fn a_copy_shows_a_hit_until_its_player_can_have_answered_it() {
 
 // Aiming and crouching can both skip the end of steering indefinitely.
 // Expire the guard before deciding on events AND observing a stumble.
-fn fight_reactions(p: &mut Puppet, now: Instant, near: bool, ped: Guid, me: Option<Guid>,
-    set_blocked: impl FnOnce(bool), sample_melee: impl FnOnce() -> Option<bool>,
+fn fight_reactions(
+    p: &mut Puppet,
+    now: Instant,
+    near: bool,
+    ped: Guid,
+    me: Option<Guid>,
+    set_blocked: impl FnOnce(bool),
+    sample_melee: impl FnOnce() -> Option<bool>,
 ) -> (bool, bool) {
-    if p.fought_at.is_some_and(|at| now.saturating_duration_since(at) >= HOLD_AFTER_FIGHT) {
+    if p.fought_at
+        .is_some_and(|at| now.saturating_duration_since(at) >= HOLD_AFTER_FIGHT)
+    {
         p.fought_at = None;
     }
     let near = near && !p.handback.guarding(now) && p.fought_at.is_none();
@@ -5636,10 +8526,17 @@ struct FootWaits {
 
 impl FootWaits {
     fn begin(p: &mut Puppet) -> Self {
-        Self { obstacle: p.caught_since.take(), left: p.left_since.take() }
+        Self {
+            obstacle: p.caught_since.take(),
+            left: p.left_since.take(),
+        }
     }
 
-    fn after_air_drive(self, p: &mut Puppet, outcome: crate::takeoff::AirDriveOutcome) -> Option<Self> {
+    fn after_air_drive(
+        self,
+        p: &mut Puppet,
+        outcome: crate::takeoff::AirDriveOutcome,
+    ) -> Option<Self> {
         if let crate::takeoff::AirDriveOutcome::Hold(doing) = outcome {
             p.doing = doing;
             return None;
@@ -5659,7 +8556,8 @@ fn swing_holds_interrupt_an_obstacle_wait_before_the_first_free_tick() {
     let t = Instant::now();
     let mut p = Puppet::new();
     let mut tick = |elapsed, outcome| {
-        FootWaits::begin(&mut p).after_air_drive(&mut p, outcome)
+        FootWaits::begin(&mut p)
+            .after_air_drive(&mut p, outcome)
             .is_some_and(|waits| waits.obstacle_due(&mut p, t + elapsed, 3.0, true))
     };
     assert!(!tick(Duration::ZERO, Continue));
@@ -5684,8 +8582,15 @@ fn a_nearby_player_can_take_a_hit_without_enabling_local_ai() {
             p.aim = Some((me, ped));
             p.action = Some(1);
         }
-        let result = fight_reactions(&mut p, now, true, ped, Some(me),
-            |blocked| changes.push(blocked), || Some(hit));
+        let result = fight_reactions(
+            &mut p,
+            now,
+            true,
+            ped,
+            Some(me),
+            |blocked| changes.push(blocked),
+            || Some(hit),
+        );
         assert_eq!(result, (true, hit));
     }
     assert!(changes.is_empty());
@@ -5702,7 +8607,13 @@ fn fight_event_guard_expires_even_if_every_step_aims_or_crouches() {
     for flags in [flags::CROUCHING, flags::AIMING] {
         let mut p = Puppet::new();
         p.fought_at = Some(t);
-        let s = PlayerState { flags, health: 200, weapon: 7, aim: [1.; 3], ..Default::default() };
+        let s = PlayerState {
+            flags,
+            health: 200,
+            weapon: 7,
+            aim: [1.; 3],
+            ..Default::default()
+        };
         let me = Guid { low: 1, high: 0 };
         let ped = Guid { low: 2, high: 0 };
         p.aim = Some((me, ped));
@@ -5710,13 +8621,24 @@ fn fight_event_guard_expires_even_if_every_step_aims_or_crouches() {
         let mut sampled = 0;
         for elapsed in [0, 500, 1499, 1500, 2000] {
             let now = t + Duration::from_millis(elapsed);
-            let result = fight_reactions(&mut p, now, true, ped, Some(me),
+            let result = fight_reactions(
+                &mut p,
+                now,
+                true,
+                ped,
+                Some(me),
                 |block| blocked.push(block),
-                || { sampled += 1; Some(elapsed == 2000) });
+                || {
+                    sampled += 1;
+                    Some(elapsed == 2000)
+                },
+            );
             assert_eq!(result, (elapsed >= 1500, elapsed == 2000));
             // Ignore the normal end of steering just like step's crouch
             // or steer_on_foot's successful aiming branch.
-            if crouch_requested(&s) { continue; }
+            if crouch_requested(&s) {
+                continue;
+            }
             assert!(weapon_up(&mut p.aim_kept, &s, now).is_some());
         }
         assert_eq!(blocked, [false]);
@@ -5725,8 +8647,17 @@ fn fight_event_guard_expires_even_if_every_step_aims_or_crouches() {
     }
 }
 
-fn steer_on_foot(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, player_replica: bool, waits: FootWaits) {
-    let Some(at) = game::coords(m, ped) else { return };
+fn steer_on_foot(
+    m: &Mod,
+    p: &mut Puppet,
+    ped: Guid,
+    s: &PlayerState,
+    player_replica: bool,
+    waits: FootWaits,
+) {
+    let Some(at) = game::coords(m, ped) else {
+        return;
+    };
     let target = v3(s.pos);
     let error = at.distance(target);
     p.note(error);
@@ -5740,7 +8671,9 @@ fn steer_on_foot(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, player_rep
     let reacting = reaction(p, ped);
     let airborne_task = p.air.is_active();
     let now = Instant::now();
-    if player_replica && p.handback == Handback::Idle && recover_knockdown(m, p, ped, s) { return; }
+    if player_replica && p.handback == Handback::Idle && recover_knockdown(m, p, ped, s) {
+        return;
+    }
     let grounded = !player_airborne(s.flags, s.velocity[2]) && !airborne_task && !reacting;
     let stable = climb_delta.is_some_and(|delta| delta <= 0.05);
     if error <= snap || sunk <= 0.75 || !grounded || !stable {
@@ -5753,9 +8686,16 @@ fn steer_on_foot(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, player_rep
         let since = *p.sunk_since.get_or_insert(now);
         if player_floor_retry_ready(p.player_floor_attempt, now, target)
             && now.saturating_duration_since(since) > Duration::from_millis(350)
-            && corrected_floor(p, now, target,
-                || larp_mod_api::script::entity::has_collision_loaded_around_entity(m, ped) == Some(true),
-                || world::set_coords(m, ped, target))
+            && corrected_floor(
+                p,
+                now,
+                target,
+                || {
+                    larp_mod_api::script::entity::has_collision_loaded_around_entity(m, ped)
+                        == Some(true)
+                },
+                || world::set_coords(m, ped, target),
+            )
         {
             p.walk.reset(m, Some(ped));
             return;
@@ -5775,19 +8715,39 @@ fn steer_on_foot(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, player_rep
     // and none of that is its owner's: they are on their feet and walk on.
     // It cannot follow, so it is put with them. (An owner who fell too is not
     // on their feet, and the copy lies where it is.)
-    let owner_up = player_replica && s.health > 0 && !player_airborne(s.flags, s.velocity[2])
-        && !airborne_task && !swinging && sunk.abs() <= 0.75 && since.elapsed() >= FRESH;
-    let left = owner_up && flat_error > CAUGHT_M && !world::is_dead(m, ped)
+    let owner_up = player_replica
+        && s.health > 0
+        && !player_airborne(s.flags, s.velocity[2])
+        && !airborne_task
+        && !swinging
+        && sunk.abs() <= 0.75
+        && since.elapsed() >= FRESH;
+    let left = owner_up
+        && flat_error > CAUGHT_M
+        && !world::is_dead(m, ped)
         && (reacting || world::is_ragdoll(m, ped) || world::getting_up(m, ped));
     p.left_since = waits.left;
     if caught(&mut p.left_since, now, flat_error, left, LEFT_FOR) {
-        let body = if crate::pvplog::on() { world::body(m, ped) } else { "" };
-        if try_foot_move(p, FootMove::Snap, now, target, || world::set_coords(m, ped, target)) {
+        let body = if crate::pvplog::on() {
+            world::body(m, ped)
+        } else {
+            ""
+        };
+        if try_foot_move(p, FootMove::Snap, now, target, || {
+            world::set_coords(m, ped, target)
+        }) {
             world::set_heading(m, ped, s.heading);
             p.walk.reset(m, Some(ped));
             p.left_since = None;
             if crate::pvplog::on() {
-                crate::pvplog::line("left", &format!("id={} flat={flat_error:.2} react={} body={body}", p.owner.map_or(-1, i64::from), u8::from(reacting)));
+                crate::pvplog::line(
+                    "left",
+                    &format!(
+                        "id={} flat={flat_error:.2} react={} body={body}",
+                        p.owner.map_or(-1, i64::from),
+                        u8::from(reacting)
+                    ),
+                );
             }
             return;
         }
@@ -5806,7 +8766,9 @@ fn steer_on_foot(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, player_rep
         snap,
         reacting,
         swinging,
-        p.owner.is_some_and(|id| s.flags & flags::RAGDOLL != 0 && crate::pose::assignment(id,ped,None) != Some(false)),
+        p.owner.is_some_and(|id| {
+            s.flags & flags::RAGDOLL != 0 && crate::pose::assignment(id, ped, None) != Some(false)
+        }),
         since.elapsed() >= FRESH,
         &mut p.aiming,
         &mut walk_order,
@@ -5815,7 +8777,9 @@ fn steer_on_foot(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, player_rep
     if walk_order.is_none() {
         p.walk.reset(m, Some(ped));
     }
-    let Some(waits) = waits.after_air_drive(p, outcome) else { return };
+    let Some(waits) = waits.after_air_drive(p, outcome) else {
+        return;
+    };
     // A refused lift or snap must not starve guarded walking and aiming.
     if error > snap && foot_move_ready(p.move_refused_at, now) {
         let mut kind = FootMove::Snap;
@@ -5830,7 +8794,8 @@ fn steer_on_foot(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, player_rep
                 let since = *p.player_hard_floor_since.get_or_insert(now);
                 if now.saturating_duration_since(since) < wait
                     || !player_floor_retry_ready(p.player_floor_attempt, now, target)
-                    || larp_mod_api::script::entity::has_collision_loaded_around_entity(m, ped) != Some(true)
+                    || larp_mod_api::script::entity::has_collision_loaded_around_entity(m, ped)
+                        != Some(true)
                 {
                     p.doing = "waiting for player collision";
                     p.walk.clear_boost(m, ped);
@@ -5858,7 +8823,9 @@ fn steer_on_foot(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, player_rep
     }
     let free = player_replica && grounded && !swinging && sunk.abs() <= 0.75;
     if waits.obstacle_due(p, now, flat_error, free)
-        && try_foot_move(p, FootMove::Snap, now, target, || world::set_coords(m, ped, target))
+        && try_foot_move(p, FootMove::Snap, now, target, || {
+            world::set_coords(m, ped, target)
+        })
     {
         world::set_heading(m, ped, s.heading);
         p.walk.reset(m, Some(ped));
@@ -5871,21 +8838,46 @@ fn steer_on_foot(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, player_rep
         } else if s.flags & flags::RUNNING != 0 {
             2.0
         } else if s.flags & flags::WALKING != 0 || s.speed > 0.3 {
-            if s.speed > 5.5 { 3.0 } else if s.speed > 2.6 { 2.0 } else { 1.0 }
+            if s.speed > 5.5 {
+                3.0
+            } else if s.speed > 2.6 {
+                2.0
+            } else {
+                1.0
+            }
         } else {
             0.0
         };
         let aim = v3(aim);
-        let lead = if pace > 0.0 { (s.speed * 0.75).max(1.5) } else { 0.0 };
+        let lead = if pace > 0.0 {
+            (s.speed * 0.75).max(1.5)
+        } else {
+            0.0
+        };
         let up = if pace > 0.0 { 0.0 } else { world::STAND };
         let [dx, dy] = travel_lead(s.velocity, lead);
         let to = Vector3::new(target.x + dx, target.y + dy, target.z + up);
         let due = p.aiming.is_none_or(|(at, was, was_pace)| {
-            let moved = was.distance(aim) > AIM_MOVED || was_pace != pace || (pace > 0.0 && at.elapsed() >= RETASK);
-            moved && (at.elapsed() >= AIM_EVERY || (was.distance(aim) > 30.0 && at.elapsed() >= AIM_EVERY / 2)) || at.elapsed() >= AIM_AGAIN || error > 1.5 && at.elapsed() >= RETASK / 2
+            let moved = was.distance(aim) > AIM_MOVED
+                || was_pace != pace
+                || (pace > 0.0 && at.elapsed() >= RETASK);
+            moved
+                && (at.elapsed() >= AIM_EVERY
+                    || (was.distance(aim) > 30.0 && at.elapsed() >= AIM_EVERY / 2))
+                || at.elapsed() >= AIM_AGAIN
+                || error > 1.5 && at.elapsed() >= RETASK / 2
         });
         if due {
-            if world::go_aiming(m, ped, to, aim, pace.max(1.0), if pace > 0.0 { 0.25 } else { 0.0 }).is_some() {
+            if world::go_aiming(
+                m,
+                ped,
+                to,
+                aim,
+                pace.max(1.0),
+                if pace > 0.0 { 0.25 } else { 0.0 },
+            )
+            .is_some()
+            {
                 p.aiming = Some((Instant::now(), aim, pace));
                 p.walk.clear_boost(m, ped);
                 p.walk.forget();
@@ -5910,13 +8902,25 @@ fn steer_on_foot(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, player_rep
     // facing win.
     // It goes on for a few seconds after the game says the fight is over (it
     // still circled and turned, 2026-12-15), so the hold outlasts it.
-    let watched = p.fight_cleared_at.is_some_and(|at| now.saturating_duration_since(at) < FIGHT_CLEAR_EVERY)
-        || p.handback != Handback::Idle || p.fought_at.is_some();
+    let watched = p
+        .fight_cleared_at
+        .is_some_and(|at| now.saturating_duration_since(at) < FIGHT_CLEAR_EVERY)
+        || p.handback != Handback::Idle
+        || p.fought_at.is_some();
     if player_replica && watched && !reacting && world::in_combat(m, ped) {
         p.fought_at = Some(now);
     }
     let hold = player_replica && !swinging && !reacting && p.fought_at.is_some();
-    p.doing = crate::walk::steer(m, &mut p.walk, ped, at, s, player_replica, foot_move_ready(p.move_refused_at, now), hold);
+    p.doing = crate::walk::steer(
+        m,
+        &mut p.walk,
+        ped,
+        at,
+        s,
+        player_replica,
+        foot_move_ready(p.move_refused_at, now),
+        hold,
+    );
 }
 
 #[path = "puppet_facing.rs"]
@@ -5929,7 +8933,9 @@ use facing::travel_lead;
 /// driver never saw falls far behind.
 fn someone_at(m: &Mod, at: Vector3, radius: f32, driver: Option<Guid>) -> bool {
     let on_foot = |g: Guid| Some(g) != driver && !game::in_any_vehicle(m, g).unwrap_or(false);
-    let player = game::player_ped(m).filter(|p| on_foot(*p)).and_then(|p| game::coords(m, p));
+    let player = game::player_ped(m)
+        .filter(|p| on_foot(*p))
+        .and_then(|p| game::coords(m, p));
     let near = |c: Vector3| {
         let (dx, dy, dz) = (c.x - at.x, c.y - at.y, c.z - at.z);
         dx * dx + dy * dy <= radius * radius && dz.abs() < 3.0
@@ -5953,7 +8959,12 @@ fn someone_ahead(m: &Mod, v: Vector3, at: Vector3, driver: Option<Guid>) -> bool
     let steps = (reach / 2.0).ceil() as i32;
     (0..=steps).any(|i| {
         let d = 3.5 + reach * i as f32 / steps as f32;
-        someone_at(m, Vector3::new(at.x + dx * d, at.y + dy * d, at.z), 2.0, driver)
+        someone_at(
+            m,
+            Vector3::new(at.x + dx * d, at.y + dy * d, at.z),
+            2.0,
+            driver,
+        )
     })
 }
 
@@ -5975,7 +8986,13 @@ fn wheel_angle(kept: &mut Option<(f32, Instant, f32)>, s: &PlayerState, now: Ins
     let turn = ((s.heading - heading + 540.0) % 360.0) - 180.0;
     let (sin, cos) = s.heading.to_radians().sin_cos();
     let forward = -sin * s.velocity[0] + cos * s.velocity[1];
-    let want = if forward.abs() > 1.0 { (WHEELBASE * turn.to_radians() / dt / forward).atan().clamp(-0.6, 0.6) } else { 0.0 };
+    let want = if forward.abs() > 1.0 {
+        (WHEELBASE * turn.to_radians() / dt / forward)
+            .atan()
+            .clamp(-0.6, 0.6)
+    } else {
+        0.0
+    };
     let angle = angle + (want - angle) * 0.5;
     *kept = Some((s.heading, now, angle));
     angle
@@ -6018,7 +9035,11 @@ fn owner_yaw_rate(kept: &mut Option<(f32, Instant, f32)>, heading: f32, now: Ins
         return rate;
     }
     // Over a long gap (a pause, a teleport) there is no rate to speak of.
-    let seen = if dt > 0.5 { 0.0 } else { (((heading - last + 540.0) % 360.0) - 180.0).to_radians() / dt };
+    let seen = if dt > 0.5 {
+        0.0
+    } else {
+        (((heading - last + 540.0) % 360.0) - 180.0).to_radians() / dt
+    };
     let rate = rate + (seen - rate) * 0.5;
     *kept = Some((heading, now, rate));
     rate
@@ -6043,59 +9064,99 @@ fn vehicle_turn(turn: f32, dt: f32) -> f32 {
 fn spawn_site_clear(at: Vector3, read: Option<Option<Option<Vector3>>>) -> bool {
     match read {
         Some(None) => true,
-        Some(Some(Some(car))) => (car.z - at.z).abs() > 1.5
-            || (car.x - at.x).hypot(car.y - at.y) > 1.8,
+        Some(Some(Some(car))) => {
+            (car.z - at.z).abs() > 1.5 || (car.x - at.x).hypot(car.y - at.y) > 1.8
+        }
         None | Some(Some(None)) => false,
     }
 }
 
 /// Use actual owner snapshots, not the predicted speed which reaches zero
 /// when packets go missing. Accept the slower parked-object heartbeat.
-fn latest_motion(history: &VecDeque<(PlayerState, Instant)>, s: &PlayerState, now: Instant) -> Option<Instant> {
+fn latest_motion(
+    history: &VecDeque<(PlayerState, Instant)>,
+    s: &PlayerState,
+    now: Instant,
+) -> Option<Instant> {
     let (latest, rx) = history.back()?;
-    (owner_fresh(history, now) && latest.vehicle == s.vehicle && latest.speed.is_finite()
-        && latest.speed.abs() > 0.5).then_some(*rx)
+    (owner_fresh(history, now)
+        && latest.vehicle == s.vehicle
+        && latest.speed.is_finite()
+        && latest.speed.abs() > 0.5)
+        .then_some(*rx)
 }
 
 #[test]
 fn collision_motion_uses_the_fresh_packet_not_the_prediction() {
     let now = Instant::now();
-    let s = PlayerState { vehicle: 7, speed: 10., ..Default::default() };
-    for (v, speed, age, moving) in [(7, 0.5, 0, false), (7, 0.51, 250, true),
-        (7, 10., 251, false), (8, 10., 0, false), (7, f32::NAN, 0, false)] {
-        let h = VecDeque::from([(PlayerState { vehicle: v, speed, ..s }, now)]);
-        assert_eq!(latest_motion(&h, &s, now + Duration::from_millis(age)).is_some(), moving);
+    let s = PlayerState {
+        vehicle: 7,
+        speed: 10.,
+        ..Default::default()
+    };
+    for (v, speed, age, moving) in [
+        (7, 0.5, 0, false),
+        (7, 0.51, 250, true),
+        (7, 10., 251, false),
+        (8, 10., 0, false),
+        (7, f32::NAN, 0, false),
+    ] {
+        let h = VecDeque::from([(
+            PlayerState {
+                vehicle: v,
+                speed,
+                ..s
+            },
+            now,
+        )]);
+        assert_eq!(
+            latest_motion(&h, &s, now + Duration::from_millis(age)).is_some(),
+            moving
+        );
     }
 }
 
 fn owner_fresh(history: &VecDeque<(PlayerState, Instant)>, now: Instant) -> bool {
-    history.back().is_some_and(|(_, rx)| now.saturating_duration_since(*rx) <= Duration::from_millis(250))
+    history
+        .back()
+        .is_some_and(|(_, rx)| now.saturating_duration_since(*rx) <= Duration::from_millis(250))
 }
 fn confirmed_stationary(history: &VecDeque<(PlayerState, Instant)>, now: Instant) -> bool {
     let mut last = history.iter().rev();
-    let (Some((latest, rx)), Some((before, prev_rx))) = (last.next(), last.next()) else { return false; };
+    let (Some((latest, rx)), Some((before, prev_rx))) = (last.next(), last.next()) else {
+        return false;
+    };
     let delta = rx.saturating_duration_since(*prev_rx);
     now.saturating_duration_since(*rx) <= Duration::from_millis(1250)
         && (Duration::from_millis(20)..=Duration::from_millis(1250)).contains(&delta)
-        && latest.vehicle != 0 && before.vehicle == latest.vehicle && before.seat == latest.seat
-        && latest.speed.abs() < 1.0 && before.speed.abs() < 1.0
-        && latest.velocity.iter().chain(before.velocity.iter()).all(|v| v.abs() < 1.0)
+        && latest.vehicle != 0
+        && before.vehicle == latest.vehicle
+        && before.seat == latest.seat
+        && latest.speed.abs() < 1.0
+        && before.speed.abs() < 1.0
+        && latest
+            .velocity
+            .iter()
+            .chain(before.velocity.iter())
+            .all(|v| v.abs() < 1.0)
         && v3(latest.pos).distance(v3(before.pos)) < 1.0
 }
 
-fn can_reseat(residual:Option<f32>,speed:f32,rtt_ms:f32)->bool {
+fn can_reseat(residual: Option<f32>, speed: f32, rtt_ms: f32) -> bool {
     // Account for a bounded fraction of travel over the link. Do not let high
     // RTT, a corrupt speed report or a match on model authorize distant entry.
-    let reach=RIDE_NEAR+(speed.abs().min(70.)*(0.5*rtt_ms/1000.).clamp(0.,0.20)).min(8.);
-    residual.is_some_and(|d|d.is_finite() && (0.0..=reach).contains(&d))
+    let reach = RIDE_NEAR + (speed.abs().min(70.) * (0.5 * rtt_ms / 1000.).clamp(0., 0.20)).min(8.);
+    residual.is_some_and(|d| d.is_finite() && (0.0..=reach).contains(&d))
 }
 #[cfg(test)]
 #[test]
 fn never_issue_seat_command_to_displaced_or_unreadable_host() {
-    assert!(can_reseat(Some(0.3),0.,250.));
-    assert!(can_reseat(Some(13.),45.,300.));
-    assert!(can_reseat(Some(RIDE_NEAR),0.,0.));
-    for miss in [Some(34.7),Some(314.),None,Some(f32::NAN),Some(-1.)]{assert!(!can_reseat(miss,70.,1800.));}
+    assert!(can_reseat(Some(0.3), 0., 250.));
+    assert!(can_reseat(Some(13.), 45., 300.));
+    assert!(can_reseat(Some(RIDE_NEAR), 0., 0.));
+    for miss in [Some(34.7), Some(314.), None, Some(f32::NAN), Some(-1.)] {
+        assert!(!can_reseat(miss, 70., 1800.));
+    }
 }
 
 /// The vertical speed written to a copy that keeps its own (`local`, read
@@ -6122,15 +9183,29 @@ const DESYNC_M: f32 = 12.0;
 /// fresh word of where: a player's car (a race's, a friend's passing by),
 /// not the street's traffic, a parked car, or one we ride in (which has
 /// its own rule).
-fn watched_drive(local_rider: bool, source: &str, tier: Option<crate::far_cars::Tier>, fresh_owner: bool) -> bool {
+fn watched_drive(
+    local_rider: bool,
+    source: &str,
+    tier: Option<crate::far_cars::Tier>,
+    fresh_owner: bool,
+) -> bool {
     !local_rider && fresh_owner && source == "shared" && tier == Some(crate::far_cars::Tier::Driven)
 }
 
 /// Whether a car copy `far` metres off, for `for_` so far, is put on its
 /// owner's place: only one a player rides in or a player's own car
 /// (`eligible`), after a second, and not again within the cooldown.
-fn desync_due(far: f32, speed: f32, for_: Option<Duration>, eligible: bool, cooldown: bool) -> bool {
-    eligible && cooldown && far > desync_limit(speed) && for_.is_some_and(|d| d >= Duration::from_secs(1))
+fn desync_due(
+    far: f32,
+    speed: f32,
+    for_: Option<Duration>,
+    eligible: bool,
+    cooldown: bool,
+) -> bool {
+    eligible
+        && cooldown
+        && far > desync_limit(speed)
+        && for_.is_some_and(|d| d >= Duration::from_secs(1))
 }
 
 /// How far (m) a copy may be off before it is put on its owner's place:
@@ -6182,16 +9257,32 @@ enum GlideStep {
 /// What the copy `car` gets this tick, given its owner's speed and the
 /// speed it read back (`taken`, none when unreadable). A copy that reads
 /// at least half its owner's speed after an ask is let go.
-fn glide_state(g: &mut Glide, car: Guid, owner: f32, taken: Option<f32>, now: Instant) -> GlideStep {
-    if g.car != Some(car) { *g = Glide { car: Some(car), ..Glide::default() }; }
+fn glide_state(
+    g: &mut Glide,
+    car: Guid,
+    owner: f32,
+    taken: Option<f32>,
+    now: Instant,
+) -> GlideStep {
+    if g.car != Some(car) {
+        *g = Glide {
+            car: Some(car),
+            ..Glide::default()
+        };
+    }
     let owner = if owner.is_finite() { owner.abs() } else { 0.0 };
     if g.on {
         let answered = std::mem::take(&mut g.asking);
         if owner < GLIDE_UNTIL || (answered && taken.is_some_and(|t| t >= 0.5 * owner)) {
-            *g = Glide { car: Some(car), ..Glide::default() };
+            *g = Glide {
+                car: Some(car),
+                ..Glide::default()
+            };
             return GlideStep::Off;
         }
-        if g.asked.is_none_or(|at| now.saturating_duration_since(at) >= GLIDE_ASK) {
+        if g.asked
+            .is_none_or(|at| now.saturating_duration_since(at) >= GLIDE_ASK)
+        {
             g.asked = Some(now);
             g.asking = true;
             return GlideStep::Ask;
@@ -6199,9 +9290,14 @@ fn glide_state(g: &mut Glide, car: Guid, owner: f32, taken: Option<f32>, now: In
         return GlideStep::Move;
     }
     let moving = taken.is_none_or(|t| t >= GLIDE_TAKEN * owner);
-    if owner < GLIDE_FROM || moving { g.slow_since = None; return GlideStep::Off; }
+    if owner < GLIDE_FROM || moving {
+        g.slow_since = None;
+        return GlideStep::Off;
+    }
     let since = *g.slow_since.get_or_insert(now);
-    if now.saturating_duration_since(since) < GLIDE_AFTER { return GlideStep::Off; }
+    if now.saturating_duration_since(since) < GLIDE_AFTER {
+        return GlideStep::Off;
+    }
     g.on = true;
     g.started = true;
     g.asked = Some(now);
@@ -6212,10 +9308,18 @@ fn glide_state(g: &mut Glide, car: Guid, owner: f32, taken: Option<f32>, now: In
 /// share of the gap to the owner's place, so it closes in about
 /// [`GLIDE_CLOSE`] without overshooting.
 fn glide_step(at: [f32; 3], target: [f32; 3], velocity: [f32; 3], dt: f32) -> [f32; 3] {
-    let dt = if dt.is_finite() { dt.clamp(0.0, 0.1) } else { 0.0 };
+    let dt = if dt.is_finite() {
+        dt.clamp(0.0, 0.1)
+    } else {
+        0.0
+    };
     let k = (dt / GLIDE_CLOSE).min(1.0);
     std::array::from_fn(|i| {
-        let v = if velocity[i].is_finite() { velocity[i] } else { 0.0 };
+        let v = if velocity[i].is_finite() {
+            velocity[i]
+        } else {
+            0.0
+        };
         let ahead = at[i] + v * dt;
         let goal = target[i] + v * dt;
         ahead + (goal - ahead) * k
@@ -6241,7 +9345,10 @@ fn a_copy_that_does_not_take_its_velocity_glides() {
     assert_eq!(glide_state(&mut g, car, 2.0, Some(0.0), ms(300)), Move);
     assert_eq!(glide_state(&mut g, car, 1.0, Some(0.0), ms(400)), Off);
     // A slow owner never starts it; a third of their speed does.
-    assert_eq!(glide_state(&mut g, car, 2.0, Some(0.0), t + Duration::from_secs(2)), Off);
+    assert_eq!(
+        glide_state(&mut g, car, 2.0, Some(0.0), t + Duration::from_secs(2)),
+        Off
+    );
     let mut g = Glide::default();
     assert_eq!(glide_state(&mut g, car, 30.0, Some(10.0), t), Off);
     assert_eq!(glide_state(&mut g, car, 30.0, Some(10.0), ms(300)), Move);
@@ -6267,7 +9374,10 @@ fn a_glide_goes_on_with_its_owner_and_closes_the_gap() {
     let n = glide_step([0.0, 0.0, 0.0], [6.0, 0.0, 0.0], [0.0; 3], 5.0);
     assert!(n[0] <= 6.0 && n[0] > 1.9);
     // A bad tick moves nothing.
-    assert_eq!(glide_step([1.0, 2.0, 3.0], [9.0; 3], [f32::NAN; 3], f32::NAN), [1.0, 2.0, 3.0]);
+    assert_eq!(
+        glide_step([1.0, 2.0, 3.0], [9.0; 3], [f32::NAN; 3], f32::NAN),
+        [1.0, 2.0, 3.0]
+    );
 }
 
 #[cfg(test)]
@@ -6277,8 +9387,20 @@ fn the_put_back_distance_grows_with_speed() {
     assert!((desync_limit(40.0) - (DESYNC_M + 10.0)).abs() < 1e-5);
     assert!((desync_limit(-40.0) - desync_limit(40.0)).abs() < 1e-5);
     assert_eq!(desync_limit(f32::NAN), DESYNC_M);
-    assert!(!desync_due(20.0, 40.0, Some(Duration::from_secs(2)), true, true));
-    assert!(desync_due(23.0, 40.0, Some(Duration::from_secs(2)), true, true));
+    assert!(!desync_due(
+        20.0,
+        40.0,
+        Some(Duration::from_secs(2)),
+        true,
+        true
+    ));
+    assert!(desync_due(
+        23.0,
+        40.0,
+        Some(Duration::from_secs(2)),
+        true,
+        true
+    ));
 }
 
 // Time the reports, not frames of prediction. Losing evidence interrupts
@@ -6292,17 +9414,27 @@ struct OwnerStop {
 impl OwnerStop {
     fn observe(&mut self, key: (Guid, u32), s: &PlayerState, rx: Instant, fresh: bool) -> bool {
         if self.binding != Some(key) {
-            *self = Self { binding: Some(key), ..Self::default() };
+            *self = Self {
+                binding: Some(key),
+                ..Self::default()
+            };
         }
-        if !fresh { return false; }
-        if s.speed.is_finite() && s.speed.abs() > 1.0 { self.placed = false; }
+        if !fresh {
+            return false;
+        }
+        if s.speed.is_finite() && s.speed.abs() > 1.0 {
+            self.placed = false;
+        }
         if self.placed || !(s.speed.abs() < 0.3) || !s.velocity.iter().all(|v| v.abs() < 0.3) {
             self.run = None;
             return false;
         }
         let here = v3(s.pos);
         let (anchor, start, last) = self.run.get_or_insert((here, rx, rx));
-        if rx < *last || rx.duration_since(*last) > Duration::from_millis(1250) || !(here.distance(*anchor) < 1.0) {
+        if rx < *last
+            || rx.duration_since(*last) > Duration::from_millis(1250)
+            || !(here.distance(*anchor) < 1.0)
+        {
             *anchor = here;
             *start = rx;
         }
@@ -6315,19 +9447,31 @@ impl OwnerStop {
 fn one_placement_per_reported_stop() {
     let mut stop = OwnerStop::default();
     let key = (Guid { low: 1, high: 2 }, 3);
-    let mut s = PlayerState { speed: 0.0, velocity: [0.0; 3], ..Default::default() };
+    let mut s = PlayerState {
+        speed: 0.0,
+        velocity: [0.0; 3],
+        ..Default::default()
+    };
     let start = Instant::now();
     let at = |ms| start + Duration::from_millis(ms);
-    for t in [0, 1000, 1999] { assert!(!stop.observe(key, &s, at(t), true)); }
+    for t in [0, 1000, 1999] {
+        assert!(!stop.observe(key, &s, at(t), true));
+    }
     assert!(stop.observe(key, &s, at(2000), true));
     stop.placed = true;
-    for t in [3000, 4000, 5000] { assert!(!stop.observe(key, &s, at(t), t != 3000)); }
+    for t in [3000, 4000, 5000] {
+        assert!(!stop.observe(key, &s, at(t), t != 3000));
+    }
     s.speed = 2.0;
     assert!(!stop.observe(key, &s, at(5100), true));
     s.speed = 0.0;
-    for t in [5200, 6200] { assert!(!stop.observe(key, &s, at(t), true)); }
+    for t in [5200, 6200] {
+        assert!(!stop.observe(key, &s, at(t), true));
+    }
     s.pos[0] += 2.0;
-    for t in [7200, 9200, 10200] { assert!(!stop.observe(key, &s, at(t), true)); }
+    for t in [7200, 9200, 10200] {
+        assert!(!stop.observe(key, &s, at(t), true));
+    }
     assert!(stop.observe(key, &s, at(11200), true));
 }
 
@@ -6349,7 +9493,12 @@ struct Carried {
 /// What is known of a car's carrying: whether it is carried now, when it
 /// was last let go, and when it was last steered.
 #[derive(Clone, Copy)]
-struct Carrying { car: Guid, carried: Option<Carried>, ended: Option<Instant>, seen: Instant }
+struct Carrying {
+    car: Guid,
+    carried: Option<Carried>,
+    ended: Option<Instant>,
+    seen: Instant,
+}
 
 /// By car, for the few that are or were carried: all on the game tick.
 static CARRYING: Mutex<Vec<Carrying>> = Mutex::new(Vec::new());
@@ -6364,15 +9513,24 @@ const PLACE_CLEAR: f32 = 2.5;
 /// answer is a no.
 fn place_clear(m: &Mod, veh: Guid, driver: Option<Guid>, target: Vector3) -> bool {
     let rider = |g: Guid| Some(g) == driver || world::vehicle_of(m, g) == Some(veh);
-    clear_but(world::closest_vehicle_read(m, target, PLACE_CLEAR, 0), |g| g == veh,
-        || world::others_near(m, target, PLACE_CLEAR, false, |g| g == veh))
-        && clear_but(world::closest_ped_read(m, target, PLACE_CLEAR), rider,
-            || world::others_near(m, target, PLACE_CLEAR, true, rider))
+    clear_but(
+        world::closest_vehicle_read(m, target, PLACE_CLEAR, 0),
+        |g| g == veh,
+        || world::others_near(m, target, PLACE_CLEAR, false, |g| g == veh),
+    ) && clear_but(
+        world::closest_ped_read(m, target, PLACE_CLEAR),
+        rider,
+        || world::others_near(m, target, PLACE_CLEAR, true, rider),
+    )
 }
 
 /// Clear of everything but what `ours` names: nothing nearest; or the nearest
 /// ours and `others` (the rest looked through) none. Unread is not clear.
-fn clear_but<G: Copy>(nearest: Option<Option<G>>, ours: impl Fn(G) -> bool, others: impl FnOnce() -> Option<bool>) -> bool {
+fn clear_but<G: Copy>(
+    nearest: Option<Option<G>>,
+    ours: impl Fn(G) -> bool,
+    others: impl FnOnce() -> Option<bool>,
+) -> bool {
     match nearest {
         Some(None) => true,
         Some(Some(g)) if ours(g) => others() == Some(false),
@@ -6384,11 +9542,18 @@ fn clear_but<G: Copy>(nearest: Option<Option<G>>, ours: impl Fn(G) -> bool, othe
 fn a_place_is_clear_only_with_nothing_but_the_car_and_its_riders() {
     let mine = |g: u32| g == 1;
     assert!(clear_but(Some(None), mine, || panic!("not looked through")));
-    assert!(!clear_but(Some(Some(2)), mine, || panic!("not looked through")));
-    assert!(!clear_but::<u32>(None, mine, || panic!("not looked through")));
+    assert!(!clear_but(Some(Some(2)), mine, || panic!(
+        "not looked through"
+    )));
+    assert!(!clear_but::<u32>(None, mine, || panic!(
+        "not looked through"
+    )));
     // The nearest is the car itself (or its driver): the rest decides.
     assert!(clear_but(Some(Some(1)), mine, || Some(false)));
-    assert!(!clear_but(Some(Some(1)), mine, || Some(true)), "a second beside it");
+    assert!(
+        !clear_but(Some(Some(1)), mine, || Some(true)),
+        "a second beside it"
+    );
     assert!(!clear_but(Some(Some(1)), mine, || None), "unread");
 }
 
@@ -6404,31 +9569,45 @@ static FAR_MOVED: Mutex<Vec<(u32, Instant, Instant)>> = Mutex::new(Vec::new());
 pub(crate) fn place_far(m: &Mod, veh: Guid, id: u32, s: &PlayerState, kept: &mut Copied) -> bool {
     let (now, target) = (Instant::now(), v3(s.pos));
     let ours = game::player_ped(m).is_some_and(|p| world::vehicle_of(m, p) == Some(veh));
-    if ours || retired(veh) || crate::tp::busy() || !place_clear(m, veh, None, target) { return false; }
+    if ours || retired(veh) || crate::tp::busy() || !place_clear(m, veh, None, target) {
+        return false;
+    }
     world::set_coords(m, veh, target);
     // Rotation before velocity: writing it can zero the velocity.
     world::set_rotation(m, veh, Vector3::new(s.pitch, s.roll, s.heading));
-    world::set_velocity(m, veh, Vector3::new(s.velocity[0], s.velocity[1], s.velocity[2]));
+    world::set_velocity(
+        m,
+        veh,
+        Vector3::new(s.velocity[0], s.velocity[1], s.velocity[2]),
+    );
     kept.puppet.far_since = None;
     kept.puppet.doing = "far off: moved by its driver's state";
     let mut all = FAR_MOVED.lock().unwrap_or_else(|e| e.into_inner());
     all.retain(|(car, since, seen)| {
         let going = *car == id || now.saturating_duration_since(*seen) < Duration::from_secs(2);
         if !going {
-            crate::stats::event(format!("ev=vehicle_far_move_end car={car} secs={:.1}", seen.saturating_duration_since(*since).as_secs_f32()));
+            crate::stats::event(format!(
+                "ev=vehicle_far_move_end car={car} secs={:.1}",
+                seen.saturating_duration_since(*since).as_secs_f32()
+            ));
         }
         going
     });
     match all.iter_mut().find(|(car, ..)| *car == id) {
         Some((_, since, seen)) => {
             // Back within reach for a while and out again: a new run.
-            if now.saturating_duration_since(*seen) >= Duration::from_secs(2) { *since = now; }
+            if now.saturating_duration_since(*seen) >= Duration::from_secs(2) {
+                *since = now;
+            }
             *seen = now;
         }
         None => {
             all.push((id, now, now));
-            crate::stats::event(format!("ev=vehicle_far_move car={id} owner_mps={:.1} away_m={:.0}",
-                s.velocity[0].hypot(s.velocity[1]), crate::far_cars::from_us(target).unwrap_or(-1.0)));
+            crate::stats::event(format!(
+                "ev=vehicle_far_move car={id} owner_mps={:.1} away_m={:.0}",
+                s.velocity[0].hypot(s.velocity[1]),
+                crate::far_cars::from_us(target).unwrap_or(-1.0)
+            ));
         }
     }
     true
@@ -6464,7 +9643,11 @@ enum TrafficTurn {
 /// this tick. `new` if it isn't carried yet; `carried` street copies are.
 fn traffic_turn(new: bool, carried: usize, since_placed: Option<Duration>) -> TrafficTurn {
     if new {
-        if carried >= TRAFFIC_CARRIED { TrafficTurn::No } else { TrafficTurn::Place }
+        if carried >= TRAFFIC_CARRIED {
+            TrafficTurn::No
+        } else {
+            TrafficTurn::Place
+        }
     } else if since_placed.is_some_and(|d| d < TRAFFIC_PLACE_EVERY) {
         TrafficTurn::Wait
     } else {
@@ -6476,10 +9659,16 @@ fn traffic_turn(new: bool, carried: usize, since_placed: Option<Duration>) -> Tr
 fn street_traffic_is_carried_a_few_at_once_four_times_a_second() {
     let ms = Duration::from_millis;
     assert_eq!(traffic_turn(true, 0, None), TrafficTurn::Place);
-    assert_eq!(traffic_turn(true, TRAFFIC_CARRIED - 1, None), TrafficTurn::Place);
+    assert_eq!(
+        traffic_turn(true, TRAFFIC_CARRIED - 1, None),
+        TrafficTurn::Place
+    );
     assert_eq!(traffic_turn(true, TRAFFIC_CARRIED, None), TrafficTurn::No);
     // Already carried: the cap doesn't let it go.
-    assert_eq!(traffic_turn(false, TRAFFIC_CARRIED + 3, Some(ms(250))), TrafficTurn::Place);
+    assert_eq!(
+        traffic_turn(false, TRAFFIC_CARRIED + 3, Some(ms(250))),
+        TrafficTurn::Place
+    );
     assert_eq!(traffic_turn(false, 1, Some(ms(249))), TrafficTurn::Wait);
     assert_eq!(traffic_turn(false, 1, Some(ms(0))), TrafficTurn::Wait);
     assert_eq!(traffic_turn(false, 1, None), TrafficTurn::Place);
@@ -6498,7 +9687,11 @@ enum Carry {
 
 /// Whether `car` is being carried now (see [`carry_next`]).
 fn carried_now(car: Guid) -> bool {
-    CARRYING.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|c| c.car == car && c.carried.is_some())
+    CARRYING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|c| c.car == car && c.carried.is_some())
 }
 
 /// What is done this tick with a car copy that a player drives and we only
@@ -6519,22 +9712,44 @@ fn carried_now(car: Guid) -> bool {
 /// placement may itself zero what is read), when it comes near us, or when
 /// its owner stops. `carried` is how long ago the game was last asked and
 /// whether the copy is held (let go a moment ago, it stood still again).
-fn carry_next(carried: Option<(Duration, bool)>, may: bool, from_us: Option<f32>, owner_mps: f32, gap: f32,
-    still: Duration, read_mps: Option<f32>) -> Carry {
-    let Some(off) = from_us.filter(|d| d.is_finite()) else { return Carry::Leave };
+fn carry_next(
+    carried: Option<(Duration, bool)>,
+    may: bool,
+    from_us: Option<f32>,
+    owner_mps: f32,
+    gap: f32,
+    still: Duration,
+    read_mps: Option<f32>,
+) -> Carry {
+    let Some(off) = from_us.filter(|d| d.is_finite()) else {
+        return Carry::Leave;
+    };
     let owner = owner_mps.abs();
-    if !may || !owner.is_finite() || owner <= 1.0 { return Carry::Leave; }
+    if !may || !owner.is_finite() || owner <= 1.0 {
+        return Carry::Leave;
+    }
     match carried {
         None => {
-            let stuck = still >= Duration::from_millis(250) && owner > 3.0 && gap > 2.0
+            let stuck = still >= Duration::from_millis(250)
+                && owner > 3.0
+                && gap > 2.0
                 && read_mps.is_none_or(|v| v < 1.0);
-            if stuck && off >= CARRY_FROM { Carry::Place } else { Carry::Leave }
+            if stuck && off >= CARRY_FROM {
+                Carry::Place
+            } else {
+                Carry::Leave
+            }
         }
         Some(_) if off < CARRY_KEEP => Carry::Leave,
         Some((_, true)) => Carry::Place,
         Some((asked, false)) => {
-            if read_mps.is_some_and(|v| v >= (owner * 0.5).max(1.0)) { Carry::Leave }
-            else if asked >= CARRY_ASK { Carry::Ask } else { Carry::Place }
+            if read_mps.is_some_and(|v| v >= (owner * 0.5).max(1.0)) {
+                Carry::Leave
+            } else if asked >= CARRY_ASK {
+                Carry::Ask
+            } else {
+                Carry::Place
+            }
         }
     }
 }
@@ -6542,32 +9757,68 @@ fn carry_next(carried: Option<(Duration, bool)>, may: bool, from_us: Option<f32>
 #[test]
 fn a_copy_the_game_does_not_move_is_carried_until_it_does() {
     let ms = Duration::from_millis;
-    let stuck = |off, owner, gap, still, read| carry_next(None, true, Some(off), owner, gap, ms(still), read);
+    let stuck = |off, owner, gap, still, read| {
+        carry_next(None, true, Some(off), owner, gap, ms(still), read)
+    };
     // Standing a quarter of a second, its owner driving, far enough off.
     assert_eq!(stuck(130.0, 20.0, 5.0, 250, Some(0.0)), Carry::Place);
-    assert_eq!(stuck(130.0, -20.0, 5.0, 250, None), Carry::Place, "in reverse, velocity unread");
+    assert_eq!(
+        stuck(130.0, -20.0, 5.0, 250, None),
+        Carry::Place,
+        "in reverse, velocity unread"
+    );
     assert_eq!(stuck(60.0, 20.0, 5.0, 250, Some(0.0)), Carry::Place);
     for (off, owner, gap, still, read) in [
-        (59.0, 20.0, 5.0, 250, Some(0.0)),   // near us: its own physics
-        (130.0, 20.0, 5.0, 249, Some(0.0)),  // every other read is the same place
-        (130.0, 3.0, 5.0, 250, Some(0.0)),   // its owner creeps
-        (130.0, 20.0, 2.0, 250, Some(0.0)),  // where it should be
-        (130.0, 20.0, 5.0, 250, Some(1.0)),  // moving, by the game's word
+        (59.0, 20.0, 5.0, 250, Some(0.0)),  // near us: its own physics
+        (130.0, 20.0, 5.0, 249, Some(0.0)), // every other read is the same place
+        (130.0, 3.0, 5.0, 250, Some(0.0)),  // its owner creeps
+        (130.0, 20.0, 2.0, 250, Some(0.0)), // where it should be
+        (130.0, 20.0, 5.0, 250, Some(1.0)), // moving, by the game's word
         (f32::NAN, 20.0, 5.0, 250, Some(0.0)),
         (130.0, f32::NAN, 5.0, 250, Some(0.0)),
     ] {
-        assert_eq!(stuck(off, owner, gap, still, read), Carry::Leave, "{off} {owner} {gap} {still} {read:?}");
+        assert_eq!(
+            stuck(off, owner, gap, still, read),
+            Carry::Leave,
+            "{off} {owner} {gap} {still} {read:?}"
+        );
     }
-    assert_eq!(carry_next(None, false, Some(130.0), 20.0, 5.0, ms(250), Some(0.0)), Carry::Leave, "one we ride in");
-    assert_eq!(carry_next(None, true, None, 20.0, 5.0, ms(250), Some(0.0)), Carry::Leave, "we are nowhere");
+    assert_eq!(
+        carry_next(None, false, Some(130.0), 20.0, 5.0, ms(250), Some(0.0)),
+        Carry::Leave,
+        "one we ride in"
+    );
+    assert_eq!(
+        carry_next(None, true, None, 20.0, 5.0, ms(250), Some(0.0)),
+        Carry::Leave,
+        "we are nowhere"
+    );
     // Carried: placed each tick, its gap and stillness no longer the test.
-    let kept = |asked, held, off, owner, read| carry_next(Some((ms(asked), held)), true, Some(off), owner, 0.1, ms(0), read);
+    let kept = |asked, held, off, owner, read| {
+        carry_next(
+            Some((ms(asked), held)),
+            true,
+            Some(off),
+            owner,
+            0.1,
+            ms(0),
+            read,
+        )
+    };
     assert_eq!(kept(0, false, 130.0, 20.0, Some(0.0)), Carry::Place);
     assert_eq!(kept(999, false, 130.0, 20.0, None), Carry::Place);
-    assert_eq!(kept(999, false, 31.0, 20.0, Some(0.0)), Carry::Place, "kept nearer than it is begun");
+    assert_eq!(
+        kept(999, false, 31.0, 20.0, Some(0.0)),
+        Carry::Place,
+        "kept nearer than it is begun"
+    );
     // Once a second a tick without a placement asks the game.
     assert_eq!(kept(1000, false, 130.0, 20.0, Some(0.0)), Carry::Ask);
-    assert_eq!(kept(1000, false, 130.0, 20.0, Some(9.9)), Carry::Ask, "under half its owner's speed");
+    assert_eq!(
+        kept(1000, false, 130.0, 20.0, Some(9.9)),
+        Carry::Ask,
+        "under half its owner's speed"
+    );
     // The game moves it again: let go, at once.
     assert_eq!(kept(16, false, 130.0, 20.0, Some(10.0)), Carry::Leave);
     assert_eq!(kept(16, false, 130.0, 1.5, Some(1.0)), Carry::Leave);
@@ -6576,7 +9827,18 @@ fn a_copy_the_game_does_not_move_is_carried_until_it_does() {
     assert_eq!(kept(0, false, 29.9, 20.0, Some(0.0)), Carry::Leave);
     assert_eq!(kept(0, true, 29.9, 20.0, Some(0.0)), Carry::Leave);
     assert_eq!(kept(0, false, 130.0, 1.0, Some(0.0)), Carry::Leave);
-    assert_eq!(carry_next(Some((ms(0), false)), false, Some(130.0), 20.0, 0.1, ms(0), Some(0.0)), Carry::Leave);
+    assert_eq!(
+        carry_next(
+            Some((ms(0), false)),
+            false,
+            Some(130.0),
+            20.0,
+            0.1,
+            ms(0),
+            Some(0.0)
+        ),
+        Carry::Leave
+    );
     // Held (it stood still again right after it was let go): carried on
     // whatever its velocity reads, and not asked.
     assert_eq!(kept(16, true, 130.0, 20.0, Some(20.0)), Carry::Place);
@@ -6590,19 +9852,33 @@ fn a_copy_the_game_does_not_move_is_carried_until_it_does() {
 fn a_carried_copy_keeps_to_its_owner_tick_by_tick() {
     let (dt, speed) = (1.0 / 60.0_f32, 20.0_f32);
     let (mut owner, mut copy) = (0.0_f32, 0.0_f32);
-    let (mut carried, mut last, mut still, mut worst_after) = (None::<f32>, 0.0_f32, 0.0_f32, 0.0_f32);
+    let (mut carried, mut last, mut still, mut worst_after) =
+        (None::<f32>, 0.0_f32, 0.0_f32, 0.0_f32);
     for tick in 0..600 {
         owner += speed * dt;
         let t = tick as f32 * dt;
         still = if copy == last { still + dt } else { 0.0 };
         last = copy;
         let state = carried.map(|asked| (Duration::from_secs_f32(t - asked), false));
-        match carry_next(state, true, Some(130.0), speed, owner - copy, Duration::from_secs_f32(still), Some(0.0)) {
-            Carry::Place => { copy = owner; carried.get_or_insert(t); }
+        match carry_next(
+            state,
+            true,
+            Some(130.0),
+            speed,
+            owner - copy,
+            Duration::from_secs_f32(still),
+            Some(0.0),
+        ) {
+            Carry::Place => {
+                copy = owner;
+                carried.get_or_insert(t);
+            }
             Carry::Ask => carried = Some(t),
             Carry::Leave => assert!(carried.is_none(), "let go while the game moves nothing"),
         }
-        if carried.is_some() { worst_after = worst_after.max(owner - copy); }
+        if carried.is_some() {
+            worst_after = worst_after.max(owner - copy);
+        }
     }
     assert!(carried.is_some());
     assert!(worst_after <= speed * dt * 2.0 + 0.001, "{worst_after}");
@@ -6614,14 +9890,29 @@ fn a_carried_copy_keeps_to_its_owner_tick_by_tick() {
 /// found no place in far_cars.rs, would stay behind for good.
 ///
 /// Only while its owner drives: a parked one is the parked recovery's.
-fn frozen_far_due(from_us: Option<f32>, gap: f32, speed: f32, still: Duration, fresh: bool, cooldown: bool) -> bool {
-    fresh && cooldown && speed.abs() > 1.0 && gap > DESYNC_M && still >= Duration::from_secs(1)
+fn frozen_far_due(
+    from_us: Option<f32>,
+    gap: f32,
+    speed: f32,
+    still: Duration,
+    fresh: bool,
+    cooldown: bool,
+) -> bool {
+    fresh
+        && cooldown
+        && speed.abs() > 1.0
+        && gap > DESYNC_M
+        && still >= Duration::from_secs(1)
         && from_us.is_some_and(|d| d.is_finite() && d >= 145.0)
 }
 
 /// Whether we know that a car can be put somewhere: no player of ours, car
 /// or person there. What can't be read is not clear.
-fn known_clear(us: Option<f32>, car: impl FnOnce() -> Option<Option<Guid>>, ped: impl FnOnce() -> Option<Option<Guid>>) -> bool {
+fn known_clear(
+    us: Option<f32>,
+    car: impl FnOnce() -> Option<Option<Guid>>,
+    ped: impl FnOnce() -> Option<Option<Guid>>,
+) -> bool {
     us.is_some_and(|d| d > 4.0) && car() == Some(None) && ped() == Some(None)
 }
 
@@ -6629,9 +9920,15 @@ fn known_clear(us: Option<f32>, car: impl FnOnce() -> Option<Option<Guid>>, ped:
 fn a_place_is_clear_only_when_everything_could_be_read() {
     let someone = Some(Some(Guid { low: 1, high: 2 }));
     assert!(known_clear(Some(130.0), || Some(None), || Some(None)));
-    for (us, car, ped) in [(None, Some(None), Some(None)), (Some(3.0), Some(None), Some(None)),
-        (Some(f32::NAN), Some(None), Some(None)), (Some(130.0), None, Some(None)), (Some(130.0), Some(None), None),
-        (Some(130.0), someone, Some(None)), (Some(130.0), Some(None), someone)] {
+    for (us, car, ped) in [
+        (None, Some(None), Some(None)),
+        (Some(3.0), Some(None), Some(None)),
+        (Some(f32::NAN), Some(None), Some(None)),
+        (Some(130.0), None, Some(None)),
+        (Some(130.0), Some(None), None),
+        (Some(130.0), someone, Some(None)),
+        (Some(130.0), Some(None), someone),
+    ] {
         assert!(!known_clear(us, || car, || ped));
     }
 }
@@ -6640,12 +9937,18 @@ fn a_place_is_clear_only_when_everything_could_be_read() {
 fn only_a_copy_frozen_far_away_is_put_in_place() {
     let s = Duration::from_secs;
     assert!(frozen_far_due(Some(150.0), 13.0, 9.0, s(1), true, true));
-    assert!(!frozen_far_due(Some(150.0), 20.0, 0.0, s(9), true, true), "parked");
+    assert!(
+        !frozen_far_due(Some(150.0), 20.0, 0.0, s(9), true, true),
+        "parked"
+    );
     for (off, gap, still, fresh, cooldown) in [
-        (None, 13.0, s(1), true, true), (Some(144.0), 13.0, s(1), true, true),
-        (Some(f32::NAN), 13.0, s(1), true, true), (Some(150.0), 12.0, s(1), true, true),
+        (None, 13.0, s(1), true, true),
+        (Some(144.0), 13.0, s(1), true, true),
+        (Some(f32::NAN), 13.0, s(1), true, true),
+        (Some(150.0), 12.0, s(1), true, true),
         (Some(150.0), 13.0, Duration::from_millis(900), true, true),
-        (Some(150.0), 13.0, s(1), false, true), (Some(150.0), 13.0, s(1), true, false),
+        (Some(150.0), 13.0, s(1), false, true),
+        (Some(150.0), 13.0, s(1), true, false),
     ] {
         assert!(!frozen_far_due(off, gap, 9.0, still, fresh, cooldown));
     }
@@ -6659,31 +9962,68 @@ fn velocity_after_rotation(local_rider: bool, npc_copy: bool, protected: bool) -
     local_rider || (npc_copy && !protected)
 }
 
-fn npc_wake_due(fresh: bool, grounded: bool, gap: f32, speed: f32, local_speed: Option<f32>, still: Duration, cooldown: bool) -> bool {
-    fresh && grounded && gap.is_finite() && gap >= 3.0
-        && speed.is_finite() && speed >= 5.0
+fn npc_wake_due(
+    fresh: bool,
+    grounded: bool,
+    gap: f32,
+    speed: f32,
+    local_speed: Option<f32>,
+    still: Duration,
+    cooldown: bool,
+) -> bool {
+    fresh
+        && grounded
+        && gap.is_finite()
+        && gap >= 3.0
+        && speed.is_finite()
+        && speed >= 5.0
         && local_speed.is_some_and(|v| (0.0..1.0).contains(&v))
-        && still >= Duration::from_millis(300) && cooldown
+        && still >= Duration::from_millis(300)
+        && cooldown
 }
 
 // Vehicle-native longitudinal recovery on the same stretch of road.
 // Use real source speed rather than a slow kick that guarantees a growing gap.
-fn traffic_forward_nudge(delta: Vector3, velocity: [f32; 3], heading: f32, readback: f32) -> Result<(Vector3, f32), &'static str> {
-    if !heading.is_finite() { return Err("heading_invalid"); }
-    if !(0.0..0.5).contains(&readback) { return Err("readback"); }
-    if delta.z.abs() > 1.0 || !delta.z.is_finite() { return Err("height"); }
-    if !velocity.iter().all(|v| v.is_finite()) { return Err("velocity_invalid"); }
+fn traffic_forward_nudge(
+    delta: Vector3,
+    velocity: [f32; 3],
+    heading: f32,
+    readback: f32,
+) -> Result<(Vector3, f32), &'static str> {
+    if !heading.is_finite() {
+        return Err("heading_invalid");
+    }
+    if !(0.0..0.5).contains(&readback) {
+        return Err("readback");
+    }
+    if delta.z.abs() > 1.0 || !delta.z.is_finite() {
+        return Err("height");
+    }
+    if !velocity.iter().all(|v| v.is_finite()) {
+        return Err("velocity_invalid");
+    }
     let (sin, cos) = heading.to_radians().sin_cos();
     let (fx, fy) = (-sin, cos);
     let forward = velocity[0] * fx + velocity[1] * fy;
     let side = velocity[0] * fy - velocity[1] * fx;
     let ahead = delta.x * fx + delta.y * fy;
     let across = delta.x * fy - delta.y * fx;
-    if !(3.0..=28.0).contains(&ahead) { return Err("ahead"); }
-    if !(across.abs() <= 2.0) { return Err("across"); }
-    if !(4.0..=18.0).contains(&forward) { return Err("forward"); }
-    if !(side.abs() <= forward * 0.25) { return Err("side"); }
-    Ok((Vector3::new(fx, fy, 0.0), (forward + (ahead * 0.15).min(2.0)).min(18.0)))
+    if !(3.0..=28.0).contains(&ahead) {
+        return Err("ahead");
+    }
+    if !(across.abs() <= 2.0) {
+        return Err("across");
+    }
+    if !(4.0..=18.0).contains(&forward) {
+        return Err("forward");
+    }
+    if !(side.abs() <= forward * 0.25) {
+        return Err("side");
+    }
+    Ok((
+        Vector3::new(fx, fy, 0.0),
+        (forward + (ahead * 0.15).min(2.0)).min(18.0),
+    ))
 }
 
 #[test]
@@ -6694,16 +10034,22 @@ fn first_kick_veto_preserves_order() {
     assert_eq!(reason(far, v, f32::NAN, -1.), Some("heading_invalid"));
     assert_eq!(reason(far, v, 0., -1.), Some("readback"));
     assert_eq!(reason(far, v, 0., 0.), Some("ahead"));
-    assert_eq!(reason(Vector3::new(4.,10.,0.), v, 0., 0.), Some("across"));
-    assert_eq!(reason(Vector3::new(2.,28.,1.), v, 0., 0.), None);
+    assert_eq!(reason(Vector3::new(4., 10., 0.), v, 0., 0.), Some("across"));
+    assert_eq!(reason(Vector3::new(2., 28., 1.), v, 0., 0.), None);
 }
 
 #[test]
 fn stalled_traffic_nudge_never_chases_across_a_lane_or_deck() {
     let forward = [0., 10., 0.];
     let at = Vector3::new(0., 10., 0.);
-    assert_eq!(traffic_forward_nudge(at, forward, 0., 0.).map(|(_, speed)| speed), Ok(11.5));
-    assert_eq!(traffic_forward_nudge(at, [0., 17.5, 0.], 0., 0.).map(|(_, speed)| speed), Ok(18.0));
+    assert_eq!(
+        traffic_forward_nudge(at, forward, 0., 0.).map(|(_, speed)| speed),
+        Ok(11.5)
+    );
+    assert_eq!(
+        traffic_forward_nudge(at, [0., 17.5, 0.], 0., 0.).map(|(_, speed)| speed),
+        Ok(18.0)
+    );
     assert!(traffic_forward_nudge(at, [0., 23., 0.], 0., 0.).is_err());
     assert!(traffic_forward_nudge(at, forward, 0., 1.).is_err());
     assert!(traffic_forward_nudge(at, forward, 180., 0.).is_err());
@@ -6726,58 +10072,120 @@ struct TrafficBurst {
 const TRAFFIC_RECOVERY_WINDOW: Duration = Duration::from_millis(1500);
 const TRAFFIC_RECOVERY_ATTEMPTS: u8 = 10;
 fn traffic_burst_due(age: Duration, since_call: Duration, attempts: u8) -> bool {
-    age < TRAFFIC_RECOVERY_WINDOW && since_call >= Duration::from_millis(120) && attempts < TRAFFIC_RECOVERY_ATTEMPTS
+    age < TRAFFIC_RECOVERY_WINDOW
+        && since_call >= Duration::from_millis(120)
+        && attempts < TRAFFIC_RECOVERY_ATTEMPTS
 }
 
 #[test]
 fn traffic_follow_through_has_a_fixed_end_and_rate() {
     use std::time::Duration as D;
-    assert!(traffic_burst_due(D::from_millis(1400), D::from_millis(120), 9));
-    assert!(!traffic_burst_due(D::from_millis(1500), D::from_millis(120), 9));
-    assert!(!traffic_burst_due(D::from_millis(1400), D::from_millis(119), 9));
-    assert!(!traffic_burst_due(D::from_millis(1400), D::from_millis(120), 10));
+    assert!(traffic_burst_due(
+        D::from_millis(1400),
+        D::from_millis(120),
+        9
+    ));
+    assert!(!traffic_burst_due(
+        D::from_millis(1500),
+        D::from_millis(120),
+        9
+    ));
+    assert!(!traffic_burst_due(
+        D::from_millis(1400),
+        D::from_millis(119),
+        9
+    ));
+    assert!(!traffic_burst_due(
+        D::from_millis(1400),
+        D::from_millis(120),
+        10
+    ));
 }
 
-fn traffic_push(m: &Mod, veh: Guid, driver: Option<Guid>, at: Vector3, target: Vector3,
-    s: &PlayerState, readback: f32) -> Result<(), &'static str> {
+fn traffic_push(
+    m: &Mod,
+    veh: Guid,
+    driver: Option<Guid>,
+    at: Vector3,
+    target: Vector3,
+    s: &PlayerState,
+    readback: f32,
+) -> Result<(), &'static str> {
     use larp_mod_api::{Args, natives as n};
     let h = world::heading(m, veh).ok_or("heading_unknown")?;
     let (dir, speed) = traffic_forward_nudge(
-        Vector3::new(target.x - at.x, target.y - at.y, target.z - at.z), s.velocity, h, readback)?;
+        Vector3::new(target.x - at.x, target.y - at.y, target.z - at.z),
+        s.velocity,
+        h,
+        readback,
+    )?;
     let args = Args::new().guid(veh);
-    if retired(veh) { return Err("retired"); }
-    if crate::tp::busy() { return Err("tp"); }
-    if world::model_of(m, veh) != Some(s.vehicle) { return Err("model"); }
-    if !replica_seats_match(m, veh, driver) { return Err("seats"); }
-    for (native, reason) in [(n::_IS_ENTITY_FROZEN, "frozen"), (n::IS_ENTITY_STATIC, "static"),
-                             (n::_IS_VEHICLE_BROUGHT_TO_HALT, "halt")] {
-        if !m.call(native, &args).is_some_and(|r| !r.bool()) { return Err(reason); }
+    if retired(veh) {
+        return Err("retired");
     }
-    if !m.call(n::IS_ENTITY_IN_AIR, &args).is_some_and(|r| !r.bool()) { return Err("air"); }
-    if !m.call(n::HAS_COLLISION_LOADED_AROUND_ENTITY, &args).is_some_and(|r| r.bool()) { return Err("collision"); }
+    if crate::tp::busy() {
+        return Err("tp");
+    }
+    if world::model_of(m, veh) != Some(s.vehicle) {
+        return Err("model");
+    }
+    if !replica_seats_match(m, veh, driver) {
+        return Err("seats");
+    }
+    for (native, reason) in [
+        (n::_IS_ENTITY_FROZEN, "frozen"),
+        (n::IS_ENTITY_STATIC, "static"),
+        (n::_IS_VEHICLE_BROUGHT_TO_HALT, "halt"),
+    ] {
+        if !m.call(native, &args).is_some_and(|r| !r.bool()) {
+            return Err(reason);
+        }
+    }
+    if !m
+        .call(n::IS_ENTITY_IN_AIR, &args)
+        .is_some_and(|r| !r.bool())
+    {
+        return Err("air");
+    }
+    if !m
+        .call(n::HAS_COLLISION_LOADED_AROUND_ENTITY, &args)
+        .is_some_and(|r| r.bool())
+    {
+        return Err("collision");
+    }
     // Expand the clearance check with the commanded speed instead of
     // pushing faster into the old short check. Unknown queries block it.
     let checks = ((speed + 3.0) / 2.5).ceil() as u32;
     for i in 0..checks {
         let d = 3.5 + i as f32 * 2.5;
-        let point = Vector3::new(at.x + dir.x*d, at.y + dir.y*d, at.z);
-        if someone_at(m, point, 2.5, driver) { return Err("path_person"); }
+        let point = Vector3::new(at.x + dir.x * d, at.y + dir.y * d, at.z);
+        if someone_at(m, point, 2.5, driver) {
+            return Err("path_person");
+        }
         match world::closest_vehicle_read(m, point, 2.5, 0) {
             Some(None) => (),
             Some(Some(_)) => return Err("path_car"),
             None => return Err("path_unknown"),
         }
     }
-    m.call(n::SET_VEHICLE_FORWARD_SPEED, &Args::new().guid(veh).float(speed).bool(false))
-        .map(|_| ()).ok_or("dispatch")
+    m.call(
+        n::SET_VEHICLE_FORWARD_SPEED,
+        &Args::new().guid(veh).float(speed).bool(false),
+    )
+    .map(|_| ())
+    .ok_or("dispatch")
 }
 
 fn replica_seats_match(m: &Mod, car: Guid, driver: Option<Guid>) -> bool {
     use larp_mod_api::{Args, natives as n};
     let args = Args::new().guid(car);
-    let count = m.call(n::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS, &args).map(|r| r.int());
-    count.and_then(world::capped_passengers).is_some_and(|n| world::seat_occupant(m, car, -1) == Some(driver)
-        && (0..n).all(|i| world::seat_occupant(m, car, i) == Some(None)))
+    let count = m
+        .call(n::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS, &args)
+        .map(|r| r.int());
+    count.and_then(world::capped_passengers).is_some_and(|n| {
+        world::seat_occupant(m, car, -1) == Some(driver)
+            && (0..n).all(|i| world::seat_occupant(m, car, i) == Some(None))
+    })
 }
 
 #[test]
@@ -6809,10 +10217,10 @@ fn cabin_correction(previous: (f32, f32), desired: (f32, f32), dt: f32) -> (f32,
 /// Compare observed replica displacement with the integrated owner motion
 /// over the exact same local interval. A stale mean is not evidence that a
 /// passenger failed to keep up with the owner's instantaneous speed.
-#[derive(Clone,Copy,Debug)]
+#[derive(Clone, Copy, Debug)]
 struct CabinTravelSample {
     actual: Vector3,
-    owner: (f32,f32),
+    owner: (f32, f32),
     at: Instant,
 }
 #[derive(Debug)]
@@ -6821,83 +10229,137 @@ struct CabinTravelAnchor {
     from: Instant,
     origin: Vector3,
     last: Instant,
-    velocity: (f32,f32),
-    integrated: (f32,f32),
+    velocity: (f32, f32),
+    integrated: (f32, f32),
 }
-#[derive(Debug,Default)]
+#[derive(Debug, Default)]
 struct CabinTravel {
     anchor: Option<CabinTravelAnchor>,
     last: Option<CabinTravelSample>,
 }
 impl CabinTravel {
-    fn sample(&mut self, car: Guid, now: Instant, pos: Vector3, owner:(f32,f32)) -> Option<CabinTravelSample> {
-        if ![pos.x,pos.y,pos.z,owner.0,owner.1].iter().all(|v|v.is_finite()) {
-            *self=Self::default();
+    fn sample(
+        &mut self,
+        car: Guid,
+        now: Instant,
+        pos: Vector3,
+        owner: (f32, f32),
+    ) -> Option<CabinTravelSample> {
+        if ![pos.x, pos.y, pos.z, owner.0, owner.1]
+            .iter()
+            .all(|v| v.is_finite())
+        {
+            *self = Self::default();
             return None;
         }
-        if let Some(a) = self.anchor.as_mut() && a.car==car
-            && now.saturating_duration_since(a.last)<=Duration::from_millis(175) {
-            let step=now.saturating_duration_since(a.last).as_secs_f32();
-            a.integrated.0+=(a.velocity.0+owner.0)*0.5*step;
-            a.integrated.1+=(a.velocity.1+owner.1)*0.5*step;
-            a.last=now;
-            a.velocity=owner;
-            let dt=now.saturating_duration_since(a.from).as_secs_f32();
-            if dt>=0.25 {
-                self.last=Some(CabinTravelSample{
-                    actual: Vector3::new((pos.x-a.origin.x)/dt,(pos.y-a.origin.y)/dt,(pos.z-a.origin.z)/dt),
-                    owner:(a.integrated.0/dt,a.integrated.1/dt),at:now,
+        if let Some(a) = self.anchor.as_mut()
+            && a.car == car
+            && now.saturating_duration_since(a.last) <= Duration::from_millis(175)
+        {
+            let step = now.saturating_duration_since(a.last).as_secs_f32();
+            a.integrated.0 += (a.velocity.0 + owner.0) * 0.5 * step;
+            a.integrated.1 += (a.velocity.1 + owner.1) * 0.5 * step;
+            a.last = now;
+            a.velocity = owner;
+            let dt = now.saturating_duration_since(a.from).as_secs_f32();
+            if dt >= 0.25 {
+                self.last = Some(CabinTravelSample {
+                    actual: Vector3::new(
+                        (pos.x - a.origin.x) / dt,
+                        (pos.y - a.origin.y) / dt,
+                        (pos.z - a.origin.z) / dt,
+                    ),
+                    owner: (a.integrated.0 / dt, a.integrated.1 / dt),
+                    at: now,
                 });
-                a.from=now;
-                a.origin=pos;
-                a.integrated=(0.0,0.0);
+                a.from = now;
+                a.origin = pos;
+                a.integrated = (0.0, 0.0);
             }
-            return self.last.filter(|s| now.saturating_duration_since(s.at)<=Duration::from_millis(170));
+            return self
+                .last
+                .filter(|s| now.saturating_duration_since(s.at) <= Duration::from_millis(170));
         }
-        self.anchor=Some(CabinTravelAnchor{car,from:now,origin:pos,last:now,velocity:owner,integrated:(0.0,0.0)});
-        self.last=None;
+        self.anchor = Some(CabinTravelAnchor {
+            car,
+            from: now,
+            origin: pos,
+            last: now,
+            velocity: owner,
+            integrated: (0.0, 0.0),
+        });
+        self.last = None;
         None
     }
 }
-fn cabin_target_bias(desired:(f32,f32), gap:f32, precise:bool) -> (f32,f32) {
+fn cabin_target_bias(desired: (f32, f32), gap: f32, precise: bool) -> (f32, f32) {
     let regular = (0.55 * (gap - 0.25).max(0.0)).min(7.0);
     // Improve small errors without raising the large-error ceiling.
-    let cap = if precise { regular.max((1.9 * (gap - 0.025).max(0.0)).min(1.85)) } else { regular };
-    let scale=(cap/desired.0.hypot(desired.1).max(0.001)).min(1.0);
-    (desired.0*scale,desired.1*scale)
+    let cap = if precise {
+        regular.max((1.9 * (gap - 0.025).max(0.0)).min(1.85))
+    } else {
+        regular
+    };
+    let scale = (cap / desired.0.hypot(desired.1).max(0.001)).min(1.0);
+    (desired.0 * scale, desired.1 * scale)
 }
 /// Correct extra longitudinal lag only when the replica is demonstrably
 /// rolling in the same direction as its driver. A speed write alone is not
 /// proof of motion. Never boost a stop, an obstruction, or a lateral slide.
-fn cabin_forward_assist(delta:(f32,f32), owner:(f32,f32), travel:(f32,f32)) -> (f32,f32) {
-    if ![delta.0,delta.1,owner.0,owner.1,travel.0,travel.1].iter().all(|v|v.is_finite()) { return (0.0,0.0); }
-    let speed=owner.0.hypot(owner.1);
-    if speed < 8.0 { return (0.0,0.0); }
-    let axis=(owner.0/speed,owner.1/speed);
-    let along=delta.0*axis.0+delta.1*axis.1;
-    let cross=delta.0*axis.1-delta.1*axis.0;
-    let pace=travel.0*axis.0+travel.1*axis.1;
-    let side=travel.0*axis.1-travel.1*axis.0;
-    if along <= 0.65 || cross.abs() > 2.0 || pace < speed*0.55 || side.abs() > speed*0.35 {
-        return (0.0,0.0);
+fn cabin_forward_assist(delta: (f32, f32), owner: (f32, f32), travel: (f32, f32)) -> (f32, f32) {
+    if ![delta.0, delta.1, owner.0, owner.1, travel.0, travel.1]
+        .iter()
+        .all(|v| v.is_finite())
+    {
+        return (0.0, 0.0);
     }
-    let amount=(along-0.65).min((speed-pace-0.5).max(0.0)*0.65).min(2.0);
-    (axis.0*amount,axis.1*amount)
+    let speed = owner.0.hypot(owner.1);
+    if speed < 8.0 {
+        return (0.0, 0.0);
+    }
+    let axis = (owner.0 / speed, owner.1 / speed);
+    let along = delta.0 * axis.0 + delta.1 * axis.1;
+    let cross = delta.0 * axis.1 - delta.1 * axis.0;
+    let pace = travel.0 * axis.0 + travel.1 * axis.1;
+    let side = travel.0 * axis.1 - travel.1 * axis.0;
+    if along <= 0.65 || cross.abs() > 2.0 || pace < speed * 0.55 || side.abs() > speed * 0.35 {
+        return (0.0, 0.0);
+    }
+    let amount = (along - 0.65)
+        .min((speed - pace - 0.5).max(0.0) * 0.65)
+        .min(2.0);
+    (axis.0 * amount, axis.1 * amount)
 }
 
 /// Only a shared, real passenger cabin may be released from a local physics latch.
-fn cabin_release_allowed(shared:bool, seat:Option<i8>, retired_or_travelling:bool, braking:Option<bool>) -> bool {
-    shared && seat.is_some_and(|s|s>=0) && !retired_or_travelling && braking == Some(false)
+fn cabin_release_allowed(
+    shared: bool,
+    seat: Option<i8>,
+    retired_or_travelling: bool,
+    braking: Option<bool>,
+) -> bool {
+    shared && seat.is_some_and(|s| s >= 0) && !retired_or_travelling && braking == Some(false)
 }
 // Flag bits: frozen, static, halted. Unknown query results are not proof of a latch.
-fn cabin_latches(f:Option<bool>, s:Option<bool>, h:Option<bool>) -> (u8,u8) {
-    let vals=[f,s,h]; let mut known=0; let mut active=0;
-    for (bit,val) in vals.into_iter().enumerate() { if let Some(on)=val {known |= 1<<bit; if on {active |= 1<<bit;}} }
-    (known,active)
+fn cabin_latches(f: Option<bool>, s: Option<bool>, h: Option<bool>) -> (u8, u8) {
+    let vals = [f, s, h];
+    let mut known = 0;
+    let mut active = 0;
+    for (bit, val) in vals.into_iter().enumerate() {
+        if let Some(on) = val {
+            known |= 1 << bit;
+            if on {
+                active |= 1 << bit;
+            }
+        }
+    }
+    (known, active)
 }
 fn cabin_vertical(local: f32, owner: f32, dz: f32, flat_gap: f32, dt: f32) -> f32 {
     // Match a rising/falling trajectory early, not the height of a different road or deck.
-    if flat_gap > 8.0 || dz.abs() > 2.5 || owner.abs() < 0.4 || dz * owner <= 0.0 { return local; }
+    if flat_gap > 8.0 || dz.abs() > 2.5 || owner.abs() < 0.4 || dz * owner <= 0.0 {
+        return local;
+    }
     let step = 8.0 * dt.clamp(0.0, 0.10);
     local + (owner - local).clamp(-step, step)
 }
@@ -6905,12 +10367,27 @@ fn cabin_vertical(local: f32, owner: f32, dz: f32, flat_gap: f32, dt: f32) -> f3
 /// `mod sixm flightlog`: a line a second about a flying copy.
 pub static FLIGHTLOG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-fn steer_vehicle(m: &Mod, place: Option<&mut bool>, p: &mut Puppet, veh: Guid, s: &PlayerState, authority_parked: bool, fresh_owner: bool, close_timing: bool, source:&str, car_id:u32, tier: Option<(EntityRef, u32, crate::far_cars::Tier)>, motion: Option<Instant>) {
+fn steer_vehicle(
+    m: &Mod,
+    place: Option<&mut bool>,
+    p: &mut Puppet,
+    veh: Guid,
+    s: &PlayerState,
+    authority_parked: bool,
+    fresh_owner: bool,
+    close_timing: bool,
+    source: &str,
+    car_id: u32,
+    tier: Option<(EntityRef, u32, crate::far_cars::Tier)>,
+    motion: Option<Instant>,
+) {
     let _freeze = crate::Freeze(m, "steer_vehicle", Instant::now());
     p.cabin_track = None;
     let occupied = occupied_by_us(m);
     let local_rider = occupied == Some(Some(veh));
-    let local_driver = crate::drive::local_driver(occupied, veh, || game::player_ped(m).and_then(|me| world::seat_occupant(m, veh, -1).map(|d| d == Some(me))));
+    let local_driver = crate::drive::local_driver(occupied, veh, || {
+        game::player_ped(m).and_then(|me| world::seat_occupant(m, veh, -1).map(|d| d == Some(me)))
+    });
     if local_driver != Some(false) || tier.is_none() || crate::damage::wrecked(s) {
         crate::far_cars::forget(m, veh);
     }
@@ -6925,7 +10402,10 @@ fn steer_vehicle(m: &Mod, place: Option<&mut bool>, p: &mut Puppet, veh: Guid, s
     crate::damage::follow(m, veh, s);
     if crate::damage::wrecked(s) {
         crate::drive::release(m, veh, crate::drive::may_leave_parked(local_driver));
-        if p.engine != Some(false) { world::set_engine(m, veh, false); p.engine = Some(false); }
+        if p.engine != Some(false) {
+            world::set_engine(m, veh, false);
+            p.engine = Some(false);
+        }
         p.lights.stop_horn_and_reset(m, veh);
         p.ambient_burst = None;
         p.doing = "replica wreck (no blast)";
@@ -6950,26 +10430,42 @@ fn steer_vehicle(m: &Mod, place: Option<&mut bool>, p: &mut Puppet, veh: Guid, s
     // A copy's blades stood still on the ground while its owner's turned
     // (2026-12-12): its puppet pilot gives no throttle, so the rotor never
     // spins up. A running aircraft copy is kept running, blades at speed.
-    if engine && crate::flight::flies(m, s.vehicle)
-        && p.rotor_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
+    if engine
+        && crate::flight::flies(m, s.vehicle)
+        && p.rotor_at
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
     {
         p.rotor_at = Some(Instant::now());
         if !world::engine_running(m, veh) {
             world::set_engine(m, veh, true);
         }
-        m.call(larp_mod_api::natives::SET_HELI_BLADES_FULL_SPEED, &larp_mod_api::Args::new().guid(veh));
+        m.call(
+            larp_mod_api::natives::SET_HELI_BLADES_FULL_SPEED,
+            &larp_mod_api::Args::new().guid(veh),
+        );
     }
-    let Some(at) = game::coords(m, veh) else { return };
-    if local_driver == Some(false) && let Some((entity, owner, tier)) = tier {
+    let Some(at) = game::coords(m, veh) else {
+        return;
+    };
+    if local_driver == Some(false)
+        && let Some((entity, owner, tier)) = tier
+    {
         crate::far_cars::observe(m, veh, s.vehicle, at, (entity, owner), tier, motion);
     }
     let target = v3(s.pos);
     let error = at.distance(target);
     p.note(error);
     let now = Instant::now();
-    let prior = p.vehicle_tick.replace((veh, now)).filter(|(g, _)| *g == veh);
-    if prior.is_none() || !protect { p.cabin_bias = (0.0, 0.0); }
-    let dt = prior.map_or(1.0 / 30.0, |(_, t)| now.saturating_duration_since(t).as_secs_f32());
+    let prior = p
+        .vehicle_tick
+        .replace((veh, now))
+        .filter(|(g, _)| *g == veh);
+    if prior.is_none() || !protect {
+        p.cabin_bias = (0.0, 0.0);
+    }
+    let dt = prior.map_or(1.0 / 30.0, |(_, t)| {
+        now.saturating_duration_since(t).as_secs_f32()
+    });
     let driver = p.ped.guid();
     // A boat with nobody at its helm, or far from the camera, is anchored by
     // the game: velocity writes read back 0 and the copy sat in place while
@@ -6980,27 +10476,48 @@ fn steer_vehicle(m: &Mod, place: Option<&mut bool>, p: &mut Puppet, veh: Guid, s
     // there while its owner hovered sat on the sea 18 m under them with its
     // velocity set (2026-12-12); let go, it climbed at once.
     if (crate::flight::floats(m, s.vehicle) || crate::flight::flies(m, s.vehicle))
-        && p.boat_freed.is_none_or(|(g, t)| g != veh || t.elapsed() >= Duration::from_millis(500)) {
+        && p.boat_freed
+            .is_none_or(|(g, t)| g != veh || t.elapsed() >= Duration::from_millis(500))
+    {
         use larp_mod_api::{Args, natives as n};
         let first = p.boat_freed.is_none_or(|(g, _)| g != veh);
-        if p.boat_born.is_none_or(|(g, _)| g != veh) { p.boat_born = Some((veh, Instant::now())); }
+        if p.boat_born.is_none_or(|(g, _)| g != veh) {
+            p.boat_born = Some((veh, Instant::now()));
+        }
         p.boat_freed = Some((veh, Instant::now()));
         m.call(n::SET_BOAT_ANCHOR, &Args::new().guid(veh).bool(false));
         if first {
-            m.call(n::SET_BOAT_LOW_LOD_ANCHOR_DISTANCE, &Args::new().guid(veh).float(9999.0));
-            if FLIGHTLOG.load(std::sync::atomic::Ordering::Relaxed) { m.log(&format!("boat: anchor let go car={car_id}")); }
+            m.call(
+                n::SET_BOAT_LOW_LOD_ANCHOR_DISTANCE,
+                &Args::new().guid(veh).float(9999.0),
+            );
+            if FLIGHTLOG.load(std::sync::atomic::Ordering::Relaxed) {
+                m.log(&format!("boat: anchor let go car={car_id}"));
+            }
         }
     }
     // Helicopters and planes fly the owner's path on all three axes, with
     // the owner's whole rotation (flight.rs); the road follower below would
     // let one sink and tip in level flight.
     if crate::flight::flies(m, s.vehicle) {
-        let turned = world::rotation(m, veh).map_or([s.pitch, s.roll, s.heading], |r| [r.x, r.y, r.z]);
-        let step = crate::flight::step([at.x, at.y, at.z], turned, s.pos, [s.pitch, s.roll, s.heading], s.velocity, dt, fresh_owner);
+        let turned =
+            world::rotation(m, veh).map_or([s.pitch, s.roll, s.heading], |r| [r.x, r.y, r.z]);
+        let step = crate::flight::step(
+            [at.x, at.y, at.z],
+            turned,
+            s.pos,
+            [s.pitch, s.roll, s.heading],
+            s.velocity,
+            dt,
+            fresh_owner,
+        );
         if step.snap {
             p.snaps += 1;
             p.window.snapped();
-            crate::stats::event(format!("ev=vehicle_recover src={source} car={car_id} why=flight err_m={error:.1} rtt_ms={:.0}", p.last_rtt_ms));
+            crate::stats::event(format!(
+                "ev=vehicle_recover src={source} car={car_id} why=flight err_m={error:.1} rtt_ms={:.0}",
+                p.last_rtt_ms
+            ));
             world::set_coords(m, veh, target);
         }
         // Rotation first: writing it can zero the velocity in the same frame.
@@ -7017,7 +10534,9 @@ fn steer_vehicle(m: &Mod, place: Option<&mut bool>, p: &mut Puppet, veh: Guid, s
         {
             static LAST: Mutex<Option<Instant>> = Mutex::new(None);
             let mut l = LAST.lock().unwrap_or_else(|e| e.into_inner());
-            if FLIGHTLOG.load(std::sync::atomic::Ordering::Relaxed) && l.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+            if FLIGHTLOG.load(std::sync::atomic::Ordering::Relaxed)
+                && l.is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
+            {
                 *l = Some(now);
                 let r = world::rotation(m, veh);
                 m.log(&format!("flight: car={car_id} err={error:.1} dz={:.1} read={:?} cmd={:?} owner_v=({:.1},{:.1},{:.1}) rot={:?} owner_rot=({:.0},{:.0},{:.0}) dt={:.3} fresh={fresh_owner}",
@@ -7025,7 +10544,11 @@ fn steer_vehicle(m: &Mod, place: Option<&mut bool>, p: &mut Puppet, veh: Guid, s
             }
         }
         p.ambient_burst = None;
-        p.doing = if step.snap { "put where its owner flies" } else { "flying the owner's path" };
+        p.doing = if step.snap {
+            "put where its owner flies"
+        } else {
+            "flying the owner's path"
+        };
         return;
     }
     // The game moves a car 30 times a second and our ticks come at the frame
@@ -7045,13 +10568,27 @@ fn steer_vehicle(m: &Mod, place: Option<&mut bool>, p: &mut Puppet, veh: Guid, s
     // The place read is stale every other tick (the game moves the car 30
     // times a second): carried on by the time since it last changed, so the gap
     // the velocity closes does not swing from tick to tick.
-    let ahead = p.fresh_time.map_or(0.0, |t| t.elapsed().as_secs_f32().min(0.05));
+    let ahead = p
+        .fresh_time
+        .map_or(0.0, |t| t.elapsed().as_secs_f32().min(0.05));
     let travel_window = if local_rider && fresh_owner {
-        p.cabin_travel.sample(veh,now,at,(s.velocity[0],s.velocity[1]))
-    } else { p.cabin_travel=Default::default(); None };
-    let travel = travel_window.map(|w|w.actual);
+        p.cabin_travel
+            .sample(veh, now, at, (s.velocity[0], s.velocity[1]))
+    } else {
+        p.cabin_travel = Default::default();
+        None
+    };
+    let travel = travel_window.map(|w| w.actual);
     let observed_at = at;
-    let at = if fresh || s.speed < 3.0 { at } else { Vector3::new(at.x + s.velocity[0] * ahead, at.y + s.velocity[1] * ahead, at.z) };
+    let at = if fresh || s.speed < 3.0 {
+        at
+    } else {
+        Vector3::new(
+            at.x + s.velocity[0] * ahead,
+            at.y + s.velocity[1] * ahead,
+            at.z,
+        )
+    };
     let measured = world::velocity_read(m, veh);
     if let Some((g, written)) = p.cabin_write_probe {
         let elapsed = now.saturating_duration_since(written);
@@ -7060,7 +10597,10 @@ fn steer_vehicle(m: &Mod, place: Option<&mut bool>, p: &mut Puppet, veh: Guid, s
         } else if elapsed >= Duration::from_millis(30) {
             p.cabin_write_probe = None;
             let next = measured.map_or(-1.0, |r| r.x.hypot(r.y));
-            crate::stats::event(format!("ev=cabin_next src={source} car={car_id} ms={} read_mps={next:.1}", elapsed.as_millis()));
+            crate::stats::event(format!(
+                "ev=cabin_next src={source} car={car_id} ms={} read_mps={next:.1}",
+                elapsed.as_millis()
+            ));
         }
     }
     let reliable_velocity = measured.or(travel);
@@ -7072,22 +10612,33 @@ fn steer_vehicle(m: &Mod, place: Option<&mut bool>, p: &mut Puppet, veh: Guid, s
     // first second and while we teleport. SET_VEHICLE_FORWARD_SPEED pushes
     // along the nose, so only a copy that faces its owner's way of travel
     // is pushed: after a turn on the spot it pushed one backwards.
-    if crate::flight::floats(m, s.vehicle) && s.speed > 1.0
+    if crate::flight::floats(m, s.vehicle)
+        && s.speed > 1.0
         && measured.is_some_and(|r| r.x.hypot(r.y) < 0.3)
-        && p.boat_born.is_some_and(|(g, t)| g == veh && t.elapsed() >= Duration::from_secs(1))
+        && p.boat_born
+            .is_some_and(|(g, t)| g == veh && t.elapsed() >= Duration::from_secs(1))
         && world::heading(m, veh).is_some_and(|h| boat_may_push(h, s.heading, s.velocity, s.speed))
-        && p.ambient_wake_at.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(500))
-        && !retired(veh) && !crate::tp::busy()
+        && p.ambient_wake_at
+            .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(500))
+        && !retired(veh)
+        && !crate::tp::busy()
     {
         use larp_mod_api::{Args, natives as n};
         p.ambient_wake_at = Some(now);
-        m.call(n::SET_VEHICLE_FORWARD_SPEED, &Args::new().guid(veh).float(s.speed));
+        m.call(
+            n::SET_VEHICLE_FORWARD_SPEED,
+            &Args::new().guid(veh).float(s.speed),
+        );
         if FLIGHTLOG.load(std::sync::atomic::Ordering::Relaxed) {
-            m.log(&format!("boat: woken car={car_id} owner_mps={:.1} after={:?}", s.speed,
-                m.call(n::GET_ENTITY_SPEED, &Args::new().guid(veh)).map(|r| r.float())));
+            m.log(&format!(
+                "boat: woken car={car_id} owner_mps={:.1} after={:?}",
+                s.speed,
+                m.call(n::GET_ENTITY_SPEED, &Args::new().guid(veh))
+                    .map(|r| r.float())
+            ));
         }
     }
-    let moving = reliable_velocity.unwrap_or(Vector3::new(0.0,0.0,0.0));
+    let moving = reliable_velocity.unwrap_or(Vector3::new(0.0, 0.0, 0.0));
     if s.speed > 8.0 && CARDEBUG.load(std::sync::atomic::Ordering::Relaxed) > 0 {
         static LAST: Mutex<Option<(Instant, Vector3)>> = Mutex::new(None);
         let now = Instant::now();
@@ -7101,7 +10652,10 @@ fn steer_vehicle(m: &Mod, place: Option<&mut bool>, p: &mut Puppet, veh: Guid, s
         }
     }
     if let Some(last) = p.shake.0 {
-        let (flat, up) = ((moving.x - last.x).hypot(moving.y - last.y), (moving.z - last.z).abs());
+        let (flat, up) = (
+            (moving.x - last.x).hypot(moving.y - last.y),
+            (moving.z - last.z).abs(),
+        );
         p.shake.1 += flat;
         p.shake.2 += up;
         p.shake.3 += 1;
@@ -7119,41 +10673,93 @@ fn steer_vehicle(m: &Mod, place: Option<&mut bool>, p: &mut Puppet, veh: Guid, s
     // place carried on over a long delay is a little above or below the road.
     let climb = 2.5 + 0.2 * s.velocity[0].hypot(s.velocity[1]);
     let grounded = (target.z - at.z).abs() < 2.0 && s.velocity[2].abs() < climb;
-    let precise = close_timing && local_rider && grounded && s.speed >= 1.0 && measured.is_some()
-        && game::player_ped(m).and_then(|ped| world::seat_of(m, ped, veh)).is_some_and(|seat| seat >= 0);
+    let precise = close_timing
+        && local_rider
+        && grounded
+        && s.speed >= 1.0
+        && measured.is_some()
+        && game::player_ped(m)
+            .and_then(|ped| world::seat_of(m, ped, veh))
+            .is_some_and(|seat| seat >= 0);
     if local_rider && fresh_owner && matches!(source, "shared" | "ambient_shared") {
         p.cabin_track = Some((veh, now, error, precise));
     }
     let correction = vehicle_correction(target.x - at.x, target.y - at.y, gain, s.speed);
-    let assist = if precise && (target.z-at.z).abs() <= 0.85
+    let assist = if precise
+        && (target.z - at.z).abs() <= 0.85
         && crate::drive::braking(s) == Some(false)
-        && let Some(w)=travel_window {
-        cabin_forward_assist((target.x-at.x,target.y-at.y),w.owner,(w.actual.x,w.actual.y))
-    } else { (0.0,0.0) };
+        && let Some(w) = travel_window
+    {
+        cabin_forward_assist(
+            (target.x - at.x, target.y - at.y),
+            w.owner,
+            (w.actual.x, w.actual.y),
+        )
+    } else {
+        (0.0, 0.0)
+    };
     let (cx, cy) = if protect {
-        let base=cabin_target_bias(correction,(target.x-at.x).hypot(target.y-at.y),precise);
-        let desired=(base.0+assist.0,base.1+assist.1);
-        let cap=(7.0/desired.0.hypot(desired.1).max(0.001)).min(1.0);
-        p.cabin_bias = cabin_correction(p.cabin_bias, (desired.0*cap,desired.1*cap), dt);
+        let base = cabin_target_bias(
+            correction,
+            (target.x - at.x).hypot(target.y - at.y),
+            precise,
+        );
+        let desired = (base.0 + assist.0, base.1 + assist.1);
+        let cap = (7.0 / desired.0.hypot(desired.1).max(0.001)).min(1.0);
+        p.cabin_bias = cabin_correction(p.cabin_bias, (desired.0 * cap, desired.1 * cap), dt);
         p.cabin_bias
-    } else { correction };
+    } else {
+        correction
+    };
     let v = Vector3::new(
         s.velocity[0] + cx,
         s.velocity[1] + cy,
-        if protect && !fresh_owner { own_vertical(moving.z, s.velocity[2]) } else if protect { own_vertical(cabin_vertical(moving.z, s.velocity[2], target.z - at.z, (target.x-at.x).hypot(target.y-at.y), dt), s.velocity[2]) } else if grounded { own_vertical(moving.z, s.velocity[2]) } else { s.velocity[2] + ((target.z - at.z) * gain).clamp(-3.0, 3.0) },
+        if protect && !fresh_owner {
+            own_vertical(moving.z, s.velocity[2])
+        } else if protect {
+            own_vertical(
+                cabin_vertical(
+                    moving.z,
+                    s.velocity[2],
+                    target.z - at.z,
+                    (target.x - at.x).hypot(target.y - at.y),
+                    dt,
+                ),
+                s.velocity[2],
+            )
+        } else if grounded {
+            own_vertical(moving.z, s.velocity[2])
+        } else {
+            s.velocity[2] + ((target.z - at.z) * gain).clamp(-3.0, 3.0)
+        },
     );
     // Under the road: the copy fell through it (2026-12-11: twice on one
     // downhill, at 23-25 m/s, freezing the game and killing the passenger).
     // Nothing physical brings it back up, so it is put on the owner's road,
     // rider and all, with the owner's velocity.
-    if fell_under(target.z - at.z, (target.x-at.x).hypot(target.y-at.y), moving.z)
-        && p.freed_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+    if fell_under(
+        target.z - at.z,
+        (target.x - at.x).hypot(target.y - at.y),
+        moving.z,
+    ) && p
+        .freed_at
+        .is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
+    {
         p.freed_at = Some(now);
         p.snaps += 1;
         p.window.snapped();
-        crate::stats::event(format!("ev=vehicle_recover src={source} car={car_id} why=fell_under err_m={error:.1} below_m={:.1} vz={:.1} rtt_ms={:.0}", target.z - at.z, moving.z, p.last_rtt_ms));
+        crate::stats::event(format!(
+            "ev=vehicle_recover src={source} car={car_id} why=fell_under err_m={error:.1} below_m={:.1} vz={:.1} rtt_ms={:.0}",
+            target.z - at.z,
+            moving.z,
+            p.last_rtt_ms
+        ));
         world::set_coords(m, veh, target);
-        world::set_velocity(m, veh, Vector3::new(s.velocity[0], s.velocity[1], s.velocity[2]));
+        world::set_velocity(
+            m,
+            veh,
+            Vector3::new(s.velocity[0], s.velocity[1], s.velocity[2]),
+        );
         p.doing = "put back on the road";
         return;
     }
@@ -7165,24 +10771,47 @@ fn steer_vehicle(m: &Mod, place: Option<&mut bool>, p: &mut Puppet, veh: Guid, s
     // and in 191). Such a
     // copy is moved along its owner's path every tick instead: it glides
     // where it would have jumped, leaning as its owner leans.
-    let watched = watched_drive(local_rider, source, tier.map(|(_, _, tier)| tier), fresh_owner);
+    let watched = watched_drive(
+        local_rider,
+        source,
+        tier.map(|(_, _, tier)| tier),
+        fresh_owner,
+    );
     let taken = measured.map(|r| r.x.hypot(r.y));
     // Far copies the game has stopped are carried below (`carry_next`);
     // the glide takes the rest, near ones included.
-    let glide = if !protect && fresh_owner && (source == "player_copy" || watched) && !carried_now(veh) {
-        glide_state(&mut p.glide, veh, s.speed, taken, now)
-    } else {
-        p.glide = Glide::default();
-        GlideStep::Off
-    };
+    let glide =
+        if !protect && fresh_owner && (source == "player_copy" || watched) && !carried_now(veh) {
+            glide_state(&mut p.glide, veh, s.speed, taken, now)
+        } else {
+            p.glide = Glide::default();
+            GlideStep::Off
+        };
     if glide != GlideStep::Off {
-        if p.glide.started { crate::stats::event(format!("ev=vehicle_glide src={source} car={car_id} err_m={error:.1} took_mps={:.1} owner_mps={:.1} rtt_ms={:.0}", taken.unwrap_or(-1.0), s.speed, p.last_rtt_ms)); p.glide.started = false; }
+        if p.glide.started {
+            crate::stats::event(format!(
+                "ev=vehicle_glide src={source} car={car_id} err_m={error:.1} took_mps={:.1} owner_mps={:.1} rtt_ms={:.0}",
+                taken.unwrap_or(-1.0),
+                s.speed,
+                p.last_rtt_ms
+            ));
+            p.glide.started = false;
+        }
         if glide == GlideStep::Move {
-            let to = glide_step([observed_at.x, observed_at.y, observed_at.z], [target.x, target.y, target.z], s.velocity, dt);
+            let to = glide_step(
+                [observed_at.x, observed_at.y, observed_at.z],
+                [target.x, target.y, target.z],
+                s.velocity,
+                dt,
+            );
             world::set_coords_no_offset(m, veh, Vector3::new(to[0], to[1], to[2]));
             world::set_rotation(m, veh, Vector3::new(s.pitch, s.roll, s.heading));
         }
-        world::set_velocity(m, veh, Vector3::new(s.velocity[0], s.velocity[1], s.velocity[2]));
+        world::set_velocity(
+            m,
+            veh,
+            Vector3::new(s.velocity[0], s.velocity[1], s.velocity[2]),
+        );
         p.far_since = None;
         p.ambient_burst = None;
         p.doing = "gliding with its owner";
@@ -7202,50 +10831,90 @@ fn steer_vehicle(m: &Mod, place: Option<&mut bool>, p: &mut Puppet, veh: Guid, s
     // and not us in it, and only on fresh word of where its owner is.
     let far = (target.x - at.x).hypot(target.y - at.y);
     p.far_since = (far > desync_limit(s.speed)).then(|| p.far_since.unwrap_or(now));
-    if desync_due(far, s.speed, p.far_since.map(|t| now.saturating_duration_since(t)), local_rider || source == "player_copy" || watched,
-        p.freed_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(3)))
-        && !someone_at(m, target, 2.5, driver)
-        && (!watched || known_clear(crate::far_cars::from_us(target), || world::closest_vehicle_read(m, target, 4.0, 0),
-            || world::closest_ped_read(m, target, 4.0))) {
+    if desync_due(
+        far,
+        s.speed,
+        p.far_since.map(|t| now.saturating_duration_since(t)),
+        local_rider || source == "player_copy" || watched,
+        p.freed_at
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(3)),
+    ) && !someone_at(m, target, 2.5, driver)
+        && (!watched
+            || known_clear(
+                crate::far_cars::from_us(target),
+                || world::closest_vehicle_read(m, target, 4.0, 0),
+                || world::closest_ped_read(m, target, 4.0),
+            ))
+    {
         p.freed_at = Some(now);
         p.far_since = None;
         p.snaps += 1;
         p.window.snapped();
-        crate::stats::event(format!("ev=vehicle_recover src={source} car={car_id} why=desync err_m={error:.1} rider={} rtt_ms={:.0}", u8::from(local_rider), p.last_rtt_ms));
+        crate::stats::event(format!(
+            "ev=vehicle_recover src={source} car={car_id} why=desync err_m={error:.1} rider={} rtt_ms={:.0}",
+            u8::from(local_rider),
+            p.last_rtt_ms
+        ));
         world::set_coords(m, veh, target);
         world::set_rotation(m, veh, Vector3::new(s.pitch, s.roll, s.heading));
-        world::set_velocity(m, veh, Vector3::new(s.velocity[0], s.velocity[1], s.velocity[2]));
+        world::set_velocity(
+            m,
+            veh,
+            Vector3::new(s.velocity[0], s.velocity[1], s.velocity[2]),
+        );
         p.doing = "put back where its owner is";
         return;
     }
     let distance = crate::far_cars::from_us(observed_at);
     // A copy the game is not moving is carried (see `carry_next`).
-    if p.road_born.is_none_or(|(g, _)| g != veh) { p.road_born = Some((veh, now)); }
+    if p.road_born.is_none_or(|(g, _)| g != veh) {
+        p.road_born = Some((veh, now));
+    }
     {
         // Street traffic too, since 194: a few at once, placed less often.
         let traffic = source == "npc_copy" || source == "ambient_shared";
-        let may = !protect && fresh_owner && (source == "player_copy" || watched || traffic)
+        let may = !protect
+            && fresh_owner
+            && (source == "player_copy" || watched || traffic)
             && !crate::flight::floats(m, s.vehicle)
-            && p.road_born.is_some_and(|(_, t)| now.saturating_duration_since(t) >= Duration::from_secs(1))
-            && !retired(veh) && !crate::tp::busy();
+            && p.road_born
+                .is_some_and(|(_, t)| now.saturating_duration_since(t) >= Duration::from_secs(1))
+            && !retired(veh)
+            && !crate::tp::busy();
         let owner_mps = s.velocity[0].hypot(s.velocity[1]).max(s.speed.abs());
         let read_mps = measured.map(|r| r.x.hypot(r.y));
         let mut all = CARRYING.lock().unwrap_or_else(|e| e.into_inner());
-        all.retain(|c| c.car == veh || now.saturating_duration_since(c.seen) < Duration::from_secs(10));
+        all.retain(|c| {
+            c.car == veh || now.saturating_duration_since(c.seen) < Duration::from_secs(10)
+        });
         let known = all.iter().position(|c| c.car == veh);
         let (carried, ended) = known.map_or((None, None), |i| (all[i].carried, all[i].ended));
-        let state = carried.map(|c| (now.saturating_duration_since(c.asked), c.hold.is_some_and(|until| now < until)));
+        let state = carried.map(|c| {
+            (
+                now.saturating_duration_since(c.asked),
+                c.hold.is_some_and(|until| now < until),
+            )
+        });
         // The nearer of the copy and where it goes: neither is to be near us.
-        let off = distance.zip(crate::far_cars::from_us(target)).map(|(a, b)| a.min(b));
+        let off = distance
+            .zip(crate::far_cars::from_us(target))
+            .map(|(a, b)| a.min(b));
         let mut step = carry_next(state, may, off, owner_mps, far, still_for, read_mps);
         if traffic && step == Carry::Place {
-            let carried_traffic = all.iter().filter(|c| c.carried.is_some_and(|c| c.traffic)).count();
-            let since = carried.and_then(|c| c.placed).map(|t| now.saturating_duration_since(t));
+            let carried_traffic = all
+                .iter()
+                .filter(|c| c.carried.is_some_and(|c| c.traffic))
+                .count();
+            let since = carried
+                .and_then(|c| c.placed)
+                .map(|t| now.saturating_duration_since(t));
             match traffic_turn(carried.is_none(), carried_traffic, since) {
                 TrafficTurn::Place => {}
                 TrafficTurn::No => step = Carry::Leave,
                 TrafficTurn::Wait => {
-                    if let Some(i) = known { all[i].seen = now; }
+                    if let Some(i) = known {
+                        all[i].seen = now;
+                    }
                     drop(all);
                     p.far_since = None;
                     p.ambient_burst = None;
@@ -7256,13 +10925,24 @@ fn steer_vehicle(m: &Mod, place: Option<&mut bool>, p: &mut Puppet, veh: Guid, s
         }
         // Never onto another car or someone: what is within a car's width of
         // the place but this car and who is in it.
-        if step == Carry::Place && !place_clear(m, veh, driver, target) { step = Carry::Leave; }
+        if step == Carry::Place && !place_clear(m, veh, driver, target) {
+            step = Carry::Leave;
+        }
         match step {
             Carry::Leave => {
                 if let (Some(i), Some(c)) = (known, carried) {
-                    all[i] = Carrying { car: veh, carried: None, ended: Some(now), seen: now };
-                    crate::stats::event(format!("ev=vehicle_carry_end src={source} car={car_id} secs={:.1} read_mps={:.1} owner_mps={owner_mps:.1} away_m={:.0}",
-                        now.saturating_duration_since(c.since).as_secs_f32(), read_mps.unwrap_or(-1.0), off.unwrap_or(-1.0)));
+                    all[i] = Carrying {
+                        car: veh,
+                        carried: None,
+                        ended: Some(now),
+                        seen: now,
+                    };
+                    crate::stats::event(format!(
+                        "ev=vehicle_carry_end src={source} car={car_id} secs={:.1} read_mps={:.1} owner_mps={owner_mps:.1} away_m={:.0}",
+                        now.saturating_duration_since(c.since).as_secs_f32(),
+                        read_mps.unwrap_or(-1.0),
+                        off.unwrap_or(-1.0)
+                    ));
                 } else if let Some(i) = known {
                     all[i].seen = now;
                 }
@@ -7276,16 +10956,32 @@ fn steer_vehicle(m: &Mod, place: Option<&mut bool>, p: &mut Puppet, veh: Guid, s
                         off.unwrap_or(-1.0), u8::from(again)));
                     Carried { since: now, asked: now, hold: again.then(|| now + Duration::from_secs(3)), traffic, placed: None }
                 });
-                if step == Carry::Ask { c.asked = now; } else { c.placed = Some(now); }
-                let entry = Carrying { car: veh, carried: Some(c), ended, seen: now };
-                match known { Some(i) => all[i] = entry, None => all.push(entry) }
+                if step == Carry::Ask {
+                    c.asked = now;
+                } else {
+                    c.placed = Some(now);
+                }
+                let entry = Carrying {
+                    car: veh,
+                    carried: Some(c),
+                    ended,
+                    seen: now,
+                };
+                match known {
+                    Some(i) => all[i] = entry,
+                    None => all.push(entry),
+                }
                 drop(all);
                 if step == Carry::Place {
                     world::set_coords(m, veh, target);
                     // Rotation before velocity: writing it can zero the velocity.
                     world::set_rotation(m, veh, Vector3::new(s.pitch, s.roll, s.heading));
                 }
-                world::set_velocity(m, veh, Vector3::new(s.velocity[0], s.velocity[1], s.velocity[2]));
+                world::set_velocity(
+                    m,
+                    veh,
+                    Vector3::new(s.velocity[0], s.velocity[1], s.velocity[2]),
+                );
                 p.far_since = None;
                 p.ambient_burst = None;
                 p.doing = "carried: the game is not moving it";
@@ -7293,20 +10989,40 @@ fn steer_vehicle(m: &Mod, place: Option<&mut bool>, p: &mut Puppet, veh: Guid, s
             }
         }
     }
-    let cooled = p.freed_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(2));
-    let standing = place.is_some() && authority_parked && fresh_owner && cooled && s.speed.abs() < 0.3
-        && far > DESYNC_M && error <= 35.0 && still_for >= Duration::from_secs(2)
+    let cooled = p
+        .freed_at
+        .is_none_or(|t| t.elapsed() >= Duration::from_secs(2));
+    let standing = place.is_some()
+        && authority_parked
+        && fresh_owner
+        && cooled
+        && s.speed.abs() < 0.3
+        && far > DESYNC_M
+        && error <= 35.0
+        && still_for >= Duration::from_secs(2)
         && distance.is_some_and(|d| d.is_finite() && d > 4.0);
-    if !protect && (standing || frozen_far_due(distance, far, s.speed, still_for, fresh_owner, cooled)) {
+    if !protect
+        && (standing || frozen_far_due(distance, far, s.speed, still_for, fresh_owner, cooled))
+    {
         // Taken or not to be read: looked at again at the next turn.
         p.freed_at = Some(now);
-        if !known_clear(crate::far_cars::from_us(target), || world::closest_vehicle_read(m, target, 4.0, 0),
-            || world::closest_ped_read(m, target, 4.0)) { return; }
-        if standing && let Some(placed) = place { *placed = true; }
+        if !known_clear(
+            crate::far_cars::from_us(target),
+            || world::closest_vehicle_read(m, target, 4.0, 0),
+            || world::closest_ped_read(m, target, 4.0),
+        ) {
+            return;
+        }
+        if standing && let Some(placed) = place {
+            *placed = true;
+        }
         p.still_since = None;
         p.snaps += 1;
         p.window.snapped();
-        crate::stats::event(format!("ev=vehicle_recover src={source} car={car_id} why=frozen_far err_m={error:.1} rtt_ms={:.0}", p.last_rtt_ms));
+        crate::stats::event(format!(
+            "ev=vehicle_recover src={source} car={car_id} why=frozen_far err_m={error:.1} rtt_ms={:.0}",
+            p.last_rtt_ms
+        ));
         world::set_coords(m, veh, target);
         world::set_rotation(m, veh, Vector3::new(s.pitch, s.roll, s.heading));
         p.doing = "frozen far away, put in place";
@@ -7316,9 +11032,13 @@ fn steer_vehicle(m: &Mod, place: Option<&mut bool>, p: &mut Puppet, veh: Guid, s
     // settled, abandoned-location recovery into a clear destination.
     let why = if !protect && someone_ahead(m, v, at, driver) {
         Some("stopped for someone ahead")
-    } else { None };
+    } else {
+        None
+    };
     if let Some(why) = why {
-        if p.yields == 0 { m.log(&format!("puppet: vehicle {why}")); }
+        if p.yields == 0 {
+            m.log(&format!("puppet: vehicle {why}"));
+        }
         p.yields += 1;
         p.ambient_burst = None;
         crate::drive::release(m, veh, crate::drive::may_leave_parked(local_driver));
@@ -7326,11 +11046,21 @@ fn steer_vehicle(m: &Mod, place: Option<&mut bool>, p: &mut Puppet, veh: Guid, s
         p.doing = why;
         return;
     }
-    if !protect && authority_parked
-        && m.call(larp_mod_api::natives::GET_ENTITY_SPEED, &larp_mod_api::Args::new().guid(veh))
-            .is_some_and(|r| r.float().abs() < 1.0)
-        && vehicle_recovery_due(error, s.speed, still_for,
-        p.freed_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(5))) {
+    if !protect
+        && authority_parked
+        && m.call(
+            larp_mod_api::natives::GET_ENTITY_SPEED,
+            &larp_mod_api::Args::new().guid(veh),
+        )
+        .is_some_and(|r| r.float().abs() < 1.0)
+        && vehicle_recovery_due(
+            error,
+            s.speed,
+            still_for,
+            p.freed_at
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(5)),
+        )
+    {
         p.freed_at = Some(now);
         let clear = !someone_at(m, target, 4.0, driver)
             && world::closest_vehicle_read(m, target, 4.0, 0) == Some(None);
@@ -7338,7 +11068,10 @@ fn steer_vehicle(m: &Mod, place: Option<&mut bool>, p: &mut Puppet, veh: Guid, s
             p.snaps += 1;
             p.window.snapped();
             p.still_since = None;
-            crate::stats::event(format!("ev=vehicle_recover src={source} car={car_id} err_m={error:.1} rtt_ms={:.0}", p.last_rtt_ms));
+            crate::stats::event(format!(
+                "ev=vehicle_recover src={source} car={car_id} err_m={error:.1} rtt_ms={:.0}",
+                p.last_rtt_ms
+            ));
             world::set_coords(m, veh, target);
             world::set_heading(m, veh, s.heading);
             p.doing = "stationary vehicle recovered";
@@ -7352,78 +11085,178 @@ fn steer_vehicle(m: &Mod, place: Option<&mut bool>, p: &mut Puppet, veh: Guid, s
     // SET_VEHICLE_FORWARD_SPEED does. A copy made a moment ago is left
     // alone, as a boat's is. Shared traffic has `traffic_push`, which looks
     // for cars in front.
-    if p.road_born.is_none_or(|(g, _)| g != veh) { p.road_born = Some((veh, now)); }
-    if !protect && fresh_owner && !matches!(source, "ambient_shared" | "npc_copy") && !crate::flight::floats(m, s.vehicle)
+    if p.road_born.is_none_or(|(g, _)| g != veh) {
+        p.road_born = Some((veh, now));
+    }
+    if !protect
+        && fresh_owner
+        && !matches!(source, "ambient_shared" | "npc_copy")
+        && !crate::flight::floats(m, s.vehicle)
         && measured.is_some_and(|r| r.x.hypot(r.y) < 0.3)
-        && p.road_born.is_some_and(|(_, t)| now.saturating_duration_since(t) >= Duration::from_secs(1))
-        && p.road_woken.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(500))
+        && p.road_born
+            .is_some_and(|(_, t)| now.saturating_duration_since(t) >= Duration::from_secs(1))
+        && p.road_woken
+            .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(500))
         && let Some(push) = world::heading(m, veh).and_then(|h| road_push(h, s.velocity))
-        && !someone_ahead(m, Vector3::new(s.velocity[0], s.velocity[1], 0.0), at, driver)
-        && !retired(veh) && !crate::tp::busy()
+        && !someone_ahead(
+            m,
+            Vector3::new(s.velocity[0], s.velocity[1], 0.0),
+            at,
+            driver,
+        )
+        && !retired(veh)
+        && !crate::tp::busy()
     {
         p.road_woken = Some(now);
-        m.call(larp_mod_api::natives::SET_VEHICLE_FORWARD_SPEED, &larp_mod_api::Args::new().guid(veh).float(push));
+        m.call(
+            larp_mod_api::natives::SET_VEHICLE_FORWARD_SPEED,
+            &larp_mod_api::Args::new().guid(veh).float(push),
+        );
     }
     // Real control-component inputs on Road/Bike copies when sent; else steer bias + handbrake.
     let guessed = wheel_angle(&mut p.steering, s, Instant::now());
-    crate::drive::apply_controls(m, veh, s, guessed, HEADING_DEAD_BAND, fresh_owner, local_driver);
+    crate::drive::apply_controls(
+        m,
+        veh,
+        s,
+        guessed,
+        HEADING_DEAD_BAND,
+        fresh_owner,
+        local_driver,
+    );
     // A parked car that is where it should be is left alone.
     let parked = s.speed < 0.3 && grounded && (target.x - at.x).hypot(target.y - at.y) < 0.35;
     let mut cabin_report = None;
-    if fresh_owner && local_rider && s.speed >= 5.0 && error >= 3.0
-        && p.cabin_probe.is_none_or(|(g, t)| g != veh || now.saturating_duration_since(t) >= Duration::from_secs(2)) {
+    if fresh_owner
+        && local_rider
+        && s.speed >= 5.0
+        && error >= 3.0
+        && p.cabin_probe.is_none_or(|(g, t)| {
+            g != veh || now.saturating_duration_since(t) >= Duration::from_secs(2)
+        })
+    {
         p.cabin_probe = Some((veh, now));
-        let stalled = grounded && measured.is_some_and(|r| r.x.hypot(r.y)<1.0) && travel.is_some_and(|r| r.x.hypot(r.y)<1.0)
-            && m.call(larp_mod_api::natives::IS_ENTITY_IN_AIR, &larp_mod_api::Args::new().guid(veh)).is_some_and(|r| !r.bool());
+        let stalled = grounded
+            && measured.is_some_and(|r| r.x.hypot(r.y) < 1.0)
+            && travel.is_some_and(|r| r.x.hypot(r.y) < 1.0)
+            && m.call(
+                larp_mod_api::natives::IS_ENTITY_IN_AIR,
+                &larp_mod_api::Args::new().guid(veh),
+            )
+            .is_some_and(|r| !r.bool());
         use larp_mod_api::{Args, natives as n};
-        let mut latch=(0u8,0u8); let mut released=0u8;
+        let mut latch = (0u8, 0u8);
+        let mut released = 0u8;
         if stalled {
-            let args=Args::new().guid(veh);
-            let get=|native|m.call(native,&args).map(|r|r.bool());
-            latch=cabin_latches(get(n::_IS_ENTITY_FROZEN),get(n::IS_ENTITY_STATIC),get(n::_IS_VEHICLE_BROUGHT_TO_HALT));
-            let braking=crate::drive::braking(s);
-            let seat=game::player_ped(m).and_then(|me|world::seat_of(m,me,veh));
-            if cabin_release_allowed(matches!(source, "shared" | "ambient_shared") && car_id!=0,seat,retired(veh)||crate::tp::busy(),braking) && world::screen_faded_in(m) {
+            let args = Args::new().guid(veh);
+            let get = |native| m.call(native, &args).map(|r| r.bool());
+            latch = cabin_latches(
+                get(n::_IS_ENTITY_FROZEN),
+                get(n::IS_ENTITY_STATIC),
+                get(n::_IS_VEHICLE_BROUGHT_TO_HALT),
+            );
+            let braking = crate::drive::braking(s);
+            let seat = game::player_ped(m).and_then(|me| world::seat_of(m, me, veh));
+            if cabin_release_allowed(
+                matches!(source, "shared" | "ambient_shared") && car_id != 0,
+                seat,
+                retired(veh) || crate::tp::busy(),
+                braking,
+            ) && world::screen_faded_in(m)
+            {
                 // The velocity native alone cannot transition a frozen/static/halted body.
                 // Restore only the state actually read as set; never detach or move the cabin.
-                if latch.1&1!=0 && m.call(n::FREEZE_ENTITY_POSITION,&Args::new().guid(veh).bool(false)).is_some(){released|=1;}
-                if latch.1&2!=0 && m.call(n::SET_ENTITY_DYNAMIC,&Args::new().guid(veh).bool(true)).is_some(){released|=2;}
-                if latch.1&4!=0 && m.call(n::STOP_BRINGING_VEHICLE_TO_HALT,&args).is_some(){released|=4;}
+                if latch.1 & 1 != 0
+                    && m.call(
+                        n::FREEZE_ENTITY_POSITION,
+                        &Args::new().guid(veh).bool(false),
+                    )
+                    .is_some()
+                {
+                    released |= 1;
+                }
+                if latch.1 & 2 != 0
+                    && m.call(n::SET_ENTITY_DYNAMIC, &Args::new().guid(veh).bool(true))
+                        .is_some()
+                {
+                    released |= 2;
+                }
+                if latch.1 & 4 != 0 && m.call(n::STOP_BRINGING_VEHICLE_TO_HALT, &args).is_some() {
+                    released |= 4;
+                }
                 // FasterMP normally writes the brake only on edges; the engine can engage
                 // its own parking brake after our last edge. Owner explicitly sent OFF.
                 crate::drive::forget_brake(veh);
-                if m.call(n::SET_VEHICLE_HANDBRAKE,&Args::new().guid(veh).bool(false)).is_some(){released|=8;}
+                if m.call(n::SET_VEHICLE_HANDBRAKE, &Args::new().guid(veh).bool(false))
+                    .is_some()
+                {
+                    released |= 8;
+                }
             }
         }
-        let woke = stalled && m.call(n::ACTIVATE_PHYSICS, &Args::new().guid(veh)).is_some();
+        let woke = stalled
+            && m.call(n::ACTIVATE_PHYSICS, &Args::new().guid(veh))
+                .is_some();
         cabin_report = Some((woke, latch.0, latch.1, released));
         m.log(&format!("cabin-motion: gap={error:.1} dz={:.1} actual={:.1},{:.1},{:.1} command={:.1},{:.1},{:.1} owner={:.1} wake={woke}", target.z-at.z, moving.x, moving.y, moving.z, v.x,v.y,v.z,s.speed));
     }
     let npc_copy = source == "npc_copy";
     let ambient = npc_copy || source == "ambient_shared";
     let mut ambient_latches = None;
-    if ambient && !protect
-        && npc_wake_due(fresh_owner, grounded, error, s.speed, measured.map(|v| v.x.hypot(v.y)),
-            still_for, p.ambient_wake_at.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(3)))
+    if ambient
+        && !protect
+        && npc_wake_due(
+            fresh_owner,
+            grounded,
+            error,
+            s.speed,
+            measured.map(|v| v.x.hypot(v.y)),
+            still_for,
+            p.ambient_wake_at
+                .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(3)),
+        )
     {
         use larp_mod_api::{Args, natives as n};
         p.ambient_wake_at = Some(now);
         let args = Args::new().guid(veh);
-        if !retired(veh) && !crate::tp::busy() && world::model_of(m, veh) == Some(s.vehicle)
+        if !retired(veh)
+            && !crate::tp::busy()
+            && world::model_of(m, veh) == Some(s.vehicle)
             && (!npc_copy || driver.is_some())
             && replica_seats_match(m, veh, driver)
-            && m.call(n::IS_ENTITY_IN_AIR, &args).is_some_and(|r| !r.bool())
+            && m.call(n::IS_ENTITY_IN_AIR, &args)
+                .is_some_and(|r| !r.bool())
         {
             // ACTIVATE_PHYSICS doesn't clear a frozen/static/halt latch. Only
             // repair one we can read as set on this verified ambient replica.
             let get = |native| m.call(native, &args).map(|r| r.bool());
-            let (known, active) = cabin_latches(get(n::_IS_ENTITY_FROZEN), get(n::IS_ENTITY_STATIC),
-                get(n::_IS_VEHICLE_BROUGHT_TO_HALT));
+            let (known, active) = cabin_latches(
+                get(n::_IS_ENTITY_FROZEN),
+                get(n::IS_ENTITY_STATIC),
+                get(n::_IS_VEHICLE_BROUGHT_TO_HALT),
+            );
             let mut released = 0u8;
-            if active & 1 != 0 && m.call(n::FREEZE_ENTITY_POSITION, &Args::new().guid(veh).bool(false)).is_some() { released |= 1; }
-            if active & 2 != 0 && m.call(n::SET_ENTITY_DYNAMIC, &Args::new().guid(veh).bool(true)).is_some() { released |= 2; }
-            if active & 4 != 0 && crate::drive::braking(s).is_none_or(|braking| !braking)
-                && m.call(n::STOP_BRINGING_VEHICLE_TO_HALT, &args).is_some() { released |= 4; }
+            if active & 1 != 0
+                && m.call(
+                    n::FREEZE_ENTITY_POSITION,
+                    &Args::new().guid(veh).bool(false),
+                )
+                .is_some()
+            {
+                released |= 1;
+            }
+            if active & 2 != 0
+                && m.call(n::SET_ENTITY_DYNAMIC, &Args::new().guid(veh).bool(true))
+                    .is_some()
+            {
+                released |= 2;
+            }
+            if active & 4 != 0
+                && crate::drive::braking(s).is_none_or(|braking| !braking)
+                && m.call(n::STOP_BRINGING_VEHICLE_TO_HALT, &args).is_some()
+            {
+                released |= 4;
+            }
             let woke = m.call(n::ACTIVATE_PHYSICS, &args).is_some();
             ambient_latches = Some((known, active, released, woke));
         }
@@ -7439,7 +11272,12 @@ fn steer_vehicle(m: &Mod, place: Option<&mut bool>, p: &mut Puppet, veh: Guid, s
         let mut l = LAST.lock().unwrap_or_else(|e| e.into_inner());
         if l.is_none_or(|t| t.elapsed() >= Duration::from_millis(500)) {
             *l = Some(now);
-            let sub = m.call(larp_mod_api::natives::GET_ENTITY_SUBMERGED_LEVEL, &larp_mod_api::Args::new().guid(veh)).map_or(-1.0, |r| r.float());
+            let sub = m
+                .call(
+                    larp_mod_api::natives::GET_ENTITY_SUBMERGED_LEVEL,
+                    &larp_mod_api::Args::new().guid(veh),
+                )
+                .map_or(-1.0, |r| r.float());
             let r = world::rotation(m, veh);
             m.log(&format!("boat: car={car_id} src={source} err={error:.1} dz={:.2} z={:.2} sub={sub:.2} grounded={grounded} protect={protect} write={write_velocity} last={write_last} cmd=({:.1},{:.1},{:.1}) read={:?} owner_v=({:.1},{:.1},{:.1}) rot={:?} owner=({:.0},{:.0},{:.0}) seat_driver={:?}",
                 target.z - at.z, at.z, v.x, v.y, v.z, measured.map(|v| (v.x, v.y, v.z)), s.velocity[0], s.velocity[1], s.velocity[2], r.map(|r| (r.x, r.y, r.z)), s.pitch, s.roll, s.heading, world::seat_occupant(m, veh, -1)));
@@ -7454,12 +11292,22 @@ fn steer_vehicle(m: &Mod, place: Option<&mut bool>, p: &mut Puppet, veh: Guid, s
         // On water each game's waves pitch and roll a boat their own way: a
         // boat is put back only when capsized against its owner's, as a
         // rotation write stops the copy for that frame.
-        Some(r) if tilted_off(wrap(s.pitch - r.x), wrap(s.roll - r.y), protect || crate::flight::floats(m, s.vehicle)) => {
-            world::set_rotation(m, veh, Vector3::new(
-                r.x + vehicle_turn(wrap(s.pitch - r.x), dt),
-                r.y + vehicle_turn(wrap(s.roll - r.y), dt),
-                r.z + vehicle_turn(wrap(s.heading - r.z), dt),
-            ));
+        Some(r)
+            if tilted_off(
+                wrap(s.pitch - r.x),
+                wrap(s.roll - r.y),
+                protect || crate::flight::floats(m, s.vehicle),
+            ) =>
+        {
+            world::set_rotation(
+                m,
+                veh,
+                Vector3::new(
+                    r.x + vehicle_turn(wrap(s.pitch - r.x), dt),
+                    r.y + vehicle_turn(wrap(s.roll - r.y), dt),
+                    r.z + vehicle_turn(wrap(s.heading - r.z), dt),
+                ),
+            );
         }
         _ => {
             if let Some(h) = world::heading(m, veh) {
@@ -7487,8 +11335,13 @@ fn steer_vehicle(m: &Mod, place: Option<&mut bool>, p: &mut Puppet, veh: Guid, s
                     let w = yaw_command(rate, turn, protect);
                     // Its pitch and roll rates are its own (suspension),
                     // eased so a read a frame old is never fed back whole.
-                    let spin = world::angular_velocity(m, veh).unwrap_or(Vector3::new(0.0, 0.0, 0.0));
-                    world::set_angular_velocity(m, veh, Vector3::new(spin.x * 0.8, spin.y * 0.8, w));
+                    let spin =
+                        world::angular_velocity(m, veh).unwrap_or(Vector3::new(0.0, 0.0, 0.0));
+                    world::set_angular_velocity(
+                        m,
+                        veh,
+                        Vector3::new(spin.x * 0.8, spin.y * 0.8, w),
+                    );
                     yaw_delta = Some(w.to_degrees() * dt);
                 } else if turn.abs() > 2.0 {
                     // Parked, nothing turns it: put, with its pitch and roll
@@ -7506,37 +11359,69 @@ fn steer_vehicle(m: &Mod, place: Option<&mut bool>, p: &mut Puppet, veh: Guid, s
         }
     }
     let probe_velocity = || world::velocity_read(m, veh).map_or(-1.0, |r| r.x.hypot(r.y));
-    let before_write = if cabin_report.is_some() && yaw_delta.is_some() && write_velocity { probe_velocity() } else { -1.0 };
-    if write_last && write_velocity { dispatched = world::set_velocity(m, veh, v); }
-    let can_push = ambient && !protect && fresh_owner && grounded
+    let before_write = if cabin_report.is_some() && yaw_delta.is_some() && write_velocity {
+        probe_velocity()
+    } else {
+        -1.0
+    };
+    if write_last && write_velocity {
+        dispatched = world::set_velocity(m, veh, v);
+    }
+    let can_push = ambient
+        && !protect
+        && fresh_owner
+        && grounded
         && crate::drive::braking(s).is_none_or(|braking| !braking);
     let mut baseline_pulse = false;
     if let Some(mut burst) = p.ambient_burst.take() {
         let age = now.saturating_duration_since(burst.start);
         // Never carry a burst between vehicle handles or through occupancy,
         // stale authority, or braking. Read actual travel even if speed lies.
-        if burst.guid == veh && can_push && age < TRAFFIC_RECOVERY_WINDOW && burst.attempts < TRAFFIC_RECOVERY_ATTEMPTS {
-            if traffic_burst_due(age, now.saturating_duration_since(burst.last), burst.attempts) {
+        if burst.guid == veh
+            && can_push
+            && age < TRAFFIC_RECOVERY_WINDOW
+            && burst.attempts < TRAFFIC_RECOVERY_ATTEMPTS
+        {
+            if traffic_burst_due(
+                age,
+                now.saturating_duration_since(burst.last),
+                burst.attempts,
+            ) {
                 burst.last = now;
-                if dispatched && traffic_push(m, veh, driver, observed_at, target, s, probe_velocity()).is_ok() {
+                if dispatched
+                    && traffic_push(m, veh, driver, observed_at, target, s, probe_velocity())
+                        .is_ok()
+                {
                     baseline_pulse = true;
                     burst.attempts += 1;
                 }
             }
             p.ambient_burst = Some(burst);
         } else if burst.guid == veh {
-            crate::stats::event(format!("ev=traffic_burst_end car={car_id} pulses={} travel_m={:.1} gap_before_m={:.1} gap_after_m={error:.1}",
-                burst.attempts, burst.origin.distance(observed_at), burst.gap));
+            crate::stats::event(format!(
+                "ev=traffic_burst_end car={car_id} pulses={} travel_m={:.1} gap_before_m={:.1} gap_after_m={error:.1}",
+                burst.attempts,
+                burst.origin.distance(observed_at),
+                burst.gap
+            ));
         }
     }
     if let Some((known, active, released, woke)) = ambient_latches {
         let after = if dispatched { probe_velocity() } else { -1.0 };
         // First refusal of the initial pulse only. A continuation above is separate.
-        let kick = if known != 7 { Err("latch_unknown") }
-            else if active != 0 { Err("latch_active") }
-            else if !can_push { Err("brake") } // ambient, unprotected, fresh and grounded by wake
-            else if p.ambient_burst.is_some() { Err("burst") }
-            else { traffic_push(m, veh, driver, observed_at, target, s, after) };
+        let kick = if known != 7 {
+            Err("latch_unknown")
+        } else if active != 0 {
+            Err("latch_active")
+        } else if !can_push {
+            Err("brake")
+        }
+        // ambient, unprotected, fresh and grounded by wake
+        else if p.ambient_burst.is_some() {
+            Err("burst")
+        } else {
+            traffic_push(m, veh, driver, observed_at, target, s, after)
+        };
         let pushed = kick.is_ok();
         let kick_gate = match kick {
             Err("readback") if !dispatched => "velocity_unsent",
@@ -7546,27 +11431,57 @@ fn steer_vehicle(m: &Mod, place: Option<&mut bool>, p: &mut Puppet, veh: Guid, s
         };
         if pushed {
             baseline_pulse = true;
-            p.ambient_burst = Some(TrafficBurst { guid: veh, start: now, last: now, origin: observed_at, gap: error, attempts: 1 });
+            p.ambient_burst = Some(TrafficBurst {
+                guid: veh,
+                start: now,
+                last: now,
+                origin: observed_at,
+                gap: error,
+                attempts: 1,
+            });
         }
         let kick_read = if pushed { probe_velocity() } else { -1.0 };
-        crate::stats::event(format!("ev=traffic_stall src={source} car={car_id} gap_m={error:.1} owner_mps={:.1} cmd_mps={:.1} known={known} latch={active} release={released} wake={} immediate_mps={after:.1} kick={} kick_mps={kick_read:.1} kick_gate={kick_gate}",
-            s.speed, v.x.hypot(v.y), u8::from(woke), u8::from(pushed)));
+        crate::stats::event(format!(
+            "ev=traffic_stall src={source} car={car_id} gap_m={error:.1} owner_mps={:.1} cmd_mps={:.1} known={known} latch={active} release={released} wake={} immediate_mps={after:.1} kick={} kick_mps={kick_read:.1} kick_gate={kick_gate}",
+            s.speed,
+            v.x.hypot(v.y),
+            u8::from(woke),
+            u8::from(pushed)
+        ));
     }
     if ambient && crate::street::active() {
         crate::street::observe(crate::street::Sample {
-            now, body: veh, fresh: fresh_owner, protected: protect, grounded,
-            brake: crate::drive::braking(s), speed: measured.map(|v| v.x.hypot(v.y)),
-            owner: s.speed, gap: far, pulse: baseline_pulse,
+            now,
+            body: veh,
+            fresh: fresh_owner,
+            protected: protect,
+            grounded,
+            brake: crate::drive::braking(s),
+            speed: measured.map(|v| v.x.hypot(v.y)),
+            owner: s.speed,
+            gap: far,
+            pulse: baseline_pulse,
         });
     }
     if let Some((woke, known, latch, released)) = cabin_report {
         let angle = yaw_delta.unwrap_or(0.0);
         let applied = if dispatched { probe_velocity() } else { -1.0 };
-        if dispatched { p.cabin_write_probe = Some((veh, now)); }
+        if dispatched {
+            p.cabin_write_probe = Some((veh, now));
+        }
         let brake = crate::drive::braking(s).map_or(-1, i8::from);
-        let assist_mps=assist.0.hypot(assist.1);
-        let window_owner=travel_window.map_or(-1.0,|w|w.owner.0.hypot(w.owner.1));
-        crate::stats::event(format!("ev=cabin_motion src={source} car={car_id} gap_m={error:.1} dz={:.1} actual_mps={:.1} travel_mps={:.1} cmd_mps={:.1} owner_mps={:.1} wake={} known={known} latch={latch} release={released} brake={brake} dispatch={} immediate_mps={applied:.1} before_write_mps={before_write:.1} yaw_deg={angle:.2} assist_mps={assist_mps:.2} window_owner_mps={window_owner:.1}",target.z-at.z,measured.map_or(-1.0,|r|r.x.hypot(r.y)),travel.map_or(-1.0,|r|r.x.hypot(r.y)),v.x.hypot(v.y),s.speed,u8::from(woke),u8::from(dispatched)));
+        let assist_mps = assist.0.hypot(assist.1);
+        let window_owner = travel_window.map_or(-1.0, |w| w.owner.0.hypot(w.owner.1));
+        crate::stats::event(format!(
+            "ev=cabin_motion src={source} car={car_id} gap_m={error:.1} dz={:.1} actual_mps={:.1} travel_mps={:.1} cmd_mps={:.1} owner_mps={:.1} wake={} known={known} latch={latch} release={released} brake={brake} dispatch={} immediate_mps={applied:.1} before_write_mps={before_write:.1} yaw_deg={angle:.2} assist_mps={assist_mps:.2} window_owner_mps={window_owner:.1}",
+            target.z - at.z,
+            measured.map_or(-1.0, |r| r.x.hypot(r.y)),
+            travel.map_or(-1.0, |r| r.x.hypot(r.y)),
+            v.x.hypot(v.y),
+            s.speed,
+            u8::from(woke),
+            u8::from(dispatched)
+        ));
     }
     p.doing = "driving";
 }
@@ -7614,12 +11529,15 @@ pub fn flight(m: &Mod, view: &View, me: Option<Vector3>) -> Vec<String> {
 pub(crate) fn appearance_replica(m: &Mod, id: u32) -> Option<Guid> {
     let (g, expected) = {
         let p = puppets();
-        let Slot::Have { guid, model } = p.by_player.get(&id)?.ped else { return None; };
+        let Slot::Have { guid, model } = p.by_player.get(&id)?.ped else {
+            return None;
+        };
         (guid, model)
     };
     (world::existence(m, g) == Some(true)
         && world::model_of(m, g) == Some(expected)
-        && game::player_ped(m) != Some(g)).then_some(g)
+        && game::player_ped(m) != Some(g))
+    .then_some(g)
 }
 
 // A snapshot of current membership, accepted history and the local ped slot.
@@ -7628,7 +11546,9 @@ fn peer_summary(view: &View, bodies: &BTreeMap<u32, Puppet>, now: Instant) -> St
     let mut counts = [[0usize; 3]; 3];
     if let Some(me) = view.id {
         for &id in view.players.keys() {
-            if id == me { continue; }
+            if id == me {
+                continue;
+            }
             let row = match view.history.get(&id).and_then(|h| h.back()) {
                 None => 0,
                 Some((_, at)) if now.saturating_duration_since(*at) > STALE => 1,
@@ -7653,33 +11573,65 @@ fn peer_summary_tracks_one_frozen_pair_among_advancing_peers() {
     view.id = Some(1);
     let mut bodies = BTreeMap::new();
     for id in 1..=6 {
-        if id != 6 { // Left, but its history and puppet still exist.
-            view.players.insert(id, larp_net::PlayerInfo { id, name: String::new(), key: String::new(), fluxer: None });
+        if id != 6 {
+            // Left, but its history and puppet still exist.
+            view.players.insert(
+                id,
+                larp_net::PlayerInfo {
+                    id,
+                    name: String::new(),
+                    key: String::new(),
+                    fluxer: None,
+                },
+            );
         }
         if id != 5 {
-            view.history.entry(id).or_default().push_back((PlayerState::default(), start));
+            view.history
+                .entry(id)
+                .or_default()
+                .push_back((PlayerState::default(), start));
         }
         if id != 4 {
             let mut p = Puppet::new();
             p.ped = if id == 3 {
-                Slot::Asked { model: 1, at: Vector3::default(), before: None, since: start }
+                Slot::Asked {
+                    model: 1,
+                    at: Vector3::default(),
+                    before: None,
+                    since: start,
+                }
             } else {
-                Slot::Have { guid: Guid::NONE, model: 1 }
+                Slot::Have {
+                    guid: Guid::NONE,
+                    model: 1,
+                }
             };
             bodies.insert(id, p);
         }
     }
-    assert_eq!(peer_summary(&view, &bodies, start + STALE),
-        "peer slots pending/bound/neither: absent [0, 1, 0] stale [0, 0, 0] fresh [1, 1, 1]");
+    assert_eq!(
+        peer_summary(&view, &bodies, start + STALE),
+        "peer slots pending/bound/neither: absent [0, 1, 0] stale [0, 0, 0] fresh [1, 1, 1]"
+    );
     let later = start + STALE + Duration::from_millis(1);
     for id in [3, 4] {
-        view.history.get_mut(&id).unwrap().push_back((PlayerState { time: 1, ..PlayerState::default() }, later));
+        view.history.get_mut(&id).unwrap().push_back((
+            PlayerState {
+                time: 1,
+                ..PlayerState::default()
+            },
+            later,
+        ));
     }
-    assert_eq!(peer_summary(&view, &bodies, later),
-        "peer slots pending/bound/neither: absent [0, 1, 0] stale [0, 1, 0] fresh [1, 0, 1]");
+    assert_eq!(
+        peer_summary(&view, &bodies, later),
+        "peer slots pending/bound/neither: absent [0, 1, 0] stale [0, 1, 0] fresh [1, 0, 1]"
+    );
     view.id = None;
-    assert_eq!(peer_summary(&view, &bodies, later),
-        "peer slots pending/bound/neither: absent [0, 0, 0] stale [0, 0, 0] fresh [0, 0, 0]");
+    assert_eq!(
+        peer_summary(&view, &bodies, later),
+        "peer slots pending/bound/neither: absent [0, 0, 0] stale [0, 0, 0] fresh [0, 0, 0]"
+    );
 }
 
 pub fn report(view: &View) -> String {
@@ -7693,19 +11645,49 @@ pub fn report(view: &View) -> String {
     )];
     for (id, q) in p.by_player.iter_mut() {
         let name = view.players.get(id).map_or("?", |i| i.name.as_str());
-        let ped = q.ped.guid().map_or(format!("{:?}", q.ped).chars().take(40).collect(), |g| g.to_string());
-        let ped = format!("{ped} {}", receipt::label(q.player_spawn.received, q.ped.guid()));
-        let veh = q.vehicle.guid().map(|g| format!(" vehicle {g}")).unwrap_or_default();
-        let mean = if q.ticks > 0 { q.error_sum / q.ticks as f32 } else { 0.0 };
+        let ped = q
+            .ped
+            .guid()
+            .map_or(format!("{:?}", q.ped).chars().take(40).collect(), |g| {
+                g.to_string()
+            });
+        let ped = format!(
+            "{ped} {}",
+            receipt::label(q.player_spawn.received, q.ped.guid())
+        );
+        let veh = q
+            .vehicle
+            .guid()
+            .map(|g| format!(" vehicle {g}"))
+            .unwrap_or_default();
+        let mean = if q.ticks > 0 {
+            q.error_sum / q.ticks as f32
+        } else {
+            0.0
+        };
         let (_, flat, up, n) = std::mem::replace(&mut q.shake, (None, 0.0, 0.0, 0));
         if n > 0 {
-            lines.push(format!("#{id} car shake a tick: flat {:.3} up {:.3} m/s over {n}", flat / n as f32, up / n as f32));
+            lines.push(format!(
+                "#{id} car shake a tick: flat {:.3} up {:.3} m/s over {n}",
+                flat / n as f32,
+                up / n as f32
+            ));
         }
         lines.push(format!(
             "#{id} {name}: ped {ped}{veh}; {} {:.2} m off; since the last report {} ticks, error mean {mean:.2} max {:.2} m, {} put in place, {} stopped for someone, {} jumps, {} held back, {} swings ({} on a later try, {} given up), {} fights of its own stopped; {} impacts given",
             q.doing, q.error, q.ticks, q.error_max, q.snaps, q.yields, q.jumps, q.held, q.swings, q.swing_retried, q.swing_dropped, q.fights_stopped, q.impacts
         ));
-        (q.ticks, q.error_sum, q.error_max, q.snaps, q.yields, q.jumps, q.held, q.swings, q.fights_stopped) = (0, 0.0, 0.0, 0, 0, 0, 0, 0, 0);
+        (
+            q.ticks,
+            q.error_sum,
+            q.error_max,
+            q.snaps,
+            q.yields,
+            q.jumps,
+            q.held,
+            q.swings,
+            q.fights_stopped,
+        ) = (0, 0.0, 0.0, 0, 0, 0, 0, 0, 0);
         (q.swing_retried, q.swing_dropped) = (0, 0);
     }
     lines.push(peer_summary(view, &p.by_player, Instant::now()));
@@ -7731,15 +11713,28 @@ fn struck(m: &Mod, p: &mut Puppet, ped: Guid, target: EntityRef) {
     if damage <= 0 {
         return;
     }
-    let local = if matches!(target, EntityRef::Player(_)) { p.local_frame } else { game::player_ped(m) };
+    let local = if matches!(target, EntityRef::Player(_)) {
+        p.local_frame
+    } else {
+        game::player_ped(m)
+    };
     let Some(me) = local else { return };
-    let Some(at) = game::coords(m, ped) else { return };
+    let Some(at) = game::coords(m, ped) else {
+        return;
+    };
     let weapon = if by_vehicle { 0 } else { world::weapon(m, me) };
     let kind = if matches!(target, EntityRef::Player(_)) {
-        let shot = p.firing.is_some_and(|at| at.elapsed() < Duration::from_millis(400));
-        let far = !by_vehicle && !shot && p.action.is_none()
+        let shot = p
+            .firing
+            .is_some_and(|at| at.elapsed() < Duration::from_millis(400));
+        let far = !by_vehicle
+            && !shot
+            && p.action.is_none()
             && game::coords(m, me).is_some_and(|c| c.distance(at) > MELEE_RANGE);
-        let Some(kind) = fight_contacts::source(true, by_vehicle, p.action.is_some(), shot, far) else { return };
+        let Some(kind) = fight_contacts::source(true, by_vehicle, p.action.is_some(), shot, far)
+        else {
+            return;
+        };
         kind
     } else if by_vehicle {
         ImpactKind::Vehicle
@@ -7751,10 +11746,15 @@ fn struck(m: &Mod, p: &mut Puppet, ped: Guid, target: EntityRef) {
     };
     let mut impact = Impact::hit(0, kind, damage, weapon, [at.x, at.y, at.z]);
     impact.target = target;
-    if kind == ImpactKind::Melee && let Some(push) = p.impact.filter(|i| i.ragdoll) {
+    if kind == ImpactKind::Melee
+        && let Some(push) = p.impact.filter(|i| i.ragdoll)
+    {
         impact.ragdoll = true;
         impact.impulse = push.impulse;
-    } else if kind == ImpactKind::Melee && matches!(target, EntityRef::Player(_)) && p.felled.is_some_and(|(_, ours)| ours) {
+    } else if kind == ImpactKind::Melee
+        && matches!(target, EntityRef::Player(_))
+        && p.felled.is_some_and(|(_, ours)| ours)
+    {
         // Down from our blows, too late for the blow that did it to say so:
         // this one does. No push: it lies there already.
         impact.ragdoll = true;
@@ -7763,7 +11763,8 @@ fn struck(m: &Mod, p: &mut Puppet, ped: Guid, target: EntityRef) {
     p.impact = Some(impact);
     // Player melee reactions start only at a contact boundary, above.
     if kind != ImpactKind::Melee || !matches!(target, EntityRef::Player(_)) {
-        p.melee_reaction = false; p.hit_visual = None;
+        p.melee_reaction = false;
+        p.hit_visual = None;
         p.struck_at = Some(Instant::now());
     }
     p.impacts += 1;
@@ -7777,10 +11778,26 @@ mod tests {
     /// counts that say a shot left.
     fn firing(counts: std::ops::Range<u32>, fired: &[u32]) -> VecDeque<(PlayerState, Instant)> {
         let now = Instant::now();
-        counts.map(|seq| {
-            let shot = if fired.contains(&seq) { flags::SHOOTING } else { 0 };
-            (PlayerState { seq, time: 1000 + (seq - 10) * 50, flags: flags::AIMING | shot, aim: [2.0, 3.0, 4.0], weapon: 7, ..Default::default() }, now)
-        }).collect()
+        counts
+            .map(|seq| {
+                let shot = if fired.contains(&seq) {
+                    flags::SHOOTING
+                } else {
+                    0
+                };
+                (
+                    PlayerState {
+                        seq,
+                        time: 1000 + (seq - 10) * 50,
+                        flags: flags::AIMING | shot,
+                        aim: [2.0, 3.0, 4.0],
+                        weapon: 7,
+                        ..Default::default()
+                    },
+                    now,
+                )
+            })
+            .collect()
     }
 
     #[test]
@@ -7793,7 +11810,10 @@ mod tests {
         }
         forget_connection();
         let p = puppets();
-        assert!(!p.delays.contains_key(&id), "a quick rejoin reusing the id must not inherit the old delay");
+        assert!(
+            !p.delays.contains_key(&id),
+            "a quick rejoin reusing the id must not inherit the old delay"
+        );
         assert!(p.last_tick.is_none());
     }
 
@@ -7808,7 +11828,11 @@ mod tests {
             let mut shown = Vec::new();
             let mut upto = 990;
             while upto < 2100 {
-                shown.extend(due_shots(&mut seen, &history, upto).into_iter().map(|(_, _, seq)| seq));
+                shown.extend(
+                    due_shots(&mut seen, &history, upto)
+                        .into_iter()
+                        .map(|(_, _, seq)| seq),
+                );
                 upto += step_ms;
             }
             assert_eq!(shown, fired, "frames {step_ms} ms apart");
@@ -7844,14 +11868,18 @@ mod tests {
         assert_eq!(seen, Some(29));
         // In a car the aim is not a place to shoot at.
         let mut car = firing(10..12, &[10, 11]);
-        for (s, _) in &mut car { s.vehicle = 1; }
+        for (s, _) in &mut car {
+            s.vehicle = 1;
+        }
         assert!(due_shots(&mut Some(9), &car, 3000).is_empty());
     }
 
     #[test]
     fn foot_tasks_require_consistent_sample_and_confirmed_exit() {
         let mut s = PlayerState {
-            flags: flags::AIMING | flags::SHOOTING, aim: [2.0, 3.0, 4.0], ..Default::default()
+            flags: flags::AIMING | flags::SHOOTING,
+            aim: [2.0, 3.0, 4.0],
+            ..Default::default()
         };
         assert!(foot_tasks_allowed(&s, Some(false)));
         assert!(!foot_tasks_allowed(&s, Some(true)));
@@ -7877,24 +11905,55 @@ mod tests {
     fn replica_combat_reserve_and_knockdown_recovery() {
         assert_eq!(replica_health(10, false) - replica_health(3, false), 7);
         assert_eq!(replica_health(10, true), 10);
-        let mut s=PlayerState { health:10, speed:1.0, flags:flags::WALKING, ..Default::default() };
+        let mut s = PlayerState {
+            health: 10,
+            speed: 1.0,
+            flags: flags::WALKING,
+            ..Default::default()
+        };
         assert!(owner_walking(&s));
-        for bit in [flags::DEAD, flags::RAGDOLL, flags::JUMPING, flags::CLIMBING, flags::VAULTING, flags::IN_AIR, flags::IN_VEHICLE] {
-            s.flags |= bit; assert!(!owner_walking(&s)); s.flags &= !bit;
+        for bit in [
+            flags::DEAD,
+            flags::RAGDOLL,
+            flags::JUMPING,
+            flags::CLIMBING,
+            flags::VAULTING,
+            flags::IN_AIR,
+            flags::IN_VEHICLE,
+        ] {
+            s.flags |= bit;
+            assert!(!owner_walking(&s));
+            s.flags &= !bit;
         }
-        s.health=0; assert!(!owner_walking(&s));
-        assert!(!knockdown_repair_due(Duration::from_millis(1999),None));
-        assert!(knockdown_repair_due(Duration::from_secs(2),None));
-        assert!(!knockdown_repair_due(Duration::from_secs(2),Some(Duration::from_secs(14))));
+        s.health = 0;
+        assert!(!owner_walking(&s));
+        assert!(!knockdown_repair_due(Duration::from_millis(1999), None));
+        assert!(knockdown_repair_due(Duration::from_secs(2), None));
+        assert!(!knockdown_repair_due(
+            Duration::from_secs(2),
+            Some(Duration::from_secs(14))
+        ));
     }
 
     #[test]
     fn player_replica_survives_brief_snapshot_gap_but_not_distance_or_long_silence() {
         assert_eq!(player_freshness(false, STALE), PlayerFreshness::Update);
-        assert_eq!(player_freshness(false, STALE + Duration::from_millis(1)), PlayerFreshness::Hold);
-        assert_eq!(player_freshness(false, PLAYER_STALE_RETIRE), PlayerFreshness::Hold);
-        assert_eq!(player_freshness(false, PLAYER_STALE_RETIRE + Duration::from_millis(1)), PlayerFreshness::Retire);
-        assert_eq!(player_freshness(true, Duration::ZERO), PlayerFreshness::Retire);
+        assert_eq!(
+            player_freshness(false, STALE + Duration::from_millis(1)),
+            PlayerFreshness::Hold
+        );
+        assert_eq!(
+            player_freshness(false, PLAYER_STALE_RETIRE),
+            PlayerFreshness::Hold
+        );
+        assert_eq!(
+            player_freshness(false, PLAYER_STALE_RETIRE + Duration::from_millis(1)),
+            PlayerFreshness::Retire
+        );
+        assert_eq!(
+            player_freshness(true, Duration::ZERO),
+            PlayerFreshness::Retire
+        );
     }
 
     #[test]
@@ -7917,20 +11976,45 @@ mod tests {
 
     #[test]
     fn player_position_snap_respects_jumps_and_stacked_surfaces() {
-        assert_eq!(player_vertical_snap_delay(0.5, 7.0, true, true), Some(Duration::from_millis(1500)));
+        assert_eq!(
+            player_vertical_snap_delay(0.5, 7.0, true, true),
+            Some(Duration::from_millis(1500))
+        );
         assert_eq!(player_vertical_snap_delay(5.0, 3.0, false, true), None);
         assert_eq!(player_vertical_snap_delay(5.0, 3.0, true, false), None);
-        assert_eq!(player_vertical_snap_delay(8.0, 0.3, false, false), Some(Duration::ZERO));
-        assert_eq!(player_vertical_snap_delay(8.0, 3.0, true, true), Some(Duration::from_millis(350)));
+        assert_eq!(
+            player_vertical_snap_delay(8.0, 0.3, false, false),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(
+            player_vertical_snap_delay(8.0, 3.0, true, true),
+            Some(Duration::from_millis(350))
+        );
         let now = Instant::now();
         let target = Vector3::new(10.0, 20.0, 7.0);
         let old = Some((now, target));
         let moved = Vector3::new(11.6, 20.0, 7.0);
         let changed_level = Vector3::new(10.0, 20.0, 8.0);
-        assert!(!player_floor_retry_ready(old, now + Duration::from_millis(350), moved));
-        assert!(!player_floor_retry_ready(old, now + PLAYER_FLOOR_RETRY * 10, target));
-        assert!(player_floor_retry_ready(old, now + PLAYER_FLOOR_RETRY, moved));
-        assert!(player_floor_retry_ready(old, now + PLAYER_FLOOR_RETRY, changed_level));
+        assert!(!player_floor_retry_ready(
+            old,
+            now + Duration::from_millis(350),
+            moved
+        ));
+        assert!(!player_floor_retry_ready(
+            old,
+            now + PLAYER_FLOOR_RETRY * 10,
+            target
+        ));
+        assert!(player_floor_retry_ready(
+            old,
+            now + PLAYER_FLOOR_RETRY,
+            moved
+        ));
+        assert!(player_floor_retry_ready(
+            old,
+            now + PLAYER_FLOOR_RETRY,
+            changed_level
+        ));
     }
 
     #[test]
@@ -7940,7 +12024,16 @@ mod tests {
         let target = Vector3::new(10.0, 20.0, 1.0);
         let mut polls = 0;
         let mut corrected = |at, accepted| {
-            corrected_floor(&mut p, at, target, || { polls += 1; true }, || accepted)
+            corrected_floor(
+                &mut p,
+                at,
+                target,
+                || {
+                    polls += 1;
+                    true
+                },
+                || accepted,
+            )
         };
         assert!(!corrected(now, None));
         assert!(!corrected(now + REFUSED_MOVE_RETRY / 2, Some(())));
@@ -7958,17 +12051,40 @@ mod tests {
             p.player_hard_floor_since = Some(now);
             let before = p.doing;
             assert!(!try_foot_move(&mut p, kind, now, target, || None));
-            assert!(!try_foot_move(&mut p, kind, now + REFUSED_MOVE_RETRY / 2, target, || unreachable!()));
+            assert!(!try_foot_move(
+                &mut p,
+                kind,
+                now + REFUSED_MOVE_RETRY / 2,
+                target,
+                || unreachable!()
+            ));
             assert!(p.player_floor_attempt.is_none());
             assert_eq!((p.snaps, p.doing), (0, before));
-            assert_eq!((p.sunk_since, p.player_hard_floor_since), (Some(now), Some(now)));
+            assert_eq!(
+                (p.sunk_since, p.player_hard_floor_since),
+                (Some(now), Some(now))
+            );
             let retry = now + REFUSED_MOVE_RETRY;
-            assert!(player_floor_retry_ready(p.player_floor_attempt, retry, target));
+            assert!(player_floor_retry_ready(
+                p.player_floor_attempt,
+                retry,
+                target
+            ));
             assert!(try_foot_move(&mut p, kind, retry, target, || Some(())));
             assert_eq!(p.snaps, if kind == FootMove::Lift { 0 } else { 1 });
             assert_eq!(p.sunk_since.is_none(), kind == FootMove::Lift);
-            assert_eq!(p.player_hard_floor_since.is_none(), kind == FootMove::HardLift);
-            assert_eq!(player_floor_retry_ready(p.player_floor_attempt, retry + PLAYER_FLOOR_RETRY, target), kind == FootMove::Snap);
+            assert_eq!(
+                p.player_hard_floor_since.is_none(),
+                kind == FootMove::HardLift
+            );
+            assert_eq!(
+                player_floor_retry_ready(
+                    p.player_floor_attempt,
+                    retry + PLAYER_FLOOR_RETRY,
+                    target
+                ),
+                kind == FootMove::Snap
+            );
         }
     }
 
@@ -7976,22 +12092,50 @@ mod tests {
     fn player_ped_absence_needs_sustained_confirmations() {
         let now = Instant::now();
         let mut missing = None;
-        assert_eq!(player_ped_presence(&mut missing, now, Some(false)), PlayerPedPresence::Wait);
-        assert_eq!(player_ped_presence(&mut missing, now + PED_ABSENCE_GRACE, None), PlayerPedPresence::Wait);
-        assert_eq!(player_ped_presence(&mut missing, now + PED_ABSENCE_GRACE, Some(false)), PlayerPedPresence::Wait);
-        assert_eq!(player_ped_presence(&mut missing, now + PED_ABSENCE_GRACE * 2, Some(true)), PlayerPedPresence::Present);
-        assert_eq!(player_ped_presence(&mut missing, now + PED_ABSENCE_GRACE * 2, Some(false)), PlayerPedPresence::Wait);
-        assert_eq!(player_ped_presence(&mut missing, now + PED_ABSENCE_GRACE * 3, Some(false)), PlayerPedPresence::Gone);
+        assert_eq!(
+            player_ped_presence(&mut missing, now, Some(false)),
+            PlayerPedPresence::Wait
+        );
+        assert_eq!(
+            player_ped_presence(&mut missing, now + PED_ABSENCE_GRACE, None),
+            PlayerPedPresence::Wait
+        );
+        assert_eq!(
+            player_ped_presence(&mut missing, now + PED_ABSENCE_GRACE, Some(false)),
+            PlayerPedPresence::Wait
+        );
+        assert_eq!(
+            player_ped_presence(&mut missing, now + PED_ABSENCE_GRACE * 2, Some(true)),
+            PlayerPedPresence::Present
+        );
+        assert_eq!(
+            player_ped_presence(&mut missing, now + PED_ABSENCE_GRACE * 2, Some(false)),
+            PlayerPedPresence::Wait
+        );
+        assert_eq!(
+            player_ped_presence(&mut missing, now + PED_ABSENCE_GRACE * 3, Some(false)),
+            PlayerPedPresence::Gone
+        );
     }
 
     #[test]
     fn retirement_grace_limit_and_occupied_handover() {
         use Disposal::*;
         let two = Some(RETIRE_FOR);
-        assert_eq!(disposal(Some(true), Some(RETIRE_FOR - Duration::from_millis(1)), 0, false), Wait);
+        assert_eq!(
+            disposal(
+                Some(true),
+                Some(RETIRE_FOR - Duration::from_millis(1)),
+                0,
+                false
+            ),
+            Wait
+        );
         let mut deleted = 0;
         for _ in 0..12 {
-            if disposal(Some(true), two, deleted, false) == Delete { deleted += 1; }
+            if disposal(Some(true), two, deleted, false) == Delete {
+                deleted += 1;
+            }
         }
         assert_eq!(deleted, BURY_MOST);
         for unloading in [false, true] {
@@ -8015,8 +12159,6 @@ mod tests {
         }
     }
 
-
-
     /// How far off (m) the shown place is, for a car on `path` (seconds to
     /// x, y) whose states take `delay` to arrive: carried straight on, and
     /// carried on turning. Mean and worst of each.
@@ -8026,12 +12168,23 @@ mod tests {
 
     /// As [`errors`], the network's delay varying by up to `jitter` ms either way
     /// from state to state, and one state in twenty lost when `jitter` is set.
-    fn errors_jittery(path: impl Fn(f32) -> [f32; 2], seconds: f32, delay: f32, jitter: u32) -> [(f32, f32); 2] {
+    fn errors_jittery(
+        path: impl Fn(f32) -> [f32; 2],
+        seconds: f32,
+        delay: f32,
+        jitter: u32,
+    ) -> [(f32, f32); 2] {
         let state = |ms: u32| {
             let t = ms as f32 / 1000.0;
             let (a, b, p) = (path((t - 0.025).max(0.0)), path(t + 0.025), path(t));
             let dt = t + 0.025 - (t - 0.025).max(0.0);
-            PlayerState { time: ms, pos: [p[0], p[1], 0.0], velocity: [(b[0] - a[0]) / dt, (b[1] - a[1]) / dt, 0.0], vehicle: 1, ..PlayerState::default() }
+            PlayerState {
+                time: ms,
+                pos: [p[0], p[1], 0.0],
+                velocity: [(b[0] - a[0]) / dt, (b[1] - a[1]) / dt, 0.0],
+                vehicle: 1,
+                ..PlayerState::default()
+            }
         };
         let mut sums = [(0.0f32, 0.0f32); 2];
         let mut count = 0.0;
@@ -8041,15 +12194,24 @@ mod tests {
         while (ms as f32) < seconds * 1000.0 {
             let now = base + Duration::from_millis(u64::from(ms)) + Duration::from_secs_f32(delay);
             let late = |at: u32| -> i64 {
-                if jitter == 0 { return 0 }
-                (i64::from(at / 50).wrapping_mul(2654435761) % (2 * i64::from(jitter) + 1)).abs() - i64::from(jitter)
+                if jitter == 0 {
+                    return 0;
+                }
+                (i64::from(at / 50).wrapping_mul(2654435761) % (2 * i64::from(jitter) + 1)).abs()
+                    - i64::from(jitter)
             };
             let lost = |at: u32| jitter > 0 && (at / 50) % 20 == 7;
             let history: VecDeque<_> = (0..40u32)
                 .rev()
                 .map(|i| (ms / 50 * 50u32).saturating_sub(i * 50))
                 .filter(|&at| !lost(at))
-                .map(|at| (state(at), base + Duration::from_millis((i64::from(at) + late(at)).max(0) as u64) + Duration::from_secs_f32(delay)))
+                .map(|at| {
+                    (
+                        state(at),
+                        base + Duration::from_millis((i64::from(at) + late(at)).max(0) as u64)
+                            + Duration::from_secs_f32(delay),
+                    )
+                })
                 .filter(|(_, arrived)| *arrived <= now)
                 .collect::<Vec<_>>()
                 .into_iter()
@@ -8063,7 +12225,10 @@ mod tests {
             let past = shown - n.time as f32 / 1000.0;
             if past > 0.0 {
                 let truth = path(shown);
-                let straight = [n.pos[0] + n.velocity[0] * past, n.pos[1] + n.velocity[1] * past];
+                let straight = [
+                    n.pos[0] + n.velocity[0] * past,
+                    n.pos[1] + n.velocity[1] * past,
+                ];
                 let trim = steady(&mut kept, &history, now);
                 let curved = sample_at(&history, now, lead, trim).unwrap().pos;
                 for (sum, p) in sums.iter_mut().zip([straight, [curved[0], curved[1]]]) {
@@ -8079,10 +12244,16 @@ mod tests {
 
     #[test]
     fn occupied_cabin_tracks_rising_road_over_300m_without_chasing_other_decks() {
-        let mut height=0.0; let mut vz=0.0; let dt=1.0/30.0;
-        for frame in 1..=450 { let z=frame as f32*dt*1.2; vz=cabin_vertical(vz,1.2,z-height,0.2,dt);height+=vz*dt; }
-        assert!((18.0-height).abs()<0.3);
-        assert_eq!(cabin_vertical(-0.1,1.2,18.0,2.0,dt),-0.1);
+        let mut height = 0.0;
+        let mut vz = 0.0;
+        let dt = 1.0 / 30.0;
+        for frame in 1..=450 {
+            let z = frame as f32 * dt * 1.2;
+            vz = cabin_vertical(vz, 1.2, z - height, 0.2, dt);
+            height += vz * dt;
+        }
+        assert!((18.0 - height).abs() < 0.3);
+        assert_eq!(cabin_vertical(-0.1, 1.2, 18.0, 2.0, dt), -0.1);
         // A copy's own falling speed is never fed back past the owner's.
         assert_eq!(own_vertical(-23.3, 0.0), -2.0);
         // Turned with the owner: their rate passes through, an error closes
@@ -8105,12 +12276,18 @@ mod tests {
             copy_h += yaw_command(rate, off, true).to_degrees() * 0.033;
         }
         assert!((rate - 20f32.to_radians()).abs() < 0.02, "rate {rate}");
-        assert!((((owner_h - copy_h + 540.0) % 360.0) - 180.0).abs() < 1.0, "off {}", owner_h - copy_h);
+        assert!(
+            (((owner_h - copy_h + 540.0) % 360.0) - 180.0).abs() < 1.0,
+            "off {}",
+            owner_h - copy_h
+        );
         assert_eq!(own_vertical(-0.4, 0.1), -0.4);
         assert_eq!(own_vertical(9.0, 0.0), 2.0);
         // Read back, written, and pulled by gravity each tick, it stays bounded.
         let mut vz = 0.0f32;
-        for _ in 0..300 { vz = own_vertical(vz - 9.8 / 30.0, 0.0); }
+        for _ in 0..300 {
+            vz = own_vertical(vz - 9.8 / 30.0, 0.0);
+        }
         assert!(vz >= -2.0);
         // Through the road and falling: put back. Under a bridge, level: not.
         assert!(fell_under(6.0, 3.0, -23.0));
@@ -8118,7 +12295,13 @@ mod tests {
         // closer, shared traffic, or straight after the last time: not.
         let s1 = Some(Duration::from_millis(1200));
         assert!(desync_due(30.0, 0.0, s1, true, true));
-        assert!(!desync_due(30.0, 0.0, Some(Duration::from_millis(400)), true, true));
+        assert!(!desync_due(
+            30.0,
+            0.0,
+            Some(Duration::from_millis(400)),
+            true,
+            true
+        ));
         assert!(!desync_due(8.0, 0.0, s1, true, true));
         assert!(!desync_due(30.0, 0.0, s1, false, true));
         assert!(!desync_due(30.0, 0.0, s1, true, false));
@@ -8127,73 +12310,129 @@ mod tests {
         use crate::far_cars::Tier;
         assert!(watched_drive(false, "shared", Some(Tier::Driven), true));
         assert!(!watched_drive(false, "shared", Some(Tier::Traffic), true));
-        assert!(!watched_drive(false, "ambient_shared", Some(Tier::Driven), true));
+        assert!(!watched_drive(
+            false,
+            "ambient_shared",
+            Some(Tier::Driven),
+            true
+        ));
         assert!(!watched_drive(false, "shared", None, true));
         assert!(!watched_drive(false, "shared", Some(Tier::Driven), false));
         assert!(!watched_drive(true, "shared", Some(Tier::Driven), true));
         assert!(!fell_under(6.0, 3.0, -0.2));
         assert!(!fell_under(1.0, 3.0, -9.0));
         assert!(!fell_under(6.0, 40.0, -23.0));
-        assert_eq!(cabin_vertical(-0.1,1.2,1.0,150.0,dt),-0.1);
+        assert_eq!(cabin_vertical(-0.1, 1.2, 1.0, 150.0, dt), -0.1);
     }
     #[test]
     fn passenger_correction_tapers_close_but_can_still_recover_distance() {
-        assert_eq!(cabin_target_bias((7.0,0.0),0.2,false),(0.0,0.0));
-        assert!(cabin_target_bias((7.0,0.0),3.0,false).0 < 1.6);
-        assert_eq!(cabin_target_bias((7.0,0.0),300.0,false),(7.0,0.0));
+        assert_eq!(cabin_target_bias((7.0, 0.0), 0.2, false), (0.0, 0.0));
+        assert!(cabin_target_bias((7.0, 0.0), 3.0, false).0 < 1.6);
+        assert_eq!(cabin_target_bias((7.0, 0.0), 300.0, false), (7.0, 0.0));
     }
     #[test]
     fn cabin_displacement_survives_repeated_native_frames_and_resets_on_gaps() {
-        let mut w=CabinTravel::default(); let now=Instant::now(); let car=Guid{low:1,high:0}; let at=|x|Vector3::new(x,0.,0.);
-        assert!(w.sample(car,now,at(0.),(30.,0.)).is_none());
-        assert!(w.sample(car,now+Duration::from_millis(45),at(0.),(30.,0.)).is_none());
-        assert!(w.sample(car,now+Duration::from_millis(145),at(4.35),(30.,0.)).is_none());
-        let got=w.sample(car,now+Duration::from_millis(300),at(9.),(30.,0.)).unwrap();
-        assert!((got.actual.x-30.).abs()<0.01 && (got.owner.0-30.).abs()<0.01);
-        assert!(w.sample(car,now+Duration::from_secs(4),at(12.),(0.,0.)).is_none());
+        let mut w = CabinTravel::default();
+        let now = Instant::now();
+        let car = Guid { low: 1, high: 0 };
+        let at = |x| Vector3::new(x, 0., 0.);
+        assert!(w.sample(car, now, at(0.), (30., 0.)).is_none());
+        assert!(
+            w.sample(car, now + Duration::from_millis(45), at(0.), (30., 0.))
+                .is_none()
+        );
+        assert!(
+            w.sample(car, now + Duration::from_millis(145), at(4.35), (30., 0.))
+                .is_none()
+        );
+        let got = w
+            .sample(car, now + Duration::from_millis(300), at(9.), (30., 0.))
+            .unwrap();
+        assert!((got.actual.x - 30.).abs() < 0.01 && (got.owner.0 - 30.).abs() < 0.01);
+        assert!(
+            w.sample(car, now + Duration::from_secs(4), at(12.), (0., 0.))
+                .is_none()
+        );
     }
     #[test]
     fn cabin_travel_compares_acceleration_over_the_same_interval() {
-        let mut w=CabinTravel::default(); let t=Instant::now(); let car=Guid{low:2,high:0};
-        let _=w.sample(car,t,Vector3::new(0.,0.,0.),(10.,0.));
-        let _=w.sample(car,t+Duration::from_millis(150),Vector3::new(2.25,0.,0.),(20.,0.));
-        let w=w.sample(car,t+Duration::from_millis(300),Vector3::new(6.,0.,0.),(30.,0.)).unwrap();
-        assert!((w.actual.x-20.).abs()<0.01 && (w.owner.0-20.).abs()<0.01);
-        assert_eq!(cabin_forward_assist((3.,0.),w.owner,(w.actual.x,0.)),(0.,0.));
+        let mut w = CabinTravel::default();
+        let t = Instant::now();
+        let car = Guid { low: 2, high: 0 };
+        let _ = w.sample(car, t, Vector3::new(0., 0., 0.), (10., 0.));
+        let _ = w.sample(
+            car,
+            t + Duration::from_millis(150),
+            Vector3::new(2.25, 0., 0.),
+            (20., 0.),
+        );
+        let w = w
+            .sample(
+                car,
+                t + Duration::from_millis(300),
+                Vector3::new(6., 0., 0.),
+                (30., 0.),
+            )
+            .unwrap();
+        assert!((w.actual.x - 20.).abs() < 0.01 && (w.owner.0 - 20.).abs() < 0.01);
+        assert_eq!(
+            cabin_forward_assist((3., 0.), w.owner, (w.actual.x, 0.)),
+            (0., 0.)
+        );
     }
 
     #[test]
     fn cabin_latch_release_fails_closed() {
-        assert!(cabin_release_allowed(true,Some(0),false,Some(false)));
-        for seat in [Some(-1),None] {assert!(!cabin_release_allowed(true,seat,false,Some(false)));}
-        assert!(!cabin_release_allowed(false,Some(0),false,Some(false)));
-        assert!(!cabin_release_allowed(true,Some(1),true,Some(false)));
-        for brake in [None,Some(true)] {assert!(!cabin_release_allowed(true,Some(1),false,brake));}
-        assert_eq!(cabin_latches(None,Some(false),Some(true)),(6,4));
+        assert!(cabin_release_allowed(true, Some(0), false, Some(false)));
+        for seat in [Some(-1), None] {
+            assert!(!cabin_release_allowed(true, seat, false, Some(false)));
+        }
+        assert!(!cabin_release_allowed(false, Some(0), false, Some(false)));
+        assert!(!cabin_release_allowed(true, Some(1), true, Some(false)));
+        for brake in [None, Some(true)] {
+            assert!(!cabin_release_allowed(true, Some(1), false, brake));
+        }
+        assert_eq!(cabin_latches(None, Some(false), Some(true)), (6, 4));
     }
     #[test]
     fn cabin_forward_assist_uses_displacement_and_declines_unsafe_cases() {
-        assert_eq!(cabin_forward_assist((5.,1.),(22.,0.),(16.,0.)),(2.,0.));
-        assert_eq!(cabin_forward_assist((0.7,0.),(22.,0.),(16.,0.)).0,0.7_f32-0.65_f32);
+        assert_eq!(
+            cabin_forward_assist((5., 1.), (22., 0.), (16., 0.)),
+            (2., 0.)
+        );
+        assert_eq!(
+            cabin_forward_assist((0.7, 0.), (22., 0.), (16., 0.)).0,
+            0.7_f32 - 0.65_f32
+        );
         for (delta, owner, travel) in [
-            ((5.,1.),(22.,0.),(0.,0.)), ((5.,1.),(22.,0.),(22.,0.)),
-            ((-5.,1.),(22.,0.),(16.,0.)), ((5.,3.),(22.,0.),(16.,0.)),
-            ((5.,1.),(22.,0.),(16.,9.)), ((5.,1.),(3.,0.),(2.,0.)),
-            ((f32::NAN,1.),(22.,0.),(16.,0.))] {
-            assert_eq!(cabin_forward_assist(delta,owner,travel),(0.,0.));
+            ((5., 1.), (22., 0.), (0., 0.)),
+            ((5., 1.), (22., 0.), (22., 0.)),
+            ((-5., 1.), (22., 0.), (16., 0.)),
+            ((5., 3.), (22., 0.), (16., 0.)),
+            ((5., 1.), (22., 0.), (16., 9.)),
+            ((5., 1.), (3., 0.), (2., 0.)),
+            ((f32::NAN, 1.), (22., 0.), (16., 0.)),
+        ] {
+            assert_eq!(cabin_forward_assist(delta, owner, travel), (0., 0.));
         }
-        assert_eq!(cabin_forward_assist((-6.,0.),(-22.,0.),(-16.,0.)),(-2.,0.));
+        assert_eq!(
+            cabin_forward_assist((-6., 0.), (-22., 0.), (-16., 0.)),
+            (-2., 0.)
+        );
     }
 
     #[test]
     fn precise_cabin_corrects_below_old_dead_band_and_respects_cap() {
-        assert_eq!(cabin_target_bias((0.2,0.0),0.1,false),(0.0,0.0));
-        let near = cabin_target_bias((0.2,0.0),0.1,true);
+        assert_eq!(cabin_target_bias((0.2, 0.0), 0.1, false), (0.0, 0.0));
+        let near = cabin_target_bias((0.2, 0.0), 0.1, true);
         assert!(near.0 > 0.1 && near.0 <= 0.2);
-        assert_eq!(cabin_target_bias((0.04,0.),0.02,true),(0.,0.));
-        let diag = cabin_target_bias((1.4,1.4),1.,true);
-        assert!(diag.0.hypot(diag.1)<=1.851);
-        assert_eq!(cabin_target_bias((7.,0.),20.,true),cabin_target_bias((7.,0.),20.,false));
+        assert_eq!(cabin_target_bias((0.04, 0.), 0.02, true), (0., 0.));
+        let diag = cabin_target_bias((1.4, 1.4), 1., true);
+        assert!(diag.0.hypot(diag.1) <= 1.851);
+        assert_eq!(
+            cabin_target_bias((7., 0.), 20., true),
+            cabin_target_bias((7., 0.), 20., false)
+        );
     }
 
     #[test]
@@ -8208,68 +12447,147 @@ mod tests {
     fn jitter_budget_caps_high_ping_without_delaying_stable_low_ping() {
         let now = Instant::now();
         let mut timing = None;
-        assert_eq!(steady_lead(&mut timing, Duration::from_millis(180), now), Duration::from_millis(180));
-        assert_eq!(steady_lead(&mut timing, Duration::from_millis(40), now + Duration::from_millis(16)), Duration::from_millis(176));
+        assert_eq!(
+            steady_lead(&mut timing, Duration::from_millis(180), now),
+            Duration::from_millis(180)
+        );
+        assert_eq!(
+            steady_lead(
+                &mut timing,
+                Duration::from_millis(40),
+                now + Duration::from_millis(16)
+            ),
+            Duration::from_millis(176)
+        );
         let base = Instant::now();
         let history = |jitter: u64| -> VecDeque<_> {
-            (0..12).map(|i| {
-                let time = i * 50;
-                let delay = 300 + u64::from(time) + if i % 2 == 0 { jitter } else { 0 };
-                (PlayerState { time, ..PlayerState::default() }, base + Duration::from_millis(delay))
-            }).collect()
+            (0..12)
+                .map(|i| {
+                    let time = i * 50;
+                    let delay = 300 + u64::from(time) + if i % 2 == 0 { jitter } else { 0 };
+                    (
+                        PlayerState {
+                            time,
+                            ..PlayerState::default()
+                        },
+                        base + Duration::from_millis(delay),
+                    )
+                })
+                .collect()
         };
         let high = Some(Duration::from_millis(620));
         let low = Some(Duration::from_millis(40));
-        assert_eq!(motion_lead(low, true, &history(0)), Duration::from_millis(20));
-        assert_eq!(motion_lead(high, true, &history(0)), Duration::from_millis(185));
+        assert_eq!(
+            motion_lead(low, true, &history(0)),
+            Duration::from_millis(20)
+        );
+        assert_eq!(
+            motion_lead(high, true, &history(0)),
+            Duration::from_millis(185)
+        );
         assert!(motion_lead(high, true, &history(70)) <= Duration::from_millis(81));
         assert!(motion_lead(high, false, &history(70)) <= Duration::from_millis(40));
         // A sender at 7 fps (one state every 143 ms) is shown 93 ms later:
         // between its states, not guessed ahead of them.
-        let slow: VecDeque<_> = (0..12).map(|i| {
-            let time = i * 143;
-            (PlayerState { time, ..PlayerState::default() }, base + Duration::from_millis(300 + u64::from(time)))
-        }).collect();
+        let slow: VecDeque<_> = (0..12)
+            .map(|i| {
+                let time = i * 143;
+                (
+                    PlayerState {
+                        time,
+                        ..PlayerState::default()
+                    },
+                    base + Duration::from_millis(300 + u64::from(time)),
+                )
+            })
+            .collect();
         assert_eq!(slow_sender(&slow), Duration::from_millis(93));
         assert_eq!(slow_sender(&history(0)), Duration::ZERO);
-        assert_eq!(motion_lead(high, true, &slow), Duration::from_millis(185 - 93));
+        assert_eq!(
+            motion_lead(high, true, &slow),
+            Duration::from_millis(185 - 93)
+        );
         // What the cap for uneven arrivals took, for peer_delay not to count
         // it again: nothing while the lead is under the cap anyway, and the
         // slow sender's cut is left to peer_delay.
-        assert_eq!(lead_parts(high, true, &history(70)), (Duration::from_millis(80), Duration::from_millis(105)));
-        assert_eq!(lead_parts(low, true, &history(70)), (Duration::from_millis(20), Duration::ZERO));
-        assert_eq!(lead_parts(high, true, &slow), (Duration::from_millis(185), Duration::ZERO));
+        assert_eq!(
+            lead_parts(high, true, &history(70)),
+            (Duration::from_millis(80), Duration::from_millis(105))
+        );
+        assert_eq!(
+            lead_parts(low, true, &history(70)),
+            (Duration::from_millis(20), Duration::ZERO)
+        );
+        assert_eq!(
+            lead_parts(high, true, &slow),
+            (Duration::from_millis(185), Duration::ZERO)
+        );
     }
 
     #[test]
     fn interpolation_holds_ped_vehicle_and_seat_discontinuities() {
         let t = Instant::now();
-        let a = PlayerState { time: 100, pos: [1.0, 0.0, 2.0], model: 9, ..PlayerState::default() };
-        let old_car = PlayerState { vehicle: 88, seat: 0, ..a };
-        let car = PlayerState { time: 150, pos: [40.0, 0.0, 6.0], model: 9, vehicle: 88, seat: -1,
-            flags: flags::DRIVER | flags::IN_VEHICLE, ..PlayerState::default() };
+        let a = PlayerState {
+            time: 100,
+            pos: [1.0, 0.0, 2.0],
+            model: 9,
+            ..PlayerState::default()
+        };
+        let old_car = PlayerState {
+            vehicle: 88,
+            seat: 0,
+            ..a
+        };
+        let car = PlayerState {
+            time: 150,
+            pos: [40.0, 0.0, 6.0],
+            model: 9,
+            vehicle: 88,
+            seat: -1,
+            flags: flags::DRIVER | flags::IN_VEHICLE,
+            ..PlayerState::default()
+        };
         let now = t + Duration::from_millis(50);
         for first in [a, old_car] {
             let samples = VecDeque::from([(first, t), (car, now)]);
             let between = sample_at(&samples, now, Duration::from_millis(75), 0.0).unwrap();
-            assert_eq!((between.pos, between.vehicle, between.seat), (first.pos, first.vehicle, first.seat));
+            assert_eq!(
+                (between.pos, between.vehicle, between.seat),
+                (first.pos, first.vehicle, first.seat)
+            );
             let after = sample_at(&samples, now, Duration::from_millis(101), 0.0).unwrap();
-            assert_eq!((after.pos, after.vehicle, after.seat), (car.pos, car.vehicle, car.seat));
+            assert_eq!(
+                (after.pos, after.vehicle, after.seat),
+                (car.pos, car.vehicle, car.seat)
+            );
         }
     }
 
     #[test]
     fn silence_cannot_turn_a_moving_owner_into_a_parked_owner() {
         let now = Instant::now();
-        let moving = PlayerState { vehicle: 12, speed: 15.0, ..Default::default() };
-        let still = PlayerState { speed: 0.0, ..moving };
-        let mut history = VecDeque::from([(moving, now - Duration::from_secs(3)), (moving, now - Duration::from_secs(2))]);
+        let moving = PlayerState {
+            vehicle: 12,
+            speed: 15.0,
+            ..Default::default()
+        };
+        let still = PlayerState {
+            speed: 0.0,
+            ..moving
+        };
+        let mut history = VecDeque::from([
+            (moving, now - Duration::from_secs(3)),
+            (moving, now - Duration::from_secs(2)),
+        ]);
         assert!(!confirmed_stationary(&history, now));
         history.push_back((still, now - Duration::from_millis(100)));
         assert!(!confirmed_stationary(&history, now));
         history.push_back((still, now));
         assert!(confirmed_stationary(&history, now));
-        assert!(!confirmed_stationary(&history, now + Duration::from_secs(2)));
+        assert!(!confirmed_stationary(
+            &history,
+            now + Duration::from_secs(2)
+        ));
     }
 
     #[test]
@@ -8279,7 +12597,10 @@ mod tests {
         assert!(!spawn_site_clear(at, Some(Some(None))));
         assert!(!spawn_site_clear(at, Some(Some(Some(at)))));
         assert!(spawn_site_clear(at, Some(None)));
-        assert!(spawn_site_clear(at, Some(Some(Some(Vector3::new(5.0, 3.0, 5.0))))));
+        assert!(spawn_site_clear(
+            at,
+            Some(Some(Some(Vector3::new(5.0, 3.0, 5.0))))
+        ));
     }
 
     #[test]
@@ -8292,17 +12613,39 @@ mod tests {
         assert!(tilted_off(-90.0, 0.0, true));
         assert!(!tilted_off(20.0, -20.0, true));
         assert!(tilted_off(20.0, 0.0, false));
-        assert!(!vehicle_recovery_due(18.1, 23.0, Duration::from_secs(1), true));
-        assert!(!vehicle_recovery_due(50.0, 10.0, Duration::from_secs(2), true));
-        assert!(!vehicle_recovery_due(50.0, 0.0, Duration::from_secs(2), false));
-        assert!(vehicle_recovery_due(50.0, 0.0, Duration::from_secs(2), true));
+        assert!(!vehicle_recovery_due(
+            18.1,
+            23.0,
+            Duration::from_secs(1),
+            true
+        ));
+        assert!(!vehicle_recovery_due(
+            50.0,
+            10.0,
+            Duration::from_secs(2),
+            true
+        ));
+        assert!(!vehicle_recovery_due(
+            50.0,
+            0.0,
+            Duration::from_secs(2),
+            false
+        ));
+        assert!(vehicle_recovery_due(
+            50.0,
+            0.0,
+            Duration::from_secs(2),
+            true
+        ));
         assert!(VehicleKey::Manual(1).bind_window() > VehicleKey::Shared(1).bind_window());
     }
 
     #[test]
     fn vehicle_motion_rotation_is_frame_rate_independent() {
         let residual = |fps: usize| {
-            (0..fps).fold(12.0f32, |angle, _| angle - vehicle_turn(angle, 1.0 / fps as f32))
+            (0..fps).fold(12.0f32, |angle, _| {
+                angle - vehicle_turn(angle, 1.0 / fps as f32)
+            })
         };
         assert!((residual(25) - residual(120)).abs() < 0.001);
         assert!(vehicle_turn(170.0, 0.01) <= 1.56);
@@ -8310,24 +12653,40 @@ mod tests {
 
     #[test]
     fn vehicle_motion_stale_stream_does_not_keep_driving_at_frozen_target() {
-        let now = Instant::now(); let mut h = VecDeque::new();
+        let now = Instant::now();
+        let mut h = VecDeque::new();
         for i in 0..3 {
-            let s = PlayerState { time: i*50, pos:[i as f32,0.,0.], vehicle:1, speed:20., velocity:[20.,0.,0.], ..Default::default() };
-            h.push_back((s, now + Duration::from_millis(u64::from(i)*50)));
+            let s = PlayerState {
+                time: i * 50,
+                pos: [i as f32, 0., 0.],
+                vehicle: 1,
+                speed: 20.,
+                velocity: [20., 0., 0.],
+                ..Default::default()
+            };
+            h.push_back((s, now + Duration::from_millis(u64::from(i) * 50)));
         }
-        let sample = |ms| sample_at(&h, now + Duration::from_millis(ms), Duration::ZERO, 0.0).unwrap();
-        let a = sample(1200); let b = sample(1800);
+        let sample =
+            |ms| sample_at(&h, now + Duration::from_millis(ms), Duration::ZERO, 0.0).unwrap();
+        let a = sample(1200);
+        let b = sample(1800);
         assert_eq!(a.pos, b.pos);
-        assert_eq!(a.velocity, [0.;3]); assert_eq!(a.speed, 0.);
+        assert_eq!(a.velocity, [0.; 3]);
+        assert_eq!(a.speed, 0.);
         assert!(sample(150).speed > 0.);
         h.truncate(1);
         let lone = sample_at(&h, now + Duration::from_secs(2), Duration::ZERO, 0.0).unwrap();
-        assert_eq!(lone.velocity, [0.;3]); assert_eq!(lone.speed, 0.);
+        assert_eq!(lone.velocity, [0.; 3]);
+        assert_eq!(lone.speed, 0.);
     }
 
     #[test]
     fn carries_a_car_round_a_bend() {
-        let [straight, curved] = errors(|t| [20.0 * (t * 0.75).cos(), 20.0 * (t * 0.75).sin()], 8.0, 0.225);
+        let [straight, curved] = errors(
+            |t| [20.0 * (t * 0.75).cos(), 20.0 * (t * 0.75).sin()],
+            8.0,
+            0.225,
+        );
         println!("bend: straight {straight:?}, curved {curved:?}");
         assert!(curved.0 < straight.0 * 0.4);
     }
@@ -8336,27 +12695,39 @@ mod tests {
         let mut points = Vec::new();
         for (line, text) in csv.lines().enumerate() {
             let text = text.trim().trim_start_matches('\u{feff}').trim();
-            if text.is_empty() || text.starts_with('#') { continue; }
+            if text.is_empty() || text.starts_with('#') {
+                continue;
+            }
             let mut fields = text.split(',').map(str::trim);
             let (Some(ms), Some(x), Some(y)) = (fields.next(), fields.next(), fields.next()) else {
                 return Err(format!("route row {} needs time, x and y", line + 1));
             };
-            let parse = |cell: &str| cell.parse::<f32>().ok().filter(|f| f.is_finite())
-                .ok_or_else(|| format!("route row {} has an invalid number", line + 1));
+            let parse = |cell: &str| {
+                cell.parse::<f32>()
+                    .ok()
+                    .filter(|f| f.is_finite())
+                    .ok_or_else(|| format!("route row {} has an invalid number", line + 1))
+            };
             let ms = parse(ms)?;
             let point = [ms / 1000.0, parse(x)?, parse(y)?];
             if ms < 0.0 || points.last().is_some_and(|p: &[f32; 3]| p[0] >= point[0]) {
-                return Err(format!("route row {} has a duplicate or reversed timestamp", line + 1));
+                return Err(format!(
+                    "route row {} has a duplicate or reversed timestamp",
+                    line + 1
+                ));
             }
             points.push(point);
         }
-        if points.len() < 2 { return Err("route requires at least two samples".into()); }
+        if points.len() < 2 {
+            return Err("route requires at least two samples".into());
+        }
         Ok(points)
     }
 
     #[test]
     fn recorded_csv_supports_launcher_output_and_rejects_bad_samples() {
-        let points = recorded_points("\u{feff}0, 1, 2, 3, 4\n\n  # checkpoint\n50, 4, 5, 6, 7\n").unwrap();
+        let points =
+            recorded_points("\u{feff}0, 1, 2, 3, 4\n\n  # checkpoint\n50, 4, 5, 6, 7\n").unwrap();
         assert_eq!(points, vec![[0., 1., 2.], [0.05, 4., 5.]]);
         assert!(recorded_points("0,1,2\n0,3,4").is_err());
         assert!(recorded_points("0,1,2\n1,NaN,4").is_err());
@@ -8369,17 +12740,33 @@ mod tests {
         // A route of your own with SIXM_PATH; else the bundled city drive,
         // so the test always runs and always checks something.
         let bundled = std::env::var("SIXM_PATH").is_err();
-        let csv = std::env::var("SIXM_PATH").map_or_else(|_| include_str!("testdata/city-drive.csv").to_owned(), |file| std::fs::read_to_string(file).unwrap());
+        let csv = std::env::var("SIXM_PATH").map_or_else(
+            |_| include_str!("testdata/city-drive.csv").to_owned(),
+            |file| std::fs::read_to_string(file).unwrap(),
+        );
         let points = recorded_points(&csv).unwrap();
         let span = points.last().unwrap()[0];
         assert!(span >= 3.0, "recorded replay needs at least 3 seconds");
         if bundled {
-            assert!(span >= 100.0 && points.len() > 2000, "the bundled drive is 120 s");
+            assert!(
+                span >= 100.0 && points.len() > 2000,
+                "the bundled drive is 120 s"
+            );
         }
-        let distance: f32 = points.windows(2).map(|p| (p[1][1]-p[0][1]).hypot(p[1][2]-p[0][2])).sum();
-        println!("recorded path: {:.1} m, {:.1} s, {} samples", distance, span, points.len());
+        let distance: f32 = points
+            .windows(2)
+            .map(|p| (p[1][1] - p[0][1]).hypot(p[1][2] - p[0][2]))
+            .sum();
+        println!(
+            "recorded path: {:.1} m, {:.1} s, {} samples",
+            distance,
+            span,
+            points.len()
+        );
         let path = |t: f32| {
-            let i = points.partition_point(|p| p[0] <= t).clamp(1, points.len() - 1);
+            let i = points
+                .partition_point(|p| p[0] <= t)
+                .clamp(1, points.len() - 1);
             let (a, b) = (points[i - 1], points[i]);
             let k = ((t - a[0]) / (b[0] - a[0]).max(0.001)).clamp(0.0, 1.0);
             [a[1] + (b[1] - a[1]) * k, a[2] + (b[2] - a[2]) * k]
@@ -8389,14 +12776,20 @@ mod tests {
             assert!(curved.0.is_finite() && curved.1.is_finite());
             println!("drive, {delay} s one way: straight {straight:?}, curved {curved:?}");
             for jitter in [20, 60] {
-                let [straight, curved] = errors_jittery(path, points.last().unwrap()[0] - 0.5, delay, jitter);
+                let [straight, curved] =
+                    errors_jittery(path, points.last().unwrap()[0] - 0.5, delay, jitter);
                 assert!(curved.0.is_finite() && curved.1.is_finite());
-                println!("drive, {delay} s one way, +-{jitter} ms and loss: straight {straight:?}, curved {curved:?}");
+                println!(
+                    "drive, {delay} s one way, +-{jitter} ms and loss: straight {straight:?}, curved {curved:?}"
+                );
                 // The bundled drive's baseline (2026-12-11): mean 0.14 / 0.59 m,
                 // worst 3.8 / 8.6 m. About double that is a regression.
                 if bundled {
                     let (mean, worst) = if delay < 0.2 { (0.3, 8.0) } else { (1.2, 17.0) };
-                    assert!(curved.0 < mean && curved.1 < worst, "{delay} s, +-{jitter} ms: {curved:?} against {mean} / {worst} m");
+                    assert!(
+                        curved.0 < mean && curved.1 < worst,
+                        "{delay} s, +-{jitter} ms: {curved:?} against {mean} / {worst} m"
+                    );
                 }
             }
         }
@@ -8650,8 +13043,18 @@ mod tests {
         let id = 19302;
         let start = Instant::now();
         let now = start + Duration::from_millis(100);
-        let old = PlayerState { time: 0, health: 100, model: 1, pos: [1000., 0., 1.], ..Default::default() };
-        let here = PlayerState { time: 100, pos: [2., 0., 1.], ..old };
+        let old = PlayerState {
+            time: 0,
+            health: 100,
+            model: 1,
+            pos: [1000., 0., 1.],
+            ..Default::default()
+        };
+        let here = PlayerState {
+            time: 100,
+            pos: [2., 0., 1.],
+            ..old
+        };
         let mut history = VecDeque::from([(old, start), (here, now)]);
         let mut view = View::default();
         let play = |view: &View, history: &VecDeque<_>, at, npc| {
@@ -8678,7 +13081,10 @@ mod tests {
         }
         packet.push(0);
         assert_eq!(crate::pose::playback::read(&packet), Some(0));
-        view.pose_windows.insert((false, id), std::sync::Arc::new(VecDeque::from([(1, packet.into(), start)])));
+        view.pose_windows.insert(
+            (false, id),
+            std::sync::Arc::new(VecDeque::from([(1, packet.into(), start)])),
+        );
         let before = VecDeque::from([(old, start)]);
         assert_eq!(play(&view, &before, start, false).pos, old.pos);
         assert_eq!(play(&view, &history, now, false).pos, here.pos);
@@ -8691,7 +13097,13 @@ mod tests {
         let r = 4.0f32;
         let omega = 1.5f32;
         let pos = |t: f32| [r * (omega * t).cos(), r * (omega * t).sin(), 2.0];
-        let vel = |t: f32| [-r * omega * (omega * t).sin(), r * omega * (omega * t).cos(), 0.0];
+        let vel = |t: f32| {
+            [
+                -r * omega * (omega * t).sin(),
+                r * omega * (omega * t).cos(),
+                0.0,
+            ]
+        };
         let make = |ms: u32, v_override: Option<[f32; 3]>| {
             let t = ms as f32 / 1000.0;
             let v = v_override.unwrap_or_else(|| vel(t));
@@ -8709,7 +13121,13 @@ mod tests {
             .into_iter()
             .map(|ms| (make(ms, None), base + Duration::from_millis(u64::from(ms))))
             .collect();
-        let sampled = sample_at(&history, base + Duration::from_millis(200), Duration::ZERO, 0.0).unwrap();
+        let sampled = sample_at(
+            &history,
+            base + Duration::from_millis(200),
+            Duration::ZERO,
+            0.0,
+        )
+        .unwrap();
         let truth = pos(0.1);
         let linear_mid = [
             0.5 * (pos(0.0)[0] + pos(0.2)[0]),
@@ -8718,21 +13136,33 @@ mod tests {
         ];
         let hermite_err = (sampled.pos[0] - truth[0]).hypot(sampled.pos[1] - truth[1]);
         let linear_err = (linear_mid[0] - truth[0]).hypot(linear_mid[1] - truth[1]);
-        assert!(hermite_err < linear_err * 0.15, "hermite {hermite_err} vs linear {linear_err}");
+        assert!(
+            hermite_err < linear_err * 0.15,
+            "hermite {hermite_err} vs linear {linear_err}"
+        );
 
         let noisy = VecDeque::from([
             (make(0, Some([0.0, 80.0, 0.0])), base),
-            (make(200, Some([0.0, -80.0, 0.0])), base + Duration::from_millis(200)),
+            (
+                make(200, Some([0.0, -80.0, 0.0])),
+                base + Duration::from_millis(200),
+            ),
         ]);
-        let guarded = sample_at(&noisy, base + Duration::from_millis(200), Duration::ZERO, 0.0).unwrap();
+        let guarded = sample_at(
+            &noisy,
+            base + Duration::from_millis(200),
+            Duration::ZERO,
+            0.0,
+        )
+        .unwrap();
         assert!((guarded.pos[0] - linear_mid[0]).hypot(guarded.pos[1] - linear_mid[1]) < 1e-4);
 
-        let stale = sample_at(&history, base + Duration::from_secs(2), Duration::ZERO, 0.0).unwrap();
+        let stale =
+            sample_at(&history, base + Duration::from_secs(2), Duration::ZERO, 0.0).unwrap();
         assert_eq!(stale.velocity, [0.0; 3]);
         assert_eq!(stale.speed, 0.0);
     }
 }
-
 
 /// The speed along its own nose (back is negative) that wakes a road copy
 /// facing `heading` so it goes its owner's way; none while the owner is
@@ -8748,7 +13178,12 @@ fn road_push(heading: f32, velocity: [f32; 3]) -> Option<f32> {
 /// placed aboard first; after `ABOARD_AFTER`, kept aboard between tries.
 /// A copy facing `copy_heading` may be pushed along its nose when its owner,
 /// facing `owner_heading`, travels forwards and the two face within 45°.
-fn boat_may_push(copy_heading: f32, owner_heading: f32, owner_velocity: [f32; 3], speed: f32) -> bool {
+fn boat_may_push(
+    copy_heading: f32,
+    owner_heading: f32,
+    owner_velocity: [f32; 3],
+    speed: f32,
+) -> bool {
     let off = ((owner_heading - copy_heading + 540.0) % 360.0) - 180.0;
     let h = owner_heading.to_radians();
     let ahead = -h.sin() * owner_velocity[0] + h.cos() * owner_velocity[1];
@@ -8771,7 +13206,14 @@ const ABOARD_AFTER: u8 = 4;
 /// time. A rider thrown off a boat was left swimming where it fell while
 /// its player went on (2026-12-11): the seat call alone does nothing for
 /// some peds, and nothing else moved it. True when the seat was tried.
-fn seat_or_keep_aboard(m: &Mod, p: &mut Puppet, ped: Guid, veh: Guid, seat: i32, owner_falls: bool) -> bool {
+fn seat_or_keep_aboard(
+    m: &Mod,
+    p: &mut Puppet,
+    ped: Guid,
+    veh: Guid,
+    seat: i32,
+    owner_falls: bool,
+) -> bool {
     use larp_mod_api::{Args, natives as n};
     // Thrown off here while its player rides on (a bump or a put-in-place
     // on this screen, not theirs): the fall is ended at once so the seat can
@@ -8780,34 +13222,51 @@ fn seat_or_keep_aboard(m: &Mod, p: &mut Puppet, ped: Guid, veh: Guid, seat: i32,
         crate::stats::event(format!("ev=rider_lifted seat={seat}"));
         m.call(n::CLEAR_PED_TASKS_IMMEDIATELY, &Args::new().guid(ped));
     }
-    if p.seat_fails.0 != Some(veh) { p.seat_fails = (Some(veh), 0); }
+    if p.seat_fails.0 != Some(veh) {
+        p.seat_fails = (Some(veh), 0);
+    }
     let fails = p.seat_fails.1;
     let onto = |m: &Mod| game::coords(m, veh).map(|c| Vector3::new(c.x, c.y, c.z + 1.0));
     let (try_seat, place) = seat_plan(fails);
     if FLIGHTLOG.load(std::sync::atomic::Ordering::Relaxed) {
-        m.log(&format!("seat: fails={fails} try={try_seat} place={place} seat={seat} ped_off={:.1}",
-            game::coords(m, veh).zip(game::coords(m, ped)).map_or(-1.0, |(a, b)| a.distance(b))));
+        m.log(&format!(
+            "seat: fails={fails} try={try_seat} place={place} seat={seat} ped_off={:.1}",
+            game::coords(m, veh)
+                .zip(game::coords(m, ped))
+                .map_or(-1.0, |(a, b)| a.distance(b))
+        ));
     }
     let tried = if try_seat {
         // Keep the plan waiting for a safety hold, not a disabled native.
         p.seat_deferred = true;
         if place {
             m.call(n::CLEAR_PED_TASKS_IMMEDIATELY, &Args::new().guid(ped));
-            if onto(m).is_some_and(|at| boarding_move_held(m, ped, at)) { return false; }
+            if onto(m).is_some_and(|at| boarding_move_held(m, ped, at)) {
+                return false;
+            }
         }
-        let Some(tried) = world::try_put_in(m, ped, veh, seat) else { return false; };
+        let Some(tried) = world::try_put_in(m, ped, veh, seat) else {
+            return false;
+        };
         p.seat_deferred = false;
         tried
-    } else { false };
+    } else {
+        false
+    };
     if world::seat_occupant(m, veh, seat) == Some(Some(ped)) {
-        if fails >= PLACE_AFTER { crate::stats::event(format!("ev=seat_recovered seat={seat} tries={fails}")); }
+        if fails >= PLACE_AFTER {
+            crate::stats::event(format!("ev=seat_recovered seat={seat} tries={fails}"));
+        }
         p.seat_fails.1 = 0;
         hold_on(m, p, ped, veh);
         return tried;
     }
     p.seat_fails.1 = fails.saturating_add(1);
     if p.seat_fails.1 == ABOARD_AFTER {
-        crate::stats::event(format!("ev=seat_fallback seat={seat} boat={}", u8::from(world::model_of(m, veh).is_some_and(|mo| crate::flight::floats(m, mo)))));
+        crate::stats::event(format!(
+            "ev=seat_fallback seat={seat} boat={}",
+            u8::from(world::model_of(m, veh).is_some_and(|mo| crate::flight::floats(m, mo)))
+        ));
     }
     tried
 }
@@ -8817,12 +13276,22 @@ fn seat_or_keep_aboard(m: &Mod, p: &mut Puppet, ped: Guid, veh: Guid, seat: i32,
 /// it when more than a metre off. Placed once a second, a ped fell off a
 /// jetski at 7 m/s and was 7 m behind each time (2026-12-12).
 fn keep_aboard(m: &Mod, p: &Puppet, ped: Guid, veh: Guid) {
-    if p.seat_deferred || p.seat_fails.0 != Some(veh) || p.seat_fails.1 < ABOARD_AFTER { return; }
-    if world::seat_occupant(m, veh, -1) == Some(Some(ped)) || world::vehicle_of(m, ped).is_some() { return; }
-    if !world::can_take_task(m, ped) { return; }
-    let (Some(c), Some(at)) = (game::coords(m, veh), game::coords(m, ped)) else { return };
+    if p.seat_deferred || p.seat_fails.0 != Some(veh) || p.seat_fails.1 < ABOARD_AFTER {
+        return;
+    }
+    if world::seat_occupant(m, veh, -1) == Some(Some(ped)) || world::vehicle_of(m, ped).is_some() {
+        return;
+    }
+    if !world::can_take_task(m, ped) {
+        return;
+    }
+    let (Some(c), Some(at)) = (game::coords(m, veh), game::coords(m, ped)) else {
+        return;
+    };
     let to = Vector3::new(c.x, c.y, c.z + 1.0);
-    if at.distance(to) > 1.0 && boarding_move_held(m, ped, to) { return; }
+    if at.distance(to) > 1.0 && boarding_move_held(m, ped, to) {
+        return;
+    }
     if let Some(v) = world::velocity_read(m, veh) {
         world::set_velocity(m, ped, v);
     }
@@ -8841,8 +13310,15 @@ fn owner_falling(s: &PlayerState) -> bool {
 /// (2026-12-15) while their player rode on. Set once per rider and vehicle.
 fn hold_on(m: &Mod, p: &mut Puppet, ped: Guid, veh: Guid) {
     use larp_mod_api::{Args, natives as n};
-    if p.held_on == Some((ped, veh)) { return; }
-    if m.call(n::SET_PED_CAN_BE_KNOCKED_OFF_VEHICLE, &Args::new().guid(ped).int(1)).is_some() {
+    if p.held_on == Some((ped, veh)) {
+        return;
+    }
+    if m.call(
+        n::SET_PED_CAN_BE_KNOCKED_OFF_VEHICLE,
+        &Args::new().guid(ped).int(1),
+    )
+    .is_some()
+    {
         p.held_on = Some((ped, veh));
     }
 }
@@ -8870,7 +13346,12 @@ fn a_boat_is_pushed_only_along_its_owners_way() {
     // Seen 2026-12-12: owner 107° going (-6.7,-2.1); copy left at 277°.
     assert!(boat_may_push(107.0, 107.0, [-6.7, -2.1, 0.0], 7.0));
     assert!(!boat_may_push(277.0, 107.0, [-6.7, -2.1, 0.0], 7.0));
-    assert!(boat_may_push(350.0, 10.0, [-0.17 * 7.0, 0.98 * 7.0, 0.0], 7.0));
+    assert!(boat_may_push(
+        350.0,
+        10.0,
+        [-0.17 * 7.0, 0.98 * 7.0, 0.0],
+        7.0
+    ));
     // Owner reversing: never pushed nose first.
     assert!(!boat_may_push(107.0, 107.0, [6.7, 2.1, 0.0], 7.0));
 }
@@ -8886,4 +13367,210 @@ fn a_ped_that_will_not_sit_is_placed_then_kept_aboard() {
     assert_eq!(seat_plan(5), (false, false));
     assert_eq!(seat_plan(6), (true, true));
     assert_eq!(seat_plan(255), (true, true));
+}
+
+#[cfg(test)]
+mod promote_tests {
+    use super::*;
+    use larp_mod_api::{
+        Api, CommandFn, RawPad, RawRow, ScriptStartFn, TickFn, VERSION, natives as n,
+    };
+    use std::{
+        cell::RefCell,
+        ffi::{c_char, c_void},
+    };
+
+    #[derive(Clone, Default)]
+    struct FakeEngine {
+        exists: bool,
+        model: Option<u64>,
+        driver_seat: Option<Guid>,
+    }
+
+    thread_local! {
+        static ENGINE: RefCell<FakeEngine> = RefCell::new(FakeEngine::default());
+    }
+
+    extern "C" fn invoke(hash: u64, _args: *const u64, _nargs: u32, out: *mut u64) -> bool {
+        ENGINE.with_borrow(|e| {
+            let mut words = [0u64; 4];
+            let ok = match hash {
+                n::DOES_ENTITY_EXIST => {
+                    words[0] = u64::from(e.exists);
+                    true
+                }
+                n::GET_ENTITY_MODEL => match e.model {
+                    Some(m) => {
+                        words[0] = m;
+                        true
+                    }
+                    None => false,
+                },
+                n::IS_VEHICLE_SEAT_FREE => {
+                    words[0] = u64::from(e.driver_seat.is_none());
+                    true
+                }
+                n::GET_PED_IN_VEHICLE_SEAT => match e.driver_seat {
+                    Some(g) => {
+                        words[0] = g.low;
+                        words[1] = g.high;
+                        true
+                    }
+                    None => false,
+                },
+                _ => false,
+            };
+            if ok {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(words.as_ptr(), out, 4);
+                }
+            }
+            ok
+        })
+    }
+
+    macro_rules! unused {
+        ($name:ident($($arg:ident: $ty:ty),*) -> $result:ty) => {
+            extern "C" fn $name($($arg: $ty),*) -> $result { unreachable!("unexpected host callback") }
+        };
+    }
+    unused!(log(_module: *const c_char, _text: *const c_char) -> ());
+    unused!(register(_tick: TickFn, _user: *mut c_void) -> ());
+    unused!(key(_key: u32) -> bool);
+    extern "C" fn native(_hash: u64) -> bool {
+        false
+    }
+    unused!(ticks() -> u64);
+    unused!(command(_name: *const c_char, _command: CommandFn, _user: *mut c_void) -> ());
+    unused!(reply(_text: *const c_char) -> ());
+    unused!(panel(_surface: u32, _columns: u16, _rows: *const RawRow, _count: u32) -> bool);
+    unused!(hide(_surface: u32) -> ());
+    unused!(notify(_text: *const c_char, _ms: u32) -> ());
+    unused!(toggle(_on: bool) -> ());
+    unused!(pad(_out: *mut RawPad) -> bool);
+    unused!(data() -> *const c_char);
+    unused!(seconds() -> f64);
+    unused!(script(_filter: ScriptStartFn, _user: *mut c_void) -> ());
+    unused!(typed(_out: *mut u32, _max: u32) -> u32);
+    static API: Api = Api {
+        size: std::mem::size_of::<Api>() as u32,
+        version: VERSION,
+        log,
+        on_tick: register,
+        invoke,
+        key_pressed: key,
+        key_down: key,
+        native_exists: native,
+        tick_count: ticks,
+        on_command: command,
+        reply,
+        show_panel: panel,
+        hide_panel: hide,
+        notify,
+        capture_input: toggle,
+        pad,
+        pad_pressed: key,
+        data_dir: data,
+        on_unload: register,
+        seconds,
+        on_script_start: script,
+        bare_content: toggle,
+        want_text: toggle,
+        typed,
+    };
+
+    #[test]
+    fn promote_driver_car_covers_pending_creation_driver_match_missing_handle_and_same_model_guard()
+    {
+        let m = Mod::new(&API, "promote-driver-car").unwrap();
+        let pid = 42;
+        let obj_id = 700;
+        let model = 0xDEAD_BEEF;
+        let ped = Guid { low: 1, high: 10 };
+        let car = Guid { low: 2, high: 20 };
+        let wrong_ped = Guid { low: 3, high: 30 };
+
+        let mut p = Puppet::new();
+        p.ped = Slot::Have {
+            guid: ped,
+            model: 1,
+        };
+        p.vehicle = Slot::Have { guid: car, model };
+        puppets().by_player.insert(pid, p);
+        awaited()
+            .retain(|w| w.key != VehicleKey::Player(pid) && w.key != VehicleKey::Shared(obj_id));
+
+        // Undeclared driver cannot promote.
+        assert!(matches!(
+            promote_driver_car(&m, pid, obj_id, model, false),
+            Err(())
+        ));
+
+        // Same-model car with wrong occupant in driver seat is rejected.
+        ENGINE.with_borrow_mut(|e| {
+            *e = FakeEngine {
+                exists: true,
+                model: Some(model),
+                driver_seat: Some(wrong_ped),
+            }
+        });
+        assert!(matches!(
+            promote_driver_car(&m, pid, obj_id, model, true),
+            Err(())
+        ));
+
+        // Missing/recycled entity clears the private slot and returns Ok(None).
+        ENGINE.with_borrow_mut(|e| e.exists = false);
+        assert!(matches!(
+            promote_driver_car(&m, pid, obj_id, model, true),
+            Ok(None)
+        ));
+        assert!(matches!(puppets().by_player[&pid].vehicle, Slot::None));
+
+        // Matching driver in seat -1 promotes Slot::Have and records riding handle.
+        puppets().by_player.get_mut(&pid).unwrap().vehicle = Slot::Have { guid: car, model };
+        ENGINE.with_borrow_mut(|e| {
+            *e = FakeEngine {
+                exists: true,
+                model: Some(model),
+                driver_seat: Some(ped),
+            }
+        });
+        let promoted = promote_driver_car(&m, pid, obj_id, model, true);
+        assert!(
+            matches!(promoted, Ok(Some(Slot::Have { guid, model: m2 })) if guid == car && m2 == model)
+        );
+        assert!(matches!(puppets().by_player[&pid].vehicle, Slot::None));
+        assert_eq!(puppets().by_player[&pid].riding, Some(car));
+
+        // Pending creation ticket transfers from VehicleKey::Player(pid) to VehicleKey::Shared(obj_id).
+        let now = Instant::now();
+        puppets().by_player.get_mut(&pid).unwrap().vehicle = Slot::Asked {
+            model,
+            at: Vector3::default(),
+            before: None,
+            since: now,
+        };
+        awaited().push(Awaited {
+            probe: vehicle_binding::ProbeState::new(now),
+            key: VehicleKey::Player(pid),
+            model,
+            at: Vector3::default(),
+            since: now,
+            before: None,
+            direct: None,
+        });
+        let pending = promote_driver_car(&m, pid, obj_id, model, true);
+        assert!(matches!(pending, Ok(Some(Slot::Asked { model: m2, .. })) if m2 == model));
+        assert!(
+            awaited()
+                .iter()
+                .any(|w| w.key == VehicleKey::Shared(obj_id))
+        );
+        assert!(!awaited().iter().any(|w| w.key == VehicleKey::Player(pid)));
+
+        // Cleanup global registries.
+        awaited().retain(|w| w.key != VehicleKey::Shared(obj_id));
+        puppets().by_player.remove(&pid);
+    }
 }
