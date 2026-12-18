@@ -1530,7 +1530,12 @@ mod tests {
         // Our own outgoing ask survives.
         assert!(!drops_offer(false, pair(Phase::Asked, true)));
         // Accepted and active gestures survive.
-        for phase in [Phase::Accepted, Phase::Preparing, Phase::Ready, Phase::Playing] {
+        for phase in [
+            Phase::Accepted,
+            Phase::Preparing,
+            Phase::Ready,
+            Phase::Playing,
+        ] {
             assert!(!drops_offer(false, pair(phase, false)));
             assert!(!drops_offer(false, pair(phase, true)));
         }
