@@ -21,16 +21,42 @@ const NEW_PER_SCAN: usize = 4;
 /// The most of our own cleared in one look.
 const CLEAR_MOST: usize = 10;
 const PENDING_WAIT: Duration = Duration::from_secs(5);
+/// Cooldown before re-sending `Remove` for an object the server still keeps.
+const REMOVE_RETRY: Duration = Duration::from_secs(6);
+/// Drop vacated police cars after the sharer's wanted level has stayed 0 this long.
+const VACATED_CALM_TTL: Duration = Duration::from_secs(60);
 /// Keep one grant while its owner is still by the car, even when alone.
 const BY_CAR: f32 = 25.0;
 
 #[derive(Default)]
 struct Parked {
     next_tag: u32,
-    pending: HashMap<u32, (Guid, Instant, u64, [f32;3])>,
+    pending: HashMap<u32, (Guid, Instant, u64, [f32; 3], bool)>,
     /// Cars our player has sat in: never cleared.
     used: HashSet<String>,
     last_used: Option<(u32, Guid)>,
+    /// Share tags issued for vacated police cars, promoted into `dispatch_objects` once granted.
+    dispatch_tags: HashSet<u32>,
+    /// Owned `PARKED_TAG` object IDs shared as vacated police cars.
+    dispatch_objects: HashSet<u32>,
+    /// Per-object `Remove` cooldown so a server refusal does not spam every 500 ms.
+    remove_requested: HashMap<u32, Instant>,
+    /// When the sharer's wanted level was first observed at 0 while holding vacated police cars.
+    calm_since: Option<Instant>,
+}
+
+impl Parked {
+    fn ask_remove(&mut self, id: u32, now: Instant) -> bool {
+        if self
+            .remove_requested
+            .get(&id)
+            .is_some_and(|at| now.saturating_duration_since(*at) < REMOVE_RETRY)
+        {
+            return false;
+        }
+        self.remove_requested.insert(id, now);
+        true
+    }
 }
 
 static PARKED: Mutex<Option<Parked>> = Mutex::new(None);
@@ -39,9 +65,22 @@ fn with<R>(f: impl FnOnce(&mut Parked) -> R) -> R {
     f(PARKED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Parked::default))
 }
 
+/// Whether this client currently owns or has in-flight vacated police car shares.
+pub(crate) fn has_dispatch_objects() -> bool {
+    with(|s| !s.dispatch_objects.is_empty() || !s.dispatch_tags.is_empty())
+}
+
 /// Drop connection-scoped handle claims. Preserve the tag counter across reconnects.
 pub fn clear() {
-    with(|s| { s.pending.clear(); s.used.clear(); s.last_used = None; });
+    with(|s| {
+        s.pending.clear();
+        s.used.clear();
+        s.last_used = None;
+        s.dispatch_tags.clear();
+        s.dispatch_objects.clear();
+        s.remove_requested.clear();
+        s.calm_since = None;
+    });
 }
 
 pub enum Claim { Bound(Guid), Defer, Reject }
@@ -49,7 +88,7 @@ fn matches_request(model:u64, pos:[f32;3], grant_model:u64, grant_pos:[f32;3]) -
     model != 0 && model == grant_model && pos == grant_pos
 }
 pub fn claim(m:&Mod, tag:u32, model:u64, pos:[f32;3]) -> Claim {
-    let Some((g,_,asked,at))=with(|s| s.pending.get(&tag).copied()) else {return Claim::Reject};
+    let Some((g,_,asked,at,_))=with(|s| s.pending.get(&tag).copied()) else {return Claim::Reject};
     // Compare original request metadata, not the car's current position:
     // a player may already have entered and driven it away.
     if !matches_request(asked,at,model,pos) { return Claim::Reject }
@@ -120,9 +159,44 @@ fn keep_empty(quiet: bool, reported: Vector3, used: Option<Vector3>, here: Optio
     !quiet && (seen(used.unwrap_or(reported)) || used.zip(here).is_some_and(|(car, owner)| car.distance(owner) <= BY_CAR))
 }
 
+fn should_drop_vacated_dispatch(calm_for: Option<Duration>, sharer_dead: bool, distance: Option<f32>) -> bool {
+    calm_for.is_some_and(|d| d >= VACATED_CALM_TTL)
+        || sharer_dead
+        || distance.is_some_and(|d| d > larp_net::server::DISPATCH_SHARE_RANGE)
+}
+
+fn pick_evict_ordinary(candidates: &[(u32, f32)]) -> Option<u32> {
+    candidates
+        .iter()
+        .filter(|(_, d)| d.is_finite())
+        .max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)))
+        .map(|&(id, _)| id)
+}
+
+fn car_reboarded_by_npc_only(m: &Mod, g: Guid, player: Option<Guid>) -> bool {
+    if !puppets::car_is_clear(m, g) {
+        return false;
+    }
+    crate::npcs::dispatch::reboarded_by_npc_only(
+        m.call(n::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS, &Args::new().guid(g))
+            .map(|r| r.int()),
+        |seat| {
+            let occ = world::seat_occupant(m, g, seat)?;
+            Some(occ.map(|ped| {
+                crate::npcs::dispatch::reboarded_by_npc(
+                    player == Some(ped),
+                    m.call(n::IS_PED_A_PLAYER, &Args::new().guid(ped)).map(|r| r.bool()),
+                    puppets::is_puppet(ped),
+                )
+            }))
+        },
+    )
+}
+
 /// From the population's tick. `together`: someone is near enough to share
 /// with; `ours_at`: whether a spot is in our charge; `seen`: whether another
 /// player is near enough to see it.
+#[allow(clippy::too_many_arguments)]
 pub fn scan(
     m: &Mod,
     client: &Client,
@@ -131,42 +205,64 @@ pub fn scan(
     quiet: bool,
     free_roam: bool,
     dispatch_wanted_active: bool,
+    local_wanted: Option<u8>,
+    sharer_dead: bool,
+    player_cars: Option<&crate::npcs::dispatch::PlayerCarProximity>,
     ours_at: &dyn Fn(Vector3) -> bool,
     seen: &dyn Fn(Vector3) -> bool,
     covered: &dyn Fn(u64, Vector3) -> bool,
     shared_vehicle_spot: &dyn Fn(Vector3) -> bool,
-    dispatch_role_at: &dyn Fn(Vector3, bool) -> crate::npcs::dispatch::DispatchRole,
+    dispatch_role_at: &dyn Fn(Vector3) -> crate::npcs::dispatch::DispatchRole,
     dispatch_budget: &mut crate::npcs::dispatch::DispatchBudget,
 ) {
-    let last = with(|s| {
-        s.pending.retain(|_, (_, at, ..)| at.elapsed() < PENDING_WAIT);
-        s.last_used
-    });
-    let player = game::player_ped(m);
-    let here = player.and_then(|p| game::coords(m, p));
+    let now = Instant::now();
     let mine: Vec<_> = view
         .objects
         .values()
         .filter(|o| o.kind == ObjectKind::Vehicle && o.tag & PARKED_TAG != 0 && Some(o.owner) == view.id)
         .collect();
+    let (last, calm_since) = with(|s| {
+        s.pending.retain(|_, (_, at, ..)| now.saturating_duration_since(*at) < PENDING_WAIT);
+        s.remove_requested.retain(|id, at| {
+            now.saturating_duration_since(*at) < REMOVE_RETRY && view.objects.contains_key(id)
+        });
+        for o in &mine {
+            if s.dispatch_tags.remove(&o.tag) {
+                s.dispatch_objects.insert(o.id);
+            }
+        }
+        s.dispatch_tags.retain(|tag| s.pending.contains_key(tag));
+        s.dispatch_objects.retain(|id| mine.iter().any(|o| o.id == *id));
+        if local_wanted.is_some_and(|w| w > 0) {
+            s.calm_since = None;
+        } else if !s.dispatch_objects.is_empty()
+            && (local_wanted == Some(0) || !crate::npcs::dispatch::enabled())
+        {
+            s.calm_since.get_or_insert(now);
+        } else if s.dispatch_objects.is_empty() {
+            s.calm_since = None;
+        }
+        (s.last_used, s.calm_since)
+    });
+    let player = game::player_ped(m);
+    let here = player.and_then(|p| game::coords(m, p));
     let dispatch_seen = crate::npcs::dispatch::enabled() && crate::npcs::dispatch::has_seen_dispatch_cars();
     // Ours that no one needs: off the list, the car staying here.
     for &o in &mine {
+        let is_dispatch_obj = with(|s| s.dispatch_objects.contains(&o.id));
         // A vacated dispatched police car re-entered by an NPC driver yields
         // back to the driver's ObjectKind::Ped stream so receivers do not draw
         // both a parked vehicle and an NPC copy vehicle on top of each other.
-        if dispatch_seen
+        // Require every seat clear of players/puppets (fail-closed) and respect cooldown.
+        if (is_dispatch_obj || dispatch_seen)
             && let Some(g) = objects::seat_vehicle(o.id)
-            && crate::npcs::dispatch::is_seen_dispatch_car(g, o.model)
+            && (is_dispatch_obj || crate::npcs::dispatch::is_seen_dispatch_car(g, o.model))
             && world::existence(m, g) == Some(true)
-            && let Some(Some(driver)) = world::seat_occupant(m, g, -1)
-            && crate::npcs::dispatch::reboarded_by_npc(
-                player == Some(driver),
-                m.call(n::IS_PED_A_PLAYER, &Args::new().guid(driver)).map(|r| r.bool()),
-                puppets::is_puppet(driver),
-            )
+            && car_reboarded_by_npc_only(m, g, player)
         {
-            client.remove_object(o.id);
+            if with(|s| s.ask_remove(o.id, now)) {
+                client.remove_object(o.id);
+            }
             continue;
         }
         let p = view.object_states.get(&o.id).map_or(o.pos, |s| s.0.pos);
@@ -179,6 +275,26 @@ pub fn scan(
                 || o.model == 0 || world::model_of(m, g) != Some(o.model) { return None; }
             game::coords(m, g).filter(|c| c.x.is_finite() && c.y.is_finite() && c.z.is_finite())
         });
+        // Stop sharing vacated police cars after the chase has been calm for 60 s,
+        // or if the sharer died / respawned far away (still leaving any occupied car alone).
+        if is_dispatch_obj && used.is_none() {
+            let calm_for = calm_since.map(|t| now.saturating_duration_since(t));
+            let distance = here.map(|h| h.distance(Vector3::new(p[0], p[1], p[2])));
+            if should_drop_vacated_dispatch(calm_for, sharer_dead, distance) {
+                let clear_locally = match objects::seat_vehicle(o.id) {
+                    None => true,
+                    Some(g) => match world::existence(m, g) {
+                        Some(false) => true,
+                        Some(true) => stationary_and_unoccupied(m, g),
+                        None => false,
+                    },
+                };
+                if clear_locally && with(|s| s.ask_remove(o.id, now)) {
+                    client.remove_object(o.id);
+                }
+                continue;
+            }
+        }
         // Scope loss alone is not retirement: the original owner can still be
         // driving a car marked PARKED_TAG. Absence of a local handle is not
         // evidence that the car is empty, either; objects::tick handles loss.
@@ -186,6 +302,7 @@ pub fn scan(
         // without ambient life).
         if !keep_empty(quiet, Vector3::new(p[0], p[1], p[2]), used, here, seen)
             && objects::seat_vehicle(o.id).is_some_and(|g| world::existence(m, g) == Some(true) && stationary_and_unoccupied(m, g))
+            && with(|s| s.ask_remove(o.id, now))
         {
             client.remove_object(o.id);
         }
@@ -196,6 +313,7 @@ pub fn scan(
     let mut have = mine.len() + with(|s| s.pending.len());
     let mut added = 0;
     let mut cleared = 0;
+    let mut evicted_ordinary = HashSet::new();
     // Nearest first: what the cap leaves out is the farthest.
     let here = here.unwrap_or_default();
     let mut all: Vec<(f32, Guid, Vector3)> = crate::pool::vehicles().unwrap_or_default().into_iter().filter_map(|g| game::coords(m, g).map(|c| (c.distance(here), g, c))).collect();
@@ -219,20 +337,23 @@ pub fn scan(
         // the ordinary parked-car cap (`MOST`) and follower exclusion so that
         // neither a full parked cap on an owner nor `!ours` on a wanted
         // follower leaves vacated chase cars private or deletes them.
-        if dispatch_wanted_active && dispatch_seen && crate::npcs::dispatch::is_seen_dispatch_car(g, model) {
-            if let Some(p) = player
-                && world::exists(m, g)
-                && let Some(is_pop8m) = crate::npcs::dispatch::recognize_vacated_dispatch_car(
+        if dispatch_wanted_active
+            && dispatch_seen
+            && let Some(prox) = player_cars
+            && crate::npcs::dispatch::is_seen_dispatch_car(g, model)
+        {
+            if world::exists(m, g)
+                && crate::npcs::dispatch::recognize_vacated_dispatch_car(
                     m,
                     g,
                     model,
                     c,
-                    p,
                     free_roam,
                     stationary_and_unoccupied(m, g),
+                    prox,
                 )
             {
-                match dispatch_role_at(c, is_pop8m) {
+                match dispatch_role_at(c) {
                     crate::npcs::dispatch::DispatchRole::Suppress => {
                         if dispatch_budget.spend(1) {
                             crate::npcs::delete_car(m, g);
@@ -241,19 +362,65 @@ pub fn scan(
                         }
                     }
                     crate::npcs::dispatch::DispatchRole::Share => {
-                        if seen(c)
-                            && have < MOST + crate::npcs::dispatch::DISPATCH_PARKED_RESERVE
-                            && added < NEW_PER_SCAN
-                        {
-                            let tag = with(|s| {
-                                s.next_tag = (s.next_tag + 1) & !PARKED_TAG;
-                                let tag = s.next_tag | PARKED_TAG;
-                                s.pending.insert(tag, (g, Instant::now(), model, [c.x, c.y, c.z]));
-                                tag
-                            });
-                            client.share(ObjectKind::Vehicle, model, [c.x, c.y, c.z], world::heading(m, g).unwrap_or(0.0), tag);
-                            have += 1;
-                            added += 1;
+                        let spot_is_ours = ours && !strict_follower;
+                        let dispatch_have = with(|s| {
+                            s.dispatch_objects.len()
+                                + s.pending.values().filter(|(_, _, _, _, d)| *d).count()
+                        });
+                        let follower_ok = spot_is_ours
+                            || (crate::npcs::dispatch::follower_in_range(far)
+                                && dispatch_have < larp_net::server::MAX_DISPATCH_VEHICLES_FOLLOWER);
+                        if seen(c) && added < NEW_PER_SCAN && follower_ok {
+                            // If at or above MOST, give up our farthest ordinary
+                            // parked share first instead of growing the total and
+                            // pushing receivers past the 80-car script cap.
+                            let room_ok = if have < MOST {
+                                true
+                            } else if have < MOST + crate::npcs::dispatch::DISPATCH_PARKED_RESERVE {
+                                let candidates: Vec<(u32, f32)> = mine
+                                    .iter()
+                                    .filter(|o| {
+                                        !evicted_ordinary.contains(&o.id)
+                                            && last.is_none_or(|(id, _)| id != o.id)
+                                            && !with(|s| {
+                                                s.dispatch_objects.contains(&o.id)
+                                                    || s.remove_requested.contains_key(&o.id)
+                                            })
+                                            && objects::seat_vehicle(o.id).is_some_and(|vg| {
+                                                world::existence(m, vg) == Some(true)
+                                                    && stationary_and_unoccupied(m, vg)
+                                                    && !crate::npcs::dispatch::is_seen_dispatch_car(vg, o.model)
+                                            })
+                                    })
+                                    .map(|o| {
+                                        let op = view.object_states.get(&o.id).map_or(o.pos, |s| s.0.pos);
+                                        (o.id, here.distance(Vector3::new(op[0], op[1], op[2])))
+                                    })
+                                    .collect();
+                                if let Some(victim) = pick_evict_ordinary(&candidates)
+                                    && with(|s| s.ask_remove(victim, now))
+                                {
+                                    client.remove_object(victim);
+                                    evicted_ordinary.insert(victim);
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            };
+                            if room_ok && (spot_is_ours || crate::npcs::dispatch::take_follower_share_token(now)) {
+                                let tag = with(|s| {
+                                    s.next_tag = (s.next_tag + 1) & !PARKED_TAG;
+                                    let tag = s.next_tag | PARKED_TAG;
+                                    s.pending.insert(tag, (g, now, model, [c.x, c.y, c.z], true));
+                                    s.dispatch_tags.insert(tag);
+                                    tag
+                                });
+                                client.share(ObjectKind::Vehicle, model, [c.x, c.y, c.z], world::heading(m, g).unwrap_or(0.0), tag);
+                                have += 1;
+                                added += 1;
+                            }
                         }
                     }
                     crate::npcs::dispatch::DispatchRole::Leave => {}
@@ -284,7 +451,7 @@ pub fn scan(
         let tag = with(|s| {
             s.next_tag = (s.next_tag + 1) & !PARKED_TAG;
             let tag = s.next_tag | PARKED_TAG;
-            s.pending.insert(tag, (g, Instant::now(),model,[c.x,c.y,c.z]));
+            s.pending.insert(tag, (g, now, model, [c.x, c.y, c.z], false));
             tag
         });
         client.share(ObjectKind::Vehicle, model, [c.x, c.y, c.z], world::heading(m, g).unwrap_or(0.0), tag);
@@ -501,5 +668,34 @@ mod tests {
         assert!(!parked_and_empty(Some(0.0), Some(6), |seat| (seat != 4).then_some(None)));
         let occupant = Guid { low: 42, high: 0 };
         assert!(!parked_and_empty(Some(0.0), Some(6), |seat| Some((seat == 5).then_some(occupant))));
+    }
+
+    #[test]
+    fn remove_cooldown_blocks_500ms_resend_spam() {
+        let mut p = Parked::default();
+        let t0 = Instant::now();
+        assert!(p.ask_remove(7, t0));
+        assert!(!p.ask_remove(7, t0 + Duration::from_millis(500)));
+        assert!(!p.ask_remove(7, t0 + REMOVE_RETRY - Duration::from_millis(1)));
+        assert!(p.ask_remove(7, t0 + REMOVE_RETRY));
+        // Separate object has its own independent cooldown.
+        assert!(p.ask_remove(8, t0 + Duration::from_millis(100)));
+    }
+
+    #[test]
+    fn vacated_dispatch_cleanup_and_farthest_ordinary_eviction() {
+        // Active chase, alive, near -> keep.
+        assert!(!should_drop_vacated_dispatch(None, false, Some(20.0)));
+        // Calm < 60 s -> keep; >= 60 s -> drop.
+        assert!(!should_drop_vacated_dispatch(Some(VACATED_CALM_TTL - Duration::from_secs(1)), false, Some(20.0)));
+        assert!(should_drop_vacated_dispatch(Some(VACATED_CALM_TTL), false, Some(20.0)));
+        // Sharer died -> drop.
+        assert!(should_drop_vacated_dispatch(None, true, Some(10.0)));
+        // Sharer respawned/moved beyond DISPATCH_SHARE_RANGE -> drop.
+        assert!(should_drop_vacated_dispatch(None, false, Some(larp_net::server::DISPATCH_SHARE_RANGE + 1.0)));
+
+        // Eviction picks the farthest finite ordinary parked share.
+        assert_eq!(pick_evict_ordinary(&[]), None);
+        assert_eq!(pick_evict_ordinary(&[(1, 30.0), (2, 180.0), (3, 95.0), (4, f32::NAN)]), Some(2));
     }
 }

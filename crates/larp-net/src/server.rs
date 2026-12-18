@@ -255,16 +255,20 @@ const WANTED_LIMIT: Limit = Limit { burst: 10.0, every: Duration::from_millis(20
 const PED_KILLED_LIMIT: Limit = Limit { burst: 10.0, every: Duration::from_millis(200) };
 const SCRIPT_WANTED_LIMIT: Limit = Limit { burst: 10.0, every: Duration::from_millis(100) };
 /// Rate limit for wanted-follower police dispatch shares bypassing `follows_ambient_at`.
-const DISPATCH_SHARE_LIMIT: Limit = Limit { burst: 8.0, every: Duration::from_millis(500) };
+pub const DISPATCH_SHARE_LIMIT: Limit = Limit { burst: 8.0, every: Duration::from_millis(500) };
 /// Max distance (m) from the wanted follower's fresh pose for a dispatch share.
-const DISPATCH_SHARE_RANGE: f32 = 250.0;
-/// Most dispatch police peds a wanted follower may hold via the overlap allowance
-/// (wanted level 3 spawns at most 3-4 cars x 2 officers + helicopter; higher
-/// wanted levels with 4-seat SWAT vans may need 16-20).
-const MAX_DISPATCH_PEDS_FOLLOWER: usize = 12;
-/// Most vacated police vehicles a wanted follower may hold via the overlap
-/// allowance (covers 4-5 pursuit cars at wanted level 3; higher levels may need 8-10).
-const MAX_DISPATCH_VEHICLES_FOLLOWER: usize = 6;
+pub const DISPATCH_SHARE_RANGE: f32 = 250.0;
+/// Most active dispatch police peds a wanted follower may hold via the overlap allowance.
+pub const MAX_DISPATCH_PEDS_FOLLOWER: usize = 16;
+/// Most vacated police vehicles a wanted follower may hold via the overlap allowance.
+pub const MAX_DISPATCH_VEHICLES_FOLLOWER: usize = 8;
+/// Dead dispatch officers stop counting against the follower's ped cap after this long.
+pub const DISPATCH_DEAD_EXEMPT_AFTER: Duration = Duration::from_secs(5);
+/// How long a vehicle model recently driven by a peer's dispatch-shared officer
+/// qualifies that peer to share a vacated parked car of the same model.
+const DISPATCH_SEEN_VEHICLE_TTL: Duration = Duration::from_secs(60);
+/// Cap on per-peer recently observed dispatch vehicle models.
+const MAX_DISPATCH_SEEN_VEHICLES: usize = 32;
 const BUSTED_COOLDOWN: Duration = Duration::from_secs(2);
 const BUSTED_REACH: f32 = 50.0;
 const PED_KILLED_REACH: f32 = 150.0;
@@ -515,6 +519,8 @@ struct Peer {
     ped_killed_limit: Allowance,
     script_wanted_allowance: Allowance,
     dispatch_share_limit: Allowance,
+    /// Vehicle models recently driven by this peer's dispatch-shared officers.
+    dispatch_seen_vehicles: HashMap<u64, Instant>,
     busted_at: Option<Instant>,
     /// Server-side god mode detector.
     anticheat: anticheat::GodModeGuard,
@@ -877,8 +883,9 @@ struct Hub {
     /// Cars a server script made (`spawn_car`): no player may drop one,
     /// whoever drives it now.
     script_cars: std::collections::HashSet<u32>,
-    /// Object IDs admitted through the wanted-follower police dispatch allowance.
-    dispatch_shares: std::collections::HashSet<u32>,
+    /// Object IDs admitted through the wanted-follower police dispatch allowance,
+    /// mapped to when a `Ped` was first reported dead (if dead).
+    dispatch_shares: HashMap<u32, Option<Instant>>,
     held: bool,
     /// [`ServerOptions::wanted`].
     wanted: bool,
@@ -1243,6 +1250,13 @@ impl Hub {
         self.cull_blocks.remove(&id);
         self.objects.remove(&id)
     }
+
+    fn transfer_object(&mut self, id: u32, new_owner: u32) -> NetObject {
+        self.dispatch_shares.remove(&id);
+        let o = self.objects.get_mut(&id).expect("object");
+        o.assign_owner(new_owner);
+        o.clone()
+    }
     fn world_now(&self) -> World {
         self.world_then(Instant::now()).0
     }
@@ -1340,6 +1354,16 @@ impl Hub {
         for oid in mine {
             // There is no safe position to hand over until the first owner reports one.
             if self.objects[&oid].auto_place || (self.objects[&oid].street.is_some() && !self.object_relays.contains_key(&oid)) { self.remove_object(oid); removed.push(oid); continue; }
+            // A follower's vacated police car is removed on disconnect/zone change
+            // unless another player in the zone is seated in it.
+            if self.dispatch_shares.contains_key(&oid)
+                && self.objects[&oid].kind == ObjectKind::Vehicle
+                && !other_player_seated(self, oid, id, zone)
+            {
+                if let Some(o) = self.remove_object(oid) { bump(&mut self.object_window.removed, o.kind); }
+                removed.push(oid);
+                continue;
+            }
             let at = self.objects[&oid].pos;
             let reach = match &self.objects[&oid] {
                 o if o.kind == ObjectKind::Ped => PED_HANDOVER,
@@ -1348,10 +1372,9 @@ impl Hub {
             };
             match self.nearest_unblocked(oid, at, id, zone, self.objects[&oid].street.is_some()).filter(|n| self.peers[n].pos.is_none_or(|p| dist(p, at) <= reach)) {
                 Some(n) => {
-                    let o = self.objects.get_mut(&oid).expect("object");
-                    o.assign_owner(n);
-                    handed.push(o.clone());
+                    let o = self.transfer_object(oid, n);
                     let kind = o.kind;
+                    handed.push(o);
                     bump(&mut self.object_window.transferred, kind);
                 }
                 None => {
@@ -1378,8 +1401,11 @@ impl Hub {
         };
         self.end_gesture(id);
         self.retire_things(id);
-        if let Some(view)=self.peers.get_mut(&id).and_then(|p|p.things.as_mut()) {
-            for (id,rev) in std::mem::take(view) { let _=tx.send(ServerMsg::ThingGone{id,rev}); }
+        if let Some(p) = self.peers.get_mut(&id) {
+            p.dispatch_seen_vehicles.clear();
+            if let Some(view) = p.things.as_mut() {
+                for (id, rev) in std::mem::take(view) { let _ = tx.send(ServerMsg::ThingGone { id, rev }); }
+            }
         }
         // What was seen there goes from their game, and they from the others'.
         let seen: Vec<u32> = self.objects.values().filter(|o| self.zone_of(o.owner) == old).map(|o| o.id).collect();
@@ -1716,6 +1742,18 @@ impl Hub {
     fn heir_for_cull(&mut self, object: u32, culler: u32) -> Option<u32> {
         let o = self.objects.get(&object)?;
         if o.kind != ObjectKind::Ped || o.street.is_some() || o.auto_place { return None; }
+        if self.dispatch_shares.contains_key(&object) {
+            // Do not let a follower launder dispatch-shared officers onto the
+            // area owner by culling them while still near; remove them instead.
+            let culler_far = self
+                .peers
+                .get(&culler)
+                .and_then(|p| p.pos)
+                .is_some_and(|p| dist(p, o.pos) > PED_HANDOVER);
+            if !culler_far {
+                return None;
+            }
+        }
         let (at, zone, now) = (o.pos, self.zone_of(culler), Instant::now());
         let blocked = self.cull_blocks.entry(object).or_default();
         blocked.retain(|(_, until)| *until > now);
@@ -1805,6 +1843,18 @@ fn a_take_is_refused_while_the_owner_sits_at_the_wheel() {
     // Another car of the same model elsewhere.
     assert!(!at_wheel(false, -1, here, Some((7, -1, s(0))), 7, [30.0, 0.0, 0.0]));
     assert!(!at_wheel(false, -1, here, Some((8, -1, s(0))), 7, [1.0, 0.0, 0.0]));
+}
+
+fn other_player_seated(h: &Hub, oid: u32, leaving: u32, zone: u32) -> bool {
+    h.peers.iter().any(|(&pid, p)| {
+        pid != leaving
+            && p.zone == zone
+            && p.seat_parent == Some(oid)
+            && p.driver_at
+                .into_iter()
+                .chain(p.passenger_at)
+                .any(|t| t.elapsed() < Duration::from_secs(2))
+    })
 }
 
 // A parked tag describes creation, not current occupancy. A fresh exact
@@ -3085,9 +3135,7 @@ async fn keep(shared: Shared, log: Log) {
                         let near = h.nearest_unblocked(id, at, owner, h.zone_of(owner), false).filter(|n| ped && h.peers[n].pos.is_some_and(|p| dist(p, at) <= PED_HANDOVER));
                         match near {
                             Some(n) => {
-                                let o = h.objects.get_mut(&id).expect("object");
-                                o.assign_owner(n);
-                                moved.push(o.clone());
+                                moved.push(h.transfer_object(id, n));
                             }
                             None => {
                                 let kind = o.kind;
@@ -3110,9 +3158,7 @@ async fn keep(shared: Shared, log: Log) {
                 let at = o.pos;
                 let near = h.nearest_for(at, o.owner, h.zone_of(o.owner),o.street.is_some()).filter(|n| h.peers[n].pos.is_some_and(|p| dist(p, at) <= HANDOVER_NEAR));
                 if let Some(n) = near {
-                    let o = h.objects.get_mut(&id).expect("object");
-                    o.assign_owner(n);
-                    moved.push(o.clone());
+                    moved.push(h.transfer_object(id, n));
                 }
             }
             // Publish handoffs and removals before a join can snapshot the new state.
@@ -3760,6 +3806,9 @@ struct DispatchShareCheck {
     parked: bool,
     model: u64,
     held_of_kind: usize,
+    /// For `ObjectKind::Vehicle` (`parked`), whether this peer recently streamed
+    /// a dispatch-shared officer whose `state.vehicle` matched `model`.
+    recently_seen_vehicle: bool,
 }
 
 fn wanted_dispatch_share_allowed(c: DispatchShareCheck) -> bool {
@@ -3772,11 +3821,126 @@ fn wanted_dispatch_share_allowed(c: DispatchShareCheck) -> bool {
                 && c.held_of_kind < MAX_DISPATCH_PEDS_FOLLOWER
         }
         ObjectKind::Vehicle if c.parked => {
-            crate::world::police_vehicle_model(c.model)
+            c.recently_seen_vehicle
+                && crate::world::police_vehicle_model(c.model)
                 && c.held_of_kind < MAX_DISPATCH_VEHICLES_FOLLOWER
         }
         _ => false,
     }
+}
+
+fn record_dispatch_vehicle(seen: &mut HashMap<u64, Instant>, model: u64, now: Instant) {
+    if model == 0 {
+        return;
+    }
+    seen.retain(|_, at| now.saturating_duration_since(*at) <= DISPATCH_SEEN_VEHICLE_TTL);
+    if !seen.contains_key(&model) && seen.len() >= MAX_DISPATCH_SEEN_VEHICLES {
+        if let Some(oldest) = seen.iter().min_by_key(|(_, at)| *at).map(|(&m, _)| m) {
+            seen.remove(&oldest);
+        }
+    }
+    seen.insert(model, now);
+}
+
+fn dispatch_ped_state_allowed(
+    dead_since: Option<&Option<Instant>>,
+    kind: ObjectKind,
+    state: &PlayerState,
+) -> bool {
+    let Some(dead_since) = dead_since else {
+        return true;
+    };
+    if kind != ObjectKind::Ped {
+        return true;
+    }
+    if state.vehicle != 0 && !crate::world::police_vehicle_model(state.vehicle) {
+        return false;
+    }
+    if dead_since.is_some() && state.flags & crate::proto::flags::DEAD == 0 {
+        return false;
+    }
+    true
+}
+
+fn handle_object_datagram(
+    h: &mut Hub,
+    id: u32,
+    connection: usize,
+    oid: u32,
+    state: &mut PlayerState,
+    now: Instant,
+) -> Option<Vec<(Outbox, bool)>> {
+    let first = !h.object_relays.contains_key(&oid);
+    if h.peers.get(&id).is_some_and(|p| p.conn.stable_id() == connection) {
+        let owner = h.objects.get(&oid).map(|o| o.owner);
+        let w = &mut h.object_window;
+        match owner {
+            None => w.unknown_publish = w.unknown_publish.saturating_add(1),
+            Some(owner) if owner != id => w.foreign_publish = w.foreign_publish.saturating_add(1),
+            _ => {}
+        }
+    }
+    // An old connection for the same player must not reset
+    // the sequence filter of its live replacement. A
+    // non-finite position or heading is refused for every
+    // object: stored, it serializes to JSON null and makes
+    // each later Welcome undecodable, so nobody could join.
+    if !h.peers.get(&id).is_some_and(|p| p.conn.stable_id() == connection)
+        || !state.pos.iter().all(|v| v.is_finite())
+        || !state.heading.is_finite()
+        || !h.objects.get(&oid).is_some_and(|o| {
+            o.owner == id
+                && (!o.auto_place || initial_pose(o.pos, o.model, state))
+                && (o.street.is_none() || state.vehicle == o.model)
+                && dispatch_ped_state_allowed(h.dispatch_shares.get(&oid), o.kind, state)
+        })
+    {
+        return None;
+    }
+    let seq = h.object_relays.entry(oid).or_default().accept(id, connection, state.seq)?;
+    state.seq = seq;
+    let o = h.objects.get_mut(&oid).expect("registered object");
+    let placed = std::mem::take(&mut o.auto_place);
+    o.pos = state.pos;
+    o.heading = state.heading;
+    let street = o.street.is_some();
+    let kind = o.kind;
+    if kind == ObjectKind::Ped {
+        use crate::proto::flags::{DEAD, DRIVER, IN_VEHICLE};
+        let driving = state.vehicle != 0
+            && state.seat == -1
+            && state.flags & (DRIVER | IN_VEHICLE) == (DRIVER | IN_VEHICLE);
+        let n = if driving {
+            &mut h.object_window.traffic_driver_updates
+        } else {
+            &mut h.object_window.pedestrian_updates
+        };
+        *n = n.saturating_add(1);
+        if let Some(dead_since) = h.dispatch_shares.get_mut(&oid) {
+            if state.flags & DEAD != 0 {
+                dead_since.get_or_insert(now);
+            }
+            if state.vehicle != 0 {
+                if let Some(peer) = h.peers.get_mut(&id) {
+                    record_dispatch_vehicle(&mut peer.dispatch_seen_vehicles, state.vehicle, now);
+                }
+            }
+        }
+    }
+    // Release waiting replicas even when the first datagram is lost.
+    if placed || (street && first) {
+        h.tell_zone(
+            h.zone_of(id),
+            if placed { 0 } else { id },
+            &ServerMsg::Object { object: h.objects[&oid].clone() },
+        );
+    }
+    let says = Some(said(state));
+    let changed = h
+        .object_relays
+        .get_mut(&oid)
+        .is_some_and(|r| std::mem::replace(&mut r.said, says) != says);
+    Some(h.state_audience(Thing::Object(oid), state.pos, id, changed, false))
 }
 
 fn try_admit_wanted_dispatch_share(
@@ -3794,7 +3958,13 @@ fn try_admit_wanted_dispatch_share(
         let zone_world = h.world_for_zone(p.zone, h.world_now());
         let wanted_enabled = h.wanted_enabled_in(p.zone);
         let cops_enabled = zone_world.cops != Some(false);
-        let wanted = p.wanted_level > 0 || p.wanted.is_some_and(|r| r.active(now));
+        let zone_max_wanted = zone_world.effective_max_wanted();
+        let effective_wanted = p
+            .pending_wanted_level
+            .unwrap_or(p.wanted_level)
+            .min(zone_max_wanted);
+        let wanted = effective_wanted > 0
+            || (p.pending_wanted_level != Some(0) && p.wanted.is_some_and(|r| r.active(now)));
         let passenger = p.car.is_some_and(|(_, driving, seat, at)| !driving && seat >= 0 && at.elapsed() < fresh)
             || (p.seat >= 0 && p.passenger_at.is_some_and(|at| at.elapsed() < fresh));
         let near = p.raw_pose.is_some_and(|(at, stamp)| {
@@ -3803,8 +3973,22 @@ fn try_admit_wanted_dispatch_share(
         let held_of_kind = h
             .objects
             .values()
-            .filter(|o| o.owner == id && o.kind == kind && h.dispatch_shares.contains(&o.id))
+            .filter(|o| {
+                o.owner == id
+                    && o.kind == kind
+                    && h.dispatch_shares.get(&o.id).is_some_and(|dead_since| {
+                        kind != ObjectKind::Ped
+                            || dead_since.is_none_or(|at| {
+                                now.saturating_duration_since(at) < DISPATCH_DEAD_EXEMPT_AFTER
+                            })
+                    })
+            })
             .count();
+        let recently_seen_vehicle = kind == ObjectKind::Vehicle
+            && parked
+            && p.dispatch_seen_vehicles
+                .get(&model)
+                .is_some_and(|&at| now.saturating_duration_since(at) <= DISPATCH_SEEN_VEHICLE_TTL);
         DispatchShareCheck {
             capable: p.mod_bits & crate::world::POLICE_DISPATCH != 0,
             wanted_enabled,
@@ -3817,6 +4001,7 @@ fn try_admit_wanted_dispatch_share(
             parked,
             model,
             held_of_kind,
+            recently_seen_vehicle,
         }
     };
     if !wanted_dispatch_share_allowed(check) {
@@ -3905,7 +4090,7 @@ fn object_msg(shared: &Shared, id: u32, msg: ClientMsg) -> (String, Option<Serve
             let object = NetObject { auto_place: false, id: oid, owner: id, kind, model, pos, heading, tag, parked_source:parked.then(||(id,h.peers[&id].street_session.unwrap_or(0))), street:None, paint_epoch: None, paint: None, owner_epoch: 0, looks: None };
             h.objects.insert(oid, object.clone());
             if via_dispatch {
-                h.dispatch_shares.insert(oid);
+                h.dispatch_shares.insert(oid, None);
             }
             if let Some(peer) = h.peers.get_mut(&id) { peer.last_share[class] = Some(tag); }
             bump(&mut h.object_window.share_ok, kind);
@@ -3954,9 +4139,7 @@ fn object_msg(shared: &Shared, id: u32, msg: ClientMsg) -> (String, Option<Serve
                 // A game taking over an NPC promotes its existing copy.
                 if culled == Some(true) && let Some(heir) = h.heir_for_cull(object, id) {
                     h.cull_blocks.entry(object).or_default().push((id, Instant::now() + CULL_BLOCK));
-                    let o = h.objects.get_mut(&object).expect("object");
-                    o.assign_owner(heir);
-                    let o = o.clone();
+                    let o = h.transfer_object(object, heir);
                     bump(&mut h.object_window.transferred, o.kind);
                     h.object_window.culls_handed += 1;
                     (format!("object {object} handed to #{heir} (#{id}'s game culled it)"), Some(ServerMsg::Object { object: o }))
@@ -4748,8 +4931,8 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
             for oid in old {
                 let next=h.object_relays.contains_key(&oid).then(||h.nearest_for(h.objects[&oid].pos,id,zone,true)).flatten();
                 if let Some(next)=next {
-                    let o=h.objects.get_mut(&oid).unwrap(); o.assign_owner(next);
-                    let msg=ServerMsg::Object{object:o.clone()};h.tell_zone(zone,id,&msg);
+                    let o = h.transfer_object(oid, next);
+                    let msg=ServerMsg::Object{object:o};h.tell_zone(zone,id,&msg);
                 } else {
                     h.remove_object(oid);h.tell_zone(zone,id,&ServerMsg::Removed{object:oid});
                 }
@@ -4820,6 +5003,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
             ped_killed_limit: Allowance::new(Some(PED_KILLED_LIMIT)),
             script_wanted_allowance: Allowance::new(Some(SCRIPT_WANTED_LIMIT)),
             dispatch_share_limit: Allowance::new(Some(DISPATCH_SHARE_LIMIT)),
+            dispatch_seen_vehicles: HashMap::new(),
             busted_at: None,
             anticheat: anticheat::GodModeGuard::new(admitted_at),
         });
@@ -5673,53 +5857,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                     Some(Datagram::Object { id: oid, mut state }) => {
                         let relay = {
                             let mut h = hub(&shared);
-                            let connection = conn.stable_id();
-                            let first=!h.object_relays.contains_key(&oid);
-                            if h.peers.get(&id).is_some_and(|p| p.conn.stable_id() == connection) {
-                                let owner=h.objects.get(&oid).map(|o| o.owner);
-                                let w=&mut h.object_window;
-                                match owner {
-                                    None => w.unknown_publish=w.unknown_publish.saturating_add(1),
-                                    Some(owner) if owner != id => w.foreign_publish=w.foreign_publish.saturating_add(1),
-                                    _ => {}
-                                }
-                            }
-                            // An old connection for the same player must not reset
-                            // the sequence filter of its live replacement. A
-                            // non-finite position or heading is refused for every
-                            // object: stored, it serializes to JSON null and makes
-                            // each later Welcome undecodable, so nobody could join.
-                            if !h.peers.get(&id).is_some_and(|p| p.conn.stable_id() == connection)
-                                || !state.pos.iter().all(|v| v.is_finite()) || !state.heading.is_finite()
-                                || !h.objects.get(&oid).is_some_and(|o| o.owner == id
-                                    && (!o.auto_place || initial_pose(o.pos, o.model, &state))
-                                    && (o.street.is_none() || state.vehicle==o.model)) {
-                                None
-                            } else if let Some(seq) = h.object_relays.entry(oid).or_default().accept(id, connection, state.seq) {
-                                state.seq = seq;
-                                let o = h.objects.get_mut(&oid).expect("registered object");
-                                let placed = std::mem::take(&mut o.auto_place);
-                                o.pos = state.pos;
-                                o.heading = state.heading;
-                                let street=o.street.is_some();
-                                if o.kind == ObjectKind::Ped {
-                                    use crate::proto::flags::{DRIVER, IN_VEHICLE};
-                                    let driving = state.vehicle != 0 && state.seat == -1
-                                        && state.flags & (DRIVER | IN_VEHICLE) == (DRIVER | IN_VEHICLE);
-                                    let n = if driving { &mut h.object_window.traffic_driver_updates }
-                                        else { &mut h.object_window.pedestrian_updates };
-                                    *n = n.saturating_add(1);
-                                }
-                                // Release waiting replicas even when the first datagram is lost.
-                                if placed || (street && first) {
-                                    h.tell_zone(h.zone_of(id), if placed { 0 } else { id },
-                                        &ServerMsg::Object { object: h.objects[&oid].clone() });
-                                }
-                                let says = Some(said(&state));
-                                let changed = h.object_relays.get_mut(&oid)
-                                    .is_some_and(|r| std::mem::replace(&mut r.said, says) != says);
-                                Some(h.state_audience(Thing::Object(oid), state.pos, id, changed, false))
-                            } else { None }
+                            handle_object_datagram(&mut h, id, conn.stable_id(), oid, &mut state, Instant::now())
                         };
                         if let Some(others) = relay {
                             relay_to(others, || Datagram::Object { id: oid, state }.encode(),
@@ -6165,11 +6303,13 @@ mod object_window_tests {
             parked: false,
             model: dispatch_cop,
             held_of_kind: 0,
+            recently_seen_vehicle: false,
         };
         let base_veh = DispatchShareCheck {
             kind: ObjectKind::Vehicle,
             parked: true,
             model: police_lowline,
+            recently_seen_vehicle: true,
             ..base_ped
         };
         assert!(wanted_dispatch_share_allowed(base_ped));
@@ -6177,6 +6317,7 @@ mod object_window_tests {
         assert!(wanted_dispatch_share_allowed(DispatchShareCheck { model: swat, ..base_ped }));
         assert!(wanted_dispatch_share_allowed(base_veh));
         assert!(wanted_dispatch_share_allowed(DispatchShareCheck { model: police_buzzard, ..base_veh }));
+        assert!(!wanted_dispatch_share_allowed(DispatchShareCheck { recently_seen_vehicle: false, ..base_veh }), "vacated car requires recent dispatch driver of that model");
         assert!(!wanted_dispatch_share_allowed(DispatchShareCheck { capable: false, ..base_ped }), "old client without capability");
         assert!(!wanted_dispatch_share_allowed(DispatchShareCheck { capable: false, ..base_veh }), "old client vehicle");
         assert!(!wanted_dispatch_share_allowed(DispatchShareCheck { wanted_enabled: false, ..base_ped }), "wanted disabled in zone");
@@ -6960,7 +7101,11 @@ mod wanted_policy_tests {
 
         let cop = 0xe0d2_27a4_4387_b3e9; // s_f_x_ab_policedispatch_00
         let tactical = 0x805b_0bb8_d215_893f; // Workers|s_m_x_vc_tacticallight_00
+        let civilian = 0x32ed_cfd0_1740_03e8;
+        let story_cop = 0x3544_d53f_5e91_b166;
         let police_car = 0xe72c_8698_3fef_4c16; // Police Lowline
+        let civilian_car = 0x910b_1f81_91b0_be04;
+        let military_tank = 0x833f_7939_ecb6_a4e3; // rhino
 
         // 1. Old client without POLICE_DISPATCH is refused in follower overlap.
         assert!(
@@ -6991,12 +7136,9 @@ mod wanted_policy_tests {
         );
 
         // 2. Position too far from follower is refused even for a capable wanted follower.
-        // Place the object inside leader's 200 m radius but > DISPATCH_SHARE_RANGE (250 m) from follower.
         {
             let mut h = hub(&server.hub);
             let now = Instant::now();
-            // Leader at x=200, object at x=360 (160 m from leader -> follows_ambient_at true),
-            // follower at x=102 (258 m from object -> > DISPATCH_SHARE_RANGE).
             h.peers.get_mut(&il).unwrap().pos = Some([200.0, 200.0, 5.0]);
             h.peers.get_mut(&il).unwrap().raw_pose = Some(([200.0, 200.0, 5.0], now));
         }
@@ -7016,7 +7158,6 @@ mod wanted_policy_tests {
             .is_none(),
             "share beyond DISPATCH_SHARE_RANGE must be refused"
         );
-        // Restore leader to spot.
         {
             let mut h = hub(&server.hub);
             let now = Instant::now();
@@ -7024,7 +7165,7 @@ mod wanted_policy_tests {
             h.peers.get_mut(&il).unwrap().raw_pose = Some((spot, now));
         }
 
-        // 3. cops = false refuses dispatch shares.
+        // 3. Refusal matrix: cops = false, wanted disabled in zone, dead peer, passenger, non-police models.
         handle.set_world(|w| w.cops = Some(false));
         assert!(
             object_msg(
@@ -7038,19 +7179,158 @@ mod wanted_policy_tests {
         );
         handle.set_world(|w| w.cops = Some(true));
 
-        // 4. Capable wanted follower shares police ped (including Workers tactical) and vacated police vehicle.
+        handle.set_world(|w| w.wanted = Some(false));
         assert!(
             object_msg(
                 &server.hub,
                 ifol,
-                ClientMsg::Share { kind: ObjectKind::Ped, model: tactical, pos: near, heading: 0.0, tag: 3 }
+                ClientMsg::Share { kind: ObjectKind::Ped, model: cop, pos: near, heading: 0.0, tag: 2 }
             )
             .1
-            .is_some(),
-            "capable wanted follower may share tactical police ped"
+            .is_none(),
+            "wanted disabled in zone must refuse dispatch share"
         );
-        // Fill vehicle cap (MAX_DISPATCH_VEHICLES_FOLLOWER = 6); burst is 8 so 1 ped + 6 vehicles = 7 <= 8.
-        for i in 1..=MAX_DISPATCH_VEHICLES_FOLLOWER {
+        handle.set_world(|w| w.wanted = Some(true));
+        {
+            // Disabling wanted clears peers' wanted_level; restore follower's stars.
+            let mut h = hub(&server.hub);
+            let p = h.peers.get_mut(&ifol).unwrap();
+            p.wanted_level = 3;
+            p.raw_pose = Some((p.pos.unwrap(), Instant::now()));
+        }
+
+        {
+            let mut h = hub(&server.hub);
+            h.peers.get_mut(&ifol).unwrap().alive = false;
+        }
+        assert!(
+            object_msg(
+                &server.hub,
+                ifol,
+                ClientMsg::Share { kind: ObjectKind::Ped, model: cop, pos: near, heading: 0.0, tag: 2 }
+            )
+            .1
+            .is_none(),
+            "dead follower must be refused"
+        );
+        {
+            let mut h = hub(&server.hub);
+            h.peers.get_mut(&ifol).unwrap().alive = true;
+            h.peers.get_mut(&ifol).unwrap().seat = 0;
+            h.peers.get_mut(&ifol).unwrap().passenger_at = Some(Instant::now());
+        }
+        assert!(
+            object_msg(
+                &server.hub,
+                ifol,
+                ClientMsg::Share { kind: ObjectKind::Ped, model: cop, pos: near, heading: 0.0, tag: 2 }
+            )
+            .1
+            .is_none(),
+            "seated passenger must be refused"
+        );
+        {
+            let mut h = hub(&server.hub);
+            let p = h.peers.get_mut(&ifol).unwrap();
+            p.seat = crate::proto::NO_SEAT;
+            p.passenger_at = None;
+        }
+
+        for bad_ped in [civilian, story_cop] {
+            assert!(
+                object_msg(
+                    &server.hub,
+                    ifol,
+                    ClientMsg::Share { kind: ObjectKind::Ped, model: bad_ped, pos: near, heading: 0.0, tag: 2 }
+                )
+                .1
+                .is_none(),
+                "non-police ped model {bad_ped:016x} must be refused"
+            );
+        }
+        for bad_car in [civilian_car, military_tank] {
+            assert!(
+                object_msg(
+                    &server.hub,
+                    ifol,
+                    ClientMsg::Share {
+                        kind: ObjectKind::Vehicle,
+                        model: bad_car,
+                        pos: near,
+                        heading: 0.0,
+                        tag: PARKED_TAG | 1,
+                    }
+                )
+                .1
+                .is_none(),
+                "non-police/military vehicle {bad_car:016x} must be refused"
+            );
+        }
+
+        // 4. Vacated police car refused until a dispatch officer actually reports driving that model.
+        assert!(
+            object_msg(
+                &server.hub,
+                ifol,
+                ClientMsg::Share {
+                    kind: ObjectKind::Vehicle,
+                    model: police_car,
+                    pos: near,
+                    heading: 0.0,
+                    tag: PARKED_TAG | 1,
+                }
+            )
+            .1
+            .is_none(),
+            "vacated police car without recent dispatch driver of that model must be refused"
+        );
+
+        // 5. Capable wanted follower shares a tactical police ped and drives a police car.
+        let first_ped_oid = match object_msg(
+            &server.hub,
+            ifol,
+            ClientMsg::Share { kind: ObjectKind::Ped, model: tactical, pos: near, heading: 0.0, tag: 3 },
+        )
+        .1
+        {
+            Some(ServerMsg::Object { object }) => object.id,
+            other => panic!("expected admitted tactical police ped, got {other:?}"),
+        };
+
+        // Datagram::Object with non-police vehicle on dispatch ped is dropped; police vehicle is accepted and records model.
+        {
+            let mut h = hub(&server.hub);
+            let conn_id = h.peers[&ifol].conn.stable_id();
+            let now = Instant::now();
+            let mut bad_state = PlayerState {
+                seq: 1,
+                pos: near,
+                vehicle: civilian_car,
+                seat: -1,
+                flags: crate::proto::flags::IN_VEHICLE | crate::proto::flags::DRIVER,
+                ..Default::default()
+            };
+            assert!(
+                handle_object_datagram(&mut h, ifol, conn_id, first_ped_oid, &mut bad_state, now).is_none(),
+                "non-police state.vehicle on dispatch ped must be dropped"
+            );
+            let mut good_state = PlayerState {
+                seq: 2,
+                pos: near,
+                vehicle: police_car,
+                seat: -1,
+                flags: crate::proto::flags::IN_VEHICLE | crate::proto::flags::DRIVER,
+                ..Default::default()
+            };
+            assert!(
+                handle_object_datagram(&mut h, ifol, conn_id, first_ped_oid, &mut good_state, now).is_some(),
+                "police state.vehicle on dispatch ped must be accepted"
+            );
+        }
+
+        // 6. Rate limit burst (8) and vacated vehicle cap (MAX_DISPATCH_VEHICLES_FOLLOWER = 8).
+        // 1 ped already consumed 1 token; next 7 vacated cars consume tokens 2..=8; 8th vacated car hits rate limit.
+        for i in 1..=7 {
             assert!(
                 object_msg(
                     &server.hub,
@@ -7065,10 +7345,9 @@ mod wanted_policy_tests {
                 )
                 .1
                 .is_some(),
-                "vacated police car #{i} should be admitted"
+                "vacated police car #{i} should be admitted within burst"
             );
         }
-        // Vehicle cap exceeded -> refused (even though 1 rate-limit token remains).
         assert!(
             object_msg(
                 &server.hub,
@@ -7078,43 +7357,55 @@ mod wanted_policy_tests {
                     model: police_car,
                     pos: near,
                     heading: 0.0,
-                    tag: PARKED_TAG | 99,
+                    tag: PARKED_TAG | 8,
                 }
-            )
-            .1
-            .is_none(),
-            "vehicle cap must refuse excess vacated police cars"
-        );
-        // 8th admitted share consumes the last burst token; 9th is rate-limited.
-        assert!(
-            object_msg(
-                &server.hub,
-                ifol,
-                ClientMsg::Share { kind: ObjectKind::Ped, model: cop, pos: near, heading: 0.0, tag: 4 }
-            )
-            .1
-            .is_some(),
-            "8th share in burst should succeed"
-        );
-        assert!(
-            object_msg(
-                &server.hub,
-                ifol,
-                ClientMsg::Share { kind: ObjectKind::Ped, model: cop, pos: near, heading: 0.0, tag: 5 }
             )
             .1
             .is_none(),
             "9th share in same instant must be rate-limited"
         );
 
-        // 5. Refill allowance and verify MAX_DISPATCH_PEDS_FOLLOWER cap.
+        // Refill allowance, admit 8th vacated car (cap = 8), verify 9th is refused by cap.
         {
             let mut h = hub(&server.hub);
             h.peers.get_mut(&ifol).unwrap().dispatch_share_limit =
-                Allowance::new(Some(Limit { burst: 30.0, every: Duration::from_millis(10) }));
+                Allowance::new(Some(Limit { burst: 40.0, every: Duration::from_millis(10) }));
         }
-        // Follower already holds 2 dispatch peds; fill up to MAX_DISPATCH_PEDS_FOLLOWER (12).
-        for i in 0..(MAX_DISPATCH_PEDS_FOLLOWER - 2) {
+        assert!(
+            object_msg(
+                &server.hub,
+                ifol,
+                ClientMsg::Share {
+                    kind: ObjectKind::Vehicle,
+                    model: police_car,
+                    pos: near,
+                    heading: 0.0,
+                    tag: PARKED_TAG | 8,
+                }
+            )
+            .1
+            .is_some(),
+            "8th vacated police car should be admitted up to MAX_DISPATCH_VEHICLES_FOLLOWER"
+        );
+        assert!(
+            object_msg(
+                &server.hub,
+                ifol,
+                ClientMsg::Share {
+                    kind: ObjectKind::Vehicle,
+                    model: police_car,
+                    pos: near,
+                    heading: 0.0,
+                    tag: PARKED_TAG | 9,
+                }
+            )
+            .1
+            .is_none(),
+            "vehicle cap must refuse excess vacated police cars"
+        );
+
+        // 7. Fill up to MAX_DISPATCH_PEDS_FOLLOWER (16); 17th is refused.
+        for i in 0..(MAX_DISPATCH_PEDS_FOLLOWER - 1) {
             assert!(
                 object_msg(
                     &server.hub,
@@ -7130,7 +7421,7 @@ mod wanted_policy_tests {
                 .1
                 .is_some(),
                 "dispatch ped #{} should be admitted",
-                i + 3
+                i + 2
             );
         }
         assert!(
@@ -7144,6 +7435,291 @@ mod wanted_policy_tests {
             "ped cap must refuse excess dispatch peds"
         );
 
+        // 8. Dead dispatch officer stops counting against follower cap after DISPATCH_DEAD_EXEMPT_AFTER,
+        // and cannot be resurrected to bypass the cap.
+        {
+            let mut h = hub(&server.hub);
+            let conn_id = h.peers[&ifol].conn.stable_id();
+            let past = Instant::now() - DISPATCH_DEAD_EXEMPT_AFTER - Duration::from_secs(1);
+            let mut dead_state = PlayerState {
+                seq: 3,
+                pos: near,
+                flags: crate::proto::flags::DEAD,
+                ..Default::default()
+            };
+            assert!(handle_object_datagram(&mut h, ifol, conn_id, first_ped_oid, &mut dead_state, past).is_some());
+            // Resurrection attempt must be dropped.
+            let mut alive_again = PlayerState {
+                seq: 4,
+                pos: near,
+                flags: 0,
+                ..Default::default()
+            };
+            assert!(
+                handle_object_datagram(&mut h, ifol, conn_id, first_ped_oid, &mut alive_again, Instant::now()).is_none(),
+                "dead dispatch ped must not resurrect"
+            );
+        }
+        assert!(
+            object_msg(
+                &server.hub,
+                ifol,
+                ClientMsg::Share { kind: ObjectKind::Ped, model: cop, pos: near, heading: 0.0, tag: 100 }
+            )
+            .1
+            .is_some(),
+            "expired dead officer should free a follower dispatch ped slot"
+        );
+
+        // 9. pending_wanted_level (throttled WantedChanged) is honored and clamped to zone max.
+        {
+            let mut h = hub(&server.hub);
+            let p = h.peers.get_mut(&ifol).unwrap();
+            p.wanted_level = 0;
+            p.pending_wanted_level = Some(3);
+            p.wanted = None;
+            // Free one living dispatch ped slot so cap doesn't block this check.
+            let living_ped = h
+                .objects
+                .values()
+                .find(|o| {
+                    o.owner == ifol
+                        && o.kind == ObjectKind::Ped
+                        && h.dispatch_shares.get(&o.id) == Some(&None)
+                })
+                .map(|o| o.id)
+                .expect("expected a living dispatch ped");
+            h.remove_object(living_ped);
+        }
+        assert!(
+            object_msg(
+                &server.hub,
+                ifol,
+                ClientMsg::Share { kind: ObjectKind::Ped, model: cop, pos: near, heading: 0.0, tag: 101 }
+            )
+            .1
+            .is_some(),
+            "throttled pending_wanted_level > 0 must admit dispatch share"
+        );
+        {
+            let mut h = hub(&server.hub);
+            let p = h.peers.get_mut(&ifol).unwrap();
+            p.wanted_level = 3;
+            p.pending_wanted_level = Some(0);
+            p.wanted = None;
+        }
+        assert!(
+            object_msg(
+                &server.hub,
+                ifol,
+                ClientMsg::Share { kind: ObjectKind::Ped, model: cop, pos: near, heading: 0.0, tag: 102 }
+            )
+            .1
+            .is_none(),
+            "throttled pending_wanted_level = Some(0) must refuse dispatch share"
+        );
+
         drop((leader, follower, legacy, server));
+    }
+
+    #[test]
+    fn dispatch_shares_clear_on_transfer_block_cull_laundering_and_drop_empty_vacated_cars_on_give_up() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let options = ServerOptions {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            max_players: 8,
+            world: World {
+                wanted: Some(true),
+                max_wanted: Some(5),
+                ..World::default()
+            },
+            ..Default::default()
+        };
+        let server = rt.block_on(start(options, |_| {})).unwrap();
+        let addr = server.addr.to_string();
+        let handle = server.handle();
+
+        let leader = Client::connect(&addr, "leader", Identity::generate().unwrap()).unwrap();
+        let follower = Client::connect(&addr, "follower", Identity::generate().unwrap()).unwrap();
+        let (il, ifol) = (id_of(&leader), id_of(&follower));
+
+        let spot = [100.0, 200.0, 5.0];
+        let near = [105.0, 200.0, 5.0];
+        set_pos(&leader, &handle, il, spot);
+        set_pos(&follower, &handle, ifol, [102.0, 200.0, 5.0]);
+        {
+            let mut h = hub(&server.hub);
+            let now = Instant::now();
+            for &id in &[il, ifol] {
+                let p = h.peers.get_mut(&id).unwrap();
+                p.alive = true;
+                p.population_source = Some(il);
+                p.raw_pose = Some((p.pos.unwrap(), now));
+            }
+            let pf = h.peers.get_mut(&ifol).unwrap();
+            pf.wanted_level = 3;
+            pf.population = Some((Some(il), 0));
+            pf.dispatch_share_limit =
+                Allowance::new(Some(Limit { burst: 30.0, every: Duration::from_millis(10) }));
+        }
+
+        let cop = 0xe0d2_27a4_4387_b3e9;
+        let police_car = 0xe72c_8698_3fef_4c16;
+
+        let share_ped = |tag: u32| -> u32 {
+            match object_msg(
+                &server.hub,
+                ifol,
+                ClientMsg::Share { kind: ObjectKind::Ped, model: cop, pos: near, heading: 0.0, tag },
+            )
+            .1
+            {
+                Some(ServerMsg::Object { object }) => object.id,
+                other => panic!("expected admitted ped for tag {tag}, got {other:?}"),
+            }
+        };
+
+        // 1. Follower culling a dispatch ped while still near MUST remove it, not launder it to leader.
+        let near_cull_ped = share_ped(1);
+        assert!(hub(&server.hub).dispatch_shares.contains_key(&near_cull_ped));
+        let (_, msg) = object_msg(
+            &server.hub,
+            ifol,
+            ClientMsg::Remove { object: near_cull_ped, culled: Some(true) },
+        );
+        assert!(
+            matches!(msg, Some(ServerMsg::Removed { object }) if object == near_cull_ped),
+            "near cull of dispatch ped must remove, not hand over: {msg:?}"
+        );
+        assert!(!hub(&server.hub).dispatch_shares.contains_key(&near_cull_ped));
+
+        // 2. Follower culling a dispatch ped when far (> PED_HANDOVER) hands it over AND clears dispatch_shares.
+        let far_cull_ped = share_ped(2);
+        {
+            let mut h = hub(&server.hub);
+            h.peers.get_mut(&ifol).unwrap().pos = Some([400.0, 200.0, 5.0]);
+        }
+        let (_, msg) = object_msg(
+            &server.hub,
+            ifol,
+            ClientMsg::Remove { object: far_cull_ped, culled: Some(true) },
+        );
+        assert!(
+            matches!(msg, Some(ServerMsg::Object { ref object }) if object.id == far_cull_ped && object.owner == il),
+            "far cull should hand over to leader: {msg:?}"
+        );
+        assert!(
+            !hub(&server.hub).dispatch_shares.contains_key(&far_cull_ped),
+            "far cull transfer must clear dispatch_shares"
+        );
+        {
+            let mut h = hub(&server.hub);
+            h.peers.get_mut(&ifol).unwrap().pos = Some([102.0, 200.0, 5.0]);
+        }
+
+        // 3. transfer_object (background far handover path) clears dispatch_shares.
+        let bg_ped = share_ped(3);
+        {
+            let mut h = hub(&server.hub);
+            assert!(h.dispatch_shares.contains_key(&bg_ped));
+            let moved = h.transfer_object(bg_ped, il);
+            assert_eq!(moved.owner, il);
+            assert!(!h.dispatch_shares.contains_key(&bg_ped));
+        }
+
+        // 4. Seed dispatch_seen_vehicles via Datagram::Object, share 2 vacated cars + 1 ped, then test give_up.
+        let driver_ped = share_ped(4);
+        {
+            let mut h = hub(&server.hub);
+            let conn_id = h.peers[&ifol].conn.stable_id();
+            let mut st = PlayerState {
+                seq: 1,
+                pos: near,
+                vehicle: police_car,
+                seat: -1,
+                flags: crate::proto::flags::IN_VEHICLE | crate::proto::flags::DRIVER,
+                ..Default::default()
+            };
+            assert!(handle_object_datagram(&mut h, ifol, conn_id, driver_ped, &mut st, Instant::now()).is_some());
+        }
+        let empty_car = match object_msg(
+            &server.hub,
+            ifol,
+            ClientMsg::Share {
+                kind: ObjectKind::Vehicle,
+                model: police_car,
+                pos: near,
+                heading: 0.0,
+                tag: PARKED_TAG | 1,
+            },
+        )
+        .1
+        {
+            Some(ServerMsg::Object { object }) => object.id,
+            other => panic!("expected empty vacated car, got {other:?}"),
+        };
+        let seated_car = match object_msg(
+            &server.hub,
+            ifol,
+            ClientMsg::Share {
+                kind: ObjectKind::Vehicle,
+                model: police_car,
+                pos: near,
+                heading: 0.0,
+                tag: PARKED_TAG | 2,
+            },
+        )
+        .1
+        {
+            Some(ServerMsg::Object { object }) => object.id,
+            other => panic!("expected seated vacated car, got {other:?}"),
+        };
+        // Leader is seated in seated_car.
+        {
+            let mut h = hub(&server.hub);
+            let pl = h.peers.get_mut(&il).unwrap();
+            pl.seat_parent = Some(seated_car);
+            pl.driver_at = Some(Instant::now());
+        }
+        // give_up on disconnect/zone change:
+        // - driver_ped handed to leader & cleared from dispatch_shares
+        // - empty_car removed (NOT handed to leader)
+        // - seated_car handed to leader & cleared from dispatch_shares
+        {
+            let mut h = hub(&server.hub);
+            let (handed, removed) = h.give_up(ifol, 0);
+            assert!(removed.contains(&empty_car), "unoccupied follower vacated car must be removed on give_up");
+            assert!(
+                handed.iter().any(|o| o.id == seated_car && o.owner == il),
+                "occupied follower vacated car must hand over on give_up"
+            );
+            assert!(
+                handed.iter().any(|o| o.id == driver_ped && o.owner == il),
+                "dispatch ped must hand over on give_up"
+            );
+            assert!(
+                h.dispatch_shares.is_empty(),
+                "give_up must leave zero leaked dispatch_shares entries"
+            );
+        }
+
+        // 5. dispatch_seen_vehicles TTL expiry & MAX_DISPATCH_SEEN_VEHICLES bound.
+        {
+            let mut seen = HashMap::new();
+            let t0 = Instant::now();
+            for i in 1..=(MAX_DISPATCH_SEEN_VEHICLES as u64 + 10) {
+                record_dispatch_vehicle(&mut seen, i, t0 + Duration::from_millis(i));
+            }
+            assert_eq!(seen.len(), MAX_DISPATCH_SEEN_VEHICLES);
+            assert!(!seen.contains_key(&1), "oldest entry should be evicted");
+            assert!(seen.contains_key(&(MAX_DISPATCH_SEEN_VEHICLES as u64 + 10)));
+            // Expired entries are pruned on next record.
+            let expired_t = t0 + DISPATCH_SEEN_VEHICLE_TTL + Duration::from_secs(5);
+            record_dispatch_vehicle(&mut seen, 9999, expired_t);
+            assert_eq!(seen.len(), 1);
+            assert!(seen.contains_key(&9999));
+        }
+
+        drop((leader, follower, server));
     }
 }

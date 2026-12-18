@@ -140,6 +140,8 @@ pub fn running() -> Vec<(u32, Guid)> {
 struct Mine {
     /// It was driving when last sent.
     driving: bool,
+    /// Shared through the police-chase dispatch path.
+    dispatch: bool,
     guid: Guid,
     last_sent: Option<Instant>,
     dead_since: Option<Instant>,
@@ -161,8 +163,8 @@ impl Mine {
 #[derive(Default)]
 struct Npcs {
     next_tag: u32,
-    /// Shares asked for, by tag: the ped and when.
-    pending: HashMap<u32, (Guid, Instant, u64, [f32;3])>,
+    /// Shares asked for, by tag: the ped, timestamp, model, pos, and whether dispatch.
+    pending: HashMap<u32, (Guid, Instant, u64, [f32; 3], bool)>,
     /// Our shared NPCs, by object id.
     mine: BTreeMap<u32, Mine>,
     scanned: Option<Instant>,
@@ -208,6 +210,27 @@ impl Npcs {
     fn refresh_owned(&mut self, ours: &[(u32, u32)]) {
         self.mine.retain(|id, _| ours.iter().any(|(o, _)| o == id));
     }
+
+    fn active_dispatch_peds(&self, now: Instant) -> usize {
+        let owned = self
+            .mine
+            .values()
+            .filter(|x| {
+                x.dispatch
+                    && x.dead_since.is_none_or(|at| {
+                        now.saturating_duration_since(at) < larp_net::server::DISPATCH_DEAD_EXEMPT_AFTER
+                    })
+            })
+            .count();
+        let pending = self.pending.values().filter(|(_, _, _, _, d)| *d).count();
+        owned + pending
+    }
+}
+
+/// On-foot dispatch share gate must respect BOTH the on-foot cap and `MAX_ALL`
+/// so extra driving reserve slots cannot push total peds over the server cap.
+fn foot_dispatch_has_room(on_foot: usize, all: usize, most: usize) -> bool {
+    on_foot < most && all < MAX_ALL
 }
 
 /// Continue sharing through brief packet loss for a last-known nearby peer,
@@ -1023,14 +1046,14 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
         let object=&view.objects[id];
         let known=puppets::known_npc(*id);
         let pending=with(|s|s.pending.get(tag).copied());
-        let candidate=pending.filter(|(_,_,model,pos)|puppets::ped_identity::original_share(*tag,known,*model,*pos,object.model,object.pos));
-        if let Some((guid,_,_,_))=candidate {
+        let candidate=pending.filter(|(_,_,model,pos,_)|puppets::ped_identity::original_share(*tag,known,*model,*pos,object.model,object.pos));
+        if let Some((guid,_,_,_,is_dispatch))=candidate {
             // Object id + source appearance, not a reused tag or recycled local handle.
             let Some(actual)=world::model_of(m,guid) else {continue};
             if actual==0 {continue}
             if actual!=object.model { client.remove_object(*id); continue; }
             with(|s|s.pending.remove(tag));
-            with(|s| s.mine.insert(*id, Mine { driving: false, guid, last_sent: None, dead_since: None, remove_requested: None, looks_sender: Default::default() }));
+            with(|s| s.mine.insert(*id, Mine { driving: false, dispatch: is_dispatch, guid, last_sent: None, dead_since: None, remove_requested: None, looks_sender: Default::default() }));
             continue;
         }
         // Handed to us (its owner left): our clone is the real one now.
@@ -1055,7 +1078,7 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
                 }
                 world::release(m, guid);
                 with(|s| {
-                    s.mine.insert(*id, Mine { driving: false, guid, last_sent: None, dead_since: None, remove_requested: None, looks_sender: Default::default() });
+                    s.mine.insert(*id, Mine { driving: false, dispatch: false, guid, last_sent: None, dead_since: None, remove_requested: None, looks_sender: Default::default() });
                     s.taken += 1;
                 });
                 m.log(&format!("npcs: object {id} handed to us; its clone runs on its own now"));
@@ -1073,13 +1096,13 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
     with(|s| s.pending.retain(|_, (_, at, ..)| at.elapsed() < PENDING_WAIT));
 
     let start = with(|s| *s.start.get_or_insert(now));
-    let mine: Vec<_> = with(|s| s.mine.iter().map(|(id, x)| (*id, x.guid, x.last_sent, x.dead_since, x.remove_requested)).collect());
+    let mine: Vec<_> = with(|s| s.mine.iter().map(|(id, x)| (*id, x.guid, x.last_sent, x.dead_since, x.remove_requested, x.dispatch)).collect());
     let request_remove = |id| {
         if with(|s| s.mine.get_mut(&id).is_some_and(|mine| mine.ask_remove(now))) {
             client.remove_object(id);
         }
     };
-    for (id, g, last_sent, dead_since, removing) in mine {
+    for (id, g, last_sent, dead_since, removing, is_dispatch) in mine {
         if removing.is_some() {
             request_remove(id);
             continue;
@@ -1141,6 +1164,9 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
                 s.seq
             });
             if let Some(state) = crate::low_fps::span("npc_state", || state_of(m, g, seq, crate::net::sample_clock())) {
+                if is_dispatch && state.vehicle != 0 && let Some(car) = car {
+                    dispatch::refresh_seen_car(car, state.vehicle);
+                }
                 crate::low_fps::span("npc_send", || client.send_object_state(id, state));
             }
             with(|s| s.mine.get_mut(&id).map(|x| x.last_sent = Some(now)));
@@ -1194,23 +1220,28 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
     let shared_vehicle_spot = |at| new_lanes[MOVING]
         && vehicle_leader_at.is_some_and(|p| in_authoritative_vehicle_scope(here, p, at));
     let free_roam = !crate::story::active(m);
-    let cops_enabled = street_cops(view.world_now());
+    let cops_enabled = street_cops(view.world_now())
+        && crate::combat::police_allowed_for(view, crate::race::current_lock().is_some())
+        && view.world_now().is_none_or(|w| w.max_wanted != Some(0));
     let dispatch_on = dispatch::enabled() && free_roam && together && !quiet && cops_enabled;
-    // Zero dispatch natives when the switch is off (default) or nobody near is wanted.
-    let local_wanted = if dispatch_on { world::wanted_level(m, player) } else { None };
-    let dispatch_wanted_active = local_wanted.is_some_and(|w| w > 0);
+    // Zero dispatch natives when the switch is off (default) and we hold no vacated dispatch cars.
+    let need_wanted_read = dispatch_on || crate::parked::has_dispatch_objects();
+    let local_wanted = if need_wanted_read { world::wanted_level(m, player) } else { None };
+    let dispatch_wanted_active = dispatch_on && local_wanted.is_some_and(|w| w > 0);
+    let sharer_dead = need_wanted_read && world::is_dead(m, player);
     let shared_ride = if dispatch_wanted_active {
         dispatch::shared_ride_state(m, view, player)
     } else {
         dispatch::SharedRideState::NotPassenger
     };
+    let player_cars = dispatch_wanted_active.then(|| dispatch::PlayerCarProximity::read(m, player));
     let server_supports_dispatch = dispatch::server_supports_dispatch(view);
     // Duplicate deletion requires positive proof that the owning game itself
     // actively shares police dispatch. While `policedispatch` defaults to off
     // and peer switch state is not yet advertised on the wire, keep this false
     // so no client can ever delete its police when the owner is not sharing.
     let owner_shares_dispatch = false;
-    let dispatch_role_at = |c: Vector3, is_pop8m: bool| {
+    let dispatch_role_at = |c: Vector3| {
         dispatch::dispatch_role(dispatch::DispatchContext {
             enabled: dispatch_on,
             free_roam,
@@ -1223,11 +1254,11 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
             local_wanted,
             shared_ride,
             spot_is_ours: ours_at(c) && !shared_vehicle_spot(c),
-            is_pop8m,
         })
     };
     let mut dispatch_budget = dispatch::DispatchBudget::new(dispatch::CLEAR_DISPATCH_MOST);
-    crate::parked::scan(m, client, view, together, quiet, free_roam, dispatch_wanted_active, &ours_at, &seen_by_others,
+    crate::parked::scan(m, client, view, together, quiet, free_roam, dispatch_wanted_active, local_wanted, sharer_dead,
+        player_cars.as_ref(), &ours_at, &seen_by_others,
         &|model, at| near_replica(&replicas.cars, model, at, SAME_SPOT), &shared_vehicle_spot, &dispatch_role_at, &mut dispatch_budget);
     if !together {
         return;
@@ -1238,13 +1269,10 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
     let mut new_foot = 0;
     let mut candidates = Vec::new();
     for g in crate::low_fps::span("npc_scan", || people_around(m, here, turn)) {
-        let dispatch_pop8m = if dispatch_wanted_active {
-            dispatch::recognize_dispatched_ped(m, g, player, free_roam)
-        } else {
-            None
-        };
-        let is_ambient = dispatch_pop8m.is_none() && ambient(m, g, player);
-        if dispatch_pop8m.is_none() && !is_ambient {
+        let is_dispatch_ped = dispatch_wanted_active
+            && dispatch::recognize_dispatched_ped(m, g, player, free_roam);
+        let is_ambient = !is_dispatch_ped && ambient(m, g, player);
+        if !is_dispatch_ped && !is_ambient {
             continue;
         }
         let Some(c) = game::coords(m, g) else { continue };
@@ -1253,13 +1281,13 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
             continue;
         }
         // Fill the limited first batch with people closest to a viewer.
-        let rank = if dispatch_pop8m.is_some() || local == Some(me) { street::priority(&players, me, c) } else { f32::INFINITY };
-        candidates.push((rank, dispatch_pop8m, g, model, c));
+        let rank = if is_dispatch_ped || local == Some(me) { street::priority(&players, me, c) } else { f32::INFINITY };
+        candidates.push((rank, is_dispatch_ped, g, model, c));
     }
     candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
-    for (_, dispatch_pop8m, g, model, c) in candidates {
-        if let Some(is_pop8m) = dispatch_pop8m {
-            match dispatch_role_at(c, is_pop8m) {
+    for (_, is_dispatch_ped, g, model, c) in candidates {
+        if is_dispatch_ped {
+            match dispatch_role_at(c) {
                 dispatch::DispatchRole::Suppress => {
                     if dispatch_budget.spend(1) {
                         delete_ambient(m, g);
@@ -1267,15 +1295,26 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
                     }
                 }
                 dispatch::DispatchRole::Share => {
+                    let spot_is_ours = ours_at(c) && !shared_vehicle_spot(c);
+                    let dist_to_me = c.distance(here);
                     let most = if traffic() { MAX_ALL - MAX_TRAFFIC } else { MAX_SHARED };
-                    let full = with(|s| s.mine.values().filter(|x| !x.driving).count() + s.pending.len()) >= most;
+                    let (on_foot, all, dispatch_held) = with(|s| (
+                        s.mine.values().filter(|x| !x.driving).count() + s.pending.len(),
+                        s.mine.len() + s.pending.len(),
+                        s.active_dispatch_peds(now),
+                    ));
+                    let follower_ok = spot_is_ours
+                        || (dispatch::follower_in_range(dist_to_me)
+                            && dispatch_held < larp_net::server::MAX_DISPATCH_PEDS_FOLLOWER);
                     if seen_by_others(c)
-                        && c.distance(here) <= share_radius()
+                        && dist_to_me <= share_radius()
                         && !world::is_dead(m, g)
-                        && !full
+                        && foot_dispatch_has_room(on_foot, all, most)
+                        && follower_ok
                         && new_foot < MAX_NEW_FOOT_PER_SCAN
+                        && (spot_is_ours || dispatch::take_follower_share_token(now))
                     {
-                        share(client, g, model, c, world::heading(m, g).unwrap_or(0.0), now);
+                        share(client, g, model, c, world::heading(m, g).unwrap_or(0.0), now, true);
                         with(|s| s.dispatch_shared += 1);
                         new_foot += 1;
                     }
@@ -1306,7 +1345,7 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
             // The replication budget is not a reason to clear local scenery.
             continue;
         }
-        share(client, g, model, c, world::heading(m, g).unwrap_or(0.0), now);
+        share(client, g, model, c, world::heading(m, g).unwrap_or(0.0), now, false);
         new_foot += 1;
     }
     with(|s| s.local_walkers = walkers);
@@ -1322,15 +1361,15 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
     let mut cleared = 0;
     let mut new_moving = 0;
     for (far, car, c) in cars {
-        if dispatch_wanted_active
-            && let Some(d) = dispatch::dispatched_police_driver(m, car, c, player, free_roam)
+        if let Some(ref prox) = player_cars
+            && let Some(d) = dispatch::dispatched_police_driver(m, car, c, player, free_roam, prox)
         {
             if is_shared(d.driver)
                 || game::coords(m, d.driver).is_some_and(|at| puppets::pending_ped(d.driver, d.driver_model, at))
             {
                 continue;
             }
-            match dispatch_role_at(c, d.is_pop8m) {
+            match dispatch_role_at(c) {
                 dispatch::DispatchRole::Suppress => {
                     if let Some(cost) = dispatch::retire_dispatched_car(m, car, c, player, &mut dispatch_budget) {
                         let total = with(|s| {
@@ -1347,14 +1386,24 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
                     }
                 }
                 dispatch::DispatchRole::Share => {
-                    let (driving, all) = with(|s| (s.mine.values().filter(|x| x.driving).count(), s.mine.len() + s.pending.len()));
+                    let spot_is_ours = ours_at(c) && !shared_vehicle_spot(c);
+                    let (driving, all, dispatch_held) = with(|s| (
+                        s.mine.values().filter(|x| x.driving).count(),
+                        s.mine.len() + s.pending.len(),
+                        s.active_dispatch_peds(now),
+                    ));
+                    let follower_ok = spot_is_ours
+                        || (dispatch::follower_in_range(far)
+                            && dispatch_held < larp_net::server::MAX_DISPATCH_PEDS_FOLLOWER);
                     if seen_by_others(c)
                         && !world::is_dead(m, d.driver)
                         && driving < MAX_TRAFFIC + dispatch::DISPATCH_TRAFFIC_RESERVE
                         && all < MAX_ALL
+                        && follower_ok
                         && new_moving < MAX_NEW_MOVING_PER_SCAN
+                        && (spot_is_ours || dispatch::take_follower_share_token(now))
                     {
-                        share(client, d.driver, d.driver_model, c, world::heading(m, car).unwrap_or(0.0), now);
+                        share(client, d.driver, d.driver_model, c, world::heading(m, car).unwrap_or(0.0), now, true);
                         let total = with(|s| {
                             s.dispatch_shared += 1;
                             s.dispatch_shared
@@ -1406,15 +1455,15 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
         if driving >= MAX_TRAFFIC || all >= MAX_ALL || new_moving >= MAX_NEW_MOVING_PER_SCAN {
             continue;
         }
-        share(client, driver, model, c, world::heading(m, car).unwrap_or(0.0), now);
+        share(client, driver, model, c, world::heading(m, car).unwrap_or(0.0), now, false);
         new_moving += 1;
     }
 }
 
-fn share(client: &Client, g: Guid, model: u64, c: Vector3, heading: f32, now: Instant) {
+fn share(client: &Client, g: Guid, model: u64, c: Vector3, heading: f32, now: Instant, is_dispatch: bool) {
     let tag = with(|s| {
         s.next_tag = s.next_tag.wrapping_add(1).max(1);
-        s.pending.insert(s.next_tag, (g, now, model, [c.x,c.y,c.z]));
+        s.pending.insert(s.next_tag, (g, now, model, [c.x, c.y, c.z], is_dispatch));
         s.shared += 1;
         s.next_tag
     });
@@ -1767,7 +1816,7 @@ mod tests {
         let guid = Guid { low: 123, high: 1 };
         let mut npcs = Npcs::default();
         npcs.mine.insert(7, Mine {
-            driving: false, guid, last_sent: None, dead_since: None, remove_requested: None,
+            driving: false, dispatch: false, guid, last_sent: None, dead_since: None, remove_requested: None,
             looks_sender: Default::default(),
         });
         assert!(npcs.mine.get_mut(&7).unwrap().ask_remove(now));
@@ -1879,5 +1928,58 @@ mod tests {
         // Near nobody: the nearest.
         assert_eq!(authority(&two, [900.0, 0.0, 0.0]), Some(2));
         assert_eq!(authority(&two, [-900.0, 0.0, 0.0]), Some(1));
+    }
+
+    #[test]
+    fn on_foot_dispatch_share_gate_enforces_max_all_and_dead_exemption() {
+        // When driving reserve pushes total `all` to MAX_ALL, on-foot dispatch must stop even if on_foot < most.
+        let most = MAX_ALL - MAX_TRAFFIC;
+        assert!(foot_dispatch_has_room(most - 1, MAX_ALL - 1, most));
+        assert!(!foot_dispatch_has_room(most - 1, MAX_ALL, most));
+        assert!(!foot_dispatch_has_room(most, MAX_ALL - 1, most));
+
+        // Active dispatch ped count ignores dead officers past DISPATCH_DEAD_EXEMPT_AFTER.
+        let now = Instant::now();
+        let mut s = Npcs::default();
+        let g = |low| Guid { low, high: 1 };
+        s.mine.insert(1, Mine {
+            driving: true,
+            dispatch: true,
+            guid: g(1),
+            last_sent: None,
+            dead_since: None,
+            remove_requested: None,
+            looks_sender: Default::default(),
+        });
+        s.mine.insert(2, Mine {
+            driving: false,
+            dispatch: true,
+            guid: g(2),
+            last_sent: None,
+            dead_since: Some(now - Duration::from_secs(2)),
+            remove_requested: None,
+            looks_sender: Default::default(),
+        });
+        s.mine.insert(3, Mine {
+            driving: false,
+            dispatch: true,
+            guid: g(3),
+            last_sent: None,
+            dead_since: Some(now - larp_net::server::DISPATCH_DEAD_EXEMPT_AFTER - Duration::from_secs(1)),
+            remove_requested: None,
+            looks_sender: Default::default(),
+        });
+        s.mine.insert(4, Mine {
+            driving: false,
+            dispatch: false,
+            guid: g(4),
+            last_sent: None,
+            dead_since: None,
+            remove_requested: None,
+            looks_sender: Default::default(),
+        });
+        s.pending.insert(10, (g(10), now, 1, [0.; 3], true));
+        s.pending.insert(11, (g(11), now, 1, [0.; 3], false));
+        assert_eq!(s.active_dispatch_peds(now), 3, "alive + freshly dead + pending dispatch = 3");
     }
 }

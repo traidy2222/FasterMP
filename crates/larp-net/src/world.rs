@@ -207,20 +207,23 @@ pub fn story_police_model(model: u64) -> bool {
 
 fn is_police_vehicle_entry(category: &str, name: &str) -> bool {
     match category {
-        "Police & Service" => !name.contains("(boat)") && !name.starts_with("Taxi "),
-        "Emergency & Military" => matches!(
-            name,
-            "polmav" | "riot" | "apc" | "brigade" | "patriot3" | "rhino" | "valkyrie" | "cargobob" | "lazer"
-        ),
+        "Police & Service" => {
+            !name.contains("(boat)")
+                && !name.starts_with("Taxi ")
+                && !name.starts_with("Military ")
+                && name != "Police APC"
+        }
+        "Emergency & Military" => matches!(name, "polmav" | "riot" | "brigade"),
         _ => false,
     }
 }
 
-/// Ground vehicles and aircraft used by law-enforcement / military dispatch in
-/// the bundled vehicle list (excluding boats, taxis, ambulances, fire trucks
-/// and civilian-only models). Note: some police cruisers share a chassis model
-/// hash with civilian variants, so clients still verify a live law driver
-/// before recording a vehicle as dispatch.
+/// Ground vehicles and helicopters used by law-enforcement dispatch in the
+/// bundled vehicle list (excluding boats, taxis, ambulances, fire trucks,
+/// military hardware and civilian-only models). Note: some police cruisers
+/// share a chassis model hash with civilian variants, so clients verify a live
+/// law driver and the server gates vacated-car admission on a recently observed
+/// dispatch officer driving that vehicle model.
 pub fn police_vehicle_model(model: u64) -> bool {
     static MODELS: std::sync::LazyLock<Vec<u64>> = std::sync::LazyLock::new(|| {
         // Kerosene vehicle list (MIT), credited in the source file.
@@ -524,7 +527,7 @@ mod tests {
             0x964e_35f7_7d2e_6f77, // Police Buzzard
             0x58fc_7079_f9a3_0aba, // polmav
             0x0bb9_fdef_c4bd_e3db, // Police Riot
-            0x3e44_c05a_19e2_ebbd, // Police APC
+            0x813b_4b53_0e46_3889, // Police Brigade
         ] {
             assert!(police_vehicle_model(pol), "{pol:016x}");
         }
@@ -536,6 +539,12 @@ mod tests {
             0x9f17_4535_f077_6a5b, // firetruk2
             0xbd61_21ad_5672_9dc4, // stockade
             0x910b_1f81_91b0_be04, // civilian car
+            0x3e44_c05a_19e2_ebbd, // Police APC / apc (military)
+            0x833f_7939_ecb6_a4e3, // rhino (tank)
+            0x6c00_88be_0b14_40a1, // lazer (fighter jet)
+            0x2716_9b29_eb40_b641, // cargobob (military transport heli)
+            0x8be7_2b31_90f3_264e, // valkyrie (military attack heli)
+            0x4f97_3e5e_2320_1eb3, // Military Patriot / patriot3
         ] {
             assert!(!police_vehicle_model(non_pol), "{non_pol:016x}");
         }
