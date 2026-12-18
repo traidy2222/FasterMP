@@ -148,6 +148,41 @@ pub fn dispatch_model(model: u64) -> bool {
     MODELS.contains(&model)
 }
 
+fn is_police_service_name(name: &str) -> bool {
+    (name.starts_with("s_f_x_") || name.starts_with("s_m_x_"))
+        && (name.contains("police") || name.contains("swat") || name.contains("ranger"))
+}
+
+/// Service police, SWAT and ranger ped models in the bundled list (`s_f_x_*` /
+/// `s_m_x_*`), excluding story, cutscene, dirty-cop and security-guard models.
+pub fn police_service_model(model: u64) -> bool {
+    static MODELS: std::sync::LazyLock<Vec<u64>> = std::sync::LazyLock::new(|| {
+        // Kerosene ped list (MIT), credited in the source file.
+        include_str!("../../../apps/sixm-server/resources/peds/peds.txt").lines().filter_map(|line| {
+            let (category, rest) = line.split_once('|')?;
+            let (name, value) = rest.split_once('|')?;
+            if category != "Police" || !is_police_service_name(name) { return None; }
+            u64::from_str_radix(value, 16).ok()
+        }).collect()
+    });
+    MODELS.contains(&model)
+}
+
+/// Story, cutscene, dirty-cop and non-police entries in the bundled `Police`
+/// list: never treated as engine police dispatch.
+pub fn story_police_model(model: u64) -> bool {
+    static MODELS: std::sync::LazyLock<Vec<u64>> = std::sync::LazyLock::new(|| {
+        // Kerosene ped list (MIT), credited in the source file.
+        include_str!("../../../apps/sixm-server/resources/peds/peds.txt").lines().filter_map(|line| {
+            let (category, rest) = line.split_once('|')?;
+            let (name, value) = rest.split_once('|')?;
+            if category != "Police" || is_police_service_name(name) { return None; }
+            u64::from_str_radix(value, 16).ok()
+        }).collect()
+    });
+    MODELS.contains(&model)
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Rescue { Medical, Fire }
 
@@ -395,6 +430,36 @@ mod tests {
         assert!(dispatch_model(0xe0d227a44387b3e9));
         assert!(!dispatch_model(0x3544d53f5e91b166)); // story deputy
         assert!(!dispatch_model(0));
+    }
+    #[test]
+    fn police_service_models_exclude_story_dirty_cop_and_security_entries() {
+        for service in [
+            0xe0d227a44387b3e9, // s_f_x_ab_policedispatch_00
+            0x3fe601453841b7c1, // s_f_x_bv_policeambient_00
+            0xe30935864a8fdb5a, // s_m_x_aa_armoredswat_00
+            0xf3de794c9bfd8990, // s_m_x_aa_lightarmoredswat_00
+            0xa5624d7f943bf2d0, // s_m_x_aa_parkranger_00
+            0xe101f0c412d99452, // s_m_x_kc_policehelicopter_00
+            0xef6b3ffb9c2fc569, // s_f_x_vb_policebike_00
+        ] {
+            assert!(police_service_model(service), "{service:016x}");
+            assert!(!story_police_model(service), "{service:016x}");
+        }
+        for excluded in [
+            0x3544d53f5e91b166, // cs_deputy_giordano
+            0xdfd6736eae43be37, // cs_dirtycop_01
+            0x1790f600f07b321b, // s_f_m_dirtycops_00
+            0x2b7872bf7b5511a1, // s_m_x_aa_securityguardgolfmarshal_00
+            0x3bb4bb9607ae1c3f, // s_m_x_aa_mutandis_agents_00
+            0x2f9bb2c2bf20d0c8, // ci_up_mmcops_f_00
+        ] {
+            assert!(!police_service_model(excluded), "{excluded:016x}");
+            assert!(story_police_model(excluded), "{excluded:016x}");
+        }
+        for other in [0, 0x32ed_cfd0_1740_03e8, 0x682f_7549_0eda_43fb] {
+            assert!(!police_service_model(other));
+            assert!(!story_police_model(other));
+        }
     }
     #[test]
     fn dispatch_and_rescue_crews_use_their_own_models() {

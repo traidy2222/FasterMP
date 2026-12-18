@@ -14,6 +14,12 @@ pub(super) struct Report {
     seen: u8,
 }
 
+impl Report {
+    pub(super) fn active(&self, now: Instant) -> bool {
+        self.level > 0 && now.saturating_duration_since(self.at) < FRESH
+    }
+}
+
 fn seated(p: &Peer, object: u32) -> bool {
     p.mod_bits & SHARED_WANTED != 0
         && p.alive

@@ -3728,6 +3728,28 @@ fn follows_ambient_at(h: &Hub, id: u32, at: [f32; 3]) -> bool {
         && follower.pos.zip(leader.pos).is_some_and(|(pf, pl)| follower_ambient_overlap(pf, pl, at))
 }
 
+/// Pure check for whether a follower's `Share` may bypass the ambient-overlap
+/// gate because it is a dispatched police officer for that player's own chase.
+fn wanted_dispatch_share_allowed(
+    kind: ObjectKind,
+    model: u64,
+    wanted: bool,
+    passenger: bool,
+) -> bool {
+    kind == ObjectKind::Ped
+        && wanted
+        && !passenger
+        && crate::world::police_service_model(model)
+}
+
+fn allow_wanted_dispatch_share(h: &Hub, id: u32, kind: ObjectKind, model: u64) -> bool {
+    let Some(p) = h.peers.get(&id) else { return false; };
+    let now = Instant::now();
+    let wanted = p.wanted_level > 0 || p.wanted.is_some_and(|r| r.active(now));
+    let passenger = p.car.is_some_and(|(_, driving, seat, _)| !driving && seat >= 0);
+    wanted_dispatch_share_allowed(kind, model, wanted, passenger)
+}
+
 /// Why player `id`'s `msg` is refused by `[console]`: a line for the log,
 /// and one for them. None: it goes on as before.
 ///
@@ -3792,7 +3814,10 @@ fn object_msg(shared: &Shared, id: u32, msg: ClientMsg) -> (String, Option<Serve
                 bump(&mut h.object_window.share_quiet_zone, kind);
                 return (String::new(), None);
             }
-            if (kind == ObjectKind::Ped || parked) && follows_ambient_at(&h, id, pos) {
+            if (kind == ObjectKind::Ped || parked)
+                && follows_ambient_at(&h, id, pos)
+                && !allow_wanted_dispatch_share(&h, id, kind, model)
+            {
                 bump(&mut h.object_window.share_follower_overlap, kind);
                 return (String::new(), None);
             }
@@ -6031,6 +6056,22 @@ mod object_window_tests {
         assert!(!follower_ambient_overlap(f, l, [1.0, 0.0, 6.0]));
         assert!(!follower_ambient_overlap(f, [10.0, 0.0, 6.0], [1.0, 0.0, 0.0]));
         assert!(!follower_ambient_overlap(f, [85.0, 0.0, 0.0], [10.0, 0.0, 0.0]));
+    }
+
+    #[test]
+    fn wanted_non_passenger_follower_may_share_police_dispatch_peds_only() {
+        let dispatch_cop = 0xe0d2_27a4_4387_b3e9; // s_f_x_ab_policedispatch_00
+        let swat = 0xe309_3586_4a8f_db5a; // s_m_x_aa_armoredswat_00
+        let civilian = 0x32ed_cfd0_1740_03e8;
+        let story_cop = 0x3544_d53f_5e91_b166;
+        let stanier = 0xbf0a_70c5_2349_c98f;
+        assert!(wanted_dispatch_share_allowed(ObjectKind::Ped, dispatch_cop, true, false));
+        assert!(wanted_dispatch_share_allowed(ObjectKind::Ped, swat, true, false));
+        assert!(!wanted_dispatch_share_allowed(ObjectKind::Ped, dispatch_cop, false, false), "unwanted follower");
+        assert!(!wanted_dispatch_share_allowed(ObjectKind::Ped, dispatch_cop, true, true), "wanted passenger follows driver");
+        assert!(!wanted_dispatch_share_allowed(ObjectKind::Ped, civilian, true, false), "ordinary ped");
+        assert!(!wanted_dispatch_share_allowed(ObjectKind::Ped, story_cop, true, false), "story cop");
+        assert!(!wanted_dispatch_share_allowed(ObjectKind::Vehicle, stanier, true, false), "parked vehicle cannot prove dispatch on wire");
     }
 
     #[test]

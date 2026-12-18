@@ -21,6 +21,7 @@ use larp_net::{Client, EntityRef, Impact, ObjectKind, PlayerState, View, flags};
 
 use crate::{puppets, world};
 
+pub(crate) mod dispatch;
 mod street;
 
 /// How often the leader looks for people to share, and a follower for its
@@ -119,6 +120,10 @@ pub fn set_handover(on: bool) -> String {
     format!("NPCs our game culls go on in another game that sees them: {on}")
 }
 
+pub fn set_dispatch_sync(on: bool) -> String {
+    dispatch::set_enabled(on)
+}
+
 pub fn set_traffic(on: bool) {
     TRAFFIC.store(on, Ordering::Relaxed);
 }
@@ -167,6 +172,9 @@ struct Npcs {
     cleared: u32,
     taken: u32,
     shared: u32,
+    /// Dispatched police cars/officers shared or retired as non-owner duplicates.
+    dispatch_shared: u32,
+    dispatch_cleared: u32,
     coverage: Option<Coverage>,
     local_walkers: street::Scan,
     vehicle_source: Option<u32>,
@@ -551,6 +559,7 @@ fn density_precedence_and_lifetime() {
 /// Forgets every share (disconnected). The people stay: they are the game's.
 pub fn clear() {
     with(|s| *s = Npcs::default());
+    dispatch::clear();
 }
 
 /// People around `here`: the closest to each of a set of spots in rings
@@ -1184,18 +1193,38 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
     // Clear only inside the actual overlap, not on a separate road or deck.
     let shared_vehicle_spot = |at| new_lanes[MOVING]
         && vehicle_leader_at.is_some_and(|p| in_authoritative_vehicle_scope(here, p, at));
-    crate::parked::scan(m, client, view, together, quiet, &ours_at, &seen_by_others,
-        &|model, at| near_replica(&replicas.cars, model, at, SAME_SPOT), &shared_vehicle_spot);
+    let free_roam = !crate::story::active(m);
+    let cops_enabled = street_cops(view.world_now());
+    let local_wanted = world::wanted_level(m, player).unwrap_or(0);
+    let passenger_with_driver = dispatch::passenger_with_remote_driver(m, view, player);
+    let dispatch_role_at = |c: Vector3| {
+        dispatch::dispatch_role(dispatch::DispatchContext {
+            enabled: dispatch::enabled(),
+            free_roam,
+            together,
+            quiet,
+            cops_enabled,
+            clearing_enabled: clearing(),
+            local_wanted,
+            passenger_in_shared_vehicle_with_driver: passenger_with_driver,
+            spot_is_ours: ours_at(c) && !shared_vehicle_spot(c),
+        })
+    };
+    crate::parked::scan(m, client, view, together, quiet, free_roam, &ours_at, &seen_by_others,
+        &|model, at| near_replica(&replicas.cars, model, at, SAME_SPOT), &shared_vehicle_spot, &dispatch_role_at);
     if !together {
         return;
     }
     // People on foot.
     let mut walkers = street::Scan::default();
     let mut cleared = 0;
+    let mut dispatch_peds_cleared = 0;
     let mut new_foot = 0;
     let mut candidates = Vec::new();
     for g in crate::low_fps::span("npc_scan", || people_around(m, here, turn)) {
-        if !ambient(m, g, player) {
+        let is_ambient = ambient(m, g, player);
+        let is_dispatch = !is_ambient && dispatch::is_dispatched_ped(m, g, player, free_roam);
+        if !is_ambient && !is_dispatch {
             continue;
         }
         let Some(c) = game::coords(m, g) else { continue };
@@ -1204,11 +1233,38 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
             continue;
         }
         // Fill the limited first batch with people closest to a viewer.
-        let rank = if local == Some(me) { street::priority(&players, me, c) } else { f32::INFINITY };
-        candidates.push((rank, g, model, c));
+        let rank = if is_dispatch || local == Some(me) { street::priority(&players, me, c) } else { f32::INFINITY };
+        candidates.push((rank, is_dispatch, g, model, c));
     }
     candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
-    for (_, g, model, c) in candidates {
+    for (_, is_dispatch, g, model, c) in candidates {
+        if is_dispatch {
+            match dispatch_role_at(c) {
+                dispatch::DispatchRole::Suppress => {
+                    if dispatch_peds_cleared < dispatch::CLEAR_DISPATCH_MOST {
+                        delete_ambient(m, g);
+                        with(|s| { s.cleared += 1; s.dispatch_cleared += 1; });
+                        dispatch_peds_cleared += 1;
+                    }
+                }
+                dispatch::DispatchRole::Share => {
+                    let most = if traffic() { MAX_ALL - MAX_TRAFFIC } else { MAX_SHARED };
+                    let full = with(|s| s.mine.values().filter(|x| !x.driving).count() + s.pending.len()) >= most;
+                    if seen_by_others(c)
+                        && c.distance(here) <= share_radius()
+                        && !world::is_dead(m, g)
+                        && !full
+                        && new_foot < MAX_NEW_FOOT_PER_SCAN
+                    {
+                        share(client, g, model, c, world::heading(m, g).unwrap_or(0.0), now);
+                        with(|s| s.dispatch_shared += 1);
+                        new_foot += 1;
+                    }
+                }
+                dispatch::DispatchRole::Leave => {}
+            }
+            continue;
+        }
         if !ours_at(c) {
             let replaced = || near_replica(&replicas.foot, model, c, 1.8);
             if cleared < CLEAR_MOST && clearing() && (if local.is_none() { replaced() } else {
@@ -1245,8 +1301,56 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
     // Nearest first: what the caps leave out is the farthest.
     cars.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut cleared = 0;
+    let mut dispatch_cleared = 0;
     let mut new_moving = 0;
-    for (_, car, c) in cars {
+    for (far, car, c) in cars {
+        if let Some((driver, driver_model, car_model)) = dispatch::dispatched_police_driver(m, car, player, free_roam) {
+            if is_shared(driver)
+                || game::coords(m, driver).is_some_and(|at| puppets::pending_player_ped(driver, driver_model, at))
+            {
+                continue;
+            }
+            match dispatch_role_at(c) {
+                dispatch::DispatchRole::Suppress => {
+                    if dispatch_cleared < dispatch::CLEAR_DISPATCH_MOST
+                        && let Some(cost) = dispatch::retire_dispatched_car(m, car, player)
+                    {
+                        dispatch_cleared += cost;
+                        let total = with(|s| {
+                            s.cleared += 1;
+                            s.dispatch_cleared += 1;
+                            s.dispatch_cleared
+                        });
+                        m.log(&format!(
+                            "dispatch: retired duplicate police car {car_model:016x} ({} aboard) {:.0} m away ({total} total)",
+                            cost.saturating_sub(1), far
+                        ));
+                    }
+                }
+                dispatch::DispatchRole::Share => {
+                    let (driving, all) = with(|s| (s.mine.values().filter(|x| x.driving).count(), s.mine.len() + s.pending.len()));
+                    if seen_by_others(c)
+                        && !world::is_dead(m, driver)
+                        && driving < MAX_TRAFFIC + dispatch::DISPATCH_TRAFFIC_RESERVE
+                        && all < MAX_ALL
+                        && new_moving < MAX_NEW_MOVING_PER_SCAN
+                    {
+                        share(client, driver, driver_model, c, world::heading(m, car).unwrap_or(0.0), now);
+                        let total = with(|s| {
+                            s.dispatch_shared += 1;
+                            s.dispatch_shared
+                        });
+                        m.log(&format!(
+                            "dispatch: shared police car {car_model:016x} (driver {driver_model:016x}) {:.0} m away ({total} total)",
+                            far
+                        ));
+                        new_moving += 1;
+                    }
+                }
+                dispatch::DispatchRole::Leave => {}
+            }
+            continue;
+        }
         let Some(driver) = traffic_driver(m, car, player).filter(|&d| !is_shared(d)) else { continue };
         let Some(model) = world::model_of(m, driver) else { continue };
         if game::coords(m, driver).is_some_and(|at| puppets::pending_player_ped(driver, model, at)) {
@@ -1593,7 +1697,7 @@ pub fn report(view: Option<&View>) -> String {
     with(|s| {
         let pools = (crate::pool::peds().map_or(0, |v| v.len()), crate::pool::vehicles().map_or(0, |v| v.len()));
         let line = format!(
-            "{who}; in the game {} peds, {} vehicles; {} NPCs shared ({} driving, {} asked), {theirs} of others' here; since the start {} shares, {} of ours cleared, {} taken over",
+            "{who}; in the game {} peds, {} vehicles; {} NPCs shared ({} driving, {} asked), {theirs} of others' here; since the start {} shares, {} of ours cleared, {} taken over; dispatch {} shared, {} cleared",
             pools.0,
             pools.1,
             s.mine.len(),
@@ -1601,7 +1705,9 @@ pub fn report(view: Option<&View>) -> String {
             s.pending.len(),
             s.shared,
             s.cleared,
-            s.taken
+            s.taken,
+            s.dispatch_shared,
+            s.dispatch_cleared
         );
         let near: Vec<String> = s.mine.iter().take(8).map(|(id, x)| format!("{id}: {}", x.guid)).collect();
         if near.is_empty() { line } else { format!("{line}\n{}", near.join("\n")) }

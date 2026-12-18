@@ -123,12 +123,25 @@ fn keep_empty(quiet: bool, reported: Vector3, used: Option<Vector3>, here: Optio
 /// From the population's tick. `together`: someone is near enough to share
 /// with; `ours_at`: whether a spot is in our charge; `seen`: whether another
 /// player is near enough to see it.
-pub fn scan(m: &Mod, client: &Client, view: &View, together: bool, quiet: bool, ours_at: &dyn Fn(Vector3) -> bool, seen: &dyn Fn(Vector3) -> bool, covered: &dyn Fn(u64, Vector3) -> bool, shared_vehicle_spot: &dyn Fn(Vector3) -> bool) {
+pub fn scan(
+    m: &Mod,
+    client: &Client,
+    view: &View,
+    together: bool,
+    quiet: bool,
+    free_roam: bool,
+    ours_at: &dyn Fn(Vector3) -> bool,
+    seen: &dyn Fn(Vector3) -> bool,
+    covered: &dyn Fn(u64, Vector3) -> bool,
+    shared_vehicle_spot: &dyn Fn(Vector3) -> bool,
+    dispatch_role_at: &dyn Fn(Vector3) -> crate::npcs::dispatch::DispatchRole,
+) {
     let last = with(|s| {
         s.pending.retain(|_, (_, at, ..)| at.elapsed() < PENDING_WAIT);
         s.last_used
     });
-    let here = game::player_ped(m).and_then(|p| game::coords(m, p));
+    let player = game::player_ped(m);
+    let here = player.and_then(|p| game::coords(m, p));
     let mine: Vec<_> = view
         .objects
         .values()
@@ -136,6 +149,22 @@ pub fn scan(m: &Mod, client: &Client, view: &View, together: bool, quiet: bool, 
         .collect();
     // Ours that no one needs: off the list, the car staying here.
     for &o in &mine {
+        // A vacated dispatched police car re-entered by an NPC driver yields
+        // back to the driver's ObjectKind::Ped stream so receivers do not draw
+        // both a parked vehicle and an NPC copy vehicle on top of each other.
+        if let Some(g) = objects::seat_vehicle(o.id)
+            && crate::npcs::dispatch::is_seen_dispatch_car(g, o.model)
+            && world::existence(m, g) == Some(true)
+            && let Some(Some(driver)) = world::seat_occupant(m, g, -1)
+            && crate::npcs::dispatch::reboarded_by_npc(
+                player == Some(driver),
+                m.call(n::IS_PED_A_PLAYER, &Args::new().guid(driver)).map(|r| r.bool()),
+                puppets::is_puppet(driver),
+            )
+        {
+            client.remove_object(o.id);
+            continue;
+        }
         let p = view.object_states.get(&o.id).map_or(o.pos, |s| s.0.pos);
         // Our own states aren't echoed. After a drive the grant can still
         // say where we first shared the car. Once removed, a used car is
@@ -169,6 +198,7 @@ pub fn scan(m: &Mod, client: &Client, view: &View, together: bool, quiet: bool, 
     all.sort_by(|a, b| a.0.total_cmp(&b.0));
     for (far, g, c) in all {
         if far > SHARE { break; }
+        let Some(model) = world::model_of(m, g) else { continue };
         // Moored boats stay each game's own: neither shared nor retired as
         // a duplicate. A boat spot makes a new boat as soon as its boat is
         // deleted, so a follower's retired duplicate came straight back, was
@@ -176,16 +206,51 @@ pub fn scan(m: &Mod, client: &Client, view: &View, together: bool, quiet: bool, 
         // cruisers were shared ~100 times in 3 minutes, back and forth, and
         // piled up as duplicates (2026-12-11). A boat someone drives goes
         // with its driver like any vehicle.
-        if world::model_of(m, g).is_some_and(|model| crate::flight::floats(m, model)) {
+        if crate::flight::floats(m, model) || puppets::on_its_way(model, c) {
             continue;
         }
-        if !empty_car(m, g) || world::model_of(m, g).is_some_and(|model| puppets::on_its_way(model, c)) {
-            continue;
-        }
-        let Some(model) = world::model_of(m, g) else { continue };
-        let duplicate = covered(model, c);
         let strict_follower = shared_vehicle_spot(c);
         let ours = ours_at(c);
+        if !empty_car(m, g) {
+            let Some(p) = player else { continue };
+            let vacated = world::exists(m, g)
+                && crate::npcs::dispatch::is_vacated_dispatch_car(
+                    m,
+                    g,
+                    model,
+                    p,
+                    free_roam,
+                    stationary_and_unoccupied(m, g),
+                );
+            if !vacated {
+                continue;
+            }
+            match crate::npcs::dispatch::vacated_dispatch_action(dispatch_role_at(c), !strict_follower && ours) {
+                crate::npcs::dispatch::DispatchRole::Suppress => {
+                    if cleared < CLEAR_MOST {
+                        crate::npcs::delete_car(m, g);
+                        crate::npcs::dispatch::forget_car(g);
+                        cleared += 1;
+                    }
+                }
+                crate::npcs::dispatch::DispatchRole::Share => {
+                    if seen(c) && have < MOST && added < NEW_PER_SCAN {
+                        let tag = with(|s| {
+                            s.next_tag = (s.next_tag + 1) & !PARKED_TAG;
+                            let tag = s.next_tag | PARKED_TAG;
+                            s.pending.insert(tag, (g, Instant::now(), model, [c.x, c.y, c.z]));
+                            tag
+                        });
+                        client.share(ObjectKind::Vehicle, model, [c.x, c.y, c.z], world::heading(m, g).unwrap_or(0.0), tag);
+                        have += 1;
+                        added += 1;
+                    }
+                }
+                crate::npcs::dispatch::DispatchRole::Leave => {}
+            }
+            continue;
+        }
+        let duplicate = covered(model, c);
         if strict_follower || !ours {
             // No model substitution. This path handles only fully verified
             // empty, non-mission cars with no local use or replication claim.

@@ -2028,6 +2028,13 @@ pub(crate) fn race_grid_busy() -> bool {
     RT.try_lock().map_or(true, |rt| rt.0.race_car.grid_held())
 }
 
+/// Whether `ped` is currently held by a race organizer or resource `peds.place`
+/// set. Fail-closed (`true`) if the runtime lock is busy.
+pub(crate) fn is_placed_ped(ped: larp_mod_api::Guid) -> bool {
+    RT.try_lock()
+        .map_or(true, |rt| rt.0.race_organizers.contains(ped) || rt.0.placed_peds.contains(ped))
+}
+
 fn with_rt<R>(f: impl FnOnce(&mut Runtime) -> R) -> R {
     f(&mut RT.lock().unwrap_or_else(|e| e.into_inner()).0)
 }

@@ -344,6 +344,12 @@ pub(crate) fn receipt(g: Guid) -> Option<(u64,u64)> {
     answers(|a| a.book.leases.get(&g).map(|&(seq,model,_)| (seq,model)))
 }
 
+/// Whether `g` was delivered by the direct vehicle-creation queue (bound or
+/// recently delivered and awaiting pickup by a slot).
+pub(crate) fn is_ours(g: Guid) -> bool {
+    answers(|a| a.book.leases.contains_key(&g) || a.book.proven(g).is_some())
+}
+
 pub(crate) fn for_slot(g: Guid, key: crate::puppets::VehicleKey) -> bool {
     answers(|a| a.book.leases.get(&g).is_some_and(|r| r.2 == key))
 }

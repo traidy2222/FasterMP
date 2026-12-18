@@ -579,6 +579,10 @@ impl Organizers {
         self.list.iter().filter_map(|o| if let State::Here { ped, .. } = o.state { Some(ped) } else { None }).collect()
     }
 
+    pub(crate) fn contains(&self, ped: Guid) -> bool {
+        self.list.iter().any(|o| matches!(o.state, State::Here { ped: p, .. } if p == ped))
+    }
+
     /// The person for each one asked for, in the order asked: none while
     /// not here yet.
     fn peds(&self) -> Vec<Option<Guid>> {
@@ -1053,6 +1057,10 @@ impl Placed {
     /// What these sets hold, for the race's own set to keep away from.
     pub(crate) fn others(&self) -> Others {
         self.others_of(None)
+    }
+
+    pub(crate) fn contains(&self, ped: Guid) -> bool {
+        self.by_owner.values().any(|set| set.contains(ped))
     }
 
     /// What every set but `except`'s holds.
