@@ -136,6 +136,8 @@ the gesture starts once both players are ready. The kiss ends on its own.
 For **Hold hands and follow**, the person who sent the request leads. The other
 player walks alongside automatically and can steer manually. Either player can
 press **Backspace** or **B** to stop. Moving too far apart also ends the gesture.
+To stop others asking you, turn off **Let players ask me for gestures** in
+**Settings > General**: their asks are then declined without a prompt.
 Both clients and the server need support for these interactions.
 
 ### Barber shops and salons

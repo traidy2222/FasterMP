@@ -552,7 +552,8 @@ impl State {
                 let partner = game::player_ped(m)
                     .and_then(|me| nearby(m, v, me, game::coords(m, me)?, from, None));
                 let Some((partner, _)) = partner.filter(|(who, _)| {
-                    can_receive(self.pair, *who, token)
+                    crate::gesture_asks::shows_asks(crate::gesture_asks::on())
+                        && can_receive(self.pair, *who, token)
                         && !list_menu::is_open()
                         && now.saturating_duration_since(received) < GESTURE_WAIT
                 }) else {

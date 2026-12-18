@@ -66,6 +66,8 @@ pub struct General<'a> {
     pub nameplates: bool,
     /// How far away, in metres.
     pub nameplate_range: u32,
+    /// Other players may ask this one for a gesture (hold hands, kiss).
+    pub gesture_asks: bool,
     /// The game is in story mode; a switch is under way.
     pub story: bool,
     pub switching: bool,
@@ -190,6 +192,8 @@ pub enum Action {
     ChatIds(bool),
     /// Swearing starred out of text chat, or not.
     ChatFilter(bool),
+    /// Other players may ask for gestures, or their asks are declined.
+    GestureAsks(bool),
     /// Switch to story mode (`true`) or online: the last save loads.
     Mode { story: bool },
     /// Stop hearing player `id` (`mute`), or hear them again.
@@ -448,6 +452,18 @@ impl State {
         hint(
             ui,
             "Once your world is up, FasterMP goes back to the server you were in last. Not in story mode: that starts on your own.",
+        );
+
+        let mut asks = g.gesture_asks;
+        if ui
+            .checkbox(&mut asks, "Let players ask me for gestures")
+            .changed()
+        {
+            actions.push(Action::GestureAsks(asks));
+        }
+        hint(
+            ui,
+            "Players nearby can ask you to hold hands or kiss. Off: their asks are declined without asking you.",
         );
 
         group(ui, "Game mode", false);
@@ -1079,6 +1095,7 @@ mod tests {
         /// Chat shows players' IDs, as `menu` hands it back.
         chat_ids: bool,
         chat_filter: bool,
+        gesture_asks: bool,
     }
 
     impl Page {
@@ -1102,6 +1119,7 @@ mod tests {
                 players: None,
                 chat_ids: false,
                 chat_filter: false,
+                gesture_asks: true,
             }
         }
 
@@ -1131,7 +1149,7 @@ mod tests {
             let pads = crate::keys::pad_choices();
             let on = Preferences { enabled: true, hot_mic: false, noise_suppression: true, mic: 100, output: 100 };
             let voice = Voice { now: self.voice.unwrap_or(on), defaults: on, running: true, microphone: self.microphone.clone(), microphones: Some(self.microphones.clone()) };
-            let general = General { discord: None, discord_servers: None, name: "Player", autojoin: true, updates: self.updates, build: 184, update_note: "", nameplates: true, nameplate_range: crate::nameplates::DEFAULT_RANGE, story: self.story, switching: false };
+            let general = General { discord: None, discord_servers: None, name: "Player", autojoin: true, updates: self.updates, build: 184, update_note: "", nameplates: true, nameplate_range: crate::nameplates::DEFAULT_RANGE, gesture_asks: self.gesture_asks, story: self.story, switching: false };
             let view = View { rows: &rows, pads: &pads, note: None, wheel_waiting: None, back: false, tab: std::mem::take(&mut self.tab), tab_buttons: "LB / RB", first: self.keys_first.then_some(Category::Keybinds), voice, general, step: std::mem::take(&mut self.step), accept: std::mem::take(&mut self.accept), accept_held: self.accept_held, players: self.players.as_deref(), chat_ids: self.chat_ids, chat_filter: self.chat_filter };
             let mut actions = Vec::new();
             let raw = egui::RawInput {
@@ -1295,6 +1313,10 @@ mod tests {
             page.frame(vec![], None, 0.02);
         }
         assert_eq!(page.click("Change name"), [Action::Rename]);
+        assert_eq!(
+            page.click("Let players ask me for gestures"),
+            [Action::GestureAsks(false)]
+        );
         assert_eq!(
             page.click("Show other players' names"),
             [Action::Nameplates(false)]

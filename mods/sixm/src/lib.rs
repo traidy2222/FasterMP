@@ -189,6 +189,7 @@ mod nameplates;
 mod player_data;
 mod chat_ids;
 mod chat_filter;
+mod gesture_asks;
 mod playerblips;
 mod race;
 mod seat;
@@ -386,6 +387,7 @@ fn main(m: Mod, provider: *const ()) {
     nameplates::load(&m);
     chat_ids::load(&m);
     chat_filter::load(&m);
+    gesture_asks::load(&m);
     discord::start(&m);
     match game_input::install() {
         Ok(n) => m.log(&format!("input: the runner's input reads held back while sixm holds the input ({n} imports)")),
