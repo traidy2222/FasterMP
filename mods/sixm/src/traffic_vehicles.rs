@@ -479,7 +479,7 @@ pub(crate) fn is_train(m: &Mod, model: u64) -> Option<bool> {
 /// Fail-closed attachment check: returns `Some(true)` if attached to anything
 /// (trailer, towed car, transporter cargo), `Some(false)` only when all checks
 /// confirm unattached, and `None` when any native read fails.
-fn is_attached(m: &Mod, car: Guid) -> Option<bool> {
+pub(crate) fn is_attached(m: &Mod, car: Guid) -> Option<bool> {
     let args = Args::new().guid(car);
     if m.call(n::IS_ENTITY_ATTACHED, &args).map(|r| r.bool())? {
         return Some(true);
@@ -495,7 +495,7 @@ fn is_attached(m: &Mod, car: Guid) -> Option<bool> {
 /// (`GET_VEHICLE_TRAILER_VEHICLE`, not checked in the game yet). `Some` only
 /// when its answer and the handle it writes agree; a failed call or a
 /// disagreement is `None`, which the caller counts and never refuses on.
-fn has_trailer(m: &Mod, car: Guid) -> Option<bool> {
+pub(crate) fn has_trailer(m: &Mod, car: Guid) -> Option<bool> {
     // Room for more than one handle in case the game writes a wider one.
     let mut trailer = [Guid::NONE; 2];
     let has = m

@@ -85,19 +85,63 @@ fn network_distance(view: &View, id: u32, net: &larp_net::NetObject, here: Optio
     d.is_finite().then_some(d)
 }
 
-/// Whether any player's fresh state (`<= 2 s`) places them in `id` in any seat.
-fn remote_occupant_fresh(view: &View, id: u32) -> bool {
-    view.states.values().any(|(s, seen)| {
-        seen.elapsed() <= Duration::from_secs(2)
-            && s.seat_parent == id
-            && (s.flags & larp_net::flags::IN_VEHICLE != 0 || s.seat != larp_net::NO_SEAT)
-    })
+/// Whether any remote player's state within [`puppets::PLAYER_STALE_RETIRE`]
+/// places them in `id` in any seat. Keeps a copy protected for as long as a
+/// seated remote player's puppet may still be alive on screen, not just 2 s.
+fn remote_occupant_alive(view: &View, id: u32) -> bool {
+    view.states.values().any(|(s, seen)| remote_occupant_in(s, seen.elapsed(), id))
+}
+
+fn remote_occupant_in(s: &PlayerState, age: Duration, id: u32) -> bool {
+    age <= puppets::PLAYER_STALE_RETIRE
+        && s.seat_parent == id
+        && (s.flags & (larp_net::flags::IN_VEHICLE | larp_net::flags::DRIVER) != 0 || s.seat != larp_net::NO_SEAT)
+}
+
+/// Fail-closed eviction safety check: local player not inside, every seat
+/// confirmed empty, confirmed unattached, and not confirmed towing a trailer.
+/// (`GET_VEHICLE_TRAILER_VEHICLE` is not yet verified in-game, so an unread
+/// trailer answer `None` does not deadlock eviction.)
+fn eviction_guard_allows(
+    local_clear: bool,
+    seats_empty: Option<bool>,
+    attached: Option<bool>,
+    has_trailer: Option<bool>,
+) -> bool {
+    local_clear
+        && seats_empty == Some(true)
+        && attached == Some(false)
+        && has_trailer != Some(true)
+}
+
+fn car_clear_for_eviction(m: &Mod, g: Guid) -> bool {
+    if !puppets::car_is_clear(m, g) {
+        return false;
+    }
+    let seats_empty = world::all_seats_empty(m, g);
+    if seats_empty != Some(true) {
+        return false;
+    }
+    let attached = crate::traffic_vehicles::is_attached(m, g);
+    if attached != Some(false) {
+        return false;
+    }
+    let has_trailer = crate::traffic_vehicles::has_trailer(m, g);
+    eviction_guard_allows(true, seats_empty, attached, has_trailer)
+}
+
+/// Whether the 30 s `room_until` hold still blocks recreating a copy.
+/// Only applies to unboarded background copies; once a player boards, drives,
+/// or claims it (`!hold_applies`), recreation proceeds immediately.
+fn room_hold_active(slot: Slot, room_until: Option<Instant>, now: Instant, hold_applies: bool) -> bool {
+    hold_applies && matches!(slot, Slot::None) && room_until.is_some_and(|until| now < until)
 }
 
 /// Pure eligibility filter for evicting an active remote traffic copy:
-/// excludes cars with an owner driver, any remote occupant, local occupant,
-/// local player entering, unreadable position, or within [`TRAFFIC_EVICT_PROTECT_NEAR`].
-/// Returns the consistent network distance when evictable.
+/// excludes cars with an owner driver, any remote occupant, local occupant or
+/// unreadable/occupied seat/attachment, local player entering, unreadable
+/// position, or within [`TRAFFIC_EVICT_PROTECT_NEAR`].
+/// Returns the nearer of local and network distance when evictable.
 fn evictable_traffic_copy(
     owner_driving: bool,
     remote_occupied: bool,
@@ -114,7 +158,7 @@ fn evictable_traffic_copy(
     if local_d < TRAFFIC_EVICT_PROTECT_NEAR || net_d < TRAFFIC_EVICT_PROTECT_NEAR {
         return None;
     }
-    Some(net_d)
+    Some(local_d.min(net_d))
 }
 
 fn parked_spawn_near(distance: Option<f32>) -> bool {
@@ -676,10 +720,11 @@ pub(crate) fn forget_session() {
     *street_book() = StreetBook::default();
     crate::parked::clear();
     crate::traffic_vehicles::clear();
+    crate::background_room::clear();
 }
 
 pub fn clear(m: &Mod) {
-    *street_book()=StreetBook::default(); crate::parked::clear(); crate::traffic_vehicles::clear();
+    *street_book()=StreetBook::default(); crate::parked::clear(); crate::traffic_vehicles::clear(); crate::background_room::clear();
     let all: Vec<Local> = std::mem::take(&mut objects().by_id).into_values().collect();
     for mut l in all {
         // A parked car we run is the game's own: it stays.
@@ -1102,7 +1147,6 @@ fn make_traffic_room(
     waiting_inner: &[f32],
     waiting_outer: &[f32],
 ) -> (usize, usize) {
-    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
     let need_total = total_traffic >= TRAFFIC_COPIES_MAX && (!waiting_inner.is_empty() || (!waiting_outer.is_empty() && outer_traffic < TRAFFIC_OUTER_SLOTS));
     let need_outer = outer_traffic >= TRAFFIC_OUTER_SLOTS && !waiting_outer.is_empty();
     if !need_total && !need_outer {
@@ -1112,12 +1156,14 @@ fn make_traffic_room(
         crate::traffic_vehicles::note_recv_unreadable(crate::traffic_vehicles::RecvUnreadable::Coords);
         return (0, 0);
     };
-    {
-        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        if last.is_some_and(|t| t.elapsed() < ROOM_EVERY) {
-            return (0, 0);
-        }
-        *last = Some(now);
+    let allowance = crate::background_room::evict_allowance(
+        now,
+        crate::background_room::EvictCaller::Traffic,
+        ROOM_AT_ONCE,
+        ROOM_EVERY,
+    );
+    if allowance == 0 {
+        return (0, 0);
     }
     let entering_car = match player {
         Some(p) => match crate::traffic_vehicles::player_entering_vehicle(m, p) {
@@ -1129,6 +1175,7 @@ fn make_traffic_room(
         },
         None => return (0, 0),
     };
+    crate::background_room::note_evict_scan(now, crate::background_room::EvictCaller::Traffic);
     let mut o = objects();
     let copies: Vec<(f32, u32)> = o.by_id.iter().filter_map(|(id, l)| {
         let net = view.objects.get(id)?;
@@ -1138,17 +1185,25 @@ fn make_traffic_room(
             return None;
         }
         let g = l.slot.guid()?;
+        let owner_driving = driven_by_owner(view, *id, net.owner);
+        let remote_occupied = remote_occupant_alive(view, *id);
+        let entering_this = entering_car == Some(g);
+        if owner_driving || remote_occupied || entering_this {
+            return None;
+        }
         let Some(local_pos) = game::coords(m, g).filter(|c| c.x.is_finite() && c.y.is_finite() && c.z.is_finite()) else {
             crate::traffic_vehicles::note_recv_unreadable(crate::traffic_vehicles::RecvUnreadable::Coords);
             return None;
         };
         let local_d = Some(here_pos.distance(local_pos));
         let net_d = network_distance(view, *id, net, Some(here_pos));
+        // Check distance before native seat/attachment queries.
+        let _ = evictable_traffic_copy(false, false, true, false, local_d, net_d)?;
         let d = evictable_traffic_copy(
-            driven_by_owner(view, *id, net.owner),
-            remote_occupant_fresh(view, *id),
-            puppets::car_is_clear(m, g),
-            entering_car == Some(g),
+            owner_driving,
+            remote_occupied,
+            car_clear_for_eviction(m, g),
+            entering_this,
             local_d,
             net_d,
         )?;
@@ -1166,10 +1221,10 @@ fn make_traffic_room(
             waiting,
             TRAFFIC_COPIES_MAX,
             TRAFFIC_EVICT_MARGIN,
-            ROOM_AT_ONCE,
+            allowance,
         ));
     }
-    if need_outer && evict.len() < ROOM_AT_ONCE {
+    if need_outer && evict.len() < allowance {
         let outer_copies: Vec<(f32, u32)> = copies.iter().copied()
             .filter(|(d, id)| *d > PARKED_INNER && !evict.contains(id))
             .collect();
@@ -1180,7 +1235,7 @@ fn make_traffic_room(
             waiting_outer.to_vec(),
             TRAFFIC_OUTER_SLOTS,
             TRAFFIC_EVICT_MARGIN,
-            ROOM_AT_ONCE - evict.len(),
+            allowance - evict.len(),
         ));
     }
     let mut taken = Vec::new();
@@ -1193,6 +1248,9 @@ fn make_traffic_room(
         taken.push(g);
     }
     drop(o);
+    if !taken.is_empty() {
+        crate::background_room::record_evictions(&taken, now);
+    }
     retire_taken(m, &taken);
     (taken.len(), outer_freed)
 }
@@ -1227,7 +1285,6 @@ fn retire_taken(m: &Mod, taken: &[Guid]) {
 /// the traffic copies taken, (total, beyond [`PARKED_INNER`]), as `run`
 /// counts them.
 fn make_moving_room(m: &Mod, view: &View, me: u32, player: Option<Guid>, here: Option<Vector3>, now: Instant) -> (usize, usize) {
-    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
     if !crate::background_room::active() || crate::direct_car::room_for_street_cars() {
         return (0, 0);
     }
@@ -1236,16 +1293,24 @@ fn make_moving_room(m: &Mod, view: &View, me: u32, player: Option<Guid>, here: O
     if waiting.is_empty() {
         return (0, 0);
     }
-    {
-        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        if last.is_some_and(|t| now.saturating_duration_since(t) < ROOM_EVERY) {
-            return (0, 0);
-        }
-        *last = Some(now);
+    let in_flight = crate::background_room::in_flight_count(now);
+    let need = crate::background_room::waiting_after_in_flight(&waiting, in_flight);
+    if need.is_empty() {
+        return (0, 0);
+    }
+    let allowance = crate::background_room::evict_allowance(
+        now,
+        crate::background_room::EvictCaller::Moving,
+        ROOM_AT_ONCE,
+        ROOM_EVERY,
+    );
+    if allowance == 0 {
+        return (0, 0);
     }
     let Some(entering_car) = player.and_then(|p| crate::traffic_vehicles::player_entering_vehicle(m, p)) else {
         return (0, 0);
     };
+    crate::background_room::note_evict_scan(now, crate::background_room::EvictCaller::Moving);
     let mut o = objects();
     let mut kinds = std::collections::HashMap::new();
     let candidates: Vec<crate::background_room::Candidate> = o.by_id.iter().filter_map(|(id, l)| {
@@ -1254,21 +1319,29 @@ fn make_moving_room(m: &Mod, view: &View, me: u32, player: Option<Guid>, here: O
             return None;
         }
         let g = l.slot.guid()?;
-        let local_pos = game::coords(m, g).filter(|c| c.x.is_finite() && c.y.is_finite() && c.z.is_finite())?;
         let owner_driving = driven_by_owner(view, *id, net.owner);
+        let remote_occupied = remote_occupant_alive(view, *id);
+        let entering_this = entering_car == Some(g);
+        if owner_driving || remote_occupied || entering_this {
+            return None;
+        }
+        let local_pos = game::coords(m, g).filter(|c| c.x.is_finite() && c.y.is_finite() && c.z.is_finite())?;
+        let local_d = Some(here_pos.distance(local_pos));
         let net_d = network_distance(view, *id, net, Some(here_pos));
+        // Check distance before native seat/attachment queries.
+        let _ = evictable_traffic_copy(false, false, true, false, local_d, net_d)?;
         let distance = evictable_traffic_copy(
             owner_driving,
-            remote_occupant_fresh(view, *id),
-            puppets::car_is_clear(m, g),
-            entering_car == Some(g),
-            Some(here_pos.distance(local_pos)),
+            remote_occupied,
+            car_clear_for_eviction(m, g),
+            entering_this,
+            local_d,
             net_d,
         )?;
         kinds.insert(*id, queue_kind(net, owner_driving, true, net_d));
         Some(crate::background_room::Candidate { id: *id, distance, parked: !net.is_traffic_vehicle() })
     }).collect();
-    let evict = crate::background_room::evictions(&waiting, &candidates, crate::background_room::MARGIN, ROOM_AT_ONCE);
+    let evict = crate::background_room::evictions(need, &candidates, crate::background_room::MARGIN, allowance);
     let (mut taken, mut freed, mut parked) = (Vec::new(), (0usize, 0usize), 0u64);
     for id in evict {
         let slot = o.by_id.get(&id).map(|l| l.slot);
@@ -1282,6 +1355,7 @@ fn make_moving_room(m: &Mod, view: &View, me: u32, player: Option<Guid>, here: O
     }
     drop(o);
     if !taken.is_empty() {
+        crate::background_room::record_evictions(&taken, now);
         crate::background_room::room_made(parked, taken.len() as u64 - parked);
         m.log(&format!("objects: {} copies ({parked} parked) taken away to make room for nearer moving cars", taken.len()));
     }
@@ -1396,8 +1470,9 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
                 total_traffic += total;
                 outer_traffic += outer;
             }
+            let hold_applies = qk.ambient && !remote_occupant_alive(view, *id);
             let held_or_away = local.is_some_and(|l| {
-                l.away || (matches!(l.slot, Slot::None) && l.room_until.is_some_and(|until| now < until))
+                l.away || room_hold_active(l.slot, l.room_until, now, hold_applies)
             });
             let waiting = qk.priority == 2 && net.owner != me && !continuing;
             if traffic_remote && !has_budget_slot && !held_or_away
@@ -1590,7 +1665,10 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
             }
         }
         let background = !manual(net) && net.street.is_none() && !owner_driving;
-        if matches!(l.slot, Slot::None) && l.room_until.is_some_and(|until| now < until) {
+        let hold_applies = background && !remote_occupant_alive(view, *id);
+        if !hold_applies {
+            l.room_until = None;
+        } else if room_hold_active(l.slot, l.room_until, now, hold_applies) {
             l.doing = "taken away to make room for a player's car";
             objects().by_id.insert(*id, l);
             continue;
@@ -1934,8 +2012,10 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
     if only.is_none() {
         crate::traffic_vehicles::note_recv_pass(traffic_wait_budget, traffic_wait_create, crate::direct_car::full());
         if crate::background_room::active() {
-            let waiting = here.map_or(0, |h| crate::background_room::waiting_distances(h, Instant::now()).len());
-            crate::background_room::note_pass(waiting, crate::direct_car::script_cars());
+            let now = Instant::now();
+            let waiting = crate::background_room::waiting_count(now);
+            let in_flight = crate::background_room::in_flight_count(now);
+            crate::background_room::note_pass(waiting, crate::background_room::script_cars_now(), in_flight);
         }
         crate::background_room::maybe_log(m, Instant::now());
     }
@@ -2152,8 +2232,9 @@ mod spawn_tests {
 
     #[test]
     fn traffic_eviction_protects_occupied_entering_near_and_unreadable_copies() {
-        // Safe distant copy returns its consistent network distance.
+        // Safe distant copy returns the nearer of local and network distance.
         assert_eq!(evictable_traffic_copy(false, false, true, false, Some(180.0), Some(175.0)), Some(175.0));
+        assert_eq!(evictable_traffic_copy(false, false, true, false, Some(25.0), Some(150.0)), Some(25.0));
         // Protected: owner driving, remote occupant in any seat, local occupant, entering.
         assert_eq!(evictable_traffic_copy(true, false, true, false, Some(180.0), Some(175.0)), None);
         assert_eq!(evictable_traffic_copy(false, true, true, false, Some(180.0), Some(175.0)), None);
@@ -2217,5 +2298,55 @@ mod spawn_tests {
         assert_eq!(send_interval(true, false, false, true, 0.0), Duration::from_secs(1));
         // Regular non-traffic car: 20 Hz.
         assert_eq!(send_interval(false, false, false, false, 12.0), SEND_EVERY);
+    }
+
+    #[test]
+    fn room_hold_exempts_non_background_and_boarded_copies() {
+        let now = Instant::now();
+        let until = Some(now + ROOM_HOLD);
+        let have = Slot::Have { guid: Guid::NONE, model: 1 };
+        // Background copy with no slot stays held until ROOM_HOLD expires.
+        assert!(room_hold_active(Slot::None, until, now, true));
+        assert!(!room_hold_active(Slot::None, until, now + ROOM_HOLD, true));
+        // Once a player boards, drives, or claims it (hold_applies=false), it is exempt immediately.
+        assert!(!room_hold_active(Slot::None, until, now, false));
+        // A copy that already has a slot is not held.
+        assert!(!room_hold_active(have, until, now, true));
+        assert!(!room_hold_active(Slot::None, None, now, true));
+    }
+
+    #[test]
+    fn remote_occupant_stays_protected_for_full_puppet_lifetime() {
+        let seated = PlayerState {
+            seat_parent: 42,
+            seat: 0,
+            flags: larp_net::flags::IN_VEHICLE,
+            ..Default::default()
+        };
+        assert!(remote_occupant_in(&seated, Duration::from_secs(1), 42));
+        assert!(remote_occupant_in(&seated, Duration::from_secs(5), 42));
+        assert!(remote_occupant_in(&seated, puppets::PLAYER_STALE_RETIRE, 42));
+        assert!(!remote_occupant_in(&seated, puppets::PLAYER_STALE_RETIRE + Duration::from_millis(1), 42));
+        assert!(!remote_occupant_in(&seated, Duration::from_secs(1), 43));
+        // Driver flag alone also protects.
+        let driver = PlayerState { seat_parent: 42, seat: larp_net::NO_SEAT, flags: larp_net::flags::DRIVER, ..Default::default() };
+        assert!(remote_occupant_in(&driver, Duration::from_secs(3), 42));
+        // On-foot player does not protect.
+        assert!(!remote_occupant_in(&PlayerState::default(), Duration::from_millis(10), 42));
+    }
+
+    #[test]
+    fn eviction_guard_fails_closed_on_seats_and_attachment() {
+        // Clear, all seats confirmed empty, confirmed unattached, no trailer.
+        assert!(eviction_guard_allows(true, Some(true), Some(false), Some(false)));
+        // Unread trailer check does not deadlock eviction (native unverified in-game).
+        assert!(eviction_guard_allows(true, Some(true), Some(false), None));
+        // Refuses local occupant, occupied or unreadable seats, attached or unreadable attachment, towing trailer.
+        assert!(!eviction_guard_allows(false, Some(true), Some(false), Some(false)));
+        assert!(!eviction_guard_allows(true, Some(false), Some(false), Some(false)));
+        assert!(!eviction_guard_allows(true, None, Some(false), Some(false)));
+        assert!(!eviction_guard_allows(true, Some(true), Some(true), Some(false)));
+        assert!(!eviction_guard_allows(true, Some(true), None, Some(false)));
+        assert!(!eviction_guard_allows(true, Some(true), Some(false), Some(true)));
     }
 }

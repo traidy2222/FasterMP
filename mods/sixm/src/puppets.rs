@@ -60,7 +60,7 @@ const EXTRAPOLATE: f64 = 0.4;
 /// Without a fresh state, stop updating an existing nearby replica before
 /// retiring it. A brief packet gap should not force another engine ped spawn.
 const STALE: Duration = Duration::from_secs(3);
-const PLAYER_STALE_RETIRE: Duration = Duration::from_secs(10);
+pub(crate) const PLAYER_STALE_RETIRE: Duration = Duration::from_secs(10);
 const PED_ABSENCE_GRACE: Duration = Duration::from_millis(300);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
