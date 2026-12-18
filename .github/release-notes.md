@@ -1,14 +1,14 @@
 # FasterMP 195
 
-Our biggest update yet: custom maps and models, server sounds, gestures, voice effects, new admin commands, a pile of scripting tools and about +7 fps online. 85+ pull requests from 13 people built it. **Servers need 195 too:** a server lets in only its own build, and games update themselves.
+Our biggest update yet: custom maps and models, server sounds, gestures, voice effects, new admin commands, a pile of scripting tools and about +7 fps online. 85+ pull requests from 13 people built it. **Servers should move to 195 too:** a server with `same_build` (the default) lets in only its own build, and games on an older build update themselves.
 
 ## 🗺️ Maps and custom models
 - **Map files:** a server places objects and hides stock parts, the same in every player's game.
 - **Whole maps:** up to 32,768 objects per resource (131,072 in a game). Only the ones near you are placed, so a big map stays fast. We tested 60,000 objects over 8.5 km.
 - **Your own models (experimental, off by default):** a resource can swap a stock part's shape for its own, live, with no restart.
 - **Server models:** a resource's own shapes show in every player's game.
-- **Parts of any size:** custom parts can have far more triangles than the stock part, and can be larger than its box.
-- **Steadier custom models:** safer loading and unloading, they work on any runner, and faces that don't fit are never stretched.
+- **Bigger parts:** a custom part can have more triangles than the stock part it replaces and reach outside its box, and large parts no longer vanish at the edge of the screen.
+- **Steadier custom models:** safer loading and unloading, and faces that don't fit are never stretched.
 
 ## 🔊 Sound and voice
 - **Server sounds:** servers stream their own sounds to players. Only FasterMP's own checks read them.
@@ -48,8 +48,8 @@ Our biggest update yet: custom maps and models, server sounds, gestures, voice e
 - **Discord:** a server can show its own name and words in players' Discord status.
 
 ## 🖥️ For server owners
-- **Linux server:** a signed Linux build, fetched by the updater.
-- **Docker image:** `ghcr.io/traidy2222/fastermp-server`, built for every release (from this one on).
+- **Linux server:** a signed Linux build is attached to the release when it builds, and the updater fetches it.
+- **Docker image:** `ghcr.io/traidy2222/fastermp-server`, built for each release from now on.
 - **IPv6:** `public` takes an IPv6 address in brackets.
 - **Safer under load:** one address starts at most 16 handshakes at once, and a full table still lets new players in.
 - `--check-config` reads `bind` as the start does.
