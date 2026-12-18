@@ -47,6 +47,10 @@ pub const GRAPPLE: u32 = 524288;
 /// ([`crate::streams`]), on top of [`STREAM_FILES`]. Without it a game is not offered them.
 /// Servers accept it; a game withholds it until it plays them.
 pub const STREAM_SOUNDS: u32 = 2097152;
+/// A game that takes a resource's client files up to [`crate::proto::MAX_BUNDLE`]. Without it a
+/// game gets the resource's legacy files ([`crate::server::Server::start_resource_with_legacy`]),
+/// within the limits games had before: [`crate::proto::LEGACY_BUNDLE`].
+pub const BIG_BUNDLES: u32 = 1 << 27;
 /// Private invitations and responses for two players on foot.
 pub const GESTURES: u32 = 1 << 22;
 /// Wait for both players to line up before starting the gesture.
@@ -70,9 +74,9 @@ pub fn local_population_owner(at: [f32; 3], sources: impl Iterator<Item = (u32, 
 // Reserve the message bits without enabling them in either handshake.
 pub const PATROL_RETURN: u32 = 65536;
 pub const EMERGENCY_VEHICLES: u32 = 262144;
-const ENABLED: u32 = SHOVE | COMPACT_POSE | COMPACT_STATE | SHARED_WANTED | CAR_LOOKS | LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | RADIO2_VOICE | EMPTY_WORLD | STREAM_FILES | STATION_AUDIO | PHONE_HELD | LOCAL_POPULATION | GRAPPLE | STREAM_SOUNDS | GESTURES | GESTURE_READY; // MAP stays off
+const ENABLED: u32 = SHOVE | COMPACT_POSE | COMPACT_STATE | SHARED_WANTED | CAR_LOOKS | LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | RADIO2_VOICE | EMPTY_WORLD | STREAM_FILES | STATION_AUDIO | PHONE_HELD | LOCAL_POPULATION | GRAPPLE | STREAM_SOUNDS | GESTURES | GESTURE_READY | BIG_BUNDLES; // MAP stays off
 /// Every feature, MAP too. A new one goes here as well.
-const FEATURES: [u32; 21] = [MAP, SHOVE, COMPACT_POSE, COMPACT_STATE, SHARED_WANTED, CAR_LOOKS, LARGE_LOOKS, COMPACT_VOICE, RADIO_VOICE, RADIO2_VOICE, EMPTY_WORLD, STREAM_FILES, STATION_AUDIO, PHONE_HELD, LOCAL_POPULATION, PATROL_RETURN, EMERGENCY_VEHICLES, GRAPPLE, STREAM_SOUNDS, GESTURES, GESTURE_READY];
+const FEATURES: [u32; 22] = [BIG_BUNDLES, MAP, SHOVE, COMPACT_POSE, COMPACT_STATE, SHARED_WANTED, CAR_LOOKS, LARGE_LOOKS, COMPACT_VOICE, RADIO_VOICE, RADIO2_VOICE, EMPTY_WORLD, STREAM_FILES, STATION_AUDIO, PHONE_HELD, LOCAL_POPULATION, PATROL_RETURN, EMERGENCY_VEHICLES, GRAPPLE, STREAM_SOUNDS, GESTURES, GESTURE_READY];
 
 /// The Police category also contains story characters. Only the dispatch
 /// models in the bundled list can be linked to parked patrol cars.
@@ -213,7 +217,7 @@ mod tests {
         assert_eq!(negotiate(0, Some(MAP)), None);
         assert_eq!(negotiate(MAP, Some(2)), None);
         assert_eq!(negotiate(MAP, Some(u32::MAX)), Some(MAP));
-        assert_eq!(offer(), Some(SHOVE | COMPACT_POSE | COMPACT_STATE | SHARED_WANTED | CAR_LOOKS | LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | RADIO2_VOICE | EMPTY_WORLD | STREAM_FILES | STATION_AUDIO | PHONE_HELD | LOCAL_POPULATION | GRAPPLE | STREAM_SOUNDS | GESTURES | GESTURE_READY));
+        assert_eq!(offer(), Some(SHOVE | COMPACT_POSE | COMPACT_STATE | SHARED_WANTED | CAR_LOOKS | LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | RADIO2_VOICE | EMPTY_WORLD | STREAM_FILES | STATION_AUDIO | PHONE_HELD | LOCAL_POPULATION | GRAPPLE | STREAM_SOUNDS | GESTURES | GESTURE_READY | BIG_BUNDLES));
         assert_eq!(negotiate(ENABLED & !GRAPPLE, offer()), offer_without(GRAPPLE));
         assert_eq!(accepted(Some(GRAPPLE)), Some(GRAPPLE));
         let old = COMPACT_POSE | COMPACT_STATE;
@@ -246,7 +250,7 @@ mod tests {
         // answer has no car looks, so the new client sees it was not agreed.
         assert_eq!(offer().unwrap() & before, before);
         assert_eq!(offer_without(0), offer());
-        assert_eq!(offer_without(CAR_LOOKS), Some(before | SHARED_WANTED | SHOVE | LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | RADIO2_VOICE | EMPTY_WORLD | STREAM_FILES | STATION_AUDIO | PHONE_HELD | LOCAL_POPULATION | GRAPPLE | STREAM_SOUNDS | GESTURES | GESTURE_READY));
+        assert_eq!(offer_without(CAR_LOOKS), Some(before | SHARED_WANTED | SHOVE | LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | RADIO2_VOICE | EMPTY_WORLD | STREAM_FILES | STATION_AUDIO | PHONE_HELD | LOCAL_POPULATION | GRAPPLE | STREAM_SOUNDS | GESTURES | GESTURE_READY | BIG_BUNDLES));
     }
     #[test]
     fn response_links_are_reserved_until_both_ends_can_use_them() {

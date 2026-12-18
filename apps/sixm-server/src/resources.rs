@@ -569,6 +569,36 @@ fn bounded_file(resource: &Path, path: &str, remaining: usize, limit: &str) -> R
     Ok(bytes)
 }
 
+/// For games before [`larp_net::world::BIG_BUNDLES`]: the bundle within the limits they had
+/// ([`larp_net::proto::LEGACY_BUNDLE`], model files 2 MiB), or `None` when it is within them
+/// already. Model files go first, then map files: scripts and pages always stay, as they always
+/// fit ([`client_bundle`] keeps them within the old limit).
+fn legacy_bundle(bundle: &Bundle, manifest: &Manifest) -> Option<Bundle> {
+    const OLD_MODEL_BYTES: usize = 2 * 1024 * 1024;
+    let models: usize = manifest.models.iter().filter_map(|p| bundle.files.get(p)).map(String::len).sum();
+    if bundle.size() <= larp_net::proto::LEGACY_BUNDLE && models <= OLD_MODEL_BYTES && manifest.models.len() <= 8 {
+        return None;
+    }
+    let mut files = bundle.files.clone();
+    let mut kept = sixm_script::content::Declared { maps: manifest.maps.clone(), models: Vec::new() };
+    for p in &manifest.models {
+        files.remove(p);
+    }
+    let size = |f: &BTreeMap<String, String>| f.iter().map(|(p, t)| p.len() + t.len()).sum::<usize>();
+    if size(&files) > larp_net::proto::LEGACY_BUNDLE {
+        for p in &manifest.maps {
+            files.remove(p);
+        }
+        kept.maps.clear();
+    }
+    files.remove(sixm_script::content::INDEX);
+    if let Some(index) = kept.index() {
+        files.insert(sixm_script::content::INDEX.into(), index);
+    }
+    let legacy = Bundle::new(&bundle.name, bundle.scripts.clone(), files);
+    (legacy.size() <= larp_net::proto::LEGACY_BUNDLE).then_some(legacy)
+}
+
 fn client_bundle(
     name: &str,
     dir: &Path,
@@ -634,7 +664,17 @@ fn client_bundle(
     if let Some(index) = content.index() {
         files.insert(sixm_script::content::INDEX.into(), index);
     }
+    let content: usize = manifest.maps.iter().chain(&manifest.models).filter_map(|p| files.get(p)).map(|t| t.len()).sum();
     let bundle = Bundle::new(name, manifest.client_scripts.clone(), files);
+    // Scripts, pages and the rest stay within what every game takes: only maps and models may
+    // need games with larger bundles (older ones get the rest without them, `legacy_bundle`).
+    if bundle.size() - content > larp_net::proto::LEGACY_BUNDLE {
+        return Err(format!(
+            "its client files other than maps and models come to {} KiB, more than {} KiB",
+            (bundle.size() - content) / 1024,
+            larp_net::proto::LEGACY_BUNDLE / 1024
+        ));
+    }
     if bundle.size() > larp_net::proto::MAX_BUNDLE {
         return Err(format!(
             "its client files come to {} KiB, more than {} KiB",
@@ -1304,7 +1344,8 @@ impl Host {
             store.publish(publication)?;
             if name == VOICE_RESOURCE { self.handle.set_voice_policy(voice); }
             if has_client {
-                self.handle.start_resource(bundle);
+                let legacy = legacy_bundle(&bundle, &manifest);
+                self.handle.start_resource_with_legacy(bundle, legacy);
             }
             Ok(Running {
                 db,

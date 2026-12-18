@@ -29,7 +29,7 @@ An object's zone follows its owner. The server tracks ownership; a client simula
 | Scope | Bound at this revision |
 | --- | --- |
 | Hello / ordinary reliable body | 4 KiB / 1 MiB |
-| Resource file paths plus text, per bundle | 24 MiB |
+| Resource file paths plus text, per bundle | 24 MiB; 6 MiB without maps and models. A game without `BIG_BUNDLES` (bit 27) gets a legacy bundle within 6 MiB, without models (then maps) |
 | Inline bundle threshold / separate bundle message ceiling | 768 KiB / 48 MiB |
 | Pose / voice payload constants (`MAX_POSE`, `MAX_VOICE`) | 1,100 / 400 bytes |
 | Vehicle appearance parts | 64 |

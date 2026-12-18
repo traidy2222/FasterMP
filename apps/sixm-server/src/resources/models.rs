@@ -202,4 +202,27 @@ mod tests {
         assert!(super::super::client_bundle("demo", &dir, &m, None, &Default::default()).unwrap_err().contains("reserved"));
         std::fs::remove_dir_all(dir).unwrap();
     }
+
+    #[test]
+    fn older_games_get_the_bundle_without_models_past_their_limit() {
+        let dir = std::env::temp_dir().join(format!("sixm-legacy-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(dir.join("models")).unwrap();
+        std::fs::write(dir.join("client.luau"), "print(1)").unwrap();
+        // A small model: everyone gets the same files.
+        std::fs::write(dir.join("models/small.model.json"), data()).unwrap();
+        let m = Manifest { models: vec!["models/small.model.json".into()], client_scripts: vec!["client.luau".into()], ..Default::default() };
+        let bundle = super::super::client_bundle("demo", &dir, &m, None, &Default::default()).unwrap();
+        assert!(super::super::legacy_bundle(&bundle, &m).is_none());
+        // Past 2 MiB of models: older games get the script and no models.
+        let big = format!("{}{}", data(), " ".repeat(2_200_000));
+        assert!(big.len() > 2 * 1024 * 1024);
+        std::fs::write(dir.join("models/small.model.json"), &big).unwrap();
+        let bundle = super::super::client_bundle("demo", &dir, &m, None, &Default::default()).unwrap();
+        let legacy = super::super::legacy_bundle(&bundle, &m).expect("a legacy bundle");
+        assert!(legacy.files.contains_key("client.luau") && !legacy.files.contains_key("models/small.model.json"));
+        assert!(legacy.is_whole() && legacy.hash != bundle.hash && legacy.size() <= larp_net::proto::LEGACY_BUNDLE);
+        assert!(sixm_script::content::declared(&legacy.files).map_or(true, |(maps, models)| maps.is_empty() && models.is_empty()));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

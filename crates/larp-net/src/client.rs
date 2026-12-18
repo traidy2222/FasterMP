@@ -625,6 +625,12 @@ impl Client {
         Self::connect_by(addr, name, identity, None, (Some(true), true, None, false, false, crate::world::CAR_LOOKS), Ways::usual(), None)
     }
 
+    /// A game from before [`crate::world::BIG_BUNDLES`].
+    #[cfg(test)]
+    pub(crate) fn connect_without_big_bundles(addr: &str, name: &str, identity: Identity) -> Result<Client, Error> {
+        Self::connect_by(addr, name, identity, None, (Some(true), true, None, false, false, crate::world::BIG_BUNDLES), Ways::usual(), None)
+    }
+
     /// A game from before [`crate::world::PHONE_HELD`].
     #[cfg(test)]
     pub(crate) fn connect_without_phone(addr: &str, name: &str, identity: Identity) -> Result<Client, Error> {

@@ -792,6 +792,9 @@ struct Hub {
     fluxer: Option<Arc<FluxerOptions>>,
     /// The resources players run: their client bundles, by name.
     resources: BTreeMap<String, Bundle>,
+    /// For games without [`crate::world::BIG_BUNDLES`]: the files of a resource whose own are
+    /// past [`crate::proto::LEGACY_BUNDLE`], within it.
+    legacy: BTreeMap<String, Bundle>,
     streams: Arc<crate::streams::Store>,
     voice_policy: Option<VoicePolicy>,
     scripts: Option<Arc<dyn Scripts>>,
@@ -2173,16 +2176,38 @@ impl Handle {
     /// Players run `bundle` from now (a new resource, or new files for one
     /// they run): everyone in is told at once.
     pub fn start_resource(&self, bundle: Bundle) {
-        let resource = bundle.reference();
-        let same = hub(&self.hub).resources.insert(bundle.name.clone(), bundle).is_some_and(|old| old.hash == resource.hash);
-        if !same {
-            broadcast(&self.hub, 0, &ServerMsg::Started { resource });
+        self.start_resource_with_legacy(bundle, None);
+    }
+
+    /// As [`Server::start_resource`]; games without [`crate::world::BIG_BUNDLES`] run `legacy`
+    /// instead when there is one (it must be within [`crate::proto::LEGACY_BUNDLE`]).
+    pub fn start_resource_with_legacy(&self, bundle: Bundle, legacy: Option<Bundle>) {
+        let legacy = legacy.filter(|l| l.name == bundle.name && l.size() <= crate::proto::LEGACY_BUNDLE);
+        let name = bundle.name.clone();
+        let mut h = hub(&self.hub);
+        let before = [h.resources.get(&name).map(|b| b.hash.clone()), h.legacy.get(&name).map(|b| b.hash.clone())];
+        h.resources.insert(name.clone(), bundle);
+        match legacy {
+            Some(l) => h.legacy.insert(name.clone(), l),
+            None => h.legacy.remove(&name),
+        };
+        for p in h.peers.values() {
+            let big = p.mod_bits & crate::world::BIG_BUNDLES != 0;
+            let Some(b) = bundle_for(&h, &name, p.mod_bits) else { continue };
+            let old = if big { before[0].clone() } else { before[1].clone().or_else(|| before[0].clone()) };
+            if old.as_deref() != Some(b.hash.as_str()) {
+                let _ = p.tx.send(ServerMsg::Started { resource: b.reference() });
+            }
         }
     }
 
     /// Players stop resource `name`.
     pub fn stop_resource(&self, name: &str) {
-        if hub(&self.hub).resources.remove(name).is_some() {
+        let mut h = hub(&self.hub);
+        h.legacy.remove(name);
+        let gone = h.resources.remove(name).is_some();
+        drop(h);
+        if gone {
             broadcast(&self.hub, 0, &ServerMsg::Stopped { name: name.to_owned() });
         }
     }
@@ -2195,6 +2220,16 @@ impl Handle {
     pub fn resources(&self) -> Vec<ResourceRef> {
         hub(&self.hub).resources.values().map(Bundle::reference).collect()
     }
+}
+
+/// The files of resource `name` a game with feature bits `bits` runs.
+fn bundle_for<'a>(h: &'a Hub, name: &str, bits: u32) -> Option<&'a Bundle> {
+    if bits & crate::world::BIG_BUNDLES == 0
+        && let Some(l) = h.legacy.get(name)
+    {
+        return Some(l);
+    }
+    h.resources.get(name)
 }
 
 /// Starts serving on the current Tokio runtime; `log` gets a line per event.
@@ -2253,6 +2288,7 @@ pub async fn start_with_rules(options: ServerOptions, file: Option<std::path::Pa
         character_names,
         fluxer: options.fluxer.clone().map(Arc::new),
         resources: BTreeMap::new(),
+        legacy: BTreeMap::new(),
         held: options.held,
         console: options.console,
         discord: options.discord,
@@ -3949,9 +3985,9 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
         .ok_or("there is no zone left to start you in")?;
         let others: Vec<PlayerInfo> = h.peers.values().filter(|p| p.announced && p.info.key != key && p.zone == zone).map(|p| p.info.clone()).collect();
         let count = others.len() + 1;
-        let resources = h.resources.values().map(Bundle::reference).collect::<Vec<_>>();
-        let has_chat = resources.iter().any(|r| r.name == "chat");
         let bits = welcome_bits(mod_v1, h.wanted, h.compact_voice);
+        let resources = h.resources.keys().filter_map(|n| bundle_for(&h, n, bits.unwrap_or(0))).map(Bundle::reference).collect::<Vec<_>>();
+        let has_chat = resources.iter().any(|r| r.name == "chat");
         let console = h.console.bits(console_admin);
         let mut welcome = ServerMsg::Welcome {
             console: Some(console),
@@ -4245,7 +4281,8 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                         // player. Not just once: a resource stopped while it was
                         // on its way is dropped by the game, which asks again
                         // when it starts.
-                        let hash = hub(&shared).resources.get(&name).map(|b| b.hash.clone());
+                        let bits = hub(&shared).peers.get(&id).map_or(0, |p| p.mod_bits);
+                        let hash = bundle_for(&hub(&shared), &name, bits).map(|b| b.hash.clone());
                         if let Some(hash) = hash {
                             let times = match answered.get(&name) {
                                 Some((had, times)) if *had == hash => *times,
@@ -4254,7 +4291,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                             if times >= MAX_SAME_RESOURCE { continue; }
                             answered.insert(name.clone(), (hash, times + 1));
                         }
-                        let size = hub(&shared).resources.get(&name).map(Bundle::size);
+                        let size = bundle_for(&hub(&shared), &name, bits).map(Bundle::size);
                         if size.is_some_and(|s| s > crate::proto::MAX_INLINE_BUNDLE) {
                             // A game asks for each once; the rest is not answered.
                             if Arc::strong_count(&big_waiting) <= 32 {
@@ -4262,7 +4299,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                                 tokio::spawn(async move {
                                     let _waiting = waiting;
                                     let Ok(_turn) = turn.acquire().await else { return };
-                                    let Some(bundle) = hub(&shared).resources.get(&name).cloned() else { return };
+                                    let Some(bundle) = bundle_for(&hub(&shared), &name, bits).cloned() else { return };
                                     if let Ok(mut send) = conn.open_uni().await {
                                         // After what is said and done.
                                         let _ = send.set_priority(-1);
@@ -4275,7 +4312,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                             }
                             continue;
                         }
-                        let bundle = hub(&shared).resources.get(&name).cloned();
+                        let bundle = bundle_for(&hub(&shared), &name, bits).cloned();
                         match bundle {
                             Some(bundle) => {
                                 send_to(&shared, id, ServerMsg::Bundle { bundle });
@@ -4962,7 +4999,7 @@ fn a_server_without_wanted_levels_leaves_shared_wanted_out() {
     let all = offer();
     assert_eq!(welcome_bits(all, true, true), all);
     assert_ne!(welcome_bits(all, true, true).unwrap() & SHARED_WANTED, 0);
-    assert_eq!(welcome_bits(all, false, true), Some(SHOVE | COMPACT_POSE | COMPACT_STATE | CAR_LOOKS | crate::world::LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | crate::world::RADIO2_VOICE | crate::world::EMPTY_WORLD | crate::world::STREAM_FILES | crate::world::STATION_AUDIO | crate::world::PHONE_HELD | crate::world::LOCAL_POPULATION | crate::world::GRAPPLE | crate::world::STREAM_SOUNDS | crate::world::GESTURES | crate::world::GESTURE_READY));
+    assert_eq!(welcome_bits(all, false, true), Some(SHOVE | COMPACT_POSE | COMPACT_STATE | CAR_LOOKS | crate::world::LARGE_LOOKS | COMPACT_VOICE | RADIO_VOICE | crate::world::RADIO2_VOICE | crate::world::EMPTY_WORLD | crate::world::STREAM_FILES | crate::world::STATION_AUDIO | crate::world::PHONE_HELD | crate::world::LOCAL_POPULATION | crate::world::GRAPPLE | crate::world::STREAM_SOUNDS | crate::world::GESTURES | crate::world::GESTURE_READY | crate::world::BIG_BUNDLES));
     assert_eq!(welcome_bits(Some(SHARED_WANTED), true, true), Some(SHARED_WANTED));
     assert_eq!(welcome_bits(Some(SHARED_WANTED), false, true), None, "nothing left: as an old server");
     assert_eq!(welcome_bits(None, true, true), None);

@@ -163,8 +163,8 @@ struct State {
     active: Option<Arc<dyn Live>>,
     /// Whether `active` holds the server's models rather than the player's own.
     from_server: bool,
-    /// The models each running resource of the server sent, checked.
-    served: Vec<(String, Vec<(format::Part, Stock)>)>,
+    /// The models each running resource of the server sent, checked, with their plans.
+    served: Vec<(String, Vec<Served>)>,
     /// The player's switch for the server's models (`models server off`).
     server_off: bool,
     /// The loader wouldn't take the server's models (the hook isn't in): not tried again every
@@ -180,6 +180,81 @@ static STATE: Mutex<State> = Mutex::new(State {
     server_off: false,
     stuck: false,
 });
+/// A part the server sent, its stock part, and its plan (made off the game's thread).
+type Served = (format::Part, Stock, Result<grow::Plan, &'static str>);
+
+/// Resources' models read and planned by a worker, for the tick to take up: owner, the ask's
+/// number, the parts, what to log.
+type Ready = (String, u64, Vec<Served>, Vec<String>);
+static READY: Mutex<Vec<Ready>> = Mutex::new(Vec::new());
+/// The latest ask (a start or a stop) per resource: a worker's result for an older one is dropped.
+static ASKS: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
+static NEXT_ASK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+/// The workers still reading: joined before the mod goes.
+static WORKERS: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(Vec::new());
+
+fn ask(owner: Option<&str>) -> u64 {
+    let n = NEXT_ASK.fetch_add(1, AcqRel);
+    let mut asks = ASKS.lock().unwrap_or_else(|e| e.into_inner());
+    match owner {
+        Some(o) => {
+            asks.retain(|(a, _)| a != o);
+            asks.push((o.to_owned(), n));
+        }
+        // Every resource: the player left.
+        None => asks.iter_mut().for_each(|(_, a)| *a = n),
+    }
+    n
+}
+
+fn current(owner: &str, n: u64) -> bool {
+    ASKS.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(o, a)| o == owner && *a == n)
+}
+
+/// What a resource's model files come to: parts with their plans, and what to log.
+fn read_served(owner: &str, files: &[(String, String)]) -> (Vec<Served>, Vec<String>) {
+    let (mut parts, mut said) = (Vec::new(), Vec::new());
+    for (path, text) in files {
+        match sent(text) {
+            Ok(p) if parts.len() + p.len() <= MAX_PARTS => {
+                parts.extend(p.into_iter().map(|(part, stock)| {
+                    let plan = grow::plan(&part);
+                    (part, stock, plan)
+                }));
+            }
+            Ok(_) => said.push(format!("models: [{owner}] {path}: more than {MAX_PARTS} parts in all, left out")),
+            Err(e) => said.push(format!("models: [{owner}] {path}: {e}")),
+        }
+    }
+    (parts, said)
+}
+
+/// The tick takes up what the workers read.
+fn take_ready(m: &larp_mod_api::Mod, s: &mut State) {
+    let ready = std::mem::take(&mut *READY.lock().unwrap_or_else(|e| e.into_inner()));
+    for (owner, n, parts, said) in ready {
+        if !current(&owner, n) {
+            continue;
+        }
+        for l in said {
+            m.log(&l);
+        }
+        let had = s.served.iter().any(|(o, _)| *o == owner);
+        s.served.retain(|(o, _)| *o != owner);
+        if parts.is_empty() && !had {
+            continue;
+        }
+        if !parts.is_empty() {
+            m.log(&format!("models: [{owner}] {} part(s) from the server", parts.len()));
+            s.served.push((owner, parts));
+        }
+        // Even when it can't be used now (mid mode switch, say): taken up on a later tick.
+        s.stuck = false;
+        DIRTY.store(true, Release);
+    }
+    WORKERS.lock().unwrap_or_else(|e| e.into_inner()).retain(|h| !h.is_finished());
+}
+
 static UNLOADING: AtomicBool = AtomicBool::new(false);
 static BUSY: AtomicBool = AtomicBool::new(false);
 fn allowed(m: &larp_mod_api::Mod) -> bool {
@@ -322,6 +397,7 @@ pub(super) fn tick(m: &larp_mod_api::Mod) {
         return;
     }
     let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    take_ready(m, &mut s);
     if WOKEN.swap(false, AcqRel) {
         s.stuck = false;
     }
@@ -366,6 +442,14 @@ pub(super) fn stop() {
     UNLOADING.store(true, Release);
     // No search thread may run in this DLL after it is gone: joined, or the DLL is pinned.
     hook::join_search();
+    // Nor a worker reading a resource's models (it ends on its own, soon).
+    for h in std::mem::take(&mut *WORKERS.lock().unwrap_or_else(|e| e.into_inner())) {
+        if let Err(h) = hook::join_within(h, std::time::Duration::from_secs(2))
+            && !hook::pin_this_dll()
+        {
+            let _ = h.join();
+        }
+    }
     let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
     // Calling stop directly consumes the page even on timeout. First detach
     // using the retryable API: the only failure for an active page is a drain
@@ -522,13 +606,13 @@ fn refresh(m: &larp_mod_api::Mod, s: &mut State) -> bool {
     let mut lazy = swaps::Lazy::default();
     let mut taken = Vec::new();
     for (owner, parts) in &s.served {
-        for (p, st) in parts {
+        for (p, st, plan) in parts {
             if taken.contains(&st.target.vertices) {
                 m.log(&format!("models: [{owner}] a stock part another resource already changes, skipped"));
                 continue;
             }
             taken.push(st.target.vertices);
-            if let Err(e) = lazy.add(p, *st) {
+            if let Err(e) = lazy.add_planned(p, *st, plan.clone()) {
                 m.log(&format!("models: [{owner}] {e}"));
             }
         }
@@ -553,38 +637,33 @@ fn refresh(m: &larp_mod_api::Mod, s: &mut State) -> bool {
 
 /// A resource started: take its declared model files (path, text), if any. At most
 /// `MAX_PARTS` parts per resource; a file that would pass that is left out whole.
+/// Read and planned by a worker thread, never on the game's: a large model takes a while. The
+/// tick takes the result up ([`take_ready`]) unless the resource changed or stopped meanwhile.
 pub(crate) fn serve(m: &larp_mod_api::Mod, owner: &str, files: &[(&String, &String)]) {
-    let mut parts = Vec::new();
-    for (path, text) in files {
-        match sent(text) {
-            Ok(p) if parts.len() + p.len() <= MAX_PARTS => parts.extend(p),
-            Ok(_) => m.log(&format!("models: [{owner}] {path}: more than {MAX_PARTS} parts in all, left out")),
-            Err(e) => m.log(&format!("models: [{owner}] {path}: {e}")),
-        }
-    }
     if UNLOADING.load(Acquire) {
         return;
     }
-    let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    let had = s.served.iter().any(|(o, _)| o == owner);
-    s.served.retain(|(o, _)| o != owner);
-    if parts.is_empty() && !had {
-        return;
-    }
-    if !parts.is_empty() {
-        m.log(&format!("models: [{owner}] {} part(s) from the server", parts.len()));
-        s.served.push((owner.to_owned(), parts));
-    }
-    // Even when it can't be used now (mid mode switch, say): the tick takes it up later.
-    s.stuck = false;
-    BUSY.store(true, Release);
-    if !refresh(m, &mut s) {
-        DIRTY.store(true, Release);
+    let n = ask(Some(owner));
+    let owner = owner.to_owned();
+    let files: Vec<(String, String)> = files.iter().map(|(p, t)| ((*p).clone(), (*t).clone())).collect();
+    let work = move || {
+        let (parts, said) = read_served(&owner, &files);
+        if UNLOADING.load(Acquire) {
+            return;
+        }
+        READY.lock().unwrap_or_else(|e| e.into_inner()).push((owner, n, parts, said));
+        BUSY.store(true, Release);
+    };
+    match std::thread::Builder::new().name("sixm-models".into()).spawn(work) {
+        Ok(h) => WORKERS.lock().unwrap_or_else(|e| e.into_inner()).push(h),
+        Err(_) => m.log("models: the server's models can't be read now (no thread)"),
     }
 }
 
 /// A resource stopped (`None`: the player left the server): its models are no longer used.
 pub(crate) fn release(owner: Option<&str>) {
+    // Anything still being read for it is dropped when it's ready.
+    ask(owner);
     let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let before = s.served.len();
     s.served.retain(|(o, _)| owner.is_some_and(|w| w != o));

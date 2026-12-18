@@ -351,11 +351,14 @@ pub(super) struct Lazy {
 }
 impl Lazy {
     pub(super) fn add(&mut self, p: &Part, s: Stock) -> R<()> {
+        self.add_planned(p, s, grow::plan(p))
+    }
+    /// As [`Lazy::add`], with the part's plan made beforehand (off the game's thread).
+    pub(super) fn add_planned(&mut self, p: &Part, s: Stock, plan: R<grow::Plan>) -> R<()> {
         if p.target != s.target {
             return Err("target changed");
         }
         // A part over what a grown part can hold is over any stock part too: said, not kept.
-        let plan = grow::plan(p);
         if let Err(e @ ("too many clusters for one part (at most 2048)" | "part too big: at most about 65,000 corners and triangles")) = plan {
             return Err(e);
         }

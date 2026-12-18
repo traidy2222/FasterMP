@@ -498,7 +498,7 @@ pub(super) fn join_search() {
 }
 
 /// Joins the thread if it ends within `limit`; otherwise hands it back, still running.
-fn join_within(h: std::thread::JoinHandle<()>, limit: std::time::Duration) -> Result<(), std::thread::JoinHandle<()>> {
+pub(super) fn join_within(h: std::thread::JoinHandle<()>, limit: std::time::Duration) -> Result<(), std::thread::JoinHandle<()>> {
     let start = std::time::Instant::now();
     while !h.is_finished() {
         if start.elapsed() >= limit {
@@ -512,10 +512,10 @@ fn join_within(h: std::thread::JoinHandle<()>, limit: std::time::Duration) -> Re
 
 /// Keeps this copy of the DLL loaded until the process ends.
 #[cfg(not(windows))]
-fn pin_this_dll() -> bool { false }
+pub(super) fn pin_this_dll() -> bool { false }
 /// Keeps this copy of the DLL loaded until the process ends.
 #[cfg(windows)]
-fn pin_this_dll() -> bool {
+pub(super) fn pin_this_dll() -> bool {
     use windows_sys::Win32::System::LibraryLoader as ll;
     fn here() {}
     let mut module = std::ptr::null_mut();
