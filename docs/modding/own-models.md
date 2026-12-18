@@ -162,13 +162,15 @@ add). Start the resource: the server puts the model on a donor and every player 
 - The model's origin becomes the bottom centre of its shape, so `--place` stands it on the
   ground when Z is the ground's height there (`mod pos` where you stand, less about 1 m).
   `--keep-origin` keeps the file's own.
-- Polygons become triangles. Normals the file lacks are worked out from the faces; edges sharper
+- Polygons become triangles, concave ones too; one that crosses itself is left out and the tool
+  says which lines. Normals the file lacks are worked out from the faces; edges sharper
   than 60 degrees stay sharp. `--flip` reverses every face if the prop shows inside out.
 - A shape over what one part holds (65,535 corners or triangles) is simplified until it fits,
   and the tool says so. Keep the source lighter for a better result.
 - `--name` sets the model's name (default: the file's name, in `a-z`, `0-9` and `_`).
-  `--not-solid` places it for people to walk through; `--distance` sets how far it shows
-  from (default 150 m).
+  `--not-solid` places it for people to walk through, `--distance` sets how far it shows from
+  (default 150 m), and `--replace` writes over this model's own files from an earlier run (it
+  never does without).
 
 ### On a donor you pick
 

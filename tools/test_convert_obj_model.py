@@ -80,6 +80,29 @@ class Convert(unittest.TestCase):
         self.assertLessEqual(len(part["faces"]), 65_535)
         self.assertLessEqual(len(part["corners"]), 65_535)
 
+    def test_concave_and_crossing_polygons(self):
+        def area(part):
+            c = part["corners"]
+            total = 0
+            for f in part["faces"]:
+                a, b, d = (c[i][:3] for i in f)
+                u, v = [b[k] - a[k] for k in range(3)], [d[k] - a[k] for k in range(3)]
+                x = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]]
+                total += sum(t * t for t in x) ** 0.5 / 2
+            return total
+        # A U (area 5): a fan from its first corner would cover the notch.
+        u = "\n".join(f"v {x} {y} 0" for x, y in ((0, 0), (3, 0), (3, 2), (2, 2), (2, 1), (1, 1), (1, 2), (0, 2)))
+        text, report = convert(u + "\nf 1 2 3 4 5 6 7 8\n", "u", up="z", keep_origin=True)
+        self.assertAlmostEqual(area(load(text)), 5, places=4)
+        self.assertEqual((report["faces"], report["dropped_polygons"]), (6, 0))
+        # Corners on a straight edge: still cut, the area kept.
+        line = "v 0 0 0\nv 1 0 0\nv 2 0 0\nv 2 1 0\nv 1 1 0\nv 1 2 0\nv 0 2 0\nf 1 2 3 4 5 6 7\n"
+        self.assertAlmostEqual(area(load(convert(line, "l", up="z", keep_origin=True)[0])), 3, places=4)
+        # A bow tie crosses itself: left out and counted, the rest kept.
+        bow = "v 0 0 0\nv 1 1 0\nv 1 0 0\nv 0 1 0\nv 5 0 0\nv 6 0 0\nv 5 1 0\nf 1 2 3 4\nf 5 6 7\n"
+        text, report = convert(bow, "b", up="z", keep_origin=True)
+        self.assertEqual((report["faces"], report["dropped_polygons"], report["first_dropped_lines"]), (1, 1, [8]))
+
     def test_refusals(self):
         for bad, why in (("v 0 0 0\nf 1 2 3\n", "missing position"), ("v 0 0 0\n", "no faces"),
                          ("v 0 0 0\nv 1 1 1\nv 2 2 2\nf 1 2 3\n", "no area"), ("v a b c\n", "can't read")):
@@ -101,9 +124,29 @@ class Convert(unittest.TestCase):
                                      "solid": True, "frozen": True, "distance": 150})
             self.assertEqual(json.loads((res / "models" / "my_chair.model.json").read_text())["name"], "my_chair")
             self.assertEqual(main([str(src), str(res), "--place", "1,2"]), 1)
-            self.assertEqual(main([str(src), str(res), "--place", "-10,-20.5,3", "--heading", "-90"]), 0)
+            self.assertEqual(main([str(src), str(res), "--place", "-10,-20.5,3", "--heading", "-90", "--replace"]), 0)
             entry = json.loads((res / "maps" / "my_chair.map.json").read_text())["objects"][0]
             self.assertEqual((entry["pos"], entry["rotation"]), ([-10, -20.5, 3], [0, 0, -90]))
+
+    def test_place_rules_and_no_overwrite(self):
+        with tempfile.TemporaryDirectory() as d:
+            src, res = Path(d) / "box.obj", Path(d) / "res"
+            src.write_text(BOX)
+            # What the server refuses is refused before anything is written.
+            for bad in (["--place", "200000,0,0"], ["--place", "1,2,nan"], ["--place", "1,2,3", "--heading", "400"],
+                        ["--place", "1,2,3", "--heading", "nan"], ["--place", "1,2,3", "--distance", "0"]):
+                self.assertEqual(main([str(src), str(res), *bad]), 1, bad)
+                self.assertFalse(res.exists(), bad)
+            self.assertEqual(main([str(src), str(res), "--place", "1,2,3"]), 0)
+            model = res / "models" / "box.model.json"
+            model.write_text("hand edited")
+            # A second run never writes over the model or the map unless asked.
+            self.assertEqual(main([str(src), str(res), "--place", "4,5,6"]), 1)
+            self.assertEqual(model.read_text(), "hand edited")
+            self.assertEqual(main([str(src), str(res), "--place", "4,5,6", "--replace"]), 0)
+            self.assertEqual(json.loads(model.read_text())["name"], "box")
+            self.assertEqual(json.loads((res / "maps" / "box.map.json").read_text())["objects"][0]["pos"], [4, 5, 6])
+            self.assertEqual(sorted(p.name for p in res.rglob("*.part")), [])
 
 
 if __name__ == "__main__":
