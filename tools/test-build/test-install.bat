@@ -26,9 +26,14 @@ if /i "%MODE%"=="undo" goto :undo
 if not exist "%HERE%sixm.dll" (echo sixm.dll is missing next to this file: extract the whole zip first.& goto :fail)
 if not exist "%HERE%sixm_host.dll" (echo sixm_host.dll is missing next to this file: extract the whole zip first.& goto :fail)
 rem Keep the release only once: a second install must not back up a test build over it.
+rem A file the release didn't have is marked, so undo takes the test one away again.
 for %%F in (sixm.dll sixm_host.dll) do (
-  if not exist "%MODS%\%%F.release-backup" if exist "%MODS%\%%F" (
-    copy /y "%MODS%\%%F" "%MODS%\%%F.release-backup" >nul || (echo Couldn't back up %%F.& goto :fail)
+  if not exist "%MODS%\%%F.release-backup" if not exist "%MODS%\%%F.release-none" (
+    if exist "%MODS%\%%F" (
+      copy /y "%MODS%\%%F" "%MODS%\%%F.release-backup" >nul || (echo Couldn't back up %%F.& goto :fail)
+    ) else (
+      > "%MODS%\%%F.release-none" echo The release had no %%F here: test-install.bat undo removes the test one.
+    )
   )
 )
 for %%F in (sixm.dll sixm_host.dll) do (
@@ -51,6 +56,11 @@ for %%F in (sixm.dll sixm_host.dll) do (
   if exist "%MODS%\%%F.release-backup" (
     copy /y "%MODS%\%%F.release-backup" "%MODS%\%%F" >nul || (echo Couldn't put %%F back. Is the game closed? & goto :fail)
     del "%MODS%\%%F.release-backup"
+  )
+  if exist "%MODS%\%%F.release-none" (
+    del "%MODS%\%%F" 2>nul
+    if exist "%MODS%\%%F" (echo Couldn't remove the test %%F. Is the game closed? & goto :fail)
+    del "%MODS%\%%F.release-none"
   )
 )
 echo.
