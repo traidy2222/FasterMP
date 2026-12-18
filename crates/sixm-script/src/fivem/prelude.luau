@@ -11,6 +11,7 @@ local sixm_json, sixm_now, me_name = json, now, resource
 local sixm_provide = provide
 local sixm_execute, sixm_input, sixm_ui, sixm_files = execute, input, ui, files
 local raw_type = type
+host.commands = commands
 local create, resume, status, yield, running =
     coroutine.create, coroutine.resume, coroutine.status, coroutine.yield, coroutine.running
 
@@ -712,8 +713,72 @@ if SIDE_SERVER then
         return if p and p.pos then vector3(p.pos.x, p.pos.y, p.pos.z) else vector3(0, 0, 0)
     end
 
+    -- Routing buckets are sixm's zones: players in one see and hear only each other.
+    local sixm_set_zone, sixm_zone_ambient = set_zone, set_zone_ambient
+    local function bucket(n) return math.clamp(math.floor(tonumber(n) or 0), 0, 0xffffffff) end
+    function SetPlayerRoutingBucket(id, n)
+        local p = player_id(id)
+        if p and sixm_set_zone then sixm_set_zone(p, bucket(n)) end
+    end
+    function GetPlayerRoutingBucket(id)
+        local p = who(id)
+        return if p and p.zone then p.zone else 0
+    end
+    -- Only a player's ped is an entity the server has.
+    function SetEntityRoutingBucket(e, n)
+        if raw_type(e) == "number" and e > 0x10000 then SetPlayerRoutingBucket(e - 0x10000, n) end
+    end
+    function GetEntityRoutingBucket(e)
+        return if raw_type(e) == "number" and e > 0x10000 then GetPlayerRoutingBucket(e - 0x10000) else 0
+    end
+    if sixm_zone_ambient then
+        -- Off: nobody in the bucket shares their people, traffic or parked cars.
+        function SetRoutingBucketPopulationEnabled(n, on) sixm_zone_ambient(bucket(n), on and true or false) end
+    end
+
+    -- A player's game sends no hardware tokens to a sixm server.
+    function GetNumPlayerTokens() return 0 end
+    function GetPlayerToken() return nil end
+    -- Their key, as `license:` has it.
+    function GetPlayerGuid(id)
+        local p = who(id)
+        return if p then p.key else nil
+    end
+    -- The weapon in a player's hand as their game said, as a number (0 for none known).
+    function GetSelectedPedWeapon(e)
+        local p = raw_type(e) == "number" and who(e - 0x10000)
+        local w = p and raw_type(p.weapon) == "string" and tonumber(p.weapon, 16)
+        return w or 0
+    end
+    -- Every resource's commands on this server, as FiveM lists them.
+    if host.commands then
+        function GetRegisteredCommands()
+            local out = {}
+            for _, c in host.commands() do
+                table.insert(out, { name = c.name, arity = -1, resource = c.resource or "" })
+            end
+            return out
+        end
+    end
+    -- What the server list shows in FiveM: sixm's list shows the server's own words.
+    function SetGameType() end
+    function SetMapName() end
+
     sixm_on("player_joined", function(p) run("playerJoining", p.id, tostring(p.id)) end)
-    sixm_on("player_left", function(p) run("playerDropped", p.id, "left") end)
+    -- Why they went, in the words FiveM's scripts look for.
+    local DROPPED = { quit = "Exiting", crashed = "Game crashed", timeout = "Timed out", kicked = "Kicked",
+        stopped = "Server shutting down" }
+    sixm_on("player_left", function(p, why) run("playerDropped", p.id, DROPPED[why] or "Disconnected") end)
+    -- baseevents' deaths, which FiveM's own scripts send to the server.
+    sixm_on("player_died", function(p, death)
+        local killer = death and tonumber(death.killer)
+        if killer then
+            run("baseevents:onPlayerKilled", p.id, killer, { weaponhash = death.weapon or 0 })
+        else
+            local at = p.pos or (who(p.id) or {}).pos
+            run("baseevents:onPlayerDied", p.id, -1, if at then { at.x, at.y, at.z } else { 0, 0, 0 })
+        end
+    end)
 end
 
 sixm_on("resource_started", function(name)

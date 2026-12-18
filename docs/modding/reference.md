@@ -537,7 +537,9 @@ Use `AddEventHandler`. No return expected. Start events fire in the order below,
 | `onServerResourceStop` | `name` | Server stop. | `AddEventHandler("onServerResourceStop", print)` |
 | `onClientResourceStop` | `name` | Client stop. | `AddEventHandler("onClientResourceStop", print)` |
 | `playerJoining` | `idText` | Server, numeric `source` and ID as text. | `AddEventHandler("playerJoining", fn)` |
-| `playerDropped` | `reason` | Server, numeric `source` and fixed string `left`. | `AddEventHandler("playerDropped", fn)` |
+| `playerDropped` | `reason` | Server, numeric `source`. `reason` from `player_left`'s, in FiveM's words: `Exiting` (quit), `Game crashed`, `Timed out`, `Kicked`, `Server shutting down`, or `Disconnected` for anything else. | `AddEventHandler("playerDropped", fn)` |
+| `baseevents:onPlayerKilled` | `killer, data` | Server, from `player_died` when another player killed them: numeric `source` is the dead player, `killer` the other's id, `data.weaponhash` the weapon's number or 0. Their game's claim, as `player_died`'s. | `RegisterNetEvent("baseevents:onPlayerKilled", fn)` |
+| `baseevents:onPlayerDied` | `killerType, coords` | Server, from `player_died` with no player to blame: `killerType` is -1, `coords` `{x, y, z}` as a list, where the server last knew them (zeros if it didn't). | `AddEventHandler("baseevents:onPlayerDied", fn)` |
 | `chat:addMessage` | `message` | Client local or server-to-client. Converts args or template to a system line. | `TriggerEvent("chat:addMessage",{args={"Hi"}})` |
 | `chatMessage` | `author, color, text` | Legacy system line; colour ignored. | `TriggerEvent("chatMessage","",{},"Hi")` |
 | `__cfx_nui:<name>` | `data, cb` | Client callback-type bridge. Reply once. | `AddEventHandler("__cfx_nui:ok",fn)` |
@@ -666,6 +668,18 @@ KVP is separate from `store`. Keep the serialized map within 1 MiB. NoSync names
 | `GetPlayerPed` | `id` | Synthetic player handle or zero. | `GetPlayerPed(id)` |
 | `DoesEntityExist` | `e` | Boolean for synthetic player handles only. | `DoesEntityExist(e)` |
 | `GetEntityCoords` | `e` | Position vector3, zero vector if unknown. | `GetEntityCoords(e)` |
+| `SetPlayerRoutingBucket` | `id, bucket` | Void. `set_zone(id, bucket)`: players in one zone see and hear only each other. Nobody for an id that is no player. | `SetPlayerRoutingBucket(id, 5)` |
+| `GetPlayerRoutingBucket` | `id` | The player's zone, 0 for no such player. | `GetPlayerRoutingBucket(id)` |
+| `SetEntityRoutingBucket` | `e, bucket` | Void. For a player's ped (`GetPlayerPed`) as `SetPlayerRoutingBucket`; other entities aren't the server's here. | `SetEntityRoutingBucket(GetPlayerPed(id), 5)` |
+| `GetEntityRoutingBucket` | `e` | A player's ped's zone, otherwise 0. | `GetEntityRoutingBucket(GetPlayerPed(id))` |
+| `SetRoutingBucketPopulationEnabled` | `bucket, on` | Void. `set_zone_ambient(bucket, on)`: off, nobody in that zone shares people, traffic or parked cars. | `SetRoutingBucketPopulationEnabled(5, false)` |
+| `GetNumPlayerTokens` | `id` | Always 0: a game sends no hardware tokens to a FasterMP server. | `GetNumPlayerTokens(id)` |
+| `GetPlayerToken` | `id, i` | Always nil. | `GetPlayerToken(id, 0)` |
+| `GetPlayerGuid` | `id` | The player's key, as their `license:` identifier has it, or nil. | `GetPlayerGuid(id)` |
+| `GetSelectedPedWeapon` | `e` | The weapon in a player's hand as their game said (`player(id).weapon`), as a number; 0 when not known. A claim, not proof. | `GetSelectedPedWeapon(GetPlayerPed(id))` |
+| `GetRegisteredCommands` | none | The server's resource commands as `{name, arity = -1, resource}`, from `commands()`. | `GetRegisteredCommands()` |
+| `SetGameType` | `text` | Void, ignored: the server list shows the server's own words. | `SetGameType("race")` |
+| `SetMapName` | `text` | Void, ignored. | `SetMapName("city")` |
 
 ### Client players and local marks
 

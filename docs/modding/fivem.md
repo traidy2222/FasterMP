@@ -43,6 +43,8 @@ Before you start, some scripts won't work whatever you do:
 | Events | `AddEventHandler`, `RegisterNetEvent`, `TriggerEvent`, `TriggerServerEvent`, `TriggerClientEvent`, `CancelEvent` |
 | Commands and keys | `RegisterCommand`, `ExecuteCommand`, `RegisterKeyMapping` (keyboard) |
 | Players | `GetPlayers`, `GetPlayerName`, `GetPlayerIdentifiers` (`license:`, and `fluxer:` for a player signed in with Fluxer), `DropPlayer`, `IsPlayerAceAllowed` (true for FasterMP admins) |
+| Routing buckets | `SetPlayerRoutingBucket`, `GetPlayerRoutingBucket`, their `Entity` kin for a player's ped, and `SetRoutingBucketPopulationEnabled`: FasterMP's zones |
+| Deaths | `baseevents:onPlayerKilled` and `baseevents:onPlayerDied` on the server, from the player's own game (a claim, as `player_died`); `playerDropped` says why they went |
 | Exports | `exports("name", fn)` and `exports.other:name(...)` between resources on the same side: server to server, and game to game. Never across the network. See `exports` in the [reference](reference.md) |
 | Saved data | `SetResourceKvp` and the rest of it, `LoadResourceFile`, `SaveResourceFile` on the server |
 | Settings | `GetConvar`, `GetConvarInt`, `GetConvarFloat`, `GetConvarBool`: the host's `[convars]` (server only) and `[convars_players]` (players too) tables in `server.toml` |
@@ -73,7 +75,7 @@ sees only `[convars_players]`: a name from `[convars]` gives your default there.
 | `SetPlayerModel` | `skin.set(model)` in the game |
 | `SetPedAmmo`, `AddAmmoToPed` | `ammo.fill(amount)` in the game, for the weapon in the player's hands |
 | `GetAmmoInPedWeapon` | `ammo.count()` in the game, for the weapon in the player's hands |
-| `SetPlayerRoutingBucket` | `set_zone(player, n)` on the server |
+| `SetPlayerRoutingBucket` | works; `set_zone(player, n)` on the server is the same |
 | `weaponDamageEvent` + `CancelEvent` | `on("impact", ...)` and return `false` |
 | `IsControlJustPressed` | `input.pressed("e")` in the game, or `RegisterKeyMapping` |
 | `DrawText`, `AddTextEntry` | `ui.show`, `ui.notify`, or a page |

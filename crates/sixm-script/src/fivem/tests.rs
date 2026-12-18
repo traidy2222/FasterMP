@@ -36,6 +36,11 @@ fn vm(server: bool, info: &Info) -> (Vm, Said) {
 
 /// The same, a resource of another name, found by the others in `calls`.
 fn vm_named(name: &str, server: bool, info: &Info, calls: Option<&crate::Calls>) -> (Vm, Said) {
+    vm_with(name, server, info, calls, |_, _| {})
+}
+
+/// The same, with `before` giving the VM more of the host before the layer starts.
+fn vm_with(name: &str, server: bool, info: &Info, calls: Option<&crate::Calls>, before: impl FnOnce(&Vm, &Said)) -> (Vm, Said) {
     let vm = Vm::new(
         name,
         Limits {
@@ -105,6 +110,7 @@ fn vm_named(name: &str, server: bool, info: &Info, calls: Option<&crate::Calls>)
         Ok(())
     })
     .unwrap();
+    before(&vm, &said);
     vm.enable_fivem(info).unwrap();
     (vm, said)
 }
@@ -223,6 +229,69 @@ fn get_player_ping_is_the_players_ping() {
     assert_eq!(vm.eval("return {known, by_text, stranger}").unwrap(), json!([48, 48, 0]), "nil is 0, as FiveM");
 }
 
+/// Routing buckets are sixm's zones, a player has no tokens, and a death
+/// reaches baseevents' handlers with the player as `source`.
+#[test]
+fn buckets_commands_and_deaths_on_the_server() {
+    let (vm, said) = vm_with("radar", true, &Info::default(), None, |vm, said| {
+        let s = said.clone();
+        vm.function("", "set_zone", move |_, (id, zone): (u32, u32)| {
+            s.borrow_mut().push(("set_zone".into(), vec![json!(id), json!(zone)]));
+            Ok(true)
+        })
+        .unwrap();
+        let s = said.clone();
+        vm.function("", "set_zone_ambient", move |_, (zone, on): (u32, bool)| {
+            s.borrow_mut().push(("set_zone_ambient".into(), vec![json!(zone), json!(on)]));
+            Ok(())
+        })
+        .unwrap();
+        vm.function("", "commands", |lua, ()| to_lua(lua, &json!([{"name": "car", "help": "", "restricted": false, "resource": "car"}]))).unwrap();
+        vm.function("", "player", |lua, id: u32| {
+            let record = if id == 3 {
+                json!({"id": 3, "name": "p", "key": "ab", "zone": 4, "weapon": "362c337e", "pos": {"x": 1, "y": 2, "z": 3}})
+            } else {
+                Json::Null
+            };
+            to_lua(lua, &record)
+        })
+        .unwrap();
+    });
+    vm.load_fivem(
+        "s.lua",
+        r#"
+        SetPlayerRoutingBucket(3, 7)
+        SetPlayerRoutingBucket(-1, 7)
+        SetEntityRoutingBucket(GetPlayerPed(3), 2.6)
+        SetRoutingBucketPopulationEnabled(7, false)
+        SetGameType("race")
+        SetMapName("city")
+        got = { GetPlayerRoutingBucket(3), GetPlayerRoutingBucket(9), GetEntityRoutingBucket(GetPlayerPed(3)), GetNumPlayerTokens(3),
+            GetPlayerToken(3, 0) == nil, GetPlayerGuid(3), GetSelectedPedWeapon(GetPlayerPed(3)), GetSelectedPedWeapon(0),
+            GetRegisteredCommands()[1].name }
+        RegisterNetEvent("baseevents:onPlayerKilled", function(killer, data) TriggerEvent("killed", source, killer, data.weaponhash) end)
+        AddEventHandler("baseevents:onPlayerDied", function(kind, at) TriggerEvent("died", source, kind, at) end)
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return got").unwrap(), json!([4, 0, 4, 0, true, "ab", 908866430, 0, "car"]));
+    assert!(vm.fire("player_died", &[json!({"id": 3, "name": "p"}), json!({"weapon": 5, "killer": 4})]).is_empty());
+    assert!(vm.fire("player_died", &[json!({"id": 3, "name": "p"}), json!({"weapon": 0})]).is_empty());
+    let said = said.borrow();
+    let find = |n: &str| said.iter().find(|(x, _)| x == n).map(|(_, a)| Json::from(a.clone())).unwrap_or_default();
+    assert_eq!(find("others killed"), json!([3, 4, 5]));
+    assert_eq!(find("others died"), json!([3, -1, [1, 2, 3]]));
+    let zones: Vec<_> = said.iter().filter(|(x, _)| x.starts_with("set_zone")).cloned().collect();
+    assert_eq!(
+        zones,
+        vec![
+            ("set_zone".into(), vec![json!(3), json!(7)]),
+            ("set_zone".into(), vec![json!(3), json!(2)]),
+            ("set_zone_ambient".into(), vec![json!(7), json!(false)]),
+        ]
+    );
+}
+
 #[test]
 fn threads_wait_and_handlers_have_a_source() {
     let (vm, said) = vm(true, &Info::default());
@@ -247,7 +316,7 @@ fn threads_wait_and_handlers_have_a_source() {
     let quiet = vm.fire_net("hello", Some(3), &[json!({"x": 1, "y": 2, "z": 4}), json!([null, null, "x", 1])]);
     assert!(quiet.is_empty(), "{quiet:?}");
     vm.command("w", 3, &["one".into()], "w one").unwrap().unwrap();
-    // A departure with a reason still reaches playerDropped as the fixed "left".
+    // A departure reaches playerDropped with its reason in FiveM's words.
     vm.fire("player_left", &[json!({"id": 3}), json!("timeout")]);
     let errors = run_for(&vm, 60);
     assert!(errors.len() == 1 && errors[0].contains("broken"), "{errors:?}");
@@ -256,7 +325,7 @@ fn threads_wait_and_handlers_have_a_source() {
     let find = |n: &str| said.iter().find(|(x, _)| x == n).map(|(_, a)| Json::from(a.clone())).unwrap_or_default();
     assert_eq!(find("net 3 back"), json!([4, "vector3", 1, true]));
     assert_eq!(find("net 3 cmd"), json!(["p", "one", {"x": 1, "y": 2, "z": 3}]));
-    assert_eq!(find("others gone"), json!([3, "left"]));
+    assert_eq!(find("others gone"), json!([3, "Timed out"]));
 }
 
 #[test]
