@@ -309,10 +309,11 @@ impl Vm {
             },
         );
         host.raw_set("call", call.map_err(err)?).map_err(err)?;
-        let calls = self.calls.clone();
+        let (calls, me) = (self.calls.clone(), self.name.clone());
         host.raw_set(
             "invoking",
-            lua.create_function(move |_, ()| Ok(calls.borrow().invoker())).map_err(err)?,
+            lua.create_function(move |_, ()| Ok(calls.borrow().invoker_for(&me)))
+                .map_err(err)?,
         )
         .map_err(err)?;
         let calls = self.calls.clone();

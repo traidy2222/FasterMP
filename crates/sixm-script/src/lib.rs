@@ -835,8 +835,8 @@ struct CallsState {
     running: RefCell<std::collections::BTreeMap<String, std::rc::Weak<Vm>>>,
     /// Calls between resources now waiting for their answer.
     depth: Cell<u32>,
-    /// Active cross-resource caller stack for `GetInvokingResource()`.
-    invokers: RefCell<Vec<String>>,
+    /// Active cross-resource `(caller, callee)` stack for `GetInvokingResource()`.
+    invokers: RefCell<Vec<(String, String)>>,
 }
 
 /// One call's place in [`CallsState::depth`], given back however it ends.
@@ -848,7 +848,7 @@ impl Drop for InCall<'_> {
     }
 }
 
-struct InInvoker<'a>(&'a RefCell<Vec<String>>);
+struct InInvoker<'a>(&'a RefCell<Vec<(String, String)>>);
 
 impl Drop for InInvoker<'_> {
     fn drop(&mut self) {
@@ -880,9 +880,15 @@ impl Calls {
             .is_some()
     }
 
-    /// The resource currently calling into an export, if any.
-    pub fn invoker(&self) -> Option<String> {
-        self.0.invokers.borrow().last().cloned()
+    /// The resource currently calling into `callee` via an export, and the
+    /// current cross-resource call stack depth.
+    pub fn invoker_for(&self, callee: &str) -> (Option<String>, u32) {
+        let stack = self.0.invokers.borrow();
+        let caller = stack
+            .last()
+            .filter(|(_, target)| target == callee)
+            .map(|(from, _)| from.clone());
+        (caller, stack.len() as u32)
     }
 
     /// `resource`'s function `name` called with `args` (the values of the
@@ -917,7 +923,10 @@ impl Calls {
         }
         depth.set(depth.get() + 1);
         let _in_call = InCall(depth);
-        self.0.invokers.borrow_mut().push(caller.to_owned());
+        self.0
+            .invokers
+            .borrow_mut()
+            .push((caller.to_owned(), resource.to_owned()));
         let _in_invoker = InInvoker(&self.0.invokers);
         let results = callee.call_provided(name, &args, until)?;
         let mut out = MultiValue::new();

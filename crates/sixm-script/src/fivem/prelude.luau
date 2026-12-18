@@ -468,9 +468,33 @@ function ExecuteCommand(line) sixm_execute(line) end
 
 -- resource facts and what a resource keeps --------------------------------
 
-local self_invoking = {}
+local MAIN_CO = {}
+local self_invoking = setmetatable({}, { __mode = "k" })
+local function push_self_invoking()
+    local key = running() or MAIN_CO
+    local frames = self_invoking[key]
+    if not frames then
+        frames = {}
+        self_invoking[key] = frames
+    end
+    local _, depth = host.invoking()
+    table.insert(frames, depth)
+    return key, frames
+end
+local function finish_self_export(key, frames, ok, ...)
+    table.remove(frames)
+    if #frames == 0 then self_invoking[key] = nil end
+    if not ok then error((...), 2) end
+    return ...
+end
 function GetCurrentResourceName() return me_name end
-function GetInvokingResource() return host.invoking() or self_invoking[#self_invoking] end
+function GetInvokingResource()
+    local inv, depth = host.invoking()
+    local frames = self_invoking[running() or MAIN_CO]
+    local top = frames and frames[#frames]
+    if top ~= nil and top >= depth then return me_name end
+    return inv
+end
 function GetResourceMetadata(res, key, i)
     local list = res == me_name and host.meta[key]
     return if list then list[(i or 0) + 1] else nil
@@ -640,11 +664,8 @@ exports = setmetatable({}, {
                     if res == me_name then
                         local f = own_export(name)
                         if not f then error(`no export {name} in resource {res}`, 2) end
-                        table.insert(self_invoking, me_name)
-                        local ok, r1, r2, r3, r4 = pcall(f, ...)
-                        table.remove(self_invoking)
-                        if not ok then error(r1, 2) end
-                        return r1, r2, r3, r4
+                        local key, frames = push_self_invoking()
+                        return finish_self_export(key, frames, pcall(f, ...))
                     end
                     return host.call(res, name, ...)
                 end
