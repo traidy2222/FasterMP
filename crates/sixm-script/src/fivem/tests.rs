@@ -272,6 +272,8 @@ fn a_players_state_bag_is_their_player_data() {
         list[1] = 2
         local back = Player(3).state.list
         back[1] = 3
+        AddStateBagChangeHandler("list", nil, function(_, _, v) v[1] = 9 end)
+        Player(3).state:set("list", { 5 }, false)
         copies = { Player(3).state.list[1], Player(9).state.job == nil }
         got = { Player(3).state.job, Player(3).state.cash[2], Player(3).state.secret, Player(-1).state.job == nil,
             GetStateBagValue("player:3", "job"), GetStateBagValue("player:x", "job") == nil, GetPlayerFromStateBagName("global") }
@@ -281,7 +283,8 @@ fn a_players_state_bag_is_their_player_data() {
     assert!(run_for(&vm, 3).is_empty());
     assert_eq!(vm.eval("return got").unwrap(), json!(["police", 2, 5, true, "police", true, 0]));
     assert_eq!(vm.eval("return heard").unwrap(), json!([["player:3", "job", "police", true, 3]]), "a refused set is heard by nobody");
-    assert_eq!(vm.eval("return copies").unwrap(), json!([1, true]));
+    assert!(run_for(&vm, 2).is_empty());
+    assert_eq!(vm.eval("return { copies[1], copies[2], Player(3).state.list[1] }").unwrap(), json!([5, true, 5]), "a handler changing its value changes nothing");
     // A player who leaves takes their values with them.
     assert!(vm.fire("player_left", &[json!({"id": 3}), json!("quit")]).is_empty());
     assert_eq!(vm.eval("return Player(3).state.secret == nil").unwrap(), json!(true));

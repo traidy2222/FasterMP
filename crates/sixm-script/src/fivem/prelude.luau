@@ -661,19 +661,26 @@ end
 -- player data. What a server script sets replicated (`state.key = v` is) goes
 -- to every game, as `player_data.set` sends it, and every resource on the
 -- server reads it. What it sets not replicated stays in this resource: no
--- game sees it, as in FiveM. A game's own sets stay in that game. A local
--- value hides the shared one until the next shared change of that key, which
--- replaces it: a handler is told only what a read then gives. Values are
--- copies, and a player's are forgotten when they leave.
+-- game sees it, as in FiveM. A game's own sets stay in that game. A value
+-- kept in a game hides the shared one until the next shared change of that
+-- key, which replaces it. On the server a resource's kept value hides the
+-- shared one until that resource sets the key replicated: other resources'
+-- sets don't reach it. Values, handlers' included, are copies, and a
+-- player's are forgotten when they leave.
 -- `GlobalState` and entities' bags are not here yet.
 do
     local sixm_data, own = player_data, me
     local handlers, cookie, kept, said = {}, 0, {}, false
 
+    -- A value as a new table each time, as a set and a read pass it.
+    local function copy(v)
+        if raw_type(v) ~= "table" then return v end
+        return revive(sixm_json.decode(sixm_json.encode(clean(v))))
+    end
     local function changed(bag, key, value, replicated)
         for _, h in table.clone(handlers) do
             if (h.key == nil or h.key == "" or h.key == key) and (h.bag == nil or h.bag == "" or h.bag == bag) then
-                spawn("state bag change", source, h.f, bag, key, value, 0, replicated)
+                spawn("state bag change", source, h.f, bag, key, copy(value), 0, replicated)
             end
         end
     end
@@ -685,11 +692,6 @@ do
     end
     function RemoveStateBagChangeHandler(c) handlers[c] = nil end
 
-    -- A value as a new table each time, as a set and a read pass it.
-    local function copy(v)
-        if raw_type(v) ~= "table" then return v end
-        return revive(sixm_json.decode(sixm_json.encode(clean(v))))
-    end
     local function read(id, key)
         if id == nil then return nil end
         local here = kept[id] and kept[id][key]
@@ -1061,6 +1063,18 @@ do
         local g, ped = host.game, game_ped()
         return ped ~= nil and ped ~= 0 and g.IsEntityDead ~= nil and g.IsEntityDead(ped) == true
     end
+    -- Only a sample the game gave counts: no ped, or no way to ask, is not alive.
+    local function alive_at(at)
+        local g, ped = host.game, game_ped()
+        if not (g and ped and ped ~= 0 and g.IsEntityDead and g.GetEntityCoords) then return false end
+        if g.IsEntityDead(ped) ~= false then return false end
+        if not at then return true end
+        local x, y, z = g.GetEntityCoords(ped)
+        x, y, z = tonumber(x), tonumber(y), tonumber(z)
+        if not (x and y and z) or x ~= x or y ~= y or z ~= z then return false end
+        local dx, dy, dz = x - at.x, y - at.y, z - at.z
+        return dx * dx + dy * dy + dz * dz < 25
+    end
     -- The game lets a hold go when there is no player yet or the ped changes:
     -- it is asked again then, each frame until it holds.
     local function hold()
@@ -1082,28 +1096,22 @@ do
         return { x = x, y = y, z = z, heading = tonumber(at.heading) or 0, model = at.model, skipFade = at.skipFade == true }
     end
     -- Puts the player at `at` (or back on their feet where they are); true
-    -- once the game shows it done.
+    -- once the game shows them alive there (both read from one ped), within 10 s.
     local function place(at)
-        if not at then
-            if sixm_health and sixm_health.revive() then return true end
-            return not is_dead()
+        if at then
+            if not (sixm_health and sixm_health.revive(at.x, at.y, at.z)) then
+                if is_dead() or not sixm_teleport then return false end
+                if not pcall(sixm_teleport.to, at.x, at.y, at.z, false, { exact = true }) then return false end
+            end
+        elseif sixm_health then
+            sixm_health.revive()
         end
-        if sixm_health and sixm_health.revive(at.x, at.y, at.z) then return true end
-        if is_dead() or not sixm_teleport then return false end
-        if not pcall(sixm_teleport.to, at.x, at.y, at.z, false, { exact = true }) then return false end
-        local g, until_ms = host.game, GetGameTimer() + 10000
+        local until_ms = GetGameTimer() + 10000
         repeat
+            if alive_at(at) then return true end
             Citizen.Wait(0)
-            local busy = sixm_teleport.busy and sixm_teleport.busy()
-        until not busy or GetGameTimer() > until_ms
-        if sixm_teleport.busy and sixm_teleport.busy() then return false end
-        local ped = game_ped()
-        if g and g.GetEntityCoords and ped and ped ~= 0 then
-            local x, y, z = g.GetEntityCoords(ped)
-            local dx, dy, dz = (x or 0) - at.x, (y or 0) - at.y, (z or 0) - at.z
-            return dx * dx + dy * dy + dz * dz < 25
-        end
-        return true
+        until GetGameTimer() > until_ms
+        return false
     end
     local manager = {}
     manager.addSpawnPoint = function(at)
