@@ -91,7 +91,7 @@ The [FasterMP console](../../mods/sixm/src/lib.rs) is local. None of its
 built-ins needs a server admin role, unless the server keeps a family of its
 tools for its admins or turns it off (`[console]` in
 [server.toml](../hosting/server-toml.md#the-consoles-tools)): cars (`car`,
-`share`, `directcars`, `drop`), people (`spawn`, `clone`, `walker`, `find`,
+`share`, `directcars`, `carcount`, `drop`), people (`spawn`, `clone`, `walker`, `find`,
 `walk`, `stop`, `obey`, `health`, `del`), moves (FasterMP's own `tp`,
 `spawnpoint`), code (`eval`, `execute`, `nui press`) and tests (`loopback`,
 `fakelook`, `marker`, `notice`). The console then says so in one line.
@@ -198,6 +198,7 @@ commands you don't understand.
 | `parts` | `[radius]` / `hide <key> [radius]` / `show` | The game's own parts within `radius` m of you (default 5, at most 50): model key, kind, how many, the nearest one's place, and a ready `hide` entry for the nearest map part. `parts hide` takes one model out near you to see which part it is; `parts show` brings it back. |
 | `clearing` | `[on/off]` | Switch clearing of local people and cars; no argument enables. |
 | `directcars` | `[on/off/test]` | Inspect or switch queued vehicle creation; test requests a car. |
+| `carcount` | `[status/one/stress <1..=130>/clean]` | For developers: diagnostic for the 100 script-vehicle counter (`title+0xA4ACA50`). Default off; touches nothing until run. `status` reads raw population-type 6 and 7 counts, the protected list, and the vehicle pool. `one` creates one car, converts it from raw type 7 to 6 via vtable `+0x310`, logs it once a second for 60 s, then deletes it. `stress <n>` spawns up to 130 converted cars in a grid (stopping if the vehicle pool has fewer than 40 free or cannot be read). `clean` deletes every car the command created. |
 | `loopback` | `off` or `on [rtt-ms [offset-m [auto]]]` | Simulate a local copy as player 99. Bare command enables (300 ms, 25 m). |
 | `fakelook` | `[hex,hex,…]` | Override loopback clothing items; omit to clear. |
 | `cargain` | `[gain]` | Set vehicle copy gain; bare command sets 2. |

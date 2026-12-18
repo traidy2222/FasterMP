@@ -807,6 +807,7 @@ fn clear_replicas(m: &Mod) {
     puppets::forget_connection();
     puppets::purge_streamed(m);
     objects::clear(m);
+    crate::car_count::cleanup(m, "disconnect");
     crate::vehicle_looks::reset_session();
     crate::damage::clear();
     npcs::release_population(m);
