@@ -15,7 +15,7 @@ function showTalk(){
 }
 const named=(list,id)=>list.find(x=>x[0]===id)?.[1]||'Unbound';
 const keysFor=row=>model.holdKeys?.[row.id]||model.keys;
-const voiceFields=['voiceEnabled','voiceHot','voiceNoise','voiceMic','voiceOutput'];
+const voiceFields=['voiceEnabled','voiceHot','voiceNoise','voiceEffects','voiceMic','voiceOutput'];
 function fill(id,min,max,defaultValue){
   const picker=$(id);picker.replaceChildren();
   for(let n=min;n<=max;n+=25){
@@ -23,10 +23,10 @@ function fill(id,min,max,defaultValue){
     picker.append(option);
   }
 }
-const voiceSnapshot=()=>({hotMic:$('voiceHot').checked,enabled:$('voiceEnabled').value==='on',noiseSuppression:$('voiceNoise').value==='on',mic:Number($('voiceMic').value),output:Number($('voiceOutput').value)});
+const voiceSnapshot=()=>({hotMic:$('voiceHot').checked,enabled:$('voiceEnabled').value==='on',noiseSuppression:$('voiceNoise').value==='on',effects:$('voiceEffects').value==='on',mic:Number($('voiceMic').value),output:Number($('voiceOutput').value)});
 const voiceDirty=()=>!!voiceSaved&&Object.entries(voiceSnapshot()).some(([key,value])=>value!==voiceSaved[key]);
 function loadVoice(p){
-  $('voiceHot').checked=p.hotMic===true;$('voiceEnabled').value=p.enabled?'on':'off';$('voiceNoise').value=p.noiseSuppression===false?'off':'on';$('voiceMic').value=p.mic;$('voiceOutput').value=p.output;
+  $('voiceHot').checked=p.hotMic===true;$('voiceEnabled').value=p.enabled?'on':'off';$('voiceNoise').value=p.noiseSuppression===false?'off':'on';$('voiceEffects').value=p.effects===false?'off':'on';$('voiceMic').value=p.mic;$('voiceOutput').value=p.output;
 }
 // A slider moved with the pad is saved a moment after it stops (`sliding`).
 let sliding=null;
@@ -339,7 +339,8 @@ Object.defineProperty(window,'SixMRebinds',{value:Object.freeze({
     // The page has what it saved itself; an echo changes only what General shows.
     if(model&&!root.hidden){model.general=data.general;model.fluxer=data.fluxer;model.closeKey=data.closeKey;general();return;}
     model=data;draft=data.rows.map(r=>({...r}));pending=false;epoch++;
-    voiceSaved=data.voice?.current||null;
+    // A game from before the radio and phone sound plays it on.
+    voiceSaved=data.voice?.current?{effects:true,...data.voice.current}:null;
     // The levels the game allows. A game that doesn't say is one from before the
     // limits were lowered, which still takes (and may have saved) up to 400% and 200%.
     if(voiceSaved){const l=data.voice.levels;fill('voiceMic',l?.mic?.[0]??50,l?.mic?.[1]??400,data.voice.defaults.mic);fill('voiceOutput',l?.output?.[0]??0,l?.output?.[1]??200,data.voice.defaults.output);loadVoice(voiceSaved);}

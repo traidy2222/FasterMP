@@ -55,6 +55,12 @@ pub const GESTURES: u32 = 1 << 22;
 pub const GESTURE_READY: u32 = 1 << 23;
 /// Extended wanted/police AI controls, arrest interception, and ped-kill events.
 pub const WANTED: u32 = 1 << 24;
+/// Voice frames a server marks with how the listener hears them, over a radio or a phone
+/// channel ([`crate::proto::encode_voice_heard`]). Without it a game gets every frame plain.
+pub const VOICE_EFFECTS: u32 = 1 << 25;
+/// Bits that work not yet on main has taken, so no feature here takes one too.
+/// `1 << 20` stream models (branch feat/stream-models), `1 << 30` law tags (#505).
+const CLAIMED: u32 = 1 << 20 | 1 << 30;
 
 /// Keep a 55 m neighbourhood within the source's 200 m scan at the edge.
 /// The separate leave distance keeps the source stable near the boundary.
@@ -93,9 +99,9 @@ const ENABLED: u32 = SHOVE
     | STREAM_SOUNDS
     | GESTURES
     | GESTURE_READY
-    | WANTED; // MAP stays off
+    | WANTED | VOICE_EFFECTS; // MAP stays off
 /// Every feature, MAP too. A new one goes here as well.
-const FEATURES: [u32; 23] = [
+const FEATURES: [u32; 24] = [
     MAP,
     SHOVE,
     COMPACT_POSE,
@@ -119,6 +125,7 @@ const FEATURES: [u32; 23] = [
     GESTURES,
     GESTURE_READY,
     WANTED,
+    VOICE_EFFECTS,
 ];
 
 /// The Police category also contains story characters. Only the dispatch
@@ -185,6 +192,7 @@ const _: () = {
         i += 1;
     }
     assert!(all == MAP | ENABLED | PATROL_RETURN | EMERGENCY_VEHICLES, "a feature missing from FEATURES");
+    assert!(all & CLAIMED == 0, "a feature on a bit other work has taken");
 };
 fn negotiate(local: u32, peer: Option<u32>) -> Option<u32> {
     let mut bits = local & peer.unwrap_or(0) & (MAP | ENABLED);
@@ -282,7 +290,7 @@ mod tests {
                     | STREAM_SOUNDS
                     | GESTURES
                     | GESTURE_READY
-                    | WANTED
+                    | WANTED | VOICE_EFFECTS
             )
         );
         assert_eq!(negotiate(ENABLED & !GRAPPLE, offer()), offer_without(GRAPPLE));
@@ -365,7 +373,7 @@ mod tests {
                     | STREAM_SOUNDS
                     | GESTURES
                     | GESTURE_READY
-                    | WANTED
+                    | WANTED | VOICE_EFFECTS
             )
         );
     }

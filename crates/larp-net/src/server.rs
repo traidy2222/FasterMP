@@ -551,16 +551,20 @@ pub enum VoiceHow {
     Radio2,
     /// The channel never hears them.
     Listen,
+    /// As [`Self::Talk`], and the channel's members hear them as over a phone
+    /// ([`crate::proto::VoiceEffect::Phone`]).
+    Phone,
 }
 
 impl VoiceHow {
-    /// The word a script says: `"talk"`, `"radio"`, `"radio2"` or `"listen"`.
+    /// The word a script says: `"talk"`, `"radio"`, `"radio2"`, `"listen"` or `"phone"`.
     pub fn parse(word: &str) -> Option<Self> {
         match word {
             "talk" => Some(Self::Talk),
             "radio" => Some(Self::Radio),
             "radio2" => Some(Self::Radio2),
             "listen" => Some(Self::Listen),
+            "phone" => Some(Self::Phone),
             _ => None,
         }
     }
@@ -570,7 +574,7 @@ impl VoiceHow {
         match self {
             Self::Radio => Some(VoiceKey::Radio),
             Self::Radio2 => Some(VoiceKey::Radio2),
-            Self::Talk | Self::Listen => None,
+            Self::Talk | Self::Listen | Self::Phone => None,
         }
     }
 }
@@ -585,9 +589,29 @@ fn channel_carries(
     key: Option<VoiceKey>,
 ) -> bool {
     talker.iter().any(|(channel, how)| {
-        (*how == VoiceHow::Talk || (key.is_some() && how.key() == key))
+        (matches!(how, VoiceHow::Talk | VoiceHow::Phone) || (key.is_some() && how.key() == key))
             && listener.iter().any(|(c, _)| c == channel)
     })
+}
+
+/// How a listener hears a frame: over the radio when a channel they share is open to it by
+/// the frame's Radio key, else over the phone when they share a `"phone"` channel of the
+/// talker's, else plain. Near or far alike, as in pma-voice: each frame is heard once.
+fn heard_over(
+    talker: &[(u32, VoiceHow)],
+    listener: &[(u32, VoiceHow)],
+    key: Option<VoiceKey>,
+) -> Option<crate::proto::VoiceEffect> {
+    let shared = |word: &dyn Fn(VoiceHow) -> bool| {
+        talker.iter().any(|(channel, how)| word(*how) && listener.iter().any(|(c, _)| c == channel))
+    };
+    if key.is_some() && shared(&|how| how.key() == key) {
+        Some(crate::proto::VoiceEffect::Radio)
+    } else if shared(&|how| how == VoiceHow::Phone) {
+        Some(crate::proto::VoiceEffect::Phone)
+    } else {
+        None
+    }
 }
 
 fn on_radio(channels: &[(u32, VoiceHow)], key: VoiceKey) -> bool {
@@ -1479,7 +1503,9 @@ impl Hub {
     /// with, which opens its channels of that word too), each hearing at most
     /// [`VOICE_TALKERS`], the nearest. None for one who sends too fast or
     /// has not said where they are (nor does a listener who has not).
-    fn listeners(&mut self, id: u32, key: Option<VoiceKey>, now: Instant) -> Vec<(quinn::Connection, Outbox, VoiceForm)> {
+    /// Each listener also gets how they hear it ([`heard_over`]) when their game takes
+    /// [`crate::world::VOICE_EFFECTS`].
+    fn listeners(&mut self, id: u32, key: Option<VoiceKey>, now: Instant) -> Vec<(quinn::Connection, Outbox, VoiceForm, Option<crate::proto::VoiceEffect>)> {
         let Some(policy) = self.voice_policy else { return Vec::new() };
         let Some(talker) = self.peers.get_mut(&id) else { return Vec::new() };
         let (since, count) = match talker.voice_sent {
@@ -1510,7 +1536,10 @@ impl Hub {
                 continue;
             }
             if take_talker_slot(&mut p.voice_heard, id, far, now) {
-                out.push((p.conn.clone(), p.out.clone(), VoiceForm::of(p.voice_wideband, p.mod_bits)));
+                let effect = (p.mod_bits & crate::world::VOICE_EFFECTS != 0)
+                    .then(|| heard_over(&channels, &p.voice_channels, key))
+                    .flatten();
+                out.push((p.conn.clone(), p.out.clone(), VoiceForm::of(p.voice_wideband, p.mod_bits), effect));
             }
         }
         out
@@ -3339,6 +3368,33 @@ fn relay_encodes_once_only_with_listeners() {
         let legacy = crate::compact_state::unpack(&bytes).unwrap_or(bytes.to_vec());
         assert_eq!(Datagram::decode(&legacy), Some(state));
     });
+}
+
+/// A `"phone"` channel always hears its members, as `"talk"` does, and they hear one
+/// another as over a phone. A frame its Radio key opens to a shared radio channel is heard
+/// over the radio; a `"talk"` channel and those only near hear it plain.
+#[test]
+fn a_frame_is_heard_over_the_channel_that_carries_it() {
+    use crate::proto::VoiceEffect::{Phone as OverPhone, Radio as OverRadio};
+    use VoiceHow::{Listen, Phone, Radio, Talk};
+    assert_eq!(VoiceHow::parse("phone"), Some(Phone));
+    let (net, call, room) = (1, 2, 3);
+    let caller = [(net, Radio), (call, Phone), (room, Talk)];
+    let (on_net, on_call, in_room) = ([(net, Listen)], [(call, Phone)], [(room, Talk)]);
+    assert!(channel_carries(&caller, &on_call, None), "a call hears without a key");
+    assert_eq!(heard_over(&caller, &on_call, None), Some(OverPhone));
+    assert_eq!(heard_over(&caller, &on_call, Some(VoiceKey::Radio)), Some(OverPhone), "not on the net");
+    assert_eq!(heard_over(&caller, &on_net, Some(VoiceKey::Radio)), Some(OverRadio));
+    assert_eq!(heard_over(&caller, &on_net, Some(VoiceKey::Radio2)), None, "another key's net");
+    assert_eq!(heard_over(&caller, &on_net, None), None, "no key: near only, plain");
+    assert_eq!(heard_over(&caller, &in_room, None), None);
+    assert_eq!(heard_over(&caller, &[], Some(VoiceKey::Radio)), None, "near only");
+    // On the net and the call both: the key held, the radio is the one that carries it.
+    let both = [(net, Listen), (call, Phone)];
+    assert_eq!(heard_over(&caller, &both, Some(VoiceKey::Radio)), Some(OverRadio));
+    assert_eq!(heard_over(&caller, &both, None), Some(OverPhone));
+    // The listener's own word does not matter, only the talker's.
+    assert_eq!(heard_over(&[(call, Talk)], &[(call, Phone)], None), None);
 }
 
 /// The pattern the docs give for several radios on one Radio key: the chosen
@@ -5240,13 +5296,20 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                         let others = hub(&shared).listeners(id, key, Instant::now());
                         if others.is_empty() { continue; }
                         let forms = voice_forms(frame);
-                        let packets = [VoiceForm::Legacy, VoiceForm::Dual, VoiceForm::Compact].map(|f|
-                            others.iter().any(|o| o.2 == f).then(|| bytes::Bytes::from(crate::proto::encode_voice(id, seq, forms[f as usize]))));
-                        for (c, outbox, form) in others {
-                            let Some(packet) = &packets[form as usize] else { continue };
+                        // Each form and effect is encoded once, for the first listener who needs it.
+                        let mut packets: Vec<((VoiceForm, Option<crate::proto::VoiceEffect>), bytes::Bytes)> = Vec::new();
+                        for (c, outbox, form, effect) in others {
+                            let packet = match packets.iter().find(|(k, _)| *k == (form, effect)) {
+                                Some((_, p)) => p.clone(),
+                                None => {
+                                    let p = bytes::Bytes::from(crate::proto::encode_voice_heard(id, seq, forms[form as usize], effect));
+                                    packets.push(((form, effect), p.clone()));
+                                    p
+                                }
+                            };
                             #[cfg(test)]
-                            crowd_meter::note(None,packet);
-                            outbox.direct(&c, Lane::Voice, packet.clone());
+                            crowd_meter::note(None,&packet);
+                            outbox.direct(&c, Lane::Voice, packet);
                         }
                     }
                 }
@@ -5721,6 +5784,7 @@ fn a_server_without_wanted_levels_leaves_shared_wanted_out() {
                 | crate::world::STREAM_SOUNDS
                 | crate::world::GESTURES
                 | crate::world::GESTURE_READY
+                | crate::world::VOICE_EFFECTS
         )
     );
     assert_eq!(welcome_bits(Some(SHARED_WANTED), true, true), Some(SHARED_WANTED));

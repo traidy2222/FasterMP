@@ -1615,6 +1615,19 @@ pub enum VoiceKey {
     Radio,
     Radio2,
 }
+/// A voice frame as a listener hears it over a channel with a sound of its own: tag 5's
+/// layout with one byte more, the [`VoiceEffect`], before the codec's bytes. Server to
+/// client only, and only to a game that offered [`crate::world::VOICE_EFFECTS`]; any other
+/// game gets the frame as tag 5. A game that does not know the effect byte plays it plain.
+const VOICE_HEARD: u8 = 11;
+/// The sound a listener gives a voice frame, from the channel that carried it to them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VoiceEffect {
+    /// A `"radio"` or `"radio2"` channel, the talker holding its key.
+    Radio = 1,
+    /// A `"phone"` channel.
+    Phone = 2,
+}
 pub const MAX_VOICE: usize = 400;
 pub const LEGACY_VOICE_LEN: usize = 161;
 pub const LEGACY_VOICE_MARKER: u8 = 0x61;
@@ -1658,6 +1671,33 @@ pub fn encode_voice_radio2(from: u32, seq: u32, frame: &[u8]) -> Vec<u8> {
     b
 }
 
+/// A frame of player `from`'s voice for a listener who hears it with `effect`: tag 5 for
+/// none, else [`VOICE_HEARD`].
+pub fn encode_voice_heard(from: u32, seq: u32, frame: &[u8], effect: Option<VoiceEffect>) -> Vec<u8> {
+    let Some(effect) = effect else { return encode_voice(from, seq, frame) };
+    let mut b = Vec::with_capacity(10 + frame.len());
+    b.push(VOICE_HEARD);
+    b.extend_from_slice(&from.to_le_bytes());
+    b.extend_from_slice(&seq.to_le_bytes());
+    b.push(effect as u8);
+    b.extend_from_slice(frame);
+    b
+}
+
+/// `(from, seq, frame, effect)` of a voice datagram a server sent: tag 5 (no effect) or
+/// [`VOICE_HEARD`]. An effect byte this game does not know is none.
+pub fn decode_voice_heard(b: &[u8]) -> Option<(u32, u32, &[u8], Option<VoiceEffect>)> {
+    if b.first() != Some(&VOICE_HEARD) {
+        return decode_voice(b).map(|(from, seq, frame)| (from, seq, frame, None));
+    }
+    let effect = match *b.get(9)? {
+        1 => Some(VoiceEffect::Radio),
+        2 => Some(VoiceEffect::Phone),
+        _ => None,
+    };
+    voice_tagged(b, VOICE_HEARD, 10).map(|(from, seq, frame)| (from, seq, frame, effect))
+}
+
 /// `(key, seq, frame)` of a voice datagram a client sent: `key` is the Radio key
 /// it was sent with, none for a plain frame. What [`decode_voice`] reads is never radio.
 pub fn decode_voice_marked(b: &[u8]) -> Option<(Option<VoiceKey>, u32, &[u8])> {
@@ -1666,20 +1706,22 @@ pub fn decode_voice_marked(b: &[u8]) -> Option<(Option<VoiceKey>, u32, &[u8])> {
         VOICE_RADIO2 => (Some(VoiceKey::Radio2), VOICE_RADIO2),
         _ => (None, VOICE),
     };
-    voice_tagged(b, tag).map(|(_, seq, frame)| (key, seq, frame))
+    voice_tagged(b, tag, 9).map(|(_, seq, frame)| (key, seq, frame))
 }
 
 /// `(from, seq, frame)` of a voice datagram.
 pub fn decode_voice(b: &[u8]) -> Option<(u32, u32, &[u8])> {
-    voice_tagged(b, VOICE)
+    voice_tagged(b, VOICE, 9)
 }
 
-fn voice_tagged(b: &[u8], tag: u8) -> Option<(u32, u32, &[u8])> {
-    if *b.first()? != tag || b.len() > 9 + MAX_VOICE {
+/// Who, count and codec's bytes of a voice datagram whose header (tag, who, count, and any
+/// more) is `head` bytes long.
+fn voice_tagged(b: &[u8], tag: u8, head: usize) -> Option<(u32, u32, &[u8])> {
+    if *b.first()? != tag || b.len() > head + MAX_VOICE {
         return None;
     }
     let u32_at = |i: usize| Some(u32::from_le_bytes(b.get(i..i + 4)?.try_into().ok()?));
-    Some((u32_at(1)?, u32_at(5)?, &b[9..]))
+    Some((u32_at(1)?, u32_at(5)?, b.get(head..)?))
 }
 
 const STATE: u8 = 1;
@@ -2205,6 +2247,28 @@ mod tests {
         assert!(decode_voice_marked(&radio2[..8]).is_none());
         assert!(decode_voice_marked(&encode_voice_radio2(0, 1, &[0; MAX_VOICE + 1])).is_none());
         assert!(decode_voice_marked(&encode_voice_radio2(0, 1, &[0; MAX_VOICE])).is_some());
+    }
+
+    #[test]
+    fn a_voice_frame_heard_with_an_effect_carries_it_and_a_plain_one_stays_tag_5() {
+        let frame = [0x62, 1, 2, 3];
+        assert_eq!(encode_voice_heard(7, 9, &frame, None), encode_voice(7, 9, &frame));
+        assert_eq!(decode_voice_heard(&encode_voice(7, 9, &frame)), Some((7, 9, &frame[..], None)));
+        for effect in [VoiceEffect::Radio, VoiceEffect::Phone] {
+            let b = encode_voice_heard(7, 9, &frame, Some(effect));
+            assert_eq!(decode_voice_heard(&b), Some((7, 9, &frame[..], Some(effect))));
+            // A game from before it, and the server's own readers, drop it.
+            assert!(decode_voice(&b).is_none() && decode_voice_marked(&b).is_none());
+            assert!(decode_station_audio(&b).is_none() && decode_pose(&b).is_none());
+            assert!(Datagram::decode(&b).is_none());
+        }
+        let mut unknown = encode_voice_heard(7, 9, &frame, Some(VoiceEffect::Radio));
+        unknown[9] = 200;
+        assert_eq!(decode_voice_heard(&unknown), Some((7, 9, &frame[..], None)), "played plain");
+        assert!(decode_voice_heard(&unknown[..9]).is_none());
+        let longest = encode_voice_heard(0, 1, &[0; MAX_VOICE], Some(VoiceEffect::Phone));
+        assert!(decode_voice_heard(&longest).is_some());
+        assert!(decode_voice_heard(&encode_voice_heard(0, 1, &[0; MAX_VOICE + 1], Some(VoiceEffect::Phone))).is_none());
     }
 
     #[test]
