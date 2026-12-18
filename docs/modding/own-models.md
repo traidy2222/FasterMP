@@ -173,6 +173,31 @@ add). Start the resource: the server puts the model on a donor and every player 
   never does without). A run that fails part way puts back what it replaced; one it can't
   put back is named with the backup file that holds its earlier copy.
 
+### Many props: bake the map
+
+Each named model takes one donor prop, and a server has 39. A map with more of its own props
+than that can be baked: `tools/bake-map.py` merges the placements of its named models by area,
+so each cell of a grid becomes one model holding every copy in it, where and how it stood, and
+the map places that model once.
+
+```
+python tools/bake-map.py resources/mymap baked/ --cell 200
+```
+
+It writes the baked resource to `baked/mymap` (and `baked/mymap_2`, ... when one resource can't
+hold it all) and says how many donors it needs. Put those folders in the server's resources in
+place of the original.
+
+- Only copies that are frozen and upright (turned about the vertical only) are baked. Movable
+  or tilted copies, stock models and the named models they use stay as they were.
+- Solid and walk-through copies bake apart. A cell over what one part holds (65,535 corners or
+  triangles) is split until each piece fits, so heavy models may still take a cell each.
+- A named model no placement uses after baking is left out and takes no donor.
+- Only the finest detail level is baked, and the whole cell shows from the farthest any copy in
+  it did (up to 1000 m).
+- A bigger `--cell` means fewer donors; a smaller one, smaller models that show and load by
+  area. Rerun with a bigger cell if it warns that it needs more than 39 donors.
+
 ### On a donor you pick
 
 A stock model can also carry your shape on a **donor** you choose. With
