@@ -235,36 +235,69 @@ type LocalParts = Result<Vec<Served>, String>;
 static LOCAL_READY: Mutex<Option<(u64, LocalParts)>> = Mutex::new(None);
 static LOCAL_WORKER: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
 
-/// Reads and plans the player's own models in `dir` on a thread of its own; the tick takes them
-/// up ([`take_local`]) unless a newer `models on` or a `models off` came first.
+/// The latest `models on` waiting for the local worker (folder, its number): a newer one
+/// replaces it. `LOCAL_RUNNING` is set and cleared under this lock.
+static LOCAL_JOB: Mutex<Option<(std::path::PathBuf, u64)>> = Mutex::new(None);
+static LOCAL_RUNNING: AtomicBool = AtomicBool::new(false);
+
+/// Reads and plans the player's own models in `dir` off the game's thread; the tick takes them
+/// up ([`take_local`]) unless a newer `models on` or a `models off` came first. Never waits for
+/// work: the request is left for the one local worker, which is started if none runs.
 fn plan_local(dir: std::path::PathBuf) -> Result<(), String> {
     let n = NEXT_ASK.fetch_add(1, AcqRel);
+    // Work for an older one stops at its next part.
     LOCAL_WANTED.store(n, Release);
+    let start = {
+        let mut job = LOCAL_JOB.lock().unwrap_or_else(|e| e.into_inner());
+        *job = Some((dir, n));
+        !LOCAL_RUNNING.swap(true, AcqRel)
+    };
+    if !start {
+        return Ok(());
+    }
     let mut worker = LOCAL_WORKER.lock().unwrap_or_else(|e| e.into_inner());
-    // An earlier one stops at its next part (it's no longer wanted).
+    // The last worker said it's done (under the job lock): it ends now, no work left in it.
     if let Some(h) = worker.take() {
         let _ = h.join();
     }
-    let h = std::thread::Builder::new()
-        .name("sixm-models-own".into())
-        .spawn(move || {
-            let live = || !UNLOADING.load(Acquire) && LOCAL_WANTED.load(Acquire) == n;
-            let mut parts = Vec::new();
-            let r = load(&dir, |p, st| {
-                if !live() {
-                    return Err("no longer wanted".into());
-                }
-                parts.push((p.clone(), st, grow::plan(p)));
-                Ok(())
-            });
-            if live() {
-                *LOCAL_READY.lock().unwrap_or_else(|e| e.into_inner()) = Some((n, r.map(|()| parts)));
-                BUSY.store(true, Release);
+    match std::thread::Builder::new().name("sixm-models-own".into()).spawn(local_work) {
+        Ok(h) => {
+            *worker = Some(h);
+            Ok(())
+        }
+        Err(_) => {
+            LOCAL_RUNNING.store(false, Release);
+            Err("no thread to read your models on".into())
+        }
+    }
+}
+
+/// The local worker: the latest request, then the one after it, until none waits.
+fn local_work() {
+    loop {
+        let job = {
+            let mut job = LOCAL_JOB.lock().unwrap_or_else(|e| e.into_inner());
+            let next = job.take();
+            if next.is_none() {
+                LOCAL_RUNNING.store(false, Release);
             }
-        })
-        .map_err(|_| "no thread to read your models on")?;
-    *worker = Some(h);
-    Ok(())
+            next
+        };
+        let Some((dir, n)) = job else { return };
+        let live = || !UNLOADING.load(Acquire) && LOCAL_WANTED.load(Acquire) == n;
+        let mut parts = Vec::new();
+        let r = load(&dir, |p, st| {
+            if !live() {
+                return Err("no longer wanted".into());
+            }
+            parts.push((p.clone(), st, grow::plan(p)));
+            Ok(())
+        });
+        if live() {
+            *LOCAL_READY.lock().unwrap_or_else(|e| e.into_inner()) = Some((n, r.map(|()| parts)));
+            result_ready();
+        }
+    }
 }
 
 /// The player's own models, planned: in use from now on, if still wanted and nothing else is.
@@ -370,7 +403,7 @@ fn work() {
             return;
         }
         READY.lock().unwrap_or_else(|e| e.into_inner()).push((owner, n, parts, said));
-        BUSY.store(true, Release);
+        result_ready();
     }
 }
 
@@ -410,7 +443,28 @@ fn take_ready(m: &larp_mod_api::Mod, s: &mut State) {
 }
 
 static UNLOADING: AtomicBool = AtomicBool::new(false);
+/// Something for the tick to do with what is installed (a watch, the server's models, a switch).
+/// `off` may clear it; [`RESULTS`] is apart so it never loses a worker's result.
 static BUSY: AtomicBool = AtomicBool::new(false);
+/// A worker's result waits ([`READY`], [`LOCAL_READY`]): set by workers, cleared only by the tick,
+/// right before it takes them.
+static RESULTS: AtomicBool = AtomicBool::new(false);
+fn result_ready() {
+    RESULTS.store(true, Release);
+}
+/// Whether the tick has anything to do.
+fn wants_tick() -> bool {
+    BUSY.load(Acquire) || RESULTS.load(Acquire)
+}
+/// The tick's start: whether results wait, taken off the flag before they are taken (one that
+/// lands from then on sets it again). Taken results mean work on what is installed: busy.
+fn begin_tick() -> bool {
+    let results = RESULTS.swap(false, AcqRel);
+    if results {
+        BUSY.store(true, Release);
+    }
+    results
+}
 fn allowed(m: &larp_mod_api::Mod) -> bool {
     !crate::modeswitch::busy() && crate::story::free(m)
 }
@@ -550,10 +604,11 @@ pub(super) fn unloading() -> bool {
     UNLOADING.load(Acquire)
 }
 pub(super) fn tick(m: &larp_mod_api::Mod) {
-    if !BUSY.load(Acquire) {
+    if !wants_tick() {
         return;
     }
     let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    begin_tick();
     take_ready(m, &mut s);
     take_local(m, &mut s);
     if WOKEN.swap(false, AcqRel) {
@@ -641,6 +696,7 @@ pub(super) fn stop() {
     // Nor the worker reading resources' models: nothing more is taken, and what it reads now
     // stops at the next file or part.
     JOBS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    LOCAL_JOB.lock().unwrap_or_else(|e| e.into_inner()).take();
     let workers = [WORKER.lock().unwrap_or_else(|e| e.into_inner()).take(), LOCAL_WORKER.lock().unwrap_or_else(|e| e.into_inner()).take()];
     for h in workers.into_iter().flatten() {
         if let Err(h) = hook::join_within(h, std::time::Duration::from_secs(2))
@@ -849,7 +905,7 @@ pub(crate) fn serve(m: &larp_mod_api::Mod, owner: &str, files: &[(&String, &Stri
     // refused aloud, its earlier models go, and a restart of it tries again.
     let done = |said: Vec<String>| {
         READY.lock().unwrap_or_else(|e| e.into_inner()).push((owner.clone(), n, Vec::new(), said));
-        BUSY.store(true, Release);
+        result_ready();
     };
     if files.is_empty() || !taken {
         unqueue(&mut jobs, Some(&owner));
@@ -951,6 +1007,32 @@ mod sent_tests {
         assert!(super::enqueue(&mut q, job("late")).is_ok());
         super::unqueue(&mut q, None);
         assert!(q.is_empty());
+    }
+
+    #[test]
+    fn a_result_that_lands_while_the_last_resource_stops_is_still_taken() {
+        // The tick drained the queue; a worker's result lands; then the last resource stops,
+        // and its `off` clears the installed-model activity.
+        super::result_ready();
+        super::BUSY.store(false, std::sync::atomic::Ordering::Release);
+        assert!(super::wants_tick(), "the result still wakes the tick");
+        assert!(super::begin_tick(), "and the tick sees it waits");
+        assert!(super::BUSY.load(std::sync::atomic::Ordering::Acquire), "taken results keep the tick going");
+    }
+
+    #[test]
+    fn a_newer_models_on_never_waits_for_the_one_being_read() {
+        // A request is left for the running worker, never joined on the command path.
+        let dir = std::env::temp_dir().join("sixm-own-models-coalesce-test");
+        let _ = std::fs::create_dir_all(&dir);
+        super::LOCAL_RUNNING.store(true, std::sync::atomic::Ordering::Release);
+        let t = std::time::Instant::now();
+        super::plan_local(dir.clone()).unwrap();
+        super::plan_local(dir.clone()).unwrap();
+        assert!(t.elapsed() < std::time::Duration::from_millis(500));
+        let (_, n) = super::LOCAL_JOB.lock().unwrap().take().expect("the latest waits");
+        assert_eq!(n, super::LOCAL_WANTED.load(std::sync::atomic::Ordering::Acquire), "only the latest is kept");
+        super::LOCAL_RUNNING.store(false, std::sync::atomic::Ordering::Release);
     }
 
     #[test]
