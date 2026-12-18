@@ -4071,6 +4071,7 @@ impl Runtime {
         // Going to a place (`crate::tp`, in stages when it is far).
         let from = b.name.clone();
         type To = (f32, f32, f32, Option<bool>, Option<Table>);
+        let tm = m.clone();
         vm.function("teleport", "to", move |_, (x, y, z, ground, opts): To| {
             if ![x, y, z].iter().all(|v| v.is_finite() && v.abs() < 100_000.0) {
                 return Err(mlua::Error::runtime("not a place"));
@@ -4086,7 +4087,7 @@ impl Runtime {
                 None => false,
             };
             if exact {
-                crate::tp::ask_exact(x, y, z);
+                crate::tp::ask_exact(&tm, x, y, z, &from);
             } else if ground == Some(true) {
                 crate::tp::ask_ground(x, y, direct, &from);
             } else {

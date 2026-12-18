@@ -637,10 +637,15 @@ pub(crate) fn ask_ground(x: f32, y: f32, direct: bool, from: &str) {
 /// [`tick`]. None of a trip's stages: no sky camera, no freeze, no ground
 /// search and no going back. The player, or the car they drive alone, goes
 /// to exactly there, and falls from there if it is in the air.
-static EXACT: Mutex<Option<(Vector3, Instant)>> = Mutex::new(None);
+/// Also who asked (a resource: its stop drops it) and the character it was
+/// asked for (a new one never makes the move); cancelled with the connection.
+struct Exact { to: Vector3, since: Instant, from: String, ped: Option<Guid> }
+static EXACT: Mutex<Option<Exact>> = Mutex::new(None);
 
-pub fn ask_exact(x: f32, y: f32, z: f32) {
-    *EXACT.lock().unwrap_or_else(PoisonError::into_inner) = Some((Vector3::new(x, y, z), Instant::now()));
+pub fn ask_exact(m: &Mod, x: f32, y: f32, z: f32, from: &str) {
+    *EXACT.lock().unwrap_or_else(PoisonError::into_inner) = Some(Exact {
+        to: Vector3::new(x, y, z), since: Instant::now(), from: from.to_owned(), ped: game::player_ped(m),
+    });
 }
 
 /// [`ask_exact`]: `Ok(false)` while still getting out of a car that can't
@@ -672,6 +677,8 @@ fn jump(m: &Mod, to: Vector3) -> Result<bool, String> {
 pub(crate) fn drop_asked(from: &str) {
     let mut place = PLACE.lock().unwrap_or_else(PoisonError::into_inner);
     if place.as_ref().is_some_and(|p| p.3 == from) { *place = None; }
+    let mut exact = EXACT.lock().unwrap_or_else(PoisonError::into_inner);
+    if exact.as_ref().is_some_and(|e| e.from == from) { *exact = None; }
 }
 
 /// The ground below something at height `z` that reads `height` above it.
@@ -817,12 +824,14 @@ pub fn tick(m: &Mod) {
         }
     }
     let exact = EXACT.lock().unwrap_or_else(PoisonError::into_inner).take();
-    if let Some((to, since)) = exact {
-        match jump(m, to) {
+    // Only for the character it was asked for, and not past its time.
+    let exact = exact.filter(|e| e.ped == game::player_ped(m) && e.since.elapsed() < GET_OUT);
+    if let Some(e) = exact {
+        match jump(m, e.to) {
             Ok(true) => {}
-            Ok(false) if since.elapsed() < GET_OUT => {
+            Ok(false) if e.since.elapsed() < GET_OUT => {
                 // Unless a newer place was asked for meanwhile.
-                EXACT.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert((to, since));
+                EXACT.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert(e);
             }
             Ok(false) => crate::ui::notify(m, "could not confirm exit", 4000),
             Err(e) => crate::ui::notify(m, &e, 4000),
@@ -1281,6 +1290,7 @@ fn cancel(m: &Mod, unloading: bool) {
     *EXIT.lock().unwrap_or_else(PoisonError::into_inner) = None;
     *ASKED.lock().unwrap_or_else(PoisonError::into_inner) = None;
     *PLACE.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    *EXACT.lock().unwrap_or_else(PoisonError::into_inner) = None;
     let Some(mut h) = held().take() else { return };
     // At unload a verified, already-loaded landing is preferable to
     // starting another stream with no subsequent tick to complete it.
