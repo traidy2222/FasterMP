@@ -17,8 +17,12 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+use windows_sys::Win32::System::Memory::{
+    MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_READWRITE, VirtualProtect, VirtualQuery,
+};
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use windows_sys::Win32::UI::Input::XboxController::{XINPUT_GAMEPAD, XINPUT_STATE};
 
 /// XInput's button bits.
@@ -127,109 +131,267 @@ fn hook() -> Result<(), String> {
     r
 }
 
+trait ImageReader {
+    fn limit(&self) -> usize;
+    fn copy(&self, offset: usize, out: &mut [u8]) -> bool;
+}
+
+struct LiveImage {
+    base: usize,
+    limit: usize,
+}
+
+impl LiveImage {
+    fn address(&self, offset: usize, len: usize) -> Option<usize> {
+        let end = offset.checked_add(len)?;
+        if end > self.limit {
+            return None;
+        }
+        self.base.checked_add(end)?;
+        self.base.checked_add(offset)
+    }
+
+    fn committed(&self, at: usize, len: usize) -> bool {
+        let Some(end) = at.checked_add(len) else {
+            return false;
+        };
+        let mut cursor = at;
+        while cursor < end {
+            let mut info = std::mem::MaybeUninit::<MEMORY_BASIC_INFORMATION>::uninit();
+            // SAFETY: the API queries metadata and writes only into info.
+            let needed = std::mem::size_of::<MEMORY_BASIC_INFORMATION>();
+            if unsafe { VirtualQuery(cursor as _, info.as_mut_ptr(), needed) } != needed {
+                return false;
+            }
+            let info = unsafe { info.assume_init() };
+            if info.AllocationBase as usize != self.base
+                || info.State != MEM_COMMIT
+                || info.Protect & PAGE_GUARD != 0
+                || !matches!(info.Protect & 0xff, 0x02 | 0x04 | 0x08 | 0x20 | 0x40 | 0x80)
+            {
+                return false;
+            }
+            let Some(next) = (info.BaseAddress as usize).checked_add(info.RegionSize) else {
+                return false;
+            };
+            if next <= cursor {
+                return false;
+            }
+            cursor = next;
+        }
+        true
+    }
+}
+
+impl ImageReader for LiveImage {
+    fn limit(&self) -> usize {
+        self.limit
+    }
+
+    fn copy(&self, offset: usize, out: &mut [u8]) -> bool {
+        let Some(at) = self.address(offset, out.len()) else {
+            return false;
+        };
+        if !self.committed(at, out.len()) {
+            return false;
+        }
+        let mut bytes = 0;
+        // SAFETY: the OS validates the readable span again and copies into
+        // our owned buffer. No reference is made to mapped image bytes.
+        let ok = unsafe {
+            ReadProcessMemory(
+                GetCurrentProcess(),
+                at as _,
+                out.as_mut_ptr().cast(),
+                out.len(),
+                &mut bytes,
+            )
+        };
+        ok != 0 && bytes == out.len()
+    }
+}
+
+fn read<const N: usize>(image: &impl ImageReader, at: usize) -> Result<[u8; N], String> {
+    let mut bytes = [0u8; N];
+    if at.checked_add(N).is_none_or(|end| end > image.limit()) || !image.copy(at, &mut bytes) {
+        Err(format!("unreadable PE span at {at:#x}"))
+    } else {
+        Ok(bytes)
+    }
+}
+
+fn name_at(image: &impl ImageReader, at: usize) -> Result<Vec<u8>, String> {
+    let mut name = Vec::new();
+    for i in 0..256 {
+        let [byte] = read(image, at.checked_add(i).ok_or("invalid name offset")?)?;
+        if byte == 0 {
+            return Ok(name);
+        }
+        name.push(byte);
+    }
+    Err("unterminated import name".into())
+}
+
+struct Pe {
+    size: usize,
+    imports: usize,
+    import_size: usize,
+}
+
+fn headers(image: &impl ImageReader) -> Result<Pe, String> {
+    if read::<2>(image, 0)? != *b"MZ" {
+        return Err("the main image has no DOS signature".into());
+    }
+    let pe = u32::from_le_bytes(read(image, 0x3c)?) as usize;
+    if pe > 0x1000 - 0x108 || read::<4>(image, pe)? != [b'P', b'E', 0, 0] {
+        return Err("the main image has no supported PE header".into());
+    }
+    let opt = pe + 0x18;
+    let opt_size = u16::from_le_bytes(read(image, pe + 0x14)?) as usize;
+    if opt_size < 0x80 || u16::from_le_bytes(read(image, opt)?) != 0x20b {
+        return Err("the main image is not PE32+".into());
+    }
+    let size = u32::from_le_bytes(read(image, opt + 0x38)?) as usize;
+    if size < opt + opt_size || u32::from_le_bytes(read(image, opt + 0x6c)?) < 2 {
+        return Err("the main image has no supported import directory".into());
+    }
+    Ok(Pe {
+        size,
+        imports: u32::from_le_bytes(read(image, opt + 0x78)?) as usize,
+        import_size: u32::from_le_bytes(read(image, opt + 0x7c)?) as usize,
+    })
+}
+
 /// # Safety
-/// Reads the main image's import directory; writes one import slot.
+/// Only mutates one checked import slot of the current process's main module.
 unsafe fn rewrite_import() -> Result<(), String> {
-    // SAFETY: the main module's handle is its base.
     let base = unsafe { GetModuleHandleW(std::ptr::null()) } as usize;
     if base == 0 {
         return Err("no main module".into());
     }
-    // SAFETY: the image's headers (the first page is always mapped); SizeOfImage bounds the rest.
-    let pe = unsafe { (base as *const u32).add(0x3C / 4).read_unaligned() } as usize;
-    if pe > 0x1000 - 0x108 {
-        return Err("the main image's headers are out of place".into());
+    let pe = headers(&LiveImage {
+        base,
+        limit: 0x1000,
+    })?;
+    let image = LiveImage {
+        base,
+        limit: pe.size,
+    };
+    let offset = import_slot(&image, b"xinput1_4.dll", b"XInputGetState")?;
+    let slot = image
+        .address(offset, 8)
+        .filter(|p| p & 7 == 0)
+        .ok_or("invalid or unaligned import slot")?;
+    if !image.committed(slot, 8) {
+        return Err("the import slot is not committed in the main image".into());
     }
-    let size = unsafe { ((base + pe + 0x18 + 0x38) as *const u32).read_unaligned() } as usize;
-    // SAFETY: the main image, mapped whole by the loader for SizeOfImage bytes.
-    let image = unsafe { std::slice::from_raw_parts(base as *const u8, size) };
-    let slot = import_slot(image, b"xinput1_4.dll", b"XInputGetState")?;
-    let slot = base + slot;
+    let original = usize::from_le_bytes(read(&image, offset)?);
+    let hook = get_state as *const () as usize;
+    if original == 0 || original == hook {
+        return Err("the import slot has no usable original".into());
+    }
     let mut old = 0;
-    // SAFETY: one import slot of our process, made writable for the write.
+    // SAFETY: one committed, aligned slot wholly inside the image.
     if unsafe { VirtualProtect(slot as _, 8, PAGE_READWRITE, &mut old) } == 0 {
         return Err("the import slot can't be made writable".into());
     }
-    unsafe {
-        REAL.store((slot as *const usize).read_unaligned(), Ordering::Release);
-        (slot as *mut usize).write_unaligned(get_state as *const () as usize);
-        VirtualProtect(slot as _, 8, old, &mut old);
+    REAL.store(original, Ordering::Release);
+    let changed = unsafe { &*(slot as *const AtomicUsize) }
+        .compare_exchange(original, hook, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok();
+    let mut ignored = 0;
+    if unsafe { VirtualProtect(slot as _, 8, old, &mut ignored) } == 0 {
+        tracing::warn!("pad: could not restore import slot protection");
+    }
+    if !changed {
+        REAL.store(0, Ordering::Release);
+        return Err("the import slot changed during setup".into());
     }
     Ok(())
 }
 
-/// The image offset of `dll`'s import slot for `function` in a loaded PE32+ image, every
-/// read bounds-checked. Descriptors without a name table (OriginalFirstThunk) are refused:
-/// their live slots hold addresses, not names.
-fn import_slot(image: &[u8], dll: &[u8], function: &[u8]) -> Result<usize, String> {
-    let u32_at = |a: usize| {
-        image
-            .get(a..a + 4)
-            .map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize)
-            .ok_or(format!("image read past its end at {a:#x}"))
-    };
-    let u64_at = |a: usize| {
-        image
-            .get(a..a + 8)
-            .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
-            .ok_or(format!("image read past its end at {a:#x}"))
-    };
-    let cstr = |a: usize| -> Result<&[u8], String> {
-        let tail = image
-            .get(a..)
-            .ok_or(format!("name past the image at {a:#x}"))?;
-        let end = tail
-            .iter()
-            .take(256)
-            .position(|&c| c == 0)
-            .ok_or(format!("unterminated name at {a:#x}"))?;
-        Ok(&tail[..end])
-    };
-    let pe = u32_at(0x3C)?;
-    if u32_at(pe)? != 0x4550 || image.get(pe + 0x18..pe + 0x1A) != Some(&[0x0B, 0x02][..]) {
-        return Err("the main image isn't PE32+".into());
+/// Pure PE32+ import walk. Each descriptor, name, thunk, and selected IAT
+/// entry is separately checked; no name-table fallback to live pointers.
+fn import_slot(image: &impl ImageReader, dll: &[u8], function: &[u8]) -> Result<usize, String> {
+    let pe = headers(image)?;
+    let end = pe
+        .imports
+        .checked_add(pe.import_size)
+        .filter(|&n| n <= pe.size)
+        .ok_or("the import directory leaves the declared image")?;
+    if pe.size > image.limit()
+        || pe.imports == 0
+        || pe.import_size < 20
+        || pe.import_size / 20 > 4096
+    {
+        return Err("unsupported import directory range".into());
     }
-    // Import directory: data directory 1 of the PE32+ optional header.
-    let (rva, len) = (u32_at(pe + 0x18 + 0x78)?, u32_at(pe + 0x18 + 0x7C)?);
-    if rva == 0 || len < 20 {
-        return Err("the main image imports nothing".into());
-    }
-    for d in (rva..rva + len - 19).step_by(20) {
+    let range_read = |at: usize, n: usize| at.checked_add(n).is_some_and(|last| last <= pe.size);
+    let u32_at = |at: usize| -> Result<usize, String> {
+        if !range_read(at, 4) {
+            return Err("PE field leaves the declared image".into());
+        }
+        Ok(u32::from_le_bytes(read(image, at)?) as usize)
+    };
+    let u64_at = |at: usize| -> Result<u64, String> {
+        if !range_read(at, 8) {
+            return Err("PE thunk leaves the declared image".into());
+        }
+        Ok(u64::from_le_bytes(read(image, at)?))
+    };
+    // Bound strings by declared image size as well as the backing reader.
+    let names_in_image = Limited {
+        image,
+        limit: pe.size,
+    };
+    for d in (pe.imports..end - 19).step_by(20) {
         let name = u32_at(d + 12)?;
         if name == 0 {
             break;
         }
-        if !cstr(name)?.eq_ignore_ascii_case(dll) {
+        if !name_at(&names_in_image, name)?.eq_ignore_ascii_case(dll) {
             continue;
         }
         let (names, slots) = (u32_at(d)?, u32_at(d + 16)?);
         if names == 0 || slots == 0 {
-            return Err(format!(
-                "{} is imported without a name table",
-                String::from_utf8_lossy(dll)
-            ));
+            return Err("the import is missing a name table".into());
         }
         for i in 0..4096 {
-            let entry = u64_at(names + i * 8)?;
+            let thunk = names.checked_add(i * 8).ok_or("invalid name thunk")?;
+            let entry = u64_at(thunk)?;
             if entry == 0 {
                 break;
             }
-            if entry >> 63 == 0
-                && entry < image.len() as u64
-                && cstr(entry as usize + 2)? == function
-            {
-                let slot = slots + i * 8;
+            if entry >> 63 != 0 {
+                continue;
+            }
+            let at = usize::try_from(entry)
+                .ok()
+                .and_then(|v| v.checked_add(2))
+                .ok_or("invalid import name")?;
+            if name_at(&names_in_image, at)? == function {
+                let slot = slots.checked_add(i * 8).ok_or("invalid import slot")?;
                 u64_at(slot)?;
                 return Ok(slot);
             }
         }
-        return Err(format!(
-            "{} is imported without {}",
-            String::from_utf8_lossy(dll),
-            String::from_utf8_lossy(function)
-        ));
+        return Err("the DLL imports no matching named function".into());
     }
-    Err("the runner doesn't import xinput1_4.dll (it reads pads another way)".into())
+    Err("the runner doesn't import the DLL".into())
+}
+
+struct Limited<'a, T> {
+    image: &'a T,
+    limit: usize,
+}
+
+impl<T: ImageReader> ImageReader for Limited<'_, T> {
+    fn limit(&self) -> usize {
+        self.limit
+    }
+    fn copy(&self, offset: usize, out: &mut [u8]) -> bool {
+        self.image.copy(offset, out)
+    }
 }
 
 /// What is held at `now`; expired presses dropped.
@@ -411,6 +573,53 @@ mod tests {
         assert!(held(t + Duration::from_millis(100)).is_empty());
     }
 
+    impl ImageReader for Vec<u8> {
+        fn limit(&self) -> usize {
+            self.len()
+        }
+        fn copy(&self, offset: usize, to: &mut [u8]) -> bool {
+            let Some(span) = offset
+                .checked_add(to.len())
+                .and_then(|end| self.get(offset..end))
+            else {
+                return false;
+            };
+            to.copy_from_slice(span);
+            true
+        }
+    }
+
+    struct Refuses {
+        bytes: Vec<u8>,
+        at: usize,
+    }
+
+    impl ImageReader for Refuses {
+        fn limit(&self) -> usize {
+            self.bytes.len()
+        }
+        fn copy(&self, offset: usize, to: &mut [u8]) -> bool {
+            !(offset..offset.saturating_add(to.len())).contains(&self.at)
+                && self.bytes.copy(offset, to)
+        }
+    }
+
+    #[test]
+    fn unreadable_spans_return_errors() {
+        for at in [0x3C, 0x20C, 0x260, 0x300, 0x342, 0x288] {
+            let reader = Refuses {
+                bytes: image(true),
+                at,
+            };
+            assert!(
+                import_slot(&reader, b"xinput1_4.dll", b"XInputGetState")
+                    .unwrap_err()
+                    .contains("unreadable"),
+                "span {at:x}"
+            );
+        }
+    }
+
     /// A minimal PE32+ image: one descriptor for xinput1_4.dll importing two names.
     fn image(name_table: bool) -> Vec<u8> {
         let mut b = vec![0u8; 0x400];
@@ -418,6 +627,10 @@ mod tests {
             |b: &mut Vec<u8>, a: usize, v: u32| b[a..a + 4].copy_from_slice(&v.to_le_bytes());
         let put64 =
             |b: &mut Vec<u8>, a: usize, v: u64| b[a..a + 8].copy_from_slice(&v.to_le_bytes());
+        b[..2].copy_from_slice(b"MZ");
+        b[0x94..0x96].copy_from_slice(&0xF0u16.to_le_bytes());
+        put32(&mut b, 0x80 + 0x18 + 0x38, 0x400);
+        put32(&mut b, 0x80 + 0x18 + 0x6C, 16);
         put32(&mut b, 0x3C, 0x80);
         put32(&mut b, 0x80, 0x4550);
         b[0x98] = 0x0B;
@@ -457,6 +670,6 @@ mod tests {
             import_slot(&short, b"xinput1_4.dll", b"XInputGetState").is_err(),
             "names past the end"
         );
-        assert!(import_slot(&[0u8; 16], b"xinput1_4.dll", b"XInputGetState").is_err());
+        assert!(import_slot(&vec![0u8; 16], b"xinput1_4.dll", b"XInputGetState").is_err());
     }
 }
