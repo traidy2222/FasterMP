@@ -24,6 +24,10 @@
 //! maker were checked against this build's bytes; it counts as done only once the archetype holds
 //! our flags.
 //!
+//! One composite is made per model and shape and used again each time the model streams back
+//! in, within a budget for the run ([`MOST_PUBLISHED`]). An install counts as done only while its
+//! archetype holds our flags; flags that didn't hold are put back without running the maker again.
+//!
 //! The bound's memory is never given back: its reference count is held far above anything the
 //! game takes, so the game never frees it. A model with a bound of its own, or whose archetype
 //! already exists, is left as it is. `models collision off` stops it for models not yet done.
@@ -322,8 +326,10 @@ struct Published {
     generation: u64,
     comp: usize,
     arch: usize,
-    /// Times the game's maker ran for it and made no archetype.
+    /// Times the game's maker ran for it and made no archetype, or our flags didn't hold.
     failed: u32,
+    /// Its size.
+    bytes: usize,
 }
 
 /// Everything we put on the game this run.
@@ -331,6 +337,9 @@ static PUBLISHED: Mutex<Vec<Published>> = Mutex::new(Vec::new());
 
 /// Times the maker may run for one composite and make no archetype before it is left alone.
 const MOST_TRIES: u32 = 3;
+/// All the composites published this run together: past it, a new shape gets no collision. One
+/// composite is made per model and shape, and used again each time the model streams back in.
+const MOST_PUBLISHED: usize = 64 << 20;
 
 /// Which shape `pieces` are: equal pieces, equal generation.
 pub(super) fn generation(pieces: &[Piece]) -> u64 {
@@ -342,22 +351,26 @@ pub(super) fn generation(pieces: &[Piece]) -> u64 {
 /// archetype, `bound`: the bound that archetype holds) and what we put on the game before.
 #[derive(Debug, PartialEq)]
 enum Step {
-    /// Nothing on it: put a new composite on and make its archetype. (A model the game streamed
-    /// out and in again comes back like this, and gets its collision again.)
+    /// Nothing on it: put this shape's composite on (the one made before for this model and
+    /// shape, else a new one) and make its archetype. A model the game streamed out and in again
+    /// comes back like this, and gets the same composite again.
     Fresh,
-    /// Ours, this shape, with its archetype: nothing to do.
+    /// Ours, this shape, with its archetype and our flags on it: nothing to do.
     Done,
-    /// Ours, an older shape, with its archetype: a new composite on both.
+    /// Ours, this shape, with its archetype, but our flags aren't on it (they didn't hold, or
+    /// something changed them): our flags again, never the maker.
+    Flags,
+    /// Ours, an older shape, with its archetype: this shape's composite on both.
     Swap,
     /// Ours, with no archetype (the maker made none, or the install stopped half way): the
-    /// maker again, with this composite (`Some`) or a new one for a new shape (`None`).
+    /// maker again, with this composite (`Some`) or this shape's for a new shape (`None`).
     Retry(Option<usize>),
     /// Not ours, or ours and given up on: left as it is.
     Keep(&'static str),
 }
 
-fn step(published: &[Published], key: u64, generation: u64, on: usize, arch: usize, bound: usize) -> Step {
-    let ours = published.iter().rev().find(|p| p.key == key && p.comp == on && on != 0);
+fn step(published: &[Published], key: u64, generation: u64, on: usize, arch: usize, bound: usize, flagged: bool) -> Step {
+    let ours = published.iter().find(|p| p.key == key && p.comp == on && on != 0);
     match (on, arch, ours) {
         (0, 0, _) => Step::Fresh,
         (0, _, _) => Step::Keep("the model's physics is made already: no collision for it this run"),
@@ -365,7 +378,9 @@ fn step(published: &[Published], key: u64, generation: u64, on: usize, arch: usi
         (_, 0, Some(p)) if p.failed >= MOST_TRIES => Step::Keep("the game made no archetype for it: left alone"),
         (_, 0, Some(p)) => Step::Retry((p.generation == generation).then_some(p.comp)),
         (_, _, Some(_)) if bound != on => Step::Keep("its archetype holds a bound not ours: kept"),
-        (_, _, Some(p)) if p.generation == generation => Step::Done,
+        (_, _, Some(p)) if p.generation == generation && flagged => Step::Done,
+        (_, _, Some(p)) if p.generation == generation && p.failed >= MOST_TRIES => Step::Keep("our flags don't hold on its archetype: left alone"),
+        (_, _, Some(p)) if p.generation == generation => Step::Flags,
         (_, _, Some(_)) => Step::Swap,
     }
 }
@@ -424,39 +439,61 @@ unsafe fn locked(
     let arch = read::<usize>(info + 8).unwrap_or(usize::MAX);
     let archetype = |a: usize| a != 0 && read::<usize>(a) == Some(base + ARCHETYPE_VTABLE) && super::hook::writable(a + 0x20, 0x10);
     let bound = if archetype(arch) { read::<usize>(arch + 0x20).unwrap_or(0) } else { 0 };
-    let new = || composite(base, pieces).ok_or("no memory for its collision");
+    let flagged = archetype(arch) && read::<[u32; 2]>(arch + 0x28) == Some([TYPE_FLAGS, INCLUDE_FLAGS]);
+    // This model's composite for this shape: the one made before, else a new one in budget.
+    let shape = |published: &mut Vec<Published>| -> Result<usize, &'static str> {
+        if let Some(p) = published.iter().find(|p| p.key == key && p.generation == generation) {
+            return Ok(p.comp);
+        }
+        let block = composite(base, pieces).ok_or("no memory for its collision")?;
+        let bytes = block.len();
+        if published.iter().map(|p| p.bytes).sum::<usize>() + bytes > MOST_PUBLISHED {
+            return Err("this run's collision memory is used up: no collision for this shape");
+        }
+        let comp = block.publish();
+        published.push(Published { key, generation, comp, arch: 0, failed: 0, bytes });
+        Ok(comp)
+    };
+    // Records how it went for `comp`: on `a` with our flags, or one more failure.
+    let note = |published: &mut Vec<Published>, comp: usize, a: Option<usize>| {
+        if let Some(p) = published.iter_mut().find(|p| p.comp == comp) {
+            p.arch = a.unwrap_or(0);
+            if a.is_none() {
+                p.failed += 1;
+            }
+        }
+    };
     let made = |published: &mut Vec<Published>, comp: usize| -> Result<String, &'static str> {
         // SAFETY: the caller's: under the native lock, writable, the checked maker.
         unsafe { (slot as *mut usize).write_volatile(comp) };
         make(info, 1);
         let a = read::<usize>(info + 8).unwrap_or(0);
         let held = archetype(a) && read::<usize>(a + 0x20) == Some(comp) && flags(a);
-        match published.iter_mut().rev().find(|p| p.comp == comp) {
-            Some(p) => {
-                p.arch = if held { a } else { 0 };
-                p.failed += u32::from(!held);
-            }
-            None => published.push(Published { key, generation, comp, arch: if held { a } else { 0 }, failed: u32::from(!held) }),
-        }
-        if held { Ok(format!("{} box(es)", pieces.len())) } else { Err("the game made no archetype for it: collision may not hold the player") }
+        note(published, comp, held.then_some(a));
+        if held { Ok(format!("{} box(es)", pieces.len())) } else { Err("the game made no archetype for it, or our flags didn't hold: collision may not hold the player") }
     };
-    match step(published, key, generation, on, arch, bound) {
+    match step(published, key, generation, on, arch, bound, flagged) {
         Step::Done => Err("done"),
         Step::Keep(why) => Err(why),
         Step::Fresh | Step::Retry(None) => {
-            let comp = new()?.publish();
+            let comp = shape(published)?;
             made(published, comp)
         }
         Step::Retry(Some(comp)) => made(published, comp),
+        Step::Flags => {
+            let held = flags(arch);
+            note(published, on, held.then_some(arch));
+            if held { Ok("our flags put back on its archetype".into()) } else { Err("our flags don't hold on its archetype") }
+        }
         Step::Swap => {
-            let comp = new()?.publish();
+            let comp = shape(published)?;
             // SAFETY: the caller's; the archetype checked writable just above.
             unsafe {
                 (slot as *mut usize).write_volatile(comp);
                 ((arch + 0x20) as *mut usize).write_volatile(comp);
             }
             let held = flags(arch);
-            published.push(Published { key, generation, comp, arch: if held { arch } else { 0 }, failed: u32::from(!held) });
+            note(published, comp, held.then_some(arch));
             if held { Ok(format!("{} box(es), a new shape: objects made from now on have it", pieces.len())) } else { Err("its flags didn't hold") }
         }
     }
@@ -593,24 +630,27 @@ mod tests {
     }
 
     fn record(key: u64, generation: u64, comp: usize, arch: usize, failed: u32) -> Published {
-        Published { key, generation, comp, arch, failed }
+        Published { key, generation, comp, arch, failed, bytes: 0x100 }
     }
 
     #[test]
     fn each_model_state_gets_its_step() {
         let p = [record(7, 1, 0x100, 0x200, 0), record(7, 2, 0x300, 0, 1), record(7, 3, 0x500, 0, MOST_TRIES)];
         // Streamed out and back in: nothing on it, whatever we put on the old one.
-        assert_eq!(step(&p, 7, 1, 0, 0, 0), Step::Fresh, "the same shape on a fresh model goes on again");
-        assert_eq!(step(&p, 7, 9, 0, 0, 0), Step::Fresh, "a new shape on a fresh model goes on");
-        assert_eq!(step(&p, 7, 1, 0x100, 0x200, 0x100), Step::Done);
-        assert_eq!(step(&p, 7, 9, 0x100, 0x200, 0x100), Step::Swap);
-        assert_eq!(step(&p, 7, 2, 0x300, 0, 0), Step::Retry(Some(0x300)), "half made: the maker again, same composite");
-        assert_eq!(step(&p, 7, 9, 0x300, 0, 0), Step::Retry(None), "half made, a new shape: a new composite");
-        assert!(matches!(step(&p, 7, 3, 0x500, 0, 0), Step::Keep(_)), "tried enough");
-        assert!(matches!(step(&p, 7, 1, 0x900, 0, 0), Step::Keep(_)), "a bound not ours");
-        assert!(matches!(step(&p, 8, 1, 0x100, 0x200, 0x100), Step::Keep(_)), "ours, but another model's");
-        assert!(matches!(step(&p, 7, 1, 0x100, 0x200, 0x999), Step::Keep(_)), "its archetype holds another bound");
-        assert!(matches!(step(&p, 7, 1, 0, 0x200, 0), Step::Keep(_)), "physics made without us");
+        assert_eq!(step(&p, 7, 1, 0, 0, 0, true), Step::Fresh, "the same shape on a fresh model goes on again");
+        assert_eq!(step(&p, 7, 9, 0, 0, 0, true), Step::Fresh, "a new shape on a fresh model goes on");
+        assert_eq!(step(&p, 7, 1, 0x100, 0x200, 0x100, true), Step::Done);
+        assert_eq!(step(&p, 7, 9, 0x100, 0x200, 0x100, true), Step::Swap);
+        assert_eq!(step(&p, 7, 1, 0x100, 0x200, 0x100, false), Step::Flags, "ours without our flags: the flags again, not Done");
+        let tried = [record(7, 1, 0x100, 0, MOST_TRIES)];
+        assert!(matches!(step(&tried, 7, 1, 0x100, 0x200, 0x100, false), Step::Keep(_)), "flags tried enough");
+        assert_eq!(step(&p, 7, 2, 0x300, 0, 0, true), Step::Retry(Some(0x300)), "half made: the maker again, same composite");
+        assert_eq!(step(&p, 7, 9, 0x300, 0, 0, true), Step::Retry(None), "half made, a new shape: a new composite");
+        assert!(matches!(step(&p, 7, 3, 0x500, 0, 0, true), Step::Keep(_)), "tried enough");
+        assert!(matches!(step(&p, 7, 1, 0x900, 0, 0, true), Step::Keep(_)), "a bound not ours");
+        assert!(matches!(step(&p, 8, 1, 0x100, 0x200, 0x100, true), Step::Keep(_)), "ours, but another model's");
+        assert!(matches!(step(&p, 7, 1, 0x100, 0x200, 0x999, true), Step::Keep(_)), "its archetype holds another bound");
+        assert!(matches!(step(&p, 7, 1, 0, 0x200, 0, true), Step::Keep(_)), "physics made without us");
     }
 
     extern "system" fn makes_nothing(_info: usize, _x: u32) -> u8 {
@@ -637,6 +677,14 @@ mod tests {
         }
         assert_eq!(published.len(), 1, "one composite, retried, never a second");
         assert_eq!(published[0].failed, MOST_TRIES);
+        // The same model and shape streamed back in (a fresh model): the same composite again.
+        let mut fresh = vec![0usize; 0x40];
+        let (info2, slot2) = (fresh.as_mut_ptr() as usize, fresh.as_mut_ptr() as usize + 0x100);
+        published[0].failed = 0;
+        // SAFETY: as above.
+        let _ = unsafe { locked(0x1000, &mut published, 5, generation(&ps), info2, slot2, &ps, makes_nothing) };
+        assert_eq!(published.len(), 1, "streamed back in: no new composite");
+        assert_eq!(fresh[0x20], published[0].comp, "the same composite on the fresh model");
         let mut other = vec![0usize; 0x40];
         other[0x20] = 0xDEAD_0000;
         let (info, slot) = (other.as_mut_ptr() as usize, other.as_mut_ptr() as usize + 0x100);
