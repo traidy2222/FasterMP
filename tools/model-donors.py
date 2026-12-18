@@ -71,6 +71,12 @@ if __name__ == '__main__':
             seen.setdefault(p['points'][1], []).append(d['key'])
     shared = {k for ks in seen.values() if len(ks) > 1 for k in ks}
     kept = [d for d in kept if d['key'] not in shared]
+    # A named model is one part: only donors of one part. And none the game never offered in a
+    # live pass (apps/sixm-server/src/resources/donors-left-out.txt).
+    here = os.path.dirname(os.path.abspath(__file__))
+    left = os.path.join(here, '..', 'apps', 'sixm-server', 'src', 'resources', 'donors-left-out.txt')
+    out_keys = {l.strip() for l in open(left) if l.startswith('0x')}
+    kept = [d for d in kept if len(d['parts']) == 1 and d['key'] not in out_keys]
     json.dump(kept, open(sys.argv[3], 'w'), indent=0)
     from collections import Counter
     print('kept', len(kept), 'shared', len(shared), 'refused', Counter(why.values()).most_common())

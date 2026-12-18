@@ -131,7 +131,7 @@ Then use the name as the model in a [map file](maps.md) of the same resource:
 `{"model":"my_knot","pos":[10,20,30]}`.
 
 The server gives each named model a **donor**: a stock prop that free roam never places, with the
-box nearest your shape's (finest detail level), and no two models share one. It sends players an
+box nearest your shape's (finest detail level), one part at that level, and no two models share one. It sends players an
 ordinary model file and map for it, so this works for every game, older builds too. The server
 console says which donor each model is on when the resource starts:
 `[myres] model "my_knot" is on donor 0x...`. The object is solid in your shape (above), and the

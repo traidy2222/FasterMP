@@ -32,17 +32,37 @@ impl Donor {
     fn key(&self) -> u64 {
         self.key.strip_prefix("0x").and_then(|k| u64::from_str_radix(k, 16).ok()).unwrap_or(0)
     }
+    /// Whether it is one part at its finest detail. A named model is one part, put on the donor's
+    /// first: on a donor of several, the others stay stock and the model never grows (seen live
+    /// 2026-12-18 on 0x917f06f7a1a40d45, four parts: nothing grown, at any triangle count).
+    fn one_part(&self) -> bool {
+        self.parts.iter().filter(|p| p.lod == 0).count() == 1
+    }
     /// The box of its first part at its finest detail: where its collision is.
     fn main_box(&self) -> Option<([f32; 3], [f32; 3])> {
         self.parts.iter().min_by_key(|p| (p.lod, p.part)).map(|p| (p.low, p.high))
     }
 }
 
+/// Donors left out of the table: the game never hands their blocks over while a server's models
+/// are on (a live pass, 2026-12-18), so a model on one never grows. Shared with
+/// `tools/model-donors.py`, which leaves them out of the table it writes.
+const LEFT_OUT: &str = include_str!("donors-left-out.txt");
+
+fn left_out(key: u64) -> bool {
+    LEFT_OUT
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("0x"))
+        .filter_map(|k| u64::from_str_radix(k, 16).ok())
+        .any(|k| k == key)
+}
+
+
 pub(super) fn table() -> &'static [Donor] {
     static TABLE: std::sync::OnceLock<Vec<Donor>> = std::sync::OnceLock::new();
     TABLE.get_or_init(|| {
         let list: Vec<Donor> = serde_json::from_str(DONORS).unwrap_or_default();
-        list.into_iter().filter(|d| d.key() != 0 && d.main_box().is_some()).collect()
+        list.into_iter().filter(|d| d.key() != 0 && d.main_box().is_some() && d.one_part() && !left_out(d.key())).collect()
     })
 }
 
@@ -259,6 +279,12 @@ mod tests {
     #[test]
     fn the_built_in_table_reads() {
         assert!(table().len() >= 32, "a donor table of {}", table().len());
+        assert!(table().iter().all(Donor::one_part), "only donors of one part at their finest detail");
+        assert!(table().iter().all(|d| d.key() != 0x917f_06f7_a1a4_0d45), "the four-part donor that never grew");
+        assert!(table().iter().all(|d| !left_out(d.key())), "no donor the game never offered");
+        assert_eq!(LEFT_OUT.lines().filter(|l| l.starts_with("0x")).count(), 23);
+        assert!(left_out(0x98af_6f1f_b7f1_69df), "the one-part donor a TIE fighter never grew on");
+        assert!(table().len() >= 39, "the donors that grew in the live pass: {}", table().len());
         assert!(table().iter().all(|d| d.key() != 0 && d.main_box().is_some()));
         let mut keys: Vec<u64> = table().iter().map(Donor::key).collect();
         keys.sort_unstable();
