@@ -893,20 +893,22 @@ struct NpcSending {
 }
 
 impl NpcSending {
-    fn maybe_log(&mut self, now: Instant) {
+    fn take_log_line(&mut self, now: Instant) -> Option<String> {
         if self.last_log.is_some_and(|at| now.saturating_duration_since(at) < NPC_POSE_LOG_EVERY) {
-            return;
+            return None;
         }
         let sent_d = self.sent.saturating_sub(self.last_logged.0);
         let no_sample_d = self.no_sample.saturating_sub(self.last_logged.1);
         let no_model_d = self.no_model.saturating_sub(self.last_logged.2);
         let (running, in_range, why) = self.last_round;
-        if running == 0 && in_range == 0 && sent_d == 0 && no_sample_d == 0 && no_model_d == 0 {
-            return;
+        if why == "no_other_player"
+            || (running == 0 && in_range == 0 && sent_d == 0 && no_sample_d == 0 && no_model_d == 0)
+        {
+            return None;
         }
         self.last_log = Some(now);
         self.last_logged = (self.sent, self.no_sample, self.no_model);
-        crate::stats::event(npc_pose_log_line(
+        Some(npc_pose_log_line(
             running,
             in_range,
             self.resting.len(),
@@ -914,7 +916,13 @@ impl NpcSending {
             no_sample_d,
             no_model_d,
             why,
-        ));
+        ))
+    }
+
+    fn maybe_log(&mut self, now: Instant) {
+        if let Some(line) = self.take_log_line(now) {
+            crate::stats::event(line);
+        }
     }
 }
 
@@ -925,6 +933,18 @@ fn npc_pose_log_line_is_safe_and_complete() {
     assert!(crate::stats::is_safe_event_line(&ok));
     let idle = npc_pose_log_line(48, 0, 0, 0, 0, 0, "no_other_player");
     assert!(idle.contains("why=no_other_player") && crate::stats::is_safe_event_line(&idle));
+    // Solo roaming with local foot NPCs must not emit ev=npc_pose_send.
+    let mut s = NpcSending::default();
+    let t = Instant::now();
+    s.last_round = (25, 0, "no_other_player");
+    assert!(s.take_log_line(t).is_none());
+    // With another player present, emits once per 10 s window.
+    s.last_round = (25, 6, "");
+    s.sent = 12;
+    let first = s.take_log_line(t).unwrap();
+    assert!(first.contains("near=6") && first.contains("sent=12") && first.contains("why=ok"), "{first}");
+    assert!(s.take_log_line(t + Duration::from_secs(5)).is_none());
+    assert!(s.take_log_line(t + NPC_POSE_LOG_EVERY).is_some());
 }
 
 static NPC_SENDING: std::sync::LazyLock<std::sync::Mutex<NpcSending>> =
@@ -947,7 +967,6 @@ fn send_npcs(m: &Mod, client: &Client, view: &View, learning: &mut HashMap<usize
     s.rigs.retain(|id, _| running.iter().any(|(r, _)| r == id));
     s.last_round = (running.len(), 0, "no_other_player");
     if others.is_empty() {
-        s.maybe_log(now);
         return;
     }
     let mut near: Vec<(f32, u32, Guid)> = running.into_iter().filter_map(|(id, g)| {

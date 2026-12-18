@@ -86,6 +86,11 @@ fn cap_event_line(mut line: String, max_len: usize) -> String {
     line
 }
 
+/// Whether `key` is a global (non-`car=`) key, which must never be evicted by `car=` churn.
+fn is_global_key(key: &str) -> bool {
+    !key.contains(" car=")
+}
+
 #[derive(Default)]
 struct EventLimiter {
     entries: Vec<(String, Instant, u32)>,
@@ -94,8 +99,11 @@ struct EventLimiter {
 impl EventLimiter {
     fn allow(&mut self, line: String, now: Instant) -> Option<String> {
         let key = event_key(&line);
+        let global = is_global_key(&key);
         if self.entries.len() >= EVENT_MAX_KEYS {
-            self.entries.retain(|(_, at, _)| now.saturating_duration_since(*at) < EVENT_STALE);
+            self.entries.retain(|(k, at, _)| {
+                is_global_key(k) || now.saturating_duration_since(*at) < EVENT_STALE
+            });
         }
         let mut out = line;
         match self.entries.iter_mut().find(|(k, _, _)| *k == key) {
@@ -111,12 +119,20 @@ impl EventLimiter {
             }
             None => {
                 if self.entries.len() >= EVENT_MAX_KEYS {
-                    // Replace the oldest entry so the table stays bounded.
-                    if let Some((idx, _)) = self.entries.iter().enumerate()
+                    // Never let `car=` keys evict global keys.
+                    let victim = self.entries.iter().enumerate()
+                        .filter(|(_, (k, _, _))| !is_global_key(k))
                         .min_by_key(|(_, (_, at, _))| *at)
-                    {
-                        self.entries[idx] = (key, now, 0);
-                    }
+                        .map(|(i, _)| i)
+                        .or_else(|| {
+                            global.then(|| {
+                                self.entries.iter().enumerate()
+                                    .min_by_key(|(_, (_, at, _))| *at)
+                                    .map(|(i, _)| i)
+                            }).flatten()
+                        });
+                    let idx = victim?;
+                    self.entries[idx] = (key, now, 0);
                 } else {
                     self.entries.push((key, now, 0));
                 }
@@ -264,9 +280,16 @@ fn event_limiter_keys_per_car_and_bounds_lines() {
 #[test]
 fn event_limiter_stays_bounded_with_many_keys() {
     let t = Instant::now();
+    let ms = |n| t + Duration::from_millis(n);
     let mut lim = EventLimiter::default();
+    // Seed a global key before flooding with car= keys.
+    assert!(lim.allow("ev=carry_stats cap_full=1".into(), t).is_some());
+    assert!(lim.allow("ev=carry_stats cap_full=2".into(), ms(100)).is_none());
     for i in 0..(EVENT_MAX_KEYS + 40) {
-        assert!(lim.allow(format!("ev=vehicle_carry car={i}"), t).is_some());
+        assert!(lim.allow(format!("ev=vehicle_carry car={i}"), ms(200 + i as u64)).is_some());
     }
     assert!(lim.entries.len() <= EVENT_MAX_KEYS);
+    // Global key must remain protected and keep its skipped count.
+    let g = lim.allow("ev=carry_stats cap_full=3".into(), ms(1500)).unwrap();
+    assert!(g.ends_with(" skipped=1"), "{g}");
 }
