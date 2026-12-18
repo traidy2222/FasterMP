@@ -250,7 +250,8 @@ jobs:
         if: ${{ !inputs.dry_run }}
         run: |
           # The page starts with which file to download (.github/release-download.md), then the notes.
-          Get-Content .github\release-download.md, .github\release-notes.md -Encoding utf8 | Set-Content release-page.md -Encoding utf8
+          # tools/release_ci.py finds the notes after the mark to tell new notes from old ones.
+          @((Get-Content .github\release-download.md -Raw -Encoding utf8), '<!-- release notes -->', (Get-Content .github\release-notes.md -Raw -Encoding utf8)) -join "`n" | Set-Content release-page.md -Encoding utf8
           Set-Location release-out
           $ps5 = @(Get-Item sixm-bridge-ps5.elf, sixm-bridge-ps5.elf.sha256, sixm-server-linux-x64.tar.gz, sixm-server-linux-x86_64 -ErrorAction SilentlyContinue | ForEach-Object Name)
           gh release create '${{ steps.plan.outputs.tag }}' --repo '${{ github.repository }}' `
