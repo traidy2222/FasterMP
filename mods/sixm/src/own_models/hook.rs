@@ -677,7 +677,9 @@ impl Site for At {
     }
     fn triangles(&self) -> Option<Table> {
         let [id, _, table, planes] = LAST.with(std::cell::Cell::get);
-        (growing() && id != 0).then(|| read_table(table, planes)).flatten()
+        // Corners grown on this thread: their pair is in flight and finishes grown, whatever the
+        // switch says now (it only stops new pairs, [`At::corners`]).
+        (id != 0 && GROWS.load(Ordering::Acquire)).then(|| read_table(table, planes)).flatten()
     }
     fn grown(&self) -> usize {
         LAST.with(std::cell::Cell::get)[0]
@@ -698,7 +700,9 @@ fn grow(buffer: usize, stride: usize, g: &Grown) -> usize {
                 ((v + 8) as *const u32).read_unaligned() as usize * usize::from(((v + 12) as *const u16).read_unaligned() & 0xFFF)
             } == corner_len;
         if ours {
-            let init = grow_inner(buffer, stride, g);
+            // A pair whose corners went in grown finishes grown, even if growing was switched off
+            // since: the switch only stops new pairs.
+            let init = grow_inner(buffer, stride, g, true);
             if init != 0 {
                 return init;
             }
@@ -711,14 +715,17 @@ fn grow(buffer: usize, stride: usize, g: &Grown) -> usize {
             });
         }
     }
-    grow_inner(buffer, stride, g)
+    grow_inner(buffer, stride, g, false)
 }
 
 /// Triangle halves refused over our corners that went in blanked ([`grow`]).
 pub(super) static BLANKED: AtomicUsize = AtomicUsize::new(0);
 
-fn grow_inner(buffer: usize, stride: usize, g: &Grown) -> usize {
-    if !growing() || stride == 0 || !g.len().is_multiple_of(stride) || g.len() / stride > u32::MAX as usize {
+/// `in_flight`: the triangles of a pair whose corners went in grown, which go in whatever the
+/// switch says now.
+fn grow_inner(buffer: usize, stride: usize, g: &Grown, in_flight: bool) -> usize {
+    let on = growing() || in_flight && GROWS.load(Ordering::Acquire);
+    if !on || stride == 0 || !g.len().is_multiple_of(stride) || g.len() / stride > u32::MAX as usize {
         return 0;
     }
     match g.half {
@@ -1019,14 +1026,18 @@ mod tests {
             unsafe { (at as *mut Buffer).write(Buffer { table: 0, count: (len / 4) as u32, stride: 0xF004, bind: 0 }) }
         };
         let read = || read_table(table, planes);
-        // SAFETY: inside `part`.
-        unsafe {
-            ((table + 8) as *mut u16).write_unaligned(1);
-            ((table + 10) as *mut u16).write_unaligned(2);
-            ((table + 12) as *mut u32).write_unaligned(4 << 8);
-            ((planes + 0x10) as *mut u32).write_unaligned(0x80 + 32);
-            ((planes + 0x60) as *mut u32).write_unaligned(0x80 + 48);
-        }
+        // The stock table, as each load of the part starts.
+        let stock_table = || {
+            // SAFETY: inside `part`.
+            unsafe {
+                ((table + 8) as *mut u16).write_unaligned(1);
+                ((table + 10) as *mut u16).write_unaligned(2);
+                ((table + 12) as *mut u32).write_unaligned(4 << 8);
+                ((planes + 0x10) as *mut u32).write_unaligned(0x80 + 32);
+                ((planes + 0x60) as *mut u32).write_unaligned(0x80 + 48);
+            }
+        };
+        stock_table();
         assert_eq!(read(), Some(Table::of([1, 2, 4])));
         assert_eq!(locate(v, 4).map(|x| x.2), Some(Table::of([1, 2, 4])));
         assert!(locate(v, 5).is_none(), "another corner count: not this part's table");
@@ -1060,10 +1071,21 @@ mod tests {
         // Then triangles: ours, and the part's counts go in.
         assert_eq!(made(triangles, &mut [5; 32]), 3008);
         assert_eq!((count(triangles), read()), (12, Some(Table::of([2, 9, 30]))));
-        // Off: stock, and the table as it is.
+        // Switched off between a pair's corners and its triangles: the pair finishes grown.
+        stock_table();
+        buffer_at(v, 64);
+        assert_eq!(made(v, &mut [7; 64]), 3009);
         GROW_ON.store(false, Ordering::Relaxed);
+        buffer_at(triangles, 32);
+        assert_eq!(made(triangles, &mut [5; 32]), 3008, "an in-flight pair is never broken by the switch");
+        assert_eq!((count(triangles), read()), (12, Some(Table::of([2, 9, 30]))));
+        // Off: new pairs are stock, and the table as it is.
+        stock_table();
         buffer_at(v, 64);
         assert_eq!(made(v, &mut [7; 64]), 3007);
+        buffer_at(triangles, 32);
+        assert_eq!(made(triangles, &mut [5; 32]), 3005);
+        assert_eq!(read(), Some(Table::of([1, 2, 4])));
         GROW_ON.store(true, Ordering::Relaxed);
         assert!(counts().grown >= 2);
         drop(part);
