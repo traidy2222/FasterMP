@@ -1,5 +1,6 @@
-# The server's Linux image, ghcr.io/traidy2222/fastermp-server, tagged with the release (p11.NNN)
-# and `latest`. The Dockerfile builds the server from source, so the image is built from the
+# The server's Linux image, ghcr.io/traidy2222/fastermp-server, tagged with the release (p11.NNN).
+# `latest` moves only to the repo's latest release, checked again right before the move, so a
+# rebuild of an old tag or an older job finishing late never takes it back. The Dockerfile builds the server from source, so the image is built from the
 # release's own tag. release.yml starts this after it publishes: a release made with the
 # workflow's token doesn't fire tag or release events. A tag pushed by hand does, and
 # Actions → docker → Run workflow builds any tag again.
@@ -20,7 +21,7 @@ permissions:
   packages: write
 
 concurrency:
-  group: docker-${{ inputs.tag || github.ref }}
+  group: docker-latest
   cancel-in-progress: false
 
 env:
@@ -62,7 +63,6 @@ jobs:
           images: ${{ env.IMAGE }}
           tags: |
             type=raw,value=${{ steps.tag.outputs.tag }}
-            type=raw,value=latest
           labels: |
             org.opencontainers.image.title=fastermp-server
             org.opencontainers.image.version=${{ steps.tag.outputs.tag }}
@@ -77,3 +77,15 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Move latest if this is still the latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          cur=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName -q .tagName)
+          if [ "$cur" != "$TAG" ]; then
+            echo "latest release is '$cur', not '$TAG': latest stays where it is"
+            exit 0
+          fi
+          docker buildx imagetools create -t "$IMAGE:latest" "$IMAGE:$TAG"

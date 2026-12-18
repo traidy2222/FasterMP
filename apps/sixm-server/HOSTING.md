@@ -360,8 +360,8 @@ docker compose -f apps/sixm-server/docker/compose.yml up -d --build
 ```
 
 **Or pull the ready image.** Every release is also published as
-`ghcr.io/traidy2222/fastermp-server`, tagged with the release (`p11.NNN`) and
-`latest`, so the machine needs no clone and no build:
+`ghcr.io/traidy2222/fastermp-server`, tagged with the release (`p11.NNN`);
+`latest` always points at the newest release, so the machine needs no clone and no build:
 
 ```
 docker pull ghcr.io/traidy2222/fastermp-server:latest
