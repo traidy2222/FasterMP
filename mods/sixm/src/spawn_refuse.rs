@@ -1434,24 +1434,30 @@ mod tests {
             // Simulate delay between `decide()` returning true and bumping `SITE_SYNTH_REFUSED`.
             entered_tx.send(()).unwrap();
             release_rx.recv().unwrap();
-            synth_r.fetch_add(1, Ordering::Relaxed);
+            synth_r.fetch_add(1, Ordering::SeqCst);
             drop(guard);
         });
 
         entered_rx.recv().unwrap();
         let eng_w = Arc::clone(&eng);
+        let synth_w = Arc::clone(&site_synth);
         let writer = std::thread::spawn(move || {
-            let t0 = std::time::Instant::now();
-            let rem = eng_w.disarm_with_timeout(Duration::from_millis(200));
-            (rem, t0.elapsed())
+            let rem = eng_w.disarm_with_timeout(Duration::from_secs(10));
+            // Whatever the scheduling, disarm must not return before the
+            // in-flight reader finished its counter update.
+            (rem, synth_w.load(Ordering::SeqCst))
         });
 
-        std::thread::sleep(Duration::from_millis(15));
+        // Release the reader only once the writer has published "off", so the
+        // writer is (or will be) waiting on the in-flight count.
+        while eng.is_active() {
+            std::thread::yield_now();
+        }
         release_tx.send(()).unwrap();
-        let (rem, elapsed) = writer.join().unwrap();
+        let (rem, synth_seen_by_writer) = writer.join().unwrap();
         reader.join().unwrap();
         assert_eq!(rem, 0);
-        assert!(elapsed >= Duration::from_millis(10), "elapsed={elapsed:?}");
+        assert_eq!(synth_seen_by_writer, 1, "disarm returned before the in-flight decision drained");
         assert_eq!(eng.snapshot().classes[RefuseClass::CarGen as usize].refused, 1);
         assert_eq!(site_synth.load(Ordering::Relaxed), 1);
 
@@ -1497,7 +1503,8 @@ mod tests {
             let cfg = if i % 2 == 0 { cfg_cargen } else { cfg_pav };
             eng.arm(cfg, true, true);
             std::thread::sleep(Duration::from_micros(500));
-            let rem = eng.disarm();
+            // Generous bound: CI runners may preempt a worker inside its guard.
+            let rem = eng.disarm_with_timeout(Duration::from_secs(10));
             assert_eq!(rem, 0, "cycle {i}: disarm must drain all workers");
             let s1 = eng.snapshot();
             // Readers are still spinning hard calling `decide`; counters must stay frozen.
