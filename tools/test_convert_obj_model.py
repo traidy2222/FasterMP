@@ -98,7 +98,7 @@ class Convert(unittest.TestCase):
                              'models = ["models/my_chair.model.json"]\nmaps = ["maps/my_chair.map.json"]\n')
             entry = json.loads((res / "maps" / "my_chair.map.json").read_text())["objects"][0]
             self.assertEqual(entry, {"model": "my_chair", "pos": [10, 20, 30], "rotation": [0, 0, 90],
-                                     "solid": True, "frozen": True})
+                                     "solid": True, "frozen": True, "distance": 150})
             self.assertEqual(json.loads((res / "models" / "my_chair.model.json").read_text())["name"], "my_chair")
             self.assertEqual(main([str(src), str(res), "--place", "1,2"]), 1)
             self.assertEqual(main([str(src), str(res), "--place", "-10,-20.5,3", "--heading", "-90"]), 0)

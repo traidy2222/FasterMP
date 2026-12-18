@@ -210,6 +210,7 @@ def main(argv=None):
     ap.add_argument("--flip", action="store_true", help="reverse every face (if it shows inside out)")
     ap.add_argument("--place", help="X,Y,Z: also write a map file placing it there")
     ap.add_argument("--heading", type=float, default=0.0, help="degrees, with --place")
+    ap.add_argument("--distance", type=float, default=150.0, help="with --place: metres it shows from (1-1000)")
     ap.add_argument("--not-solid", action="store_true", help="with --place: people walk through it")
     # "--place -10,5,0": a value starting with "-" would read as an option.
     argv = list(sys.argv[1:] if argv is None else argv)
@@ -219,6 +220,8 @@ def main(argv=None):
     o = ap.parse_args([a for a in argv if a != ""])
     if not (math.isfinite(o.scale) and o.scale > 0):
         ap.error("--scale must be above 0")
+    if not 1 <= o.distance <= 1000:
+        ap.error("--distance must be 1-1000")
     name = o.name or name_from(o.obj)
     try:
         text, report = convert(o.obj.read_text(encoding="utf-8", errors="replace"), name, o.up, o.scale,
@@ -240,7 +243,8 @@ def main(argv=None):
     lines = [f'models = ["models/{name}.model.json"]']
     if place:
         (res / "maps").mkdir(exist_ok=True)
-        entry = {"model": name, "pos": place, "rotation": [0, 0, o.heading], "solid": not o.not_solid, "frozen": True}
+        entry = {"model": name, "pos": place, "rotation": [0, 0, o.heading], "solid": not o.not_solid, "frozen": True,
+                 "distance": o.distance}
         (res / "maps" / f"{name}.map.json").write_text(json.dumps({"version": 1, "objects": [entry]}, indent=1) + "\n",
                                                        encoding="utf-8")
         lines.append(f'maps = ["maps/{name}.map.json"]')
