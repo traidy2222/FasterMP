@@ -142,6 +142,32 @@ shape: the same model of the same resource gets it back, and no other model gets
 (most around 2 m). A game build from before named models shows a donor with texture planes as
 the stock prop, not your shape.
 
+### From an OBJ file
+
+`tools/convert_obj_model.py` turns a Wavefront OBJ (from Blender or most 3D tools) into a named
+model, and can place it too:
+
+```
+python tools/convert_obj_model.py chair.obj resources/myres --place 10,20,30 --heading 90
+```
+
+It writes `models/chair.model.json`, and with `--place` a map file standing it there, solid, into
+the resource folder (and `resource.toml` if the folder has none; otherwise it prints the lines to
+add). Start the resource: the server puts the model on a donor and every player sees it.
+
+- Only the shape comes over: positions, normals and faces. Textures, materials and UVs are
+  dropped, so the prop shows its donor's colours.
+- OBJ files are usually y up, the game is z up: `--up z` for a file that is already z up.
+  Positions are metres; `--scale 0.01` for a file in centimetres.
+- The model's origin becomes the bottom centre of its shape, so `--place` stands it on the
+  ground. `--keep-origin` keeps the file's own.
+- Polygons become triangles. Normals the file lacks are worked out from the faces; edges sharper
+  than 60 degrees stay sharp. `--flip` reverses every face if the prop shows inside out.
+- A shape over what one part holds (65,535 corners or triangles) is simplified until it fits,
+  and the tool says so. Keep the source lighter for a better result.
+- `--name` sets the model's name (default: the file's name, in `a-z`, `0-9` and `_`).
+  `--not-solid` places it for people to walk through.
+
 ### On a donor you pick
 
 A stock model can also carry your shape on a **donor** you choose. With

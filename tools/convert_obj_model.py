@@ -1,0 +1,259 @@
+"""Turn a Wavefront OBJ file into a FasterMP named model (and, if asked, a map entry placing it).
+
+    python tools/convert_obj_model.py chair.obj resources/myres [--name chair] [--scale 0.01]
+        [--up y|z] [--keep-origin] [--flip] [--place X,Y,Z [--heading DEG] [--not-solid]]
+
+Writes `models/<name>.model.json` (and `maps/<name>.map.json` with `--place`) into the resource
+folder, and `resource.toml` when the folder has none. The server puts the model on a donor prop
+and sends it to every player; see docs/modding/own-models.md.
+
+Only the shape comes over: positions, normals and faces. Textures, materials and UVs are
+dropped (the prop shows its donor's colours). Polygons become triangles; normals the file
+lacks are worked out from the faces (edges sharper than 60 degrees stay sharp). A shape over
+what one part can hold is simplified until it fits, and the report says so.
+"""
+import argparse
+import json
+import math
+import re
+import sys
+from pathlib import Path
+
+MOST_CORNERS = 65_535
+MOST_FACES = 65_535
+MOST_REACH = 1000.0
+MOST_BYTES = 16 * 1024 * 1024
+CREASE = math.cos(math.radians(60))
+NAME = re.compile(r"^[a-z0-9_]{1,48}$")
+
+
+class Refused(Exception):
+    pass
+
+
+def sub(a, b):
+    return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
+
+
+def cross(a, b):
+    return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
+
+
+def dot(a, b):
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+
+def unit(v):
+    n = math.sqrt(dot(v, v))
+    return (v[0] / n, v[1] / n, v[2] / n) if n > 1e-12 and math.isfinite(n) else None
+
+
+def read_obj(text):
+    """Positions, normals and triangles: each triangle three (position, normal or None) index pairs."""
+    pos, nrm, tris = [], [], []
+
+    def index(raw, count, what, line):
+        i = int(raw)
+        i = i - 1 if i > 0 else count + i
+        if not 0 <= i < count:
+            raise Refused(f"line {line}: face names a missing {what}")
+        return i
+
+    for line, raw in enumerate(text.splitlines(), 1):
+        parts = raw.split("#", 1)[0].split()
+        if not parts:
+            continue
+        kind, rest = parts[0], parts[1:]
+        try:
+            if kind == "v":
+                pos.append(tuple(float(x) for x in rest[:3]))
+                if len(pos[-1]) != 3:
+                    raise ValueError
+            elif kind == "vn":
+                nrm.append(tuple(float(x) for x in rest[:3]))
+                if len(nrm[-1]) != 3:
+                    raise ValueError
+            elif kind == "f":
+                corners = []
+                for c in rest:
+                    f = c.split("/")
+                    p = index(f[0], len(pos), "position", line)
+                    n = index(f[2], len(nrm), "normal", line) if len(f) > 2 and f[2] else None
+                    corners.append((p, n))
+                if len(corners) < 3:
+                    raise Refused(f"line {line}: a face needs 3 corners")
+                for k in range(1, len(corners) - 1):
+                    tris.append((corners[0], corners[k], corners[k + 1]))
+        except ValueError:
+            raise Refused(f"line {line}: can't read {kind!r}") from None
+    if any(not all(map(math.isfinite, v)) for v in pos):
+        raise Refused("a position isn't a finite number")
+    if not tris:
+        raise Refused("no faces in the file")
+    return pos, nrm, tris
+
+
+def to_game(v, up, scale):
+    x, y, z = (c * scale for c in v)
+    return (x, -z, y) if up == "y" else (x, y, z)
+
+
+def build(pos, nrm, tris, up="y", scale=1.0, keep_origin=False, flip=False):
+    """Corners [x, y, z, nx, ny, nz] and faces, in the game's axes and metres."""
+    pos = [to_game(p, up, scale) for p in pos]
+    nrm = [to_game(n, up, 1.0) for n in nrm]
+    if flip:
+        tris = [(t[0], t[2], t[1]) for t in tris]
+    if not keep_origin:
+        used = sorted({c[0] for t in tris for c in t})
+        lo = [min(pos[i][a] for i in used) for a in range(3)]
+        hi = [max(pos[i][a] for i in used) for a in range(3)]
+        shift = ((lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, lo[2])
+        pos = [sub(p, shift) for p in pos]
+    # Face normals (area-weighted, as the cross product's length) for normals the file lacks.
+    faces, at = [], {}
+    for t in tris:
+        a, b, c = (pos[k[0]] for k in t)
+        n = cross(sub(b, a), sub(c, a))
+        if unit(n) is None:
+            continue  # no area
+        faces.append((t, n))
+        for k in t:
+            at.setdefault(k[0], []).append(n)
+    if not faces:
+        raise Refused("every face has no area")
+    corners, seen, out = [], {}, []
+    for t, n in faces:
+        own = unit(n)
+        tri = []
+        for p, ni in t:
+            given = unit(nrm[ni]) if ni is not None else None
+            if given is None:
+                s = (0.0, 0.0, 0.0)
+                for m in at[p]:
+                    if dot(unit(m), own) >= CREASE:
+                        s = (s[0] + m[0], s[1] + m[1], s[2] + m[2])
+                given = unit(s) or own
+            c = tuple(round(v, 5) for v in pos[p]) + tuple(round(v, 5) for v in given)
+            if c not in seen:
+                seen[c] = len(corners)
+                corners.append(c)
+            tri.append(seen[c])
+        out.append(tri)
+    return corners, out
+
+
+def simplify(corners, faces, cell):
+    """Snaps corners to a grid of `cell` metres and drops what that flattens."""
+    seen, merged, at = {}, [], {}
+    for i, c in enumerate(corners):
+        key = tuple(round(v / cell) for v in c[:3])
+        if key not in seen:
+            seen[key] = len(merged)
+            merged.append(list(c))
+        at[i] = seen[key]
+    out = []
+    for f in faces:
+        g = [at[i] for i in f]
+        if len(set(g)) == 3:
+            out.append(g)
+    return [tuple(c) for c in merged], out
+
+
+def fit(corners, faces):
+    """The shape, simplified until one part holds it. Also the grid size used (0 if none)."""
+    lo = [min(c[a] for c in corners) for a in range(3)]
+    hi = [max(c[a] for c in corners) for a in range(3)]
+    cell = max(max(hi[a] - lo[a] for a in range(3)) / 2000, 1e-4)
+    used = 0.0
+    while len(corners) > MOST_CORNERS or len(faces) > MOST_FACES:
+        corners, faces = simplify(corners, faces, cell)
+        used, cell = cell, cell * 1.5
+        if not faces:
+            raise Refused("too dense to simplify into one part")
+    return corners, faces, used
+
+
+def convert(obj_text, name, up="y", scale=1.0, keep_origin=False, flip=False):
+    if not NAME.match(name) or name.startswith("0x"):
+        raise Refused("name must be 1-48 of a-z, 0-9 and _, not starting with 0x")
+    pos, nrm, tris = read_obj(obj_text)
+    corners, faces = build(pos, nrm, tris, up, scale, keep_origin, flip)
+    corners, faces, cell = fit(corners, faces)
+    reach = max(abs(v) for c in corners for v in c[:3])
+    if reach > MOST_REACH:
+        raise Refused(f"a corner is {reach:.0f} m from the origin (at most 1000 m): check --scale")
+    model = {"version": 1, "name": name, "parts": [{"lod": 0, "corners": [list(c) for c in corners], "faces": faces}]}
+    text = json.dumps(model, separators=(",", ":"))
+    if len(text.encode()) > MOST_BYTES:
+        raise Refused("the model file would be over 16 MiB")
+    lo = [min(c[a] for c in corners) for a in range(3)]
+    hi = [max(c[a] for c in corners) for a in range(3)]
+    report = {"name": name, "corners": len(corners), "faces": len(faces), "simplified_to_cell_m": cell,
+              "size_m": [round(hi[a] - lo[a], 3) for a in range(3)], "bytes": len(text.encode())}
+    return text, report
+
+
+def name_from(path):
+    n = re.sub(r"[^a-z0-9_]+", "_", path.stem.lower()).strip("_")[:48] or "model"
+    return "m_" + n[:46] if n.startswith("0x") else n
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("obj", type=Path)
+    ap.add_argument("resource", type=Path, help="resource folder to write into")
+    ap.add_argument("--name", help="model name (default: from the file name)")
+    ap.add_argument("--scale", type=float, default=1.0, help="multiply positions (e.g. 0.01 for centimetres)")
+    ap.add_argument("--up", choices=("y", "z"), default="y", help="the file's up axis (OBJ is usually y)")
+    ap.add_argument("--keep-origin", action="store_true", help="keep the file's origin (default: bottom centre)")
+    ap.add_argument("--flip", action="store_true", help="reverse every face (if it shows inside out)")
+    ap.add_argument("--place", help="X,Y,Z: also write a map file placing it there")
+    ap.add_argument("--heading", type=float, default=0.0, help="degrees, with --place")
+    ap.add_argument("--not-solid", action="store_true", help="with --place: people walk through it")
+    # "--place -10,5,0": a value starting with "-" would read as an option.
+    argv = list(sys.argv[1:] if argv is None else argv)
+    for i, a in enumerate(argv[:-1]):
+        if a in ("--place", "--heading") and argv[i + 1].startswith("-"):
+            argv[i:i + 2] = [f"{a}={argv[i + 1]}", ""]
+    o = ap.parse_args([a for a in argv if a != ""])
+    if not (math.isfinite(o.scale) and o.scale > 0):
+        ap.error("--scale must be above 0")
+    name = o.name or name_from(o.obj)
+    try:
+        text, report = convert(o.obj.read_text(encoding="utf-8", errors="replace"), name, o.up, o.scale,
+                               o.keep_origin, o.flip)
+        place = None
+        if o.place:
+            place = [float(v) for v in o.place.split(",")]
+            if len(place) != 3 or not all(map(math.isfinite, place)):
+                raise Refused("--place needs X,Y,Z")
+    except (Refused, OSError) as e:
+        print(f"refused: {e}", file=sys.stderr)
+        return 1
+    except ValueError:
+        print("refused: --place needs X,Y,Z", file=sys.stderr)
+        return 1
+    res = o.resource
+    (res / "models").mkdir(parents=True, exist_ok=True)
+    (res / "models" / f"{name}.model.json").write_text(text, encoding="utf-8")
+    lines = [f'models = ["models/{name}.model.json"]']
+    if place:
+        (res / "maps").mkdir(exist_ok=True)
+        entry = {"model": name, "pos": place, "rotation": [0, 0, o.heading], "solid": not o.not_solid, "frozen": True}
+        (res / "maps" / f"{name}.map.json").write_text(json.dumps({"version": 1, "objects": [entry]}, indent=1) + "\n",
+                                                       encoding="utf-8")
+        lines.append(f'maps = ["maps/{name}.map.json"]')
+    toml = res / "resource.toml"
+    if toml.exists():
+        print(f"{toml} is there already: add these to its lists:\n  " + "\n  ".join(lines))
+    else:
+        toml.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    if report["simplified_to_cell_m"]:
+        print(f"simplified on a {report['simplified_to_cell_m']:.4f} m grid to fit one part")
+    print(json.dumps(report))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
