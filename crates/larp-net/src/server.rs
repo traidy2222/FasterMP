@@ -1488,16 +1488,62 @@ impl Hub {
     /// ped they run).
     /// `beat`: a still player's heartbeat ([`crate::idle`]), not thinned again.
     fn pose_audience(&mut self, thing: Thing, at: [f32; 3], but: u32, beat: bool) -> Vec<(Outbox, u32)> {
-        let (zone, now) = (self.zone_of(but), Instant::now());
+        self.pose_audience_at(thing, at, but, beat, true, Instant::now())
+    }
+
+    fn pose_audience_at(
+        &mut self,
+        thing: Thing,
+        at: [f32; 3],
+        but: u32,
+        beat: bool,
+        allow_ordered_npc: bool,
+        now: Instant,
+    ) -> Vec<(Outbox, u32)> {
+        let zone = self.zone_of(but);
         self.rank_feeds(now);
         self.peers
             .iter_mut()
-            .filter(|(id, p)| **id != but && p.zone == zone)
+            .filter(|(id, p)| {
+                **id != but
+                    && p.zone == zone
+                    && (allow_ordered_npc || p.mod_bits & crate::world::ORDERED_NPC_POSE == 0)
+            })
             .filter_map(|(_, p)| {
                 let d = p.pos.map(|q| dist(q, at));
                 p.feed.pose(thing, d, now, beat).then(|| (p.out.clone(), p.mod_bits))
             })
             .collect()
+    }
+
+    fn relay_object_pose(
+        &mut self,
+        id: u32,
+        stable_id: usize,
+        oid: u32,
+        seq: u32,
+        now: Instant,
+    ) -> (Vec<(Outbox, u32)>, Option<u32>) {
+        if !self.peers.get(&id).is_some_and(|p| p.conn.stable_id() == stable_id) {
+            return (Vec::new(), None);
+        }
+        let Some((at, epoch)) = self
+            .objects
+            .get(&oid)
+            .filter(|o| o.kind == ObjectKind::Ped && o.owner == id)
+            .map(|o| (o.pos, o.owner_epoch))
+        else {
+            return (Vec::new(), None);
+        };
+        let ordered = self
+            .pose_relays
+            .entry(oid)
+            .or_default()
+            .accept((id, epoch, stable_id), seq, now);
+        (
+            self.pose_audience_at(Thing::Object(oid), at, id, false, ordered.is_some(), now),
+            ordered,
+        )
     }
 
     /// Who gets a state, come now, of `thing` at `at` (player `but`, or an
@@ -5412,17 +5458,8 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                 }
                 Ok(bytes) if crate::proto::decode_object_pose(&bytes).is_some() => {
                     if let Some((oid, seq, pose)) = crate::proto::decode_object_pose(&bytes) {
-                        let (others, ordered) = {
-                            let mut h = hub(&shared);
-                            if !h.peers.get(&id).is_some_and(|p| p.conn.stable_id() == conn.stable_id()) {
-                                continue;
-                            }
-                            let Some((at, epoch)) = h.objects.get(&oid).filter(|o| o.kind == ObjectKind::Ped && o.owner == id).map(|o| (o.pos, o.owner_epoch))
-                                else { continue };
-                            let ordered = h.pose_relays.entry(oid).or_default()
-                                .accept((id, epoch, conn.stable_id()), seq, Instant::now());
-                            (h.pose_audience(Thing::Object(oid), at, id, false), ordered)
-                        };
+                        let (others, ordered) = hub(&shared)
+                            .relay_object_pose(id, conn.stable_id(), oid, seq, Instant::now());
                         // Keep the original datagram for legacy observers. Encode at most once.
                         let mut packet = None;
                         for (o, bits) in others {
@@ -6144,6 +6181,63 @@ mod car_looks_tests {
         let set = crate::proto::VehicleLooks { kit: 5, parts: vec![(1, 2)], ..Default::default() };
         assert_eq!(server.handle().set_car_looks(8, set), Err("its owner is not connected"));
         assert_eq!(server.handle().car_looks(8), None);
+    }
+
+    #[test]
+    fn rejected_npc_pose_does_not_consume_modern_observer_send_slot_at_boundary() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let options = ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), max_players: 4, ..Default::default() };
+        let server = rt.block_on(start(options, |_| {})).unwrap();
+        let addr = server.addr.to_string();
+        let join = |name, bits| {
+            crate::Client::connect_with_mod_bits(&addr, name, crate::Identity::generate().unwrap(), bits).unwrap()
+        };
+        let sender = join("sender", crate::world::offer());
+        let modern = join("modern", crate::world::offer());
+        let legacy = join("legacy", crate::world::offer_without(crate::world::ORDERED_NPC_POSE));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while [&sender, &modern, &legacy].iter().any(|c| c.view().id.is_none() || c.view().players.len() < 2) {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let sender_id = sender.view().id.unwrap();
+        let modern_id = modern.view().id.unwrap();
+        let legacy_id = legacy.view().id.unwrap();
+        let oid = 77u32;
+        let t0 = Instant::now();
+        {
+            let mut h = hub(&server.hub);
+            let sender_conn = h.peers[&sender_id].conn.stable_id();
+            h.peers.get_mut(&sender_id).unwrap().pos = Some([0.0, 0.0, 0.0]);
+            // Place both observers at 50 m so feed.pose throttles sends (70..115 ms).
+            h.peers.get_mut(&modern_id).unwrap().pos = Some([50.0, 0.0, 0.0]);
+            h.peers.get_mut(&legacy_id).unwrap().pos = Some([50.0, 0.0, 0.0]);
+            let ped: NetObject = serde_json::from_str(
+                &format!(r#"{{"id":{oid},"owner":{sender_id},"kind":"ped","model":42,"pos":[0,0,0],"heading":0}}"#)
+            ).unwrap();
+            h.objects.insert(oid, ped);
+
+            // Initial packet at t0: both observers receive it and start their send window.
+            let (others, ordered) = h.relay_object_pose(sender_id, sender_conn, oid, 10, t0);
+            assert_eq!(ordered, Some(1));
+            assert_eq!(others.len(), 2);
+
+            // At the next send boundary (+120 ms), a reordered older packet arrives.
+            // Legacy still gets its slot; modern has nothing to send and must keep its slot due.
+            let t_boundary = t0 + Duration::from_millis(120);
+            let (others, ordered) = h.relay_object_pose(sender_id, sender_conn, oid, 9, t_boundary);
+            assert_eq!(ordered, None);
+            assert_eq!(others.len(), 1);
+            assert_eq!(others[0].1 & crate::world::ORDERED_NPC_POSE, 0);
+
+            // 5 ms later (still inside the throttle window), the fresh packet arrives and
+            // immediately uses the preserved modern observer send slot.
+            let t_next = t_boundary + Duration::from_millis(5);
+            let (others, ordered) = h.relay_object_pose(sender_id, sender_conn, oid, 11, t_next);
+            assert_eq!(ordered, Some(2));
+            assert_eq!(others.len(), 1);
+            assert_ne!(others[0].1 & crate::world::ORDERED_NPC_POSE, 0);
+        }
     }
 
     #[test]

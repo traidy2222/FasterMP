@@ -386,6 +386,13 @@ mod tests {
         );
     }
     #[test]
+    fn ordered_npc_pose_needs_both_sides() {
+        assert_eq!(offer().unwrap() & ORDERED_NPC_POSE, ORDERED_NPC_POSE);
+        assert_eq!(offer_without(ORDERED_NPC_POSE).unwrap() & ORDERED_NPC_POSE, 0);
+        assert_eq!(accepted(Some(ORDERED_NPC_POSE)), Some(ORDERED_NPC_POSE));
+        assert_eq!(negotiate(ENABLED & !ORDERED_NPC_POSE, offer()), offer_without(ORDERED_NPC_POSE));
+    }
+    #[test]
     fn response_links_are_reserved_until_both_ends_can_use_them() {
         let reserved = PATROL_RETURN | EMERGENCY_VEHICLES;
         assert_eq!(offer().unwrap() & reserved, 0);

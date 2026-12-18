@@ -134,7 +134,7 @@ mod tests {
         until(|| [&sender, &modern, &legacy].iter().all(|c| c.view().players.len() == 2));
         let mut seq = 1u32;
         until(|| {
-            for (c, x) in [(&sender, 0.0), (&modern, 0.0), (&legacy, 50.0)] {
+            for (c, x) in [(&sender, 0.0), (&modern, 50.0), (&legacy, 50.0)] {
                 c.send_state(PlayerState {
                     seq,
                     pos: [x, 0.0, 0.0],
@@ -143,16 +143,12 @@ mod tests {
                 });
             }
             seq += 1;
-            sender.view().states.len() == 2 && modern.view().states.len() == 2
+            [&sender, &modern, &legacy].iter().all(|c| c.view().states.len() == 2)
         });
         sender.share(ObjectKind::Ped, 42, [0.; 3], 0., 1);
         until(|| modern.view().objects.len() == 1 && legacy.view().objects.len() == 1);
-        sender.send_object_pose(
-            *modern.view().objects.keys().next().unwrap(),
-            901,
-            vec![8, 9],
-        );
         let oid = *modern.view().objects.keys().next().unwrap();
+        sender.send_object_pose(oid, 901, vec![8, 9]);
         until(|| {
             modern.view().object_poses.contains_key(&oid)
                 && legacy.view().object_poses.contains_key(&oid)
@@ -163,7 +159,21 @@ mod tests {
             assert_eq!((*seq, bytes.as_ref()), (expected, &[8u8, 9][..]));
         }
 
-        // Hand off ownership to `modern` via cull and send a lower sender sequence (1 < 901).
+        // Reordering at a send boundary (> 115 ms): a stale packet (900 < 901) must not
+        // consume `modern`'s due send slot before the fresh packet (902) right behind it.
+        std::thread::sleep(Duration::from_millis(130));
+        sender.send_object_pose(oid, 900, vec![7, 7]);
+        std::thread::sleep(Duration::from_millis(2));
+        sender.send_object_pose(oid, 902, vec![8, 10]);
+        until(|| {
+            modern
+                .view()
+                .object_poses
+                .get(&oid)
+                .is_some_and(|(s, b, _)| (*s, b.as_ref()) == (2, &[8u8, 10][..]))
+        });
+
+        // Hand off ownership to `modern` via cull and send a lower sender sequence (1 < 902).
         let modern_id = id_of(&modern);
         sender.culled_object(oid);
         until(|| {
@@ -174,7 +184,7 @@ mod tests {
                     .is_some_and(|o| o.owner == modern_id)
             })
         });
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(130));
         modern.send_object_pose(oid, 1, vec![3, 4]);
         until(|| {
             sender
@@ -188,7 +198,7 @@ mod tests {
                     .get(&oid)
                     .is_some_and(|(_, b, _)| b.as_ref() == [3u8, 4])
         });
-        for (c, expected) in [(&sender, 2), (&legacy, 1)] {
+        for (c, expected) in [(&sender, 3), (&legacy, 1)] {
             let v = c.view();
             let (seq, bytes, _) = &v.object_poses[&oid];
             assert_eq!((*seq, bytes.as_ref()), (expected, &[3u8, 4][..]));
