@@ -108,12 +108,13 @@ mod tests {
 
     #[test]
     fn hiding_is_kept_in_a_file() {
-        let dir = std::env::temp_dir().join(format!("sixm-hide-nudity-{}", std::process::id()));
+        // A folder of the test's own, removed with it: never a shared path.
+        let own = tempfile::tempdir().unwrap();
+        let dir = own.path().to_path_buf();
         keep(&dir, false).unwrap();
         keep(&dir, true).unwrap();
         assert!(dir.join(ON_FILE).exists());
         keep(&dir, false).unwrap();
         assert!(!dir.join(ON_FILE).exists());
-        let _ = std::fs::remove_dir_all(dir);
     }
 }

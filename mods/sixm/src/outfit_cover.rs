@@ -392,11 +392,8 @@ pub(crate) fn tick(m: &Mod, peds: &[Guid], skip: &[Guid]) {
                         }
                     }
                 }
-                if bottom {
-                    for &(item, _) in worn.iter().filter(|&&(i, c)| c == GENITALS && i != 0) {
-                        take_off(m, g, item);
-                    }
-                }
+                // The original parts stay on: covered, never removed, so turning the
+                // setting off or unloading leaves the character as the game made it.
                 hold(&mut c, g, "being dressed", now + APPLIED);
             }
         }
