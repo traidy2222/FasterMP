@@ -886,6 +886,29 @@ Made from FasterMP's own client functions, with their limits. The ones that chan
 
 | Function | Arguments | Result and limits | Example |
 |---|---|---|---|
+| `RequestAnimDict` | `dict` | Void. Nothing to do: `anim.play` loads the clip's dictionary itself. | `RequestAnimDict("mp_common")` |
+| `RemoveAnimDict` | `dict` | Void. Nothing to do. | `RemoveAnimDict("mp_common")` |
+| `HasAnimDictLoaded` | `dict` | Always true, as `anim.play` loads it. | `HasAnimDictLoaded("mp_common")` |
+| `DoesAnimDictExist` | `dict` | True for any non-empty text: FasterMP can't tell. A clip that doesn't exist doesn't play. | `DoesAnimDictExist("mp_common")` |
+| `TaskPlayAnim` | `p, dict, clip, blendIn, blendOut, duration, flag, ...` | Void. `anim.play(dict, clip, opts)`: `flag` with bit 1 loops (`mode = "loop"`), else it plays once; a `duration` above 0 is `opts.duration` (at most 600000 ms). The blends, rate and the other flags are not used: an upper-body (16) or moving (32) clip takes the whole body, so the player stands while it plays. A name `anim.play` refuses is printed and nothing plays. | `TaskPlayAnim(PlayerPedId(), "mp_common", "givetake1_a", 8.0, 8.0, 2000, 0, 0, false, false, false)` |
+| `StopAnimTask` | `p, dict, clip, blendOut?` | Void. `anim.stop(blendOut)` (0 to 10, 1 by default) when that clip is the last this resource played. | `StopAnimTask(PlayerPedId(), "mp_common", "givetake1_a", 1.0)` |
+| `ClearPedTasks` | `p` | Void. `anim.stop(1)`: ends this resource's clip. Nothing else of FiveM's tasks is here. | `ClearPedTasks(PlayerPedId())` |
+| `ClearPedSecondaryTask` | `p` | Void. As `ClearPedTasks`. | `ClearPedSecondaryTask(PlayerPedId())` |
+| `ClearPedTasksImmediately` | `p` | Void. `anim.stop(0)`: ends it without a blend. | `ClearPedTasksImmediately(PlayerPedId())` |
+| `IsEntityPlayingAnim` | `p, dict, clip, flag?` | True when that clip is the last this resource played and `anim.playing()` is true. A clip another resource or the game plays is not seen. | `IsEntityPlayingAnim(PlayerPedId(), "mp_common", "givetake1_a", 3)` |
+| `DoScreenFadeOut` | `ms` | Void. `screen.fade(1, ms)`, `ms` clamped to 0 to 10000. FasterMP's own black cover, with its limits: it lifts by itself after 60 seconds. | `DoScreenFadeOut(500)` |
+| `DoScreenFadeIn` | `ms` | Void. `screen.fade(0, ms)`, `ms` clamped to 0 to 10000. | `DoScreenFadeIn(500)` |
+| `IsScreenFadedOut` | none | Boolean: this resource's last fade went to black and has had its time. Another resource's cover is not seen. | `while not IsScreenFadedOut() do Wait(0) end` |
+| `IsScreenFadingOut` | none | Boolean: this resource's last fade goes to black and is under way. | `IsScreenFadingOut()` |
+| `IsScreenFadedIn` | none | Boolean: this resource's last fade went clear and has had its time (true before any fade). | `IsScreenFadedIn()` |
+| `IsScreenFadingIn` | none | Boolean: this resource's last fade goes clear and is under way. | `IsScreenFadingIn()` |
+| `GetPlayerWantedLevel` | `player` | `wanted.get()` for `PlayerId()`; 0 for another player. | `GetPlayerWantedLevel(PlayerId())` |
+| `SetPlayerWantedLevel` | `player, level, ...` | Void. `wanted.set(level)` for `PlayerId()` (clamped to 0 to 6; refused where `wanted.set` refuses); another player is left as they are. `SetPlayerWantedLevelNoDrop` is the same. | `SetPlayerWantedLevel(PlayerId(), 2, false)` |
+| `SetPlayerWantedLevelNow` | `player, ...` | Void. Nothing to do: `SetPlayerWantedLevel` sets it at once. | `SetPlayerWantedLevelNow(PlayerId(), false)` |
+| `ClearPlayerWantedLevel` | `player` | Void. `wanted.clear()` for `PlayerId()`. | `ClearPlayerWantedLevel(PlayerId())` |
+| `SetMaxWantedLevel` | `level` | Void. `wanted.set_max(level)`, clamped to 0 to 6: this resource's cap, released when it stops. | `SetMaxWantedLevel(0)` |
+| `ShutdownLoadingScreen` | none | Void. Nothing to do: FasterMP closes the loading screen. | `ShutdownLoadingScreen()` |
+| `ShutdownLoadingScreenNui` | none | Void. As `ShutdownLoadingScreen`. | `ShutdownLoadingScreenNui()` |
 | `SetEntityCoords` | `p, x, y, z, ...` | Void. `teleport.to(x, y, z, false, {exact = true})`: at once, exactly there, the car the player drives alone with them. Out-of-range numbers raise. | `SetEntityCoords(PlayerPedId(), x, y, z)` |
 | `SetEntityCoordsNoOffset` | `p, x, y, z, ...` | As `SetEntityCoords`. | `SetEntityCoordsNoOffset(PlayerPedId(), x, y, z)` |
 | `SetPedCoordsKeepVehicle` | `p, x, y, z` | As `SetEntityCoords`. | `SetPedCoordsKeepVehicle(PlayerPedId(), x, y, z)` |

@@ -1171,6 +1171,10 @@ waypoint = function() if wp then return 10, 20, 30 end return nil end
 weapon = { current = function() return "362c337e" end, remove = log("weapon.remove") }
 ammo = { count = function() return 12, 250 end, fill = log("ammo.fill") }
 health = { set = log("health.set"), revive = function(...) __log("health.revive", ...) return false end }
+anim = { play = function(dict, ...) if dict == "" then error("bad dictionary") end __log("anim.play", dict, ...) end,
+    stop = log("anim.stop"), playing = function() return true end }
+screen = { fade = log("screen.fade") }
+wanted = { get = function() return 2 end, set = log("wanted.set"), clear = log("wanted.clear"), set_max = log("wanted.set_max") }
 input.block = log("input.block")
 __fivem.game = {
     PlayerPedId = function() return 11 end,
@@ -1268,6 +1272,60 @@ fn game_calls_go_through_sixms_own_functions() {
     assert_eq!(
         vm.fivem_missing(["SetEntityCoords(a) GetSelectedPedWeapon(a) IsControlJustPressed(0, 38) CreateVehicle(a) IsModelValid(m) HasModelLoaded(m)"].into_iter()),
         ["CreateVehicle", "HasModelLoaded", "IsModelValid"]
+    );
+}
+
+/// Animations, fades and the wanted level go through sixm's anim, screen and
+/// wanted, for the player's own character; the loading screen needs nothing.
+#[test]
+fn anims_fades_and_wanted_go_through_sixms_own_functions() {
+    let (vm, said) = game_vm();
+    vm.load_fivem(
+        "c.lua",
+        r#"
+        local me = PlayerPedId()
+        RequestAnimDict("amb@world_human_smoking@male@male_a@idle_a")
+        local ready = HasAnimDictLoaded("amb@world_human_smoking@male@male_a@idle_a")
+        TaskPlayAnim(me, "amb@world_human_smoking@male@male_a@idle_a", "idle_a", 8.0, -8.0, -1, 49, 0, false, false, false)
+        local on = IsEntityPlayingAnim(me, "amb@world_human_smoking@male@male_a@idle_a", "idle_a", 3)
+        local other = IsEntityPlayingAnim(me, "amb@world_human_smoking@male@male_a@idle_a", "idle_b", 3)
+        TaskPlayAnim(me, "mp_common", "givetake1_a", 8.0, 8.0, 2000, 0, 0, false, false, false)
+        TaskPlayAnim(99, "mp_common", "givetake1_a", 8.0, 8.0, 2000, 0, 0, false, false, false)
+        TaskPlayAnim(me, "", "x", 8.0, 8.0, -1, 1, 0)
+        StopAnimTask(me, "mp_common", "other", 2.0)
+        StopAnimTask(me, "mp_common", "givetake1_a", 2.0)
+        local after = IsEntityPlayingAnim(me, "mp_common", "givetake1_a", 3)
+        ClearPedTasksImmediately(me)
+        ShutdownLoadingScreen()
+        ShutdownLoadingScreenNui()
+        DoScreenFadeOut(500)
+        local fading = { IsScreenFadingOut(), IsScreenFadedOut(), IsScreenFadedIn() }
+        DoScreenFadeIn(0)
+        local cleared = IsScreenFadedIn()
+        local stars = { GetPlayerWantedLevel(PlayerId()), GetPlayerWantedLevel(99) }
+        SetPlayerWantedLevel(PlayerId(), 3, false)
+        SetPlayerWantedLevelNow(PlayerId(), false)
+        SetPlayerWantedLevel(99, 3, false)
+        ClearPlayerWantedLevel(PlayerId())
+        SetMaxWantedLevel(0)
+        got = { ready, on, other, after, fading, cleared, stars }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return got").unwrap(), json!([true, true, false, false, [true, false, false], true, [2, 0]]));
+    assert_eq!(
+        logged(&said),
+        vec![
+            ("anim.play".into(), vec![json!("amb@world_human_smoking@male@male_a@idle_a"), json!("idle_a"), json!({"mode": "loop"})]),
+            ("anim.play".into(), vec![json!("mp_common"), json!("givetake1_a"), json!({"mode": "once", "duration": 2000})]),
+            ("anim.stop".into(), vec![json!(2)]),
+            ("anim.stop".into(), vec![json!(0)]),
+            ("screen.fade".into(), vec![json!(1), json!(500)]),
+            ("screen.fade".into(), vec![json!(0), json!(0)]),
+            ("wanted.set".into(), vec![json!(3)]),
+            ("wanted.clear".into(), vec![]),
+            ("wanted.set_max".into(), vec![json!(0)]),
+        ]
     );
 }
 
