@@ -99,6 +99,39 @@ pub fn forget(owner: &str) {
     }
 }
 
+/// How long after one invite opened the next may (`discord.invite`): a script
+/// can't fill the player's browser with tabs.
+const INVITE_GAP: Duration = Duration::from_secs(30);
+/// The address of the invite `code`; None when it isn't one. Only the code is a
+/// script's: the site is fixed, and nothing that ends or extends a path gets in.
+fn invite_url(code: &str) -> Option<String> {
+    let fits = (2..=32).contains(&code.len())
+        && code.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    fits.then(|| format!("https://discord.gg/{code}"))
+}
+/// Whether an invite may open `now`; the one that may is counted in `last`.
+fn invite_due(last: &mut Option<Instant>, now: Instant) -> bool {
+    let due = last.is_none_or(|at| now.saturating_duration_since(at) >= INVITE_GAP);
+    if due {
+        *last = Some(now);
+    }
+    due
+}
+/// `discord.invite(code)`: the invite, in the player's own browser. `in_page`:
+/// the player is in the asking resource's page now.
+pub fn invite(code: &str, in_page: bool) -> Result<(), String> {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    let url = invite_url(code).ok_or("not an invite code")?;
+    if !in_page {
+        return Err("only while the player is in this resource's page".into());
+    }
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if !invite_due(&mut last, Instant::now()) {
+        return Err("an invite was just opened".into());
+    }
+    crate::fluxer::open_browser(&url).map_err(|e| format!("the browser did not open: {e}"))
+}
+
 /// The most fields a script may set ([`words`]).
 pub const FIELDS: usize = 6;
 /// The most bytes a field's text may have before it is counted in characters.
@@ -447,6 +480,32 @@ mod tests {
         super::forget("racing");
         let s = super::state();
         assert!(s.custom.is_none() && s.owner.is_none(), "gone with the resource that set them");
+    }
+
+    #[test]
+    fn only_an_invite_code_makes_an_address() {
+        let url = super::invite_url;
+        assert_eq!(url("fastermp").as_deref(), Some("https://discord.gg/fastermp"));
+        assert_eq!(url("aB3-x9").as_deref(), Some("https://discord.gg/aB3-x9"));
+        for bad in ["", "a", "a/b", "../x", "a?b=1", "a#b", "a b", "a%2fb", "a.b", "a@b", "a\\b", "é1", "https://x"] {
+            assert_eq!(url(bad), None, "{bad:?}");
+        }
+        assert_eq!(url(&"a".repeat(32)).map(|u| u.len()), Some(51));
+        assert_eq!(url(&"a".repeat(33)), None);
+    }
+    #[test]
+    fn invites_open_at_most_once_in_the_gap() {
+        let start = std::time::Instant::now();
+        let mut last = None;
+        assert!(super::invite_due(&mut last, start));
+        assert!(!super::invite_due(&mut last, start + super::INVITE_GAP / 2));
+        // One refused in between doesn't put the next one off.
+        assert!(super::invite_due(&mut last, start + super::INVITE_GAP));
+    }
+    #[test]
+    fn an_invite_needs_the_players_page() {
+        assert!(super::invite("fastermp", false).unwrap_err().contains("page"));
+        assert!(super::invite("not a code", true).is_err());
     }
 
     use {

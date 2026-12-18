@@ -3528,6 +3528,15 @@ impl Runtime {
             let app = shared.borrow().view.as_ref().and_then(|v| v.discord);
             Ok(crate::discord::presence(app, &owner, words))
         })?;
+        // A Discord invite in the player's own browser, only while they are in
+        // this resource's page: pages themselves can't open windows or links.
+        let owner = name.clone();
+        vm.function("discord", "invite", move |_, code: String| {
+            Ok(match crate::discord::invite(&code, crate::nui::owns_focus(&owner)) {
+                Ok(()) => (true, None),
+                Err(why) => (false, Some(why)),
+            })
+        })?;
         #[cfg(windows)]
         if name == larp_net::server::VOICE_RESOURCE {
             vm.function("voice", "wideband", move |_, ()| {
