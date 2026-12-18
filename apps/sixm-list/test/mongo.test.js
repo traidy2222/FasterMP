@@ -3,47 +3,98 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { createMongoBackend } from "../lib/mongo.js";
+import { ICON_SWEEP_MS, INDEX_RETRY_MS, createMongoBackend } from "../lib/mongo.js";
 import { MONGO_SYNC_EVERY_MS, MONGO_SYNC_PAUSE_MS, copyRows, createSyncedStore } from "../lib/store.js";
 
-// A stand-in for Atlas: the few collection calls the backend makes.
+// A stand-in for Atlas: the collection and session calls the backend makes. A
+// transaction works on its own copy and commits only if no other transaction
+// wrote the marker document since it began (what Atlas reports as a write
+// conflict, which the backend runs again).
 function atlas() {
-  const data = { lists: new Map(), icons: new Map() };
-  const state = { data, down: false, connects: 0, writes: 0, before: null };
+  const data = { lists: new Map(), listings: new Map(), icons: new Map() };
+  const state = { data, down: false, connects: 0, closed: 0, commits: 0, conflicts: 0, before: null,
+    indexFails: 0, indexes: 0, slowConnect: 0 };
   const fail = () => { if (state.down) throw new Error("connection refused"); };
-  const copy = (doc) => (doc ? structuredClone(doc) : null);
+  const clone = (x) => structuredClone(x);
+  const markV = () => data.lists.get("sixm:synced")?.v ?? 0;
+  const matches = (doc, filter) => Object.entries(filter).every(([key, want]) => {
+    if (want && typeof want === "object" && "$in" in want) return want.$in.includes(doc[key]);
+    if (want && typeof want === "object" && "$lte" in want) return doc[key] <= want.$lte;
+    return doc[key] === want;
+  });
   function collection(name) {
-    const docs = data[name];
+    const live = () => data[name];
+    const view = (session) => (session?.snap ? session.snap[name] : live());
+    const write = (session, op) => {
+      fail();
+      if (session?.snap) { session.ops.push([name, op]); op(session.snap[name]); } else op(live());
+    };
     return {
-      async createIndex() {},
-      async findOne({ _id }) { fail(); return copy(docs.get(_id)); },
-      async insertOne(doc) {
+      async createIndex() {
         fail();
-        if (docs.has(doc._id)) throw Object.assign(new Error("duplicate key"), { code: 11000 });
-        docs.set(doc._id, copy(doc));
-        state.writes++;
+        if (state.indexFails > 0) { state.indexFails--; throw new Error("not allowed"); }
+        state.indexes++;
       },
-      async updateOne(filter, { $set }, opts = {}) {
-        fail();
-        // Another copy writing between this one's read and write.
-        if (state.before) { const f = state.before; state.before = null; await f(); }
-        const doc = docs.get(filter._id);
-        if (!doc) {
-          if (!opts.upsert) return { matchedCount: 0 };
-          docs.set(filter._id, { _id: filter._id, ...structuredClone($set) });
-          state.writes++;
-          return { matchedCount: 0, upsertedCount: 1 };
-        }
-        if ("v" in filter && doc.v !== filter.v) return { matchedCount: 0 };
-        Object.assign(doc, structuredClone($set));
-        state.writes++;
-        return { matchedCount: 1 };
+      async findOne({ _id }, { session } = {}) { fail(); return clone(view(session).get(_id) ?? null); },
+      find(filter, { session } = {}) {
+        return { toArray: async () => { fail(); return [...view(session).values()].filter((d) => matches(d, filter)).map(clone); } };
+      },
+      async updateOne(filter, update, opts = {}) {
+        let matched = 0;
+        write(opts.session, (docs) => {
+          const doc = docs.get(filter._id);
+          if (!doc && !opts.upsert) return;
+          const next = doc ? clone(doc) : { _id: filter._id };
+          if (update.$set) Object.assign(next, clone(update.$set));
+          if (update.$inc) for (const [k, n] of Object.entries(update.$inc)) next[k] = (next[k] ?? 0) + n;
+          docs.set(filter._id, next);
+          matched = doc ? 1 : 0;
+        });
+        return { matchedCount: matched };
+      },
+      async bulkWrite(ops, { session } = {}) {
+        write(session, (docs) => {
+          for (const op of ops) {
+            if (op.replaceOne) docs.set(op.replaceOne.filter._id, { _id: op.replaceOne.filter._id, ...clone(op.replaceOne.replacement) });
+            if (op.deleteMany) for (const [k, d] of [...docs]) if (matches(d, op.deleteMany.filter)) docs.delete(k);
+          }
+        });
+      },
+      async deleteMany(filter) {
+        write(null, (docs) => { for (const [k, d] of [...docs]) if (matches(d, filter)) docs.delete(k); });
       },
     };
   }
+  const session = () => ({
+    startTransaction() { this.snap = clone(data); this.ops = []; this.base = markV(); },
+    async commitTransaction() {
+      fail();
+      // Another copy committing between this one's reads and its commit.
+      if (state.before && this.ops.length) { const f = state.before; state.before = null; await f(); }
+      if (this.ops.length && markV() !== this.base) {
+        state.conflicts++;
+        this.snap = null;
+        throw Object.assign(new Error("write conflict"), { hasErrorLabel: (l) => l === "TransientTransactionError" });
+      }
+      for (const [name, op] of this.ops) op(data[name]);
+      if (this.ops.length) state.commits++;
+      this.snap = null;
+    },
+    async abortTransaction() { this.snap = null; },
+    async endSession() {},
+  });
   state.connect = async () => {
     state.connects++;
-    return { async connect() { fail(); }, db: () => ({ collection }) };
+    const client = {
+      async connect() {
+        fail();
+        if (state.slowConnect) await new Promise((r) => setTimeout(r, state.slowConnect));
+      },
+      async close() { state.closed++; },
+      db: () => ({ collection }),
+      startSession: session,
+    };
+    return client;
   };
   return state;
 }
@@ -58,7 +109,7 @@ const beat = (store, key, ip = "192.0.2.1") => {
   return store.put(key, { key, time, seen: time, players: [] }, 180, { ownerIp: ip, beatTime: time, nowSec: time });
 };
 const names = async (store) => (await store.all()).map((s) => s.key).sort();
-const shared = (db) => db.data.lists.get("sixm:synced")?.rows.map(([k]) => k).sort() ?? [];
+const shared = (db) => [...db.data.listings.values()].map((d) => d.k).sort();
 
 test("two copies agree within seconds through Atlas", async () => {
   const db = atlas();
@@ -87,7 +138,7 @@ test("a goodbye reaches the other copy and isn't brought back", async () => {
   assert.equal((await one.remove("a", { beatTime: Math.floor(at.ms / 1000) })).ok, true);
   at.ms += MONGO_SYNC_EVERY_MS + 1;
   assert.deepEqual(await names(two), []);
-  assert.equal(JSON.parse(db.data.lists.get("sixm:synced").rows.find(([k]) => k === "a")[1]).gone, true);
+  assert.equal(JSON.parse(db.data.listings.get("sixm:synced:a").raw).gone, true);
 });
 
 test("a copy that wrote meanwhile isn't overwritten: the loser reads again", async () => {
@@ -107,6 +158,7 @@ test("a copy that wrote meanwhile isn't overwritten: the loser reads again", asy
   };
   at.ms += MONGO_SYNC_EVERY_MS + 1;
   await two.all();
+  assert.equal(db.conflicts, 1, "two's first try lost to one's commit");
   assert.deepEqual(shared(db), ["a", "b", "c"]);
   assert.deepEqual(await names(two), ["a", "b", "c"]);
 });
@@ -150,14 +202,68 @@ test("icons are kept for their time and then not given", async () => {
   assert.equal(await b.getIcon("h1"), null, "expired, even before Atlas deletes it");
 });
 
-test("a broken document is read as empty rows, not a crash", async () => {
+test("a broken listing document is skipped, not a crash", async () => {
   const db = atlas();
-  db.data.lists.set("sixm:synced", { _id: "sixm:synced", v: 3, rows: [["a", 5], "x", null, ["b", "not json"]] });
+  for (const [id, doc] of [["sixm:synced:a", { set: "sixm:synced", k: "a", raw: 5 }],
+    ["sixm:synced:b", { set: "sixm:synced", k: "b", raw: "not json" }], ["sixm:synced:x", { set: "sixm:synced" }]]) {
+    db.data.listings.set(id, { _id: id, ...doc });
+  }
   const store = make(db);
   await beat(store, "c");
   assert.deepEqual(await names(store), ["c"]);
-  assert.deepEqual(shared(db), ["c"]);
-  assert.equal(db.data.lists.get("sixm:synced").v, 4);
+  assert.deepEqual(shared(db), ["c"], "and cleaned up");
+  assert.equal(db.data.lists.get("sixm:synced").v, 1);
+});
+
+test("one document per listing: a list far past 16 MB still syncs", async () => {
+  const db = atlas();
+  const store = createSyncedStore({ backend: backend(db), now: () => at.ms, limits: { maxServers: 2000, maxServersPerIp: 2000 } });
+  const big = "x".repeat(64 * 1024);
+  for (let i = 0; i < 300; i++) {
+    const time = Math.floor(at.ms / 1000);
+    await store.put(`s${i}`, { key: `s${i}`, time, seen: time, players: [], description: big }, 180, { ownerIp: "192.0.2.1", beatTime: time, nowSec: time });
+  }
+  await store.all();
+  assert.equal(db.data.listings.size, 300);
+  const total = [...db.data.listings.values()].reduce((n, d) => n + d.raw.length, 0);
+  const most = Math.max(...[...db.data.listings.values()].map((d) => d.raw.length));
+  assert.ok(total > 16 * 1024 * 1024 && most < 100 * 1024, `${total} bytes in all, ${most} in the largest`);
+});
+
+test("a connection that comes up after the wait is closed, and the next sync connects anew", async (t) => {
+  t.mock.method(console, "error", () => {});
+  const db = atlas();
+  db.slowConnect = 800; // past the 500 ms wait
+  const store = make(db);
+  await beat(store, "a");
+  await names(store);
+  await new Promise((r) => setTimeout(r, 900));
+  assert.equal(db.closed, 1, "the late client was closed");
+  db.slowConnect = 0;
+  at.ms += MONGO_SYNC_PAUSE_MS + 1;
+  await beat(store, "a");
+  await names(store);
+  assert.deepEqual(shared(db), ["a"]);
+  assert.equal(db.connects, 2);
+});
+
+test("no expiry index: it is tried again later, and run-out icons are deleted hourly", async (t) => {
+  const said = t.mock.method(console, "error", () => {});
+  const db = atlas();
+  db.indexFails = 1;
+  const b = backend(db);
+  await b.setIcon("old", "cG5n", 60);
+  assert.equal(db.indexes, 0);
+  assert.equal(said.mock.callCount(), 1);
+  at.ms += 61_000;
+  await b.setIcon("new", "cG5n", 60);
+  assert.equal(db.indexes, 0, "not before INDEX_RETRY_MS");
+  at.ms += INDEX_RETRY_MS;
+  await b.setIcon("newer", "cG5n", 60);
+  assert.equal(db.indexes, 1, "made on the next try");
+  at.ms += ICON_SWEEP_MS;
+  await b.setIcon("last", "cG5n", 60);
+  assert.deepEqual([...db.data.icons.keys()].sort(), ["sixm:last"], "run-out icons deleted");
 });
 
 test("copyRows keeps a newer version, refuses an expired one and reports changes", () => {

@@ -200,9 +200,11 @@ Goodbyes stay for ten minutes. The hash holds at most MAX_SERVERS plus the large
 MAX_SERVERS records, including goodbyes; at capacity, new keys wait for expiry.
 
 With MongoDB Atlas (`MONGODB_URI`) the same copy runs every 10 seconds instead (`lib/mongo.js`):
-Atlas has no monthly allowance to save, so instances agree within seconds. There the listings are
-one document, written only if no other instance wrote it since it was read (else read again), and
-icons are documents Atlas deletes when they run out.
+Atlas has no monthly allowance to save, so instances agree within seconds. There each listing is
+a document of its own, and a copy is one transaction: read them all, merge, write what changed and
+a marker document every writer touches, so two instances writing at once can't both commit (the
+loser runs again on the newer rows). Icons are documents Atlas deletes when they run out (and each
+instance deletes run-out ones hourly, in case the expiry index couldn't be made).
 
 This is best effort while the database refuses requests: each instance uses its own memory and
 waits 15 minutes (1 minute with Atlas) before trying again. Different instances may show different lists. An instance
