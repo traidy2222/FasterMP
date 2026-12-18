@@ -152,6 +152,17 @@ mod tests {
 
     #[test]
     fn the_built_in_table_reads() {
+        assert!(table().len() >= 32, "a donor table of {}", table().len());
         assert!(table().iter().all(|d| d.key() != 0 && d.main_box().is_some()));
+        let mut keys: Vec<u64> = table().iter().map(Donor::key).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        assert_eq!(keys.len(), table().len(), "no donor twice");
+        // A prop-sized shape (the docs' knot) gets a donor near its size.
+        let knot = ([-1.04, -1.21, 0.83], [1.27, 1.21, 1.77]);
+        let given = assign_from(table(), &Mutex::new(BTreeMap::new()), "built-in-table-test", &[("knot".into(), knot)]).unwrap();
+        let (lo, hi) = given[0].main_box().unwrap();
+        let side = (0..3).map(|i| hi[i] - lo[i]).fold(0f32, f32::max);
+        assert!((1.0..6.0).contains(&side), "the knot's donor has a largest side of {side}");
     }
 }
