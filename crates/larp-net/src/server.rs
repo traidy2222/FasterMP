@@ -1384,6 +1384,11 @@ impl Hub {
                 Some(n) => {
                     let o = self.objects.get_mut(&oid).expect("object");
                     o.assign_owner(n);
+                    if traffic {
+                        // Any occupied traffic car handed over becomes a normal car so
+                        // every peer (including older builds) receives it consistently.
+                        o.tag &= !AMBIENT_VEHICLE_BITS;
+                    }
                     handed.push(o.clone());
                     let kind = o.kind;
                     bump(&mut self.object_window.transferred, kind);
@@ -1694,11 +1699,16 @@ impl Hub {
             EntityRef::Player(driver) => {
                 let p = self.peers.get(&driver)?;
                 let pos = crate::station::own_car_at(p.pos, p.car, now)?;
-                Some(crate::station::Playing { zone: p.zone, pos, object: None })
+                Some(crate::station::Playing { zone: p.zone, pos, object: None, traffic: false })
             }
             EntityRef::Object(oid) => {
                 let o = self.objects.get(&oid).filter(|o| o.kind == ObjectKind::Vehicle)?;
-                Some(crate::station::Playing { zone: self.zone_of(o.owner), pos: o.pos, object: Some(oid) })
+                Some(crate::station::Playing {
+                    zone: self.zone_of(o.owner),
+                    pos: o.pos,
+                    object: Some(oid),
+                    traffic: o.is_traffic_vehicle(),
+                })
             }
         }).collect();
         let ears: Vec<crate::station::Ear> = self.peers.iter().map(|(&id, p)| crate::station::Ear {
@@ -1707,6 +1717,7 @@ impl Hub {
             pos: p.pos,
             riding: p.seat_parent,
             takes: p.announced && p.mod_bits & crate::world::STATION_AUDIO != 0,
+            sees_traffic: peer_sees_traffic(p.mod_bits),
         }).collect();
         let list: Vec<(quinn::Connection, Outbox)> = crate::station::audience(&cars, &ears)
             .into_iter()
@@ -4728,6 +4739,18 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                     h.remove_object(oid);h.tell_zone(zone,id,&ServerMsg::Removed{object:oid});
                 }
             }
+            if !peer_sees_traffic(bits.unwrap_or(0)) {
+                let old_traffic: Vec<u32> = h.objects.values()
+                    .filter(|o| o.owner == id && o.is_traffic_vehicle())
+                    .map(|o| o.id)
+                    .collect();
+                for oid in old_traffic {
+                    if let Some(o) = h.remove_object(oid) {
+                        bump(&mut h.object_window.removed, o.kind);
+                    }
+                    h.tell_removed(zone, id, oid, true);
+                }
+            }
         }
         let announced = h.peers.get(&id).is_some_and(|p| p.announced);
         // Passed on to the other players, for a link to the profile.
@@ -5541,14 +5564,18 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                             // already-admitted link using the owner's accepted pose when fresh.
                             let raw=state.pos;
                             let mut admitted=None;
+                            let mut reveal_traffic=false;
                             if state.seat_parent!=0 {
+                                let peer_bits = peer.mod_bits;
                                 let parent=h.objects.get(&state.seat_parent).filter(|o|
                                     o.kind==ObjectKind::Vehicle && o.model==state.vehicle
+                                    && peer_sees_object(o, peer_bits)
                                     && h.zone_of(o.owner)==peer.zone && o.pos.iter().all(|c|c.is_finite())
                                     && (peer.seat_parent==Some(o.id) || dist(o.pos,state.pos)<=35.)
                                 );
                                 if let Some(o)=parent {
                                     admitted=Some(o.id);
+                                    reveal_traffic=o.is_traffic_vehicle();
                                     if state.seat>=0 && h.object_relays.get(&o.id).is_some_and(|r|
                                         r.source.is_some_and(|(owner,socket,_)|owner==o.owner && h.peers.get(&owner).is_some_and(|p|p.conn.stable_id()==socket))
                                         && r.updated.is_some_and(|at|at.elapsed()<Duration::from_secs(2))) {
@@ -5629,6 +5656,18 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                                 h.sync_things();
                             }
                             h.check_gesture(id);
+                            // If a player is admitted into a hidden TRAFFIC_TAG vehicle
+                            // (owner or passenger before any Take), promote it to a normal
+                            // vehicle and queue its create BEFORE relaying this state so
+                            // old peers never receive a seat_parent for an unknown object.
+                            if let Some(car) = admitted && reveal_traffic {
+                                let zone = h.zone_of(id);
+                                if let Some(o) = h.objects.get_mut(&car) && o.is_traffic_vehicle() {
+                                    o.tag &= !AMBIENT_VEHICLE_BITS;
+                                    let revealed = o.clone();
+                                    h.tell_zone(zone, 0, &ServerMsg::Object { object: revealed });
+                                }
+                            }
                             // Standing still: one now and then (crate::idle). The
                             // server's own record above is kept up all the same.
                             let beat = match idle.state(&state, Instant::now()) {

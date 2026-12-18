@@ -34,6 +34,11 @@ const CLEAR_MOST: usize = 10;
 /// Minimum speed (m/s) across two consecutive scans before a driverless car
 /// qualifies, so bumped or rolling parked cars stay with `parked.rs`.
 pub(crate) const MOVING_MIN_SPEED: f32 = 1.5;
+/// Maximum gap allowed between consecutive scans in [`MovingTracker`] before
+/// stale moving streaks expire.
+pub(crate) const MOVING_STREAK_GAP: Duration = Duration::from_secs(2);
+/// The server's stats resource drops lines of this many characters or more.
+const STATS_LINE_MAX: usize = 400;
 /// Shared within this radius (m) of our player.
 pub(crate) const SHARE_RADIUS: f32 = 250.0;
 /// Wait for a reliable `Share` grant before forgetting a pending handle.
@@ -88,15 +93,50 @@ pub fn report(view: Option<&View>) -> String {
     with(|s| {
         let c = &s.counters;
         format!(
-            "trafficcars: switch={} negotiated={neg} owned={owned} pending={} shared={} copies={} dups_removed={} {}",
+            "trafficcars: switch={} negotiated={neg} owned={owned} pending={} {}",
             if on { "on" } else { "off" },
             s.pending.len(),
-            c.driverless_shared,
-            c.copies_created,
-            c.duplicates_removed,
-            c.refusals.summary(),
+            c.summary(false),
         )
     })
+}
+
+/// Which native read failed when a candidate or owned vehicle refused fail-closed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UnreadableKind {
+    Entering,
+    ExistsOrModel,
+    ModelClass,
+    Train,
+    Mission,
+    Speed,
+    PopulationType,
+    Attachment,
+    Seats,
+    CoordsOrHeading,
+}
+
+/// Which native read failed on the receiving side (`objects.rs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RecvUnreadable {
+    Train,
+    ModelClass,
+    Entering,
+    Coords,
+}
+
+/// Which rule refused a confirmed-readable candidate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExcludedKind {
+    /// Boat, helicopter, plane, or any model `IS_THIS_MODEL_A_CAR` rejects (bikes too).
+    ModelClass,
+    Train,
+    /// `GET_ENTITY_POPULATION_TYPE` not 4 or 6.
+    Population,
+    /// Attached to something (trailer, towed car, transporter cargo).
+    Attached,
+    /// Towing a trailer (`GET_VEHICLE_TRAILER_VEHICLE`).
+    Trailer,
 }
 
 /// Reasons a candidate share or duplicate removal was refused (fail-closed).
@@ -111,12 +151,14 @@ pub(crate) enum RefusalReason {
     Occupied,
     Protected,
     Binding,
-    Unreadable,
+    Unreadable(UnreadableKind),
     Unmatched,
-    Excluded,
+    Excluded(ExcludedKind),
     NotMoving,
 }
 
+/// Refusals, split by the check that refused, so one log line names the
+/// check at fault. Counted once per scan (500 ms) per car, not per car.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Refusals {
     pub disabled: u64,
@@ -129,8 +171,26 @@ pub(crate) struct Refusals {
     pub protected: u64,
     pub binding: u64,
     pub unreadable: u64,
+    pub unread_attach: u64,
+    pub unread_model: u64,
+    pub unread_train: u64,
+    pub unread_pop: u64,
+    pub unread_enter: u64,
+    pub unread_seats: u64,
+    pub unread_coords: u64,
+    pub unread_speed: u64,
+    pub unread_mission: u64,
+    pub unread_exists: u64,
+    /// `GET_VEHICLE_TRAILER_VEHICLE` failed to read: counted, never refused
+    /// (the native is not checked in the game yet).
+    pub trailer_unread: u64,
     pub unmatched: u64,
     pub excluded: u64,
+    pub excl_class: u64,
+    pub excl_train: u64,
+    pub excl_pop: u64,
+    pub excl_attach: u64,
+    pub excl_trailer: u64,
 }
 
 impl Refusals {
@@ -145,29 +205,126 @@ impl Refusals {
             RefusalReason::Occupied => self.occupied += 1,
             RefusalReason::Protected => self.protected += 1,
             RefusalReason::Binding => self.binding += 1,
-            RefusalReason::Unreadable => self.unreadable += 1,
+            RefusalReason::Unreadable(kind) => {
+                self.unreadable += 1;
+                match kind {
+                    UnreadableKind::Attachment => self.unread_attach += 1,
+                    UnreadableKind::ModelClass => self.unread_model += 1,
+                    UnreadableKind::Train => self.unread_train += 1,
+                    UnreadableKind::PopulationType => self.unread_pop += 1,
+                    UnreadableKind::Entering => self.unread_enter += 1,
+                    UnreadableKind::Seats => self.unread_seats += 1,
+                    UnreadableKind::CoordsOrHeading => self.unread_coords += 1,
+                    UnreadableKind::Speed => self.unread_speed += 1,
+                    UnreadableKind::Mission => self.unread_mission += 1,
+                    UnreadableKind::ExistsOrModel => self.unread_exists += 1,
+                }
+            }
             RefusalReason::Unmatched => self.unmatched += 1,
-            RefusalReason::Excluded => self.excluded += 1,
+            RefusalReason::Excluded(kind) => {
+                self.excluded += 1;
+                match kind {
+                    ExcludedKind::ModelClass => self.excl_class += 1,
+                    ExcludedKind::Train => self.excl_train += 1,
+                    ExcludedKind::Population => self.excl_pop += 1,
+                    ExcludedKind::Attached => self.excl_attach += 1,
+                    ExcludedKind::Trailer => self.excl_trailer += 1,
+                }
+            }
             RefusalReason::NotMoving => {}
         }
     }
 
+    /// `key=value` pairs, each key starting with `prefix`; `nonzero` leaves
+    /// out the zero ones.
+    pub(crate) fn summary_with(&self, prefix: &str, nonzero: bool) -> String {
+        let pairs: [(&str, u64); 28] = [
+            ("refused_disabled", self.disabled),
+            ("refused_cap", self.cap),
+            ("refused_scan", self.scan_limit),
+            ("refused_mission", self.mission),
+            ("refused_player", self.player),
+            ("refused_entering", self.entering),
+            ("refused_occupied", self.occupied),
+            ("refused_protected", self.protected),
+            ("refused_binding", self.binding),
+            ("refused_unreadable", self.unreadable),
+            ("unread_attach", self.unread_attach),
+            ("unread_model", self.unread_model),
+            ("unread_train", self.unread_train),
+            ("unread_pop", self.unread_pop),
+            ("unread_enter", self.unread_enter),
+            ("unread_seats", self.unread_seats),
+            ("unread_coords", self.unread_coords),
+            ("unread_speed", self.unread_speed),
+            ("unread_mission", self.unread_mission),
+            ("unread_exists", self.unread_exists),
+            ("trailer_unread", self.trailer_unread),
+            ("refused_unmatched", self.unmatched),
+            ("refused_excluded", self.excluded),
+            ("excl_class", self.excl_class),
+            ("excl_train", self.excl_train),
+            ("excl_pop", self.excl_pop),
+            ("excl_attach", self.excl_attach),
+            ("excl_trailer", self.excl_trailer),
+        ];
+        pairs
+            .iter()
+            .filter(|(_, v)| !nonzero || *v != 0)
+            .map(|(k, v)| format!("{prefix}{k}={v}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
     pub(crate) fn summary(&self) -> String {
-        format!(
-            "refused_disabled={} refused_cap={} refused_scan={} refused_mission={} refused_player={} refused_entering={} refused_occupied={} refused_protected={} refused_binding={} refused_unreadable={} refused_unmatched={} refused_excluded={}",
-            self.disabled,
-            self.cap,
-            self.scan_limit,
-            self.mission,
-            self.player,
-            self.entering,
-            self.occupied,
-            self.protected,
-            self.binding,
-            self.unreadable,
-            self.unmatched,
-            self.excluded,
-        )
+        self.summary_with("", false)
+    }
+}
+
+/// What the receiving side refused or is waiting on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Receiving {
+    pub unread_train: u64,
+    pub unread_model: u64,
+    pub unread_enter: u64,
+    pub unread_coords: u64,
+    /// Refused at creation: a train, boat or aircraft model.
+    pub refused_class: u64,
+    /// Remote traffic cars waiting for the 32 / 8 copy budget, last pass.
+    pub wait_budget: u64,
+    /// Remote traffic cars with a budget slot but no car made yet, last pass.
+    pub wait_create: u64,
+    /// The title's script-car room was (all but) used up on the last pass
+    /// (`direct_car::full`): new copies are refused for want of room.
+    pub title_full: bool,
+}
+
+impl Receiving {
+    pub(crate) fn bump_unreadable(&mut self, kind: RecvUnreadable) {
+        match kind {
+            RecvUnreadable::Train => self.unread_train += 1,
+            RecvUnreadable::ModelClass => self.unread_model += 1,
+            RecvUnreadable::Entering => self.unread_enter += 1,
+            RecvUnreadable::Coords => self.unread_coords += 1,
+        }
+    }
+
+    pub(crate) fn summary(&self, nonzero: bool) -> String {
+        [
+            ("recv_unread_train", self.unread_train),
+            ("recv_unread_model", self.unread_model),
+            ("recv_unread_enter", self.unread_enter),
+            ("recv_unread_coords", self.unread_coords),
+            ("recv_refused_class", self.refused_class),
+            ("recv_wait_budget", self.wait_budget),
+            ("recv_wait_create", self.wait_create),
+            ("recv_title_full", u64::from(self.title_full)),
+        ]
+        .iter()
+        .filter(|(_, v)| !nonzero || *v != 0)
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(" ")
     }
 }
 
@@ -176,33 +333,88 @@ struct Counters {
     driverless_shared: u64,
     copies_created: u64,
     duplicates_removed: u64,
+    /// Owner side: candidates refused for sharing.
     refusals: Refusals,
+    /// Follower side: local duplicates of a remote copy left in place.
+    dup_refusals: Refusals,
+    receiving: Receiving,
+}
+
+impl Counters {
+    /// The whole line for the console and the local log; `nonzero` (for the
+    /// server's stats, which drop lines of 400 characters or more) leaves out
+    /// zero refusal counters.
+    fn summary(&self, nonzero: bool) -> String {
+        [
+            format!(
+                "shared={} copies={} dups_removed={}",
+                self.driverless_shared, self.copies_created, self.duplicates_removed
+            ),
+            self.refusals.summary_with("", nonzero),
+            self.dup_refusals.summary_with("dup_", nonzero),
+            self.receiving.summary(nonzero),
+        ]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+    }
+}
+
+/// Cuts `line` at a space so it stays under `max` bytes (ASCII only).
+fn fit(line: String, max: usize) -> String {
+    if line.len() < max {
+        return line;
+    }
+    let cut = line[..max].rfind(' ').unwrap_or(0);
+    line[..cut].to_owned()
 }
 
 /// Tracks vehicles confirmed moving above [`MOVING_MIN_SPEED`] across
-/// consecutive scans so a briefly bumped parked car does not qualify.
+/// consecutive scans (within [`MOVING_STREAK_GAP`]) so a briefly bumped parked
+/// car does not qualify, while cap-skipped cars retain their existing streak.
 #[derive(Default)]
 pub(crate) struct MovingTracker {
     prev: HashSet<Guid>,
     curr: HashSet<Guid>,
+    last_scan_at: Option<Instant>,
 }
 
 impl MovingTracker {
+    /// Starts a scan at `now`; expires stale streaks if more than
+    /// [`MOVING_STREAK_GAP`] elapsed since the previous scan completed.
+    pub(crate) fn begin_scan(&mut self, now: Instant) {
+        self.curr.clear();
+        if self.last_scan_at.is_some_and(|at| now.saturating_duration_since(at) > MOVING_STREAK_GAP) {
+            self.prev.clear();
+        }
+    }
+
     /// Records `car` as moving this scan; returns `true` only if it was also
-    /// recorded on the immediately preceding scan.
+    /// recorded on the immediately preceding scan within [`MOVING_STREAK_GAP`].
     pub(crate) fn observe(&mut self, car: Guid) -> bool {
         self.curr.insert(car);
         self.prev.contains(&car)
     }
 
-    /// Advances the scan window so only cars seen moving this scan remain in `prev`.
-    pub(crate) fn end_scan(&mut self) {
+    /// Keeps an existing streak for a car skipped solely because the owner or
+    /// per-scan cap was full this scan (never starts a new streak).
+    pub(crate) fn preserve_if_tracked(&mut self, car: Guid) {
+        if self.prev.contains(&car) {
+            self.curr.insert(car);
+        }
+    }
+
+    /// Advances the scan window so only cars observed (or preserved) this scan remain in `prev`.
+    pub(crate) fn end_scan(&mut self, now: Instant) {
         self.prev = std::mem::take(&mut self.curr);
+        self.last_scan_at = Some(now);
     }
 
     pub(crate) fn clear(&mut self) {
         self.prev.clear();
         self.curr.clear();
+        self.last_scan_at = None;
     }
 }
 
@@ -278,6 +490,23 @@ fn is_attached(m: &Mod, car: Guid) -> Option<bool> {
     Some(parent != Guid::NONE)
 }
 
+/// Best-effort check for whether `car` is towing a trailer
+/// (`GET_VEHICLE_TRAILER_VEHICLE`, not checked in the game yet). `Some` only
+/// when its answer and the handle it writes agree; a failed call or a
+/// disagreement is `None`, which the caller counts and never refuses on.
+fn has_trailer(m: &Mod, car: Guid) -> Option<bool> {
+    // Room for more than one handle in case the game writes a wider one.
+    let mut trailer = [Guid::NONE; 2];
+    let has = m
+        .call(n::GET_VEHICLE_TRAILER_VEHICLE, &Args::new().guid(car).ptr(trailer.as_mut_ptr()))
+        .map(|r| r.bool())?;
+    trailer_answer(has, trailer[0] != Guid::NONE)
+}
+
+pub(crate) fn trailer_answer(said: bool, wrote_handle: bool) -> Option<bool> {
+    (said == wrote_handle).then_some(said)
+}
+
 /// Drop connection-scoped pending handle claims. Preserve tag sequence across reconnects.
 pub fn clear() {
     with(|s| {
@@ -294,6 +523,23 @@ pub fn pending_car(g: Guid) -> bool {
 
 pub(crate) fn note_copy_created() {
     with(|s| s.counters.copies_created += 1);
+}
+
+pub(crate) fn note_recv_unreadable(kind: RecvUnreadable) {
+    with(|s| s.counters.receiving.bump_unreadable(kind));
+}
+
+pub(crate) fn note_recv_refused_class() {
+    with(|s| s.counters.receiving.refused_class += 1);
+}
+
+/// The receiving pass's gauges: traffic copies waiting for the copy budget,
+/// waiting to be made, and whether the title's script-car room was full.
+pub(crate) fn note_recv_pass(wait_budget: u64, wait_create: u64, title_full: bool) {
+    with(|s| {
+        let r = &mut s.counters.receiving;
+        (r.wait_budget, r.wait_create, r.title_full) = (wait_budget, wait_create, title_full);
+    });
 }
 
 /// Advances the 30-bit local sequence counter and pairs it with `PARKED_TAG | TRAFFIC_TAG`.
@@ -375,15 +621,25 @@ pub(crate) struct CandidateReads {
     pub population_type: Option<i32>,
     /// Fail-closed attachment check (`Some(true)` = trailer/towed/loaded, `None` = unreadable).
     pub attached: Option<bool>,
+    /// Best-effort towing-parent check (`GET_VEHICLE_TRAILER_VEHICLE`):
+    /// `Some(true)` refuses the car; `None` is logged separately (untested native).
+    pub has_trailer: Option<bool>,
     /// Driver seat confirmed free via `IS_VEHICLE_SEAT_FREE(car, -1)`.
     pub driver_free: Option<bool>,
     /// Each seat (`-1..count`): `Some(true)` empty, `Some(false)` occupied, `None` unread.
     pub seats: Option<Vec<Option<bool>>>,
 }
 
+impl CandidateReads {
+    /// The trailer read was made (the car is unattached) and gave no answer.
+    pub(crate) fn trailer_unread(&self) -> bool {
+        self.attached == Some(false) && self.has_trailer.is_none()
+    }
+}
+
 /// Pure fail-closed check: only a confirmed non-mission, ambient (pop 4/6),
-/// unattached, non-player, unentered, unbound, moving road car with every seat
-/// empty qualifies.
+/// unattached, non-towing, non-player, unentered, unbound, moving road car
+/// with every seat empty qualifies.
 pub(crate) fn qualifies_driverless_moving(r: &CandidateReads) -> Result<(), RefusalReason> {
     if r.claimed_or_tracked || r.binding_copy {
         return Err(RefusalReason::Binding);
@@ -396,65 +652,75 @@ pub(crate) fn qualifies_driverless_moving(r: &CandidateReads) -> Result<(), Refu
     }
     match r.entering {
         Some(true) => return Err(RefusalReason::Entering),
-        None => return Err(RefusalReason::Unreadable),
+        None => return Err(RefusalReason::Unreadable(UnreadableKind::Entering)),
         Some(false) => {}
     }
     if r.exists != Some(true) || r.model.is_none_or(|v| v == 0) {
-        return Err(RefusalReason::Unreadable);
+        return Err(RefusalReason::Unreadable(UnreadableKind::ExistsOrModel));
+    }
+    // Speed first: a still car belongs to parked.rs and is not a refusal, so
+    // the counters below only ever count moving cars (a parked bike or a
+    // parked mission car is not counted again every scan).
+    match r.speed {
+        Some(v) if v.is_finite() && v > MOVING_MIN_SPEED => {}
+        Some(v) if v.is_finite() => return Err(RefusalReason::NotMoving),
+        _ => return Err(RefusalReason::Unreadable(UnreadableKind::Speed)),
     }
     match r.floats {
-        Some(true) => return Err(RefusalReason::Excluded),
-        None => return Err(RefusalReason::Unreadable),
+        Some(true) => return Err(RefusalReason::Excluded(ExcludedKind::ModelClass)),
+        None => return Err(RefusalReason::Unreadable(UnreadableKind::ModelClass)),
         Some(false) => {}
     }
     match r.flies {
-        Some(true) => return Err(RefusalReason::Excluded),
-        None => return Err(RefusalReason::Unreadable),
+        Some(true) => return Err(RefusalReason::Excluded(ExcludedKind::ModelClass)),
+        None => return Err(RefusalReason::Unreadable(UnreadableKind::ModelClass)),
         Some(false) => {}
     }
     match r.train {
-        Some(true) => return Err(RefusalReason::Excluded),
-        None => return Err(RefusalReason::Unreadable),
+        Some(true) => return Err(RefusalReason::Excluded(ExcludedKind::Train)),
+        None => return Err(RefusalReason::Unreadable(UnreadableKind::Train)),
         Some(false) => {}
     }
     match r.is_car {
         Some(true) => {}
-        Some(false) => return Err(RefusalReason::Excluded),
-        None => return Err(RefusalReason::Unreadable),
+        Some(false) => return Err(RefusalReason::Excluded(ExcludedKind::ModelClass)),
+        None => return Err(RefusalReason::Unreadable(UnreadableKind::ModelClass)),
     }
     match r.mission {
         Some(true) => return Err(RefusalReason::Mission),
-        None => return Err(RefusalReason::Unreadable),
+        None => return Err(RefusalReason::Unreadable(UnreadableKind::Mission)),
         Some(false) => {}
     }
-    match r.speed {
-        Some(v) if v.is_finite() && v > MOVING_MIN_SPEED => {}
-        Some(v) if v.is_finite() => return Err(RefusalReason::NotMoving),
-        _ => return Err(RefusalReason::Unreadable),
-    }
-    match r.population_type {
-        Some(4 | 6) => {}
-        Some(_) => return Err(RefusalReason::Excluded),
-        None => return Err(RefusalReason::Unreadable),
-    }
-    match r.attached {
-        Some(true) => return Err(RefusalReason::Excluded),
-        None => return Err(RefusalReason::Unreadable),
-        Some(false) => {}
-    }
+    // Driver seat before population type: a car an NPC drives is the driver
+    // ped's to share (npcs.rs), whatever its population type. The two-game
+    // census of 2026-12-18 saw driven moving cars with type 5 (410 of 2648)
+    // and every empty moving one with type 6 (3990 of 3990).
     match r.driver_free {
         Some(true) => {}
         Some(false) => return Err(RefusalReason::Occupied),
-        None => return Err(RefusalReason::Unreadable),
+        None => return Err(RefusalReason::Unreadable(UnreadableKind::Seats)),
+    }
+    match r.population_type {
+        Some(4 | 6) => {}
+        Some(_) => return Err(RefusalReason::Excluded(ExcludedKind::Population)),
+        None => return Err(RefusalReason::Unreadable(UnreadableKind::PopulationType)),
+    }
+    match r.attached {
+        Some(true) => return Err(RefusalReason::Excluded(ExcludedKind::Attached)),
+        None => return Err(RefusalReason::Unreadable(UnreadableKind::Attachment)),
+        Some(false) => {}
+    }
+    if r.has_trailer == Some(true) {
+        return Err(RefusalReason::Excluded(ExcludedKind::Trailer));
     }
     let Some(seats) = r.seats.as_ref().filter(|s| !s.is_empty()) else {
-        return Err(RefusalReason::Unreadable);
+        return Err(RefusalReason::Unreadable(UnreadableKind::Seats));
     };
     for &empty in seats {
         match empty {
             Some(true) => {}
             Some(false) => return Err(RefusalReason::Occupied),
-            None => return Err(RefusalReason::Unreadable),
+            None => return Err(RefusalReason::Unreadable(UnreadableKind::Seats)),
         }
     }
     Ok(())
@@ -566,20 +832,44 @@ fn is_player_or_puppet(m: &Mod, ped: Guid, player: Option<Guid>) -> bool {
         || m.call(n::IS_PED_A_PLAYER, &Args::new().guid(ped)).map_or(true, |r| r.bool())
 }
 
+/// Pure helper: when the local player is already seated in a vehicle
+/// (`in_vehicle == Some(true)`), return `Some(None)` ("not entering") without
+/// querying entry natives; `None` fails closed.
+pub(crate) fn resolve_entering_vehicle(
+    in_vehicle: Option<bool>,
+    query_on_foot: impl FnOnce() -> Option<Option<Guid>>,
+) -> Option<Option<Guid>> {
+    match in_vehicle? {
+        true => Some(None),
+        false => query_on_foot(),
+    }
+}
+
 /// Reads which vehicle (if any) the local player is currently entering.
-/// Returns `None` if any native read fails (fail-closed).
-fn player_entering_vehicle(m: &Mod, player: Guid) -> Option<Option<Guid>> {
-    let getting_in = m.call(n::IS_PED_GETTING_INTO_A_VEHICLE, &Args::new().guid(player)).map(|r| r.bool())?;
-    let try_seat = m.call(n::GET_SEAT_PED_IS_TRYING_TO_ENTER, &Args::new().guid(player)).map(|r| r.int())?;
-    let trying = getting_in || (-1..world::MAX_PASSENGERS).contains(&try_seat);
-    if !trying {
-        return Some(None);
-    }
-    let car = m.call(n::GET_VEHICLE_PED_IS_ENTERING, &Args::new().guid(player).int(0)).map(|r| r.guid())?;
-    if car.low == 0 && car.high == 0 {
-        return None;
-    }
-    Some(Some(car))
+/// Returns `Some(None)` up front when already seated in a vehicle, and `None`
+/// if any required native read fails (fail-closed).
+pub(crate) fn player_entering_vehicle(m: &Mod, player: Guid) -> Option<Option<Guid>> {
+    player_entering_vehicle_with(m, player, game::in_any_vehicle(m, player))
+}
+
+fn player_entering_vehicle_with(
+    m: &Mod,
+    player: Guid,
+    in_vehicle: Option<bool>,
+) -> Option<Option<Guid>> {
+    resolve_entering_vehicle(in_vehicle, || {
+        let getting_in = m.call(n::IS_PED_GETTING_INTO_A_VEHICLE, &Args::new().guid(player)).map(|r| r.bool())?;
+        let try_seat = m.call(n::GET_SEAT_PED_IS_TRYING_TO_ENTER, &Args::new().guid(player)).map(|r| r.int())?;
+        let trying = getting_in || (-1..world::MAX_PASSENGERS).contains(&try_seat);
+        if !trying {
+            return Some(None);
+        }
+        let car = m.call(n::GET_VEHICLE_PED_IS_ENTERING, &Args::new().guid(player).int(0)).map(|r| r.guid())?;
+        if car.low == 0 && car.high == 0 {
+            return None;
+        }
+        Some(Some(car))
+    })
 }
 
 /// Pure in-memory check for entities already tracked, pending, verifying, or retired.
@@ -625,6 +915,7 @@ fn read_candidate(
         speed: None,
         population_type: None,
         attached: None,
+        has_trailer: None,
         driver_free: None,
         seats: None,
     };
@@ -642,6 +933,13 @@ fn read_candidate(
     };
     r.binding_copy = puppets::on_its_way(md, pos);
     if r.binding_copy {
+        return r;
+    }
+
+    // Same order as `qualifies_driverless_moving`: speed first, so a still
+    // car costs one read and is never counted as a refusal.
+    r.speed = m.call(n::GET_ENTITY_SPEED, &Args::new().guid(car)).map(|v| v.float());
+    if !r.speed.is_some_and(|v| v.is_finite() && v > MOVING_MIN_SPEED) {
         return r;
     }
 
@@ -667,8 +965,9 @@ fn read_candidate(
     if r.mission != Some(false) {
         return r;
     }
-    r.speed = m.call(n::GET_ENTITY_SPEED, &Args::new().guid(car)).map(|v| v.float());
-    if !r.speed.is_some_and(|v| v.is_finite() && v > MOVING_MIN_SPEED) {
+    // Driver seat before population type (see `qualifies_driverless_moving`).
+    r.driver_free = m.call(n::IS_VEHICLE_SEAT_FREE, &Args::new().guid(car).int(-1)).map(|v| v.bool());
+    if r.driver_free != Some(true) {
         return r;
     }
     r.population_type = m.call(n::GET_ENTITY_POPULATION_TYPE, &Args::new().guid(car)).map(|v| v.int());
@@ -679,12 +978,13 @@ fn read_candidate(
     if r.attached != Some(false) {
         return r;
     }
-
-    // Check driver seat free first; skip passenger count and seat loop if occupied/unreadable.
-    r.driver_free = m.call(n::IS_VEHICLE_SEAT_FREE, &Args::new().guid(car).int(-1)).map(|v| v.bool());
-    if r.driver_free != Some(true) {
+    // Not checked in the game yet: an unreadable answer is counted by the
+    // caller (`trailer_unread`), never refused.
+    r.has_trailer = has_trailer(m, car);
+    if r.has_trailer == Some(true) {
         return r;
     }
+
     r.seats = m
         .call(n::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS, &Args::new().guid(car))
         .and_then(|v| world::capped_passengers(v.int()))
@@ -786,17 +1086,14 @@ fn maybe_log(m: &Mod, now: Instant) {
         s.last_log_at = Some(now);
         s.last_logged = s.counters;
         let c = s.counters;
-        Some(format!(
-            "ev=traffic_vehicles shared={} copies={} dups_removed={} {}",
-            c.driverless_shared,
-            c.copies_created,
-            c.duplicates_removed,
-            c.refusals.summary(),
+        Some((
+            format!("ev=traffic_vehicles {}", c.summary(false)),
+            fit(format!("ev=traffic_vehicles {}", c.summary(true)), STATS_LINE_MAX),
         ))
     });
-    if let Some(line) = line {
-        m.log(&line);
-        crate::stats::event(line);
+    if let Some((full, short)) = line {
+        m.log(&full);
+        crate::stats::event(short);
     }
 }
 
@@ -839,6 +1136,7 @@ pub fn maintain_owned(
             continue;
         }
         let Some(pos) = game::coords(m, g).filter(|c| c.x.is_finite() && c.y.is_finite() && c.z.is_finite()) else {
+            with(|s| s.counters.refusals.bump(RefusalReason::Unreadable(UnreadableKind::CoordsOrHeading)));
             continue;
         };
         let entering = entering_car.map(|v| v == Some(g));
@@ -895,12 +1193,14 @@ pub fn scan_candidates(
         return 0;
     }
 
-    let player_car = match game::in_any_vehicle(m, player) {
+    with(|s| s.moving.begin_scan(now));
+    let in_vehicle = game::in_any_vehicle(m, player);
+    let player_car = match in_vehicle {
         Some(false) => Some(None),
         Some(true) => world::vehicle_of(m, player).map(Some),
         None => None,
     };
-    let entering_car = player_entering_vehicle(m, player);
+    let entering_car = player_entering_vehicle_with(m, player, in_vehicle);
     let owned_count = view
         .objects
         .values()
@@ -927,7 +1227,8 @@ pub fn scan_candidates(
         let ours = ours_at(c);
 
         if strict_follower || !ours {
-            if is_in_memory_claimed(g) {
+            // Check per-scan clear budget and in-memory claims before reading the model.
+            if !clearing_on || cleared >= CLEAR_MOST || is_in_memory_claimed(g) {
                 continue;
             }
             let model = world::model_of(m, g);
@@ -937,6 +1238,9 @@ pub fn scan_candidates(
                 continue;
             }
             let candidate = read_candidate(m, g, c, player_car, entering_car, model);
+            if candidate.trailer_unread() {
+                with(|s| s.counters.dup_refusals.trailer_unread += 1);
+            }
             let dup = DuplicateReads {
                 clearing_on,
                 strict_follower,
@@ -952,7 +1256,7 @@ pub fn scan_candidates(
                     with(|s| s.counters.duplicates_removed += 1);
                 }
                 Err(RefusalReason::NotMoving) => {}
-                Err(reason) => with(|s| s.counters.refusals.bump(reason)),
+                Err(reason) => with(|s| s.counters.dup_refusals.bump(reason)),
             }
             continue;
         }
@@ -965,14 +1269,20 @@ pub fn scan_candidates(
             continue;
         }
         if let Err(reason) = owner_cap_allows(owned_count, pending_count, added, max_new_moving) {
-            if !cap_refused_logged {
-                with(|s| s.counters.refusals.bump(reason));
-                cap_refused_logged = true;
-            }
+            with(|s| {
+                s.moving.preserve_if_tracked(g);
+                if !cap_refused_logged {
+                    s.counters.refusals.bump(reason);
+                }
+            });
+            cap_refused_logged = true;
             continue;
         }
 
         let candidate = read_candidate(m, g, c, player_car, entering_car, None);
+        if candidate.trailer_unread() {
+            with(|s| s.counters.refusals.trailer_unread += 1);
+        }
         match qualifies_driverless_moving(&candidate) {
             Ok(()) => {}
             Err(RefusalReason::NotMoving) | Err(RefusalReason::Binding) | Err(RefusalReason::Occupied) => {
@@ -991,7 +1301,7 @@ pub fn scan_candidates(
         }
         let Some(model) = candidate.model else { continue };
         let Some(heading) = world::heading(m, g).filter(|h| h.is_finite()) else {
-            with(|s| s.counters.refusals.bump(RefusalReason::Unreadable));
+            with(|s| s.counters.refusals.bump(RefusalReason::Unreadable(UnreadableKind::CoordsOrHeading)));
             continue;
         };
         let tag = with(|s| {
@@ -1012,7 +1322,7 @@ pub fn scan_candidates(
         added += 1;
     }
 
-    with(|s| s.moving.end_scan());
+    with(|s| s.moving.end_scan(now));
     maybe_log(m, now);
     added
 }
@@ -1038,6 +1348,7 @@ mod tests {
             speed: Some(12.0),
             population_type: Some(4),
             attached: Some(false),
+            has_trailer: Some(false),
             driver_free: Some(true),
             seats: Some(vec![Some(true); 4]),
         }
@@ -1049,6 +1360,15 @@ mod tests {
         assert_eq!(
             qualifies_driverless_moving(&CandidateReads { population_type: Some(6), ..eligible_candidate() }),
             Ok(()),
+        );
+        // Untested trailer-parent read `None` does not refuse all cars; `Some(true)` refuses.
+        assert_eq!(
+            qualifies_driverless_moving(&CandidateReads { has_trailer: None, ..eligible_candidate() }),
+            Ok(()),
+        );
+        assert_eq!(
+            qualifies_driverless_moving(&CandidateReads { has_trailer: Some(true), ..eligible_candidate() }),
+            Err(RefusalReason::Excluded(ExcludedKind::Trailer)),
         );
 
         // Speed threshold: strictly above 1.5 m/s.
@@ -1063,82 +1383,82 @@ mod tests {
         for bad_speed in [None, Some(f32::NAN), Some(f32::INFINITY)] {
             assert_eq!(
                 qualifies_driverless_moving(&CandidateReads { speed: bad_speed, ..eligible_candidate() }),
-                Err(RefusalReason::Unreadable),
+                Err(RefusalReason::Unreadable(UnreadableKind::Speed)),
             );
         }
 
         // Existence and model checks (fail-closed).
         assert_eq!(
             qualifies_driverless_moving(&CandidateReads { exists: Some(false), ..eligible_candidate() }),
-            Err(RefusalReason::Unreadable),
+            Err(RefusalReason::Unreadable(UnreadableKind::ExistsOrModel)),
         );
         assert_eq!(
             qualifies_driverless_moving(&CandidateReads { exists: None, ..eligible_candidate() }),
-            Err(RefusalReason::Unreadable),
+            Err(RefusalReason::Unreadable(UnreadableKind::ExistsOrModel)),
         );
         assert_eq!(
             qualifies_driverless_moving(&CandidateReads { model: Some(0), ..eligible_candidate() }),
-            Err(RefusalReason::Unreadable),
+            Err(RefusalReason::Unreadable(UnreadableKind::ExistsOrModel)),
         );
         assert_eq!(
             qualifies_driverless_moving(&CandidateReads { model: None, ..eligible_candidate() }),
-            Err(RefusalReason::Unreadable),
+            Err(RefusalReason::Unreadable(UnreadableKind::ExistsOrModel)),
         );
 
         // Model-class checks: cars only; reject boats, aircraft, trains, bikes, and unreadable.
         assert_eq!(
             qualifies_driverless_moving(&CandidateReads { floats: Some(true), ..eligible_candidate() }),
-            Err(RefusalReason::Excluded),
+            Err(RefusalReason::Excluded(ExcludedKind::ModelClass)),
         );
         assert_eq!(
             qualifies_driverless_moving(&CandidateReads { floats: None, ..eligible_candidate() }),
-            Err(RefusalReason::Unreadable),
+            Err(RefusalReason::Unreadable(UnreadableKind::ModelClass)),
         );
         assert_eq!(
             qualifies_driverless_moving(&CandidateReads { flies: Some(true), ..eligible_candidate() }),
-            Err(RefusalReason::Excluded),
+            Err(RefusalReason::Excluded(ExcludedKind::ModelClass)),
         );
         assert_eq!(
             qualifies_driverless_moving(&CandidateReads { flies: None, ..eligible_candidate() }),
-            Err(RefusalReason::Unreadable),
+            Err(RefusalReason::Unreadable(UnreadableKind::ModelClass)),
         );
         assert_eq!(
             qualifies_driverless_moving(&CandidateReads { train: Some(true), ..eligible_candidate() }),
-            Err(RefusalReason::Excluded),
+            Err(RefusalReason::Excluded(ExcludedKind::Train)),
         );
         assert_eq!(
             qualifies_driverless_moving(&CandidateReads { train: None, ..eligible_candidate() }),
-            Err(RefusalReason::Unreadable),
+            Err(RefusalReason::Unreadable(UnreadableKind::Train)),
         );
         assert_eq!(
             qualifies_driverless_moving(&CandidateReads { is_car: Some(false), ..eligible_candidate() }),
-            Err(RefusalReason::Excluded),
+            Err(RefusalReason::Excluded(ExcludedKind::ModelClass)),
         );
         assert_eq!(
             qualifies_driverless_moving(&CandidateReads { is_car: None, ..eligible_candidate() }),
-            Err(RefusalReason::Unreadable),
+            Err(RefusalReason::Unreadable(UnreadableKind::ModelClass)),
         );
 
         // Population type must be ambient traffic (4 or 6).
         for bad_pop in [0, 1, 5, 7, 8] {
             assert_eq!(
                 qualifies_driverless_moving(&CandidateReads { population_type: Some(bad_pop), ..eligible_candidate() }),
-                Err(RefusalReason::Excluded),
+                Err(RefusalReason::Excluded(ExcludedKind::Population)),
             );
         }
         assert_eq!(
             qualifies_driverless_moving(&CandidateReads { population_type: None, ..eligible_candidate() }),
-            Err(RefusalReason::Unreadable),
+            Err(RefusalReason::Unreadable(UnreadableKind::PopulationType)),
         );
 
         // Attachment checks: trailers, towed cars, and cars on transporters refused.
         assert_eq!(
             qualifies_driverless_moving(&CandidateReads { attached: Some(true), ..eligible_candidate() }),
-            Err(RefusalReason::Excluded),
+            Err(RefusalReason::Excluded(ExcludedKind::Attached)),
         );
         assert_eq!(
             qualifies_driverless_moving(&CandidateReads { attached: None, ..eligible_candidate() }),
-            Err(RefusalReason::Unreadable),
+            Err(RefusalReason::Unreadable(UnreadableKind::Attachment)),
         );
 
         // Mission, player, entering, protected, binding, seats, driver_free.
@@ -1148,7 +1468,7 @@ mod tests {
         );
         assert_eq!(
             qualifies_driverless_moving(&CandidateReads { mission: None, ..eligible_candidate() }),
-            Err(RefusalReason::Unreadable),
+            Err(RefusalReason::Unreadable(UnreadableKind::Mission)),
         );
         assert_eq!(
             qualifies_driverless_moving(&CandidateReads { player_vehicle: true, ..eligible_candidate() }),
@@ -1160,7 +1480,7 @@ mod tests {
         );
         assert_eq!(
             qualifies_driverless_moving(&CandidateReads { entering: None, ..eligible_candidate() }),
-            Err(RefusalReason::Unreadable),
+            Err(RefusalReason::Unreadable(UnreadableKind::Entering)),
         );
         assert_eq!(
             qualifies_driverless_moving(&CandidateReads { protected_or_used: true, ..eligible_candidate() }),
@@ -1180,15 +1500,15 @@ mod tests {
         );
         assert_eq!(
             qualifies_driverless_moving(&CandidateReads { driver_free: None, seats: None, ..eligible_candidate() }),
-            Err(RefusalReason::Unreadable),
+            Err(RefusalReason::Unreadable(UnreadableKind::Seats)),
         );
         assert_eq!(
             qualifies_driverless_moving(&CandidateReads { seats: None, ..eligible_candidate() }),
-            Err(RefusalReason::Unreadable),
+            Err(RefusalReason::Unreadable(UnreadableKind::Seats)),
         );
         assert_eq!(
             qualifies_driverless_moving(&CandidateReads { seats: Some(vec![]), ..eligible_candidate() }),
-            Err(RefusalReason::Unreadable),
+            Err(RefusalReason::Unreadable(UnreadableKind::Seats)),
         );
         assert_eq!(
             qualifies_driverless_moving(&CandidateReads { seats: Some(vec![Some(false), Some(true)]), ..eligible_candidate() }),
@@ -1196,7 +1516,7 @@ mod tests {
         );
         assert_eq!(
             qualifies_driverless_moving(&CandidateReads { seats: Some(vec![Some(true), None]), ..eligible_candidate() }),
-            Err(RefusalReason::Unreadable),
+            Err(RefusalReason::Unreadable(UnreadableKind::Seats)),
         );
     }
 
@@ -1317,7 +1637,7 @@ mod tests {
         assert_eq!(duplicate_removal_decision(&DuplicateReads { cleared_this_scan: CLEAR_MOST, ..ok.clone() }), Err(RefusalReason::ScanLimit));
 
         // Never delete a player's car, mission/unreadable car, car being entered, occupied,
-        // driver-not-free, boat/aircraft/train/non-car, attached trailer, or copy still being bound.
+        // driver-not-free, boat/aircraft/train/non-car, attached trailer, towing parent, or copy still being bound.
         assert_eq!(
             duplicate_removal_decision(&DuplicateReads { candidate: CandidateReads { player_vehicle: true, ..eligible_candidate() }, ..ok.clone() }),
             Err(RefusalReason::Player),
@@ -1328,7 +1648,7 @@ mod tests {
         );
         assert_eq!(
             duplicate_removal_decision(&DuplicateReads { candidate: CandidateReads { mission: None, ..eligible_candidate() }, ..ok.clone() }),
-            Err(RefusalReason::Unreadable),
+            Err(RefusalReason::Unreadable(UnreadableKind::Mission)),
         );
         assert_eq!(
             duplicate_removal_decision(&DuplicateReads { candidate: CandidateReads { entering: Some(true), ..eligible_candidate() }, ..ok.clone() }),
@@ -1336,7 +1656,7 @@ mod tests {
         );
         assert_eq!(
             duplicate_removal_decision(&DuplicateReads { candidate: CandidateReads { entering: None, ..eligible_candidate() }, ..ok.clone() }),
-            Err(RefusalReason::Unreadable),
+            Err(RefusalReason::Unreadable(UnreadableKind::Entering)),
         );
         assert_eq!(
             duplicate_removal_decision(&DuplicateReads { candidate: CandidateReads { binding_copy: true, ..eligible_candidate() }, ..ok.clone() }),
@@ -1360,46 +1680,226 @@ mod tests {
         );
         assert_eq!(
             duplicate_removal_decision(&DuplicateReads { candidate: CandidateReads { floats: Some(true), ..eligible_candidate() }, ..ok.clone() }),
-            Err(RefusalReason::Excluded),
+            Err(RefusalReason::Excluded(ExcludedKind::ModelClass)),
         );
         assert_eq!(
             duplicate_removal_decision(&DuplicateReads { candidate: CandidateReads { floats: None, ..eligible_candidate() }, ..ok.clone() }),
-            Err(RefusalReason::Unreadable),
+            Err(RefusalReason::Unreadable(UnreadableKind::ModelClass)),
         );
         assert_eq!(
             duplicate_removal_decision(&DuplicateReads { candidate: CandidateReads { attached: Some(true), ..eligible_candidate() }, ..ok.clone() }),
-            Err(RefusalReason::Excluded),
+            Err(RefusalReason::Excluded(ExcludedKind::Attached)),
         );
         assert_eq!(
             duplicate_removal_decision(&DuplicateReads { candidate: CandidateReads { attached: None, ..eligible_candidate() }, ..ok.clone() }),
-            Err(RefusalReason::Unreadable),
+            Err(RefusalReason::Unreadable(UnreadableKind::Attachment)),
+        );
+        assert_eq!(
+            duplicate_removal_decision(&DuplicateReads { candidate: CandidateReads { has_trailer: Some(true), ..eligible_candidate() }, ..ok.clone() }),
+            Err(RefusalReason::Excluded(ExcludedKind::Trailer)),
         );
         assert_eq!(
             duplicate_removal_decision(&DuplicateReads { candidate: CandidateReads { train: Some(true), ..eligible_candidate() }, ..ok.clone() }),
-            Err(RefusalReason::Excluded),
+            Err(RefusalReason::Excluded(ExcludedKind::Train)),
         );
         assert_eq!(
             duplicate_removal_decision(&DuplicateReads { candidate: CandidateReads { is_car: Some(false), ..eligible_candidate() }, ..ok.clone() }),
-            Err(RefusalReason::Excluded),
+            Err(RefusalReason::Excluded(ExcludedKind::ModelClass)),
         );
     }
 
     #[test]
-    fn moving_tracker_requires_two_consecutive_scans_and_resets_on_gap() {
+    fn moving_tracker_expires_after_gap_and_preserves_cap_skipped_streaks() {
         let mut tracker = MovingTracker::default();
         let car = Guid { low: 7, high: 1 };
-        // First scan moving: recorded, not yet qualified.
+        let other = Guid { low: 8, high: 1 };
+        let t0 = Instant::now();
+        let step = Duration::from_millis(500);
+
+        // Scan 1: car seen moving -> not yet qualified.
+        tracker.begin_scan(t0);
         assert!(!tracker.observe(car));
-        tracker.end_scan();
-        // Second consecutive scan moving: qualifies.
+        tracker.end_scan(t0);
+
+        // Scan 2 (500 ms later): car skipped due to cap -> existing streak preserved;
+        // unseen `other` skipped due to cap -> does NOT start a streak.
+        let t1 = t0 + step;
+        tracker.begin_scan(t1);
+        tracker.preserve_if_tracked(car);
+        tracker.preserve_if_tracked(other);
+        tracker.end_scan(t1);
+
+        // Scan 3 (500 ms later): cap reopened -> `car` qualifies immediately, `other` does not.
+        let t2 = t1 + step;
+        tracker.begin_scan(t2);
         assert!(tracker.observe(car));
-        tracker.end_scan();
-        // Third scan car stopped (not observed): streak resets.
-        tracker.end_scan();
-        // Fourth scan moving again: needs another consecutive scan.
+        assert!(!tracker.observe(other));
+        tracker.end_scan(t2);
+
+        // Long gap (30 s > MOVING_STREAK_GAP): streaks expire, cannot qualify on one scan.
+        let t3 = t2 + Duration::from_secs(30);
+        tracker.begin_scan(t3);
         assert!(!tracker.observe(car));
-        tracker.end_scan();
+        assert!(!tracker.observe(other));
+        tracker.end_scan(t3);
+
+        // Next scan within gap (500 ms later): qualifies again.
+        let t4 = t3 + step;
+        tracker.begin_scan(t4);
         assert!(tracker.observe(car));
+        tracker.end_scan(t4);
+    }
+
+    #[test]
+    fn resolve_entering_returns_not_entering_when_already_seated() {
+        let mut queried = false;
+        assert_eq!(
+            resolve_entering_vehicle(Some(true), || { queried = true; None }),
+            Some(None),
+            "seated player must return not-entering without querying entry natives",
+        );
+        assert!(!queried);
+        assert_eq!(resolve_entering_vehicle(None, || { queried = true; Some(None) }), None);
+        assert!(!queried);
+        let car = Guid { low: 9, high: 2 };
+        assert_eq!(resolve_entering_vehicle(Some(false), || { queried = true; Some(Some(car)) }), Some(Some(car)));
+        assert!(queried);
+    }
+
+    #[test]
+    fn refusals_split_by_check_on_sharing_follower_and_receiving_sides() {
+        let mut r = Refusals::default();
+        for kind in [
+            UnreadableKind::Attachment,
+            UnreadableKind::ModelClass,
+            UnreadableKind::Train,
+            UnreadableKind::PopulationType,
+            UnreadableKind::Entering,
+            UnreadableKind::Seats,
+            UnreadableKind::CoordsOrHeading,
+            UnreadableKind::Mission,
+            UnreadableKind::Speed,
+            UnreadableKind::ExistsOrModel,
+        ] {
+            r.bump(RefusalReason::Unreadable(kind));
+        }
+        for kind in [
+            ExcludedKind::ModelClass,
+            ExcludedKind::Train,
+            ExcludedKind::Population,
+            ExcludedKind::Population,
+            ExcludedKind::Attached,
+            ExcludedKind::Trailer,
+        ] {
+            r.bump(RefusalReason::Excluded(kind));
+        }
+        r.trailer_unread += 2;
+        assert_eq!((r.unreadable, r.excluded), (10, 6));
+        let line = r.summary();
+        for needle in [
+            "refused_unreadable=10",
+            "unread_attach=1",
+            "unread_model=1",
+            "unread_train=1",
+            "unread_pop=1",
+            "unread_enter=1",
+            "unread_seats=1",
+            "unread_coords=1",
+            "unread_speed=1",
+            "unread_mission=1",
+            "unread_exists=1",
+            "trailer_unread=2",
+            "refused_excluded=6",
+            "excl_class=1",
+            "excl_train=1",
+            "excl_pop=2",
+            "excl_attach=1",
+            "excl_trailer=1",
+            "refused_cap=0",
+        ] {
+            assert!(line.contains(needle), "missing {needle} in {line}");
+        }
+
+        let mut c = Counters { refusals: r, ..Counters::default() };
+        c.dup_refusals.bump(RefusalReason::Excluded(ExcludedKind::ModelClass));
+        c.receiving.bump_unreadable(RecvUnreadable::Train);
+        c.receiving.bump_unreadable(RecvUnreadable::ModelClass);
+        c.receiving.bump_unreadable(RecvUnreadable::Entering);
+        c.receiving.bump_unreadable(RecvUnreadable::Coords);
+        c.receiving.refused_class = 3;
+        (c.receiving.wait_budget, c.receiving.wait_create, c.receiving.title_full) = (4, 5, true);
+        let full = c.summary(false);
+        for needle in [
+            "dup_refused_excluded=1",
+            "dup_excl_class=1",
+            "dup_refused_cap=0",
+            "recv_unread_train=1",
+            "recv_unread_model=1",
+            "recv_unread_enter=1",
+            "recv_unread_coords=1",
+            "recv_refused_class=3",
+            "recv_wait_budget=4",
+            "recv_wait_create=5",
+            "recv_title_full=1",
+        ] {
+            assert!(full.contains(needle), "missing {needle} in {full}");
+        }
+        // The server's stats line leaves out zeros and stays under its limit.
+        let short = c.summary(true);
+        // The totals always show; the refusal counters only when not zero.
+        assert!(short.starts_with("shared=0 copies=0 dups_removed=0 "), "{short}");
+        assert!(short.split(' ').skip(3).all(|kv| !kv.ends_with("=0")), "{short}");
+        assert!(short.contains("dup_excl_class=1") && short.contains("excl_pop=2"), "{short}");
+        let mut worst = Counters {
+            refusals: Refusals { cap: u64::MAX, ..Refusals::default() },
+            ..Counters::default()
+        };
+        for kind in [ExcludedKind::ModelClass, ExcludedKind::Train, ExcludedKind::Population, ExcludedKind::Attached, ExcludedKind::Trailer] {
+            worst.refusals.bump(RefusalReason::Excluded(kind));
+            worst.dup_refusals.bump(RefusalReason::Excluded(kind));
+        }
+        let cut = fit(format!("ev=traffic_vehicles {}", worst.summary(false)), STATS_LINE_MAX);
+        assert!(cut.len() < STATS_LINE_MAX && cut.starts_with("ev=traffic_vehicles shared=0"), "{cut}");
+        assert!(!cut.ends_with(' '));
+    }
+
+    #[test]
+    fn trailer_read_counts_only_when_both_answers_agree() {
+        assert_eq!(trailer_answer(true, true), Some(true));
+        assert_eq!(trailer_answer(false, false), Some(false));
+        assert_eq!(trailer_answer(true, false), None);
+        assert_eq!(trailer_answer(false, true), None);
+        let read = CandidateReads { has_trailer: None, ..eligible_candidate() };
+        assert!(read.trailer_unread());
+        assert!(!CandidateReads { has_trailer: None, attached: Some(true), ..eligible_candidate() }.trailer_unread());
+        assert!(!CandidateReads { has_trailer: Some(false), ..eligible_candidate() }.trailer_unread());
+    }
+
+    #[test]
+    fn still_and_driven_cars_are_never_counted_as_refused() {
+        // A parked bike, boat or mission car: still, so not a refusal at all.
+        for still in [
+            CandidateReads { speed: Some(0.0), is_car: Some(false), ..eligible_candidate() },
+            CandidateReads { speed: Some(0.0), floats: Some(true), ..eligible_candidate() },
+            CandidateReads { speed: Some(0.0), mission: Some(true), ..eligible_candidate() },
+        ] {
+            assert_eq!(qualifies_driverless_moving(&still), Err(RefusalReason::NotMoving));
+        }
+        // An NPC-driven moving car of population type 5 is the driver's to
+        // share (Occupied, skipped quietly), not a population refusal.
+        assert_eq!(
+            qualifies_driverless_moving(&CandidateReads {
+                driver_free: Some(false),
+                population_type: Some(5),
+                ..eligible_candidate()
+            }),
+            Err(RefusalReason::Occupied),
+        );
+        // A driverless moving one of type 5 is refused by the population rule.
+        assert_eq!(
+            qualifies_driverless_moving(&CandidateReads { population_type: Some(5), ..eligible_candidate() }),
+            Err(RefusalReason::Excluded(ExcludedKind::Population)),
+        );
     }
 
     #[test]
