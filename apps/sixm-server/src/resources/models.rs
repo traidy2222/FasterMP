@@ -218,7 +218,6 @@ pub(super) fn load(resource: &str, dir: &Path, m: &Manifest) -> Result<(BTreeMap
             }
         }
     }
-    super::names::clear_pending(resource);
     let mut names = BTreeMap::new();
     if !named.is_empty() {
         let shapes: Vec<_> = named.iter().map(|(_, n)| (n.name.clone(), n.shape())).collect();

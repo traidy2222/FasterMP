@@ -632,6 +632,8 @@ struct Running {
     vm: std::rc::Rc<Vm>,
     manifest: Manifest,
     has_client: bool,
+    /// Its named models' donors (name -> key), from its bundle.
+    picks: BTreeMap<String, u64>,
     /// This running copy's number, for what it holds in [`Host::limits`].
     owner: u64,
 }
@@ -751,6 +753,18 @@ fn client_bundle(
     fx: Option<&fivem::Fx>,
     convars: &BTreeMap<String, String>,
 ) -> Result<Bundle, String> {
+    client_bundle_picked(name, dir, manifest, fx, convars).map(|(bundle, _)| bundle)
+}
+
+/// [`client_bundle`], with the donors it picked for named models (name -> key): nothing is
+/// taken until a start with them succeeds ([`names::commit`]).
+fn client_bundle_picked(
+    name: &str,
+    dir: &Path,
+    manifest: &Manifest,
+    fx: Option<&fivem::Fx>,
+    convars: &BTreeMap<String, String>,
+) -> Result<(Bundle, BTreeMap<String, u64>), String> {
     use sixm_script::nui;
     let (models, names) = models::load(name, dir, manifest)?;
     let mut files = maps::load(dir, manifest, &names)?;
@@ -828,7 +842,7 @@ fn client_bundle(
             larp_net::proto::MAX_BUNDLE / 1024
         ));
     }
-    Ok(bundle)
+    Ok((bundle, names))
 }
 
 // One reserved name, even on case-insensitive filesystems. A stale folder
@@ -1549,7 +1563,7 @@ impl Host {
             let files = store.scan(name, &dir, manifest.stream, manifest.stream_required)?;
             let publication = store.preflight(name, files)?;
             // The client's files, checked before anything runs.
-            let bundle = client_bundle(name, &dir, &manifest, fx.as_ref(), &self.convars.public())?;
+            let (bundle, picks) = client_bundle_picked(name, &dir, &manifest, fx.as_ref(), &self.convars.public())?;
             let log = self.log.clone();
             let vm = Vm::new(name, Limits::SERVER, move |l| log(l))?;
             vm.join(&self.calls);
@@ -1598,7 +1612,7 @@ impl Host {
             store.publish(publication)?;
             if name == VOICE_RESOURCE { self.handle.set_voice_policy(voice); }
             if has_client {
-                let legacy = legacy_bundle(&bundle, &manifest, names::has_named(name));
+                let legacy = legacy_bundle(&bundle, &manifest, !picks.is_empty());
                 self.handle.start_resource_with_legacy(bundle, legacy);
             }
             Ok(Running {
@@ -1607,6 +1621,7 @@ impl Host {
                 vm: std::rc::Rc::new(vm),
                 manifest,
                 has_client,
+                picks,
                 _cars: cars,
                 owner,
             })
@@ -1634,7 +1649,7 @@ impl Host {
                     r.manifest.client_scripts.len()
                 );
                 r.db.activate();
-                names::commit(name);
+                names::commit(name, &r.picks);
                 for (model, key) in names::given(name) {
                     self.say(format!("[{name}] model {model:?} is on donor {key:#018x} (its collision is the donor's)"));
                 }

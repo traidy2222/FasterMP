@@ -130,7 +130,9 @@ ordinary model file and map for it, so this works for every game, older builds t
 console says which donor each model is on when the resource starts:
 `[myres] model "my_knot" is on donor 0x...`. The donor's collision stays (about your shape's
 size), and its key is what scripts see for the object. A restart of the resource keeps its
-donors. The server has a table of about a hundred donors, from a few centimetres to about 95 m across
+donors. A donor a resource gives up (it stops, or a restart drops that model) stays kept for it
+until the server restarts, since players who were there may still show its shape: the resource
+gets it back if it starts again, and no other resource gets it before then. The server has a table of about a hundred donors, from a few centimetres to about 95 m across
 (most around 2 m). A game build from before named models shows a donor with texture planes as
 the stock prop, not your shape.
 
