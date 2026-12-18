@@ -29,6 +29,7 @@ pub(crate) fn set_never(on: bool) {
 pub(crate) fn cancel() {
     CLEAR.store(false, Ordering::Release);
     NEVER.store(false, Ordering::Release);
+    crate::heat::cancel();
 }
 
 fn heat_due(last: Option<Instant>, now: Instant) -> bool {
@@ -218,7 +219,7 @@ impl Sharing {
         if CLEAR.swap(false, Ordering::AcqRel) {
             self.clear(m, now);
         }
-        crate::heat::report(m);
+        crate::heat::tick(m);
         if let Some(reset) = &self.reset {
             if now >= reset.until
                 || !crate::story::free(m)
