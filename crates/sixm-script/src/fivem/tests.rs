@@ -633,6 +633,57 @@ fn an_export_that_is_declared_but_not_defined_is_an_error_for_its_caller() {
     assert!(e.contains("Lock is not defined"), "{e}");
 }
 
+#[test]
+fn invoking_resource_and_resource_state_track_cross_resource_exports() {
+    let calls = crate::Calls::default();
+    let _core = running(
+        &calls,
+        "core",
+        &[],
+        "exports('who', function() return GetInvokingResource() end)",
+    );
+    let _mid = running(
+        &calls,
+        "mid",
+        &[],
+        "exports('bounce', function() return GetInvokingResource(), exports.core:who(), GetInvokingResource() end)",
+    );
+    let app = running(
+        &calls,
+        "app",
+        &[],
+        "exports('local_who', function() return GetInvokingResource() end)",
+    );
+
+    assert_eq!(
+        app.eval("return GetInvokingResource() == nil").unwrap(),
+        json!(true)
+    );
+    assert_eq!(
+        app.eval("return { GetResourceState('app'), GetResourceState('core'), GetResourceState('missing_res') }")
+            .unwrap(),
+        json!(["started", "started", "missing"])
+    );
+    assert_eq!(
+        app.eval("return exports.app:local_who()").unwrap(),
+        json!("app")
+    );
+    assert_eq!(
+        app.eval("return { exports.mid:bounce() }").unwrap(),
+        json!(["app", "mid", "app"])
+    );
+    assert_eq!(
+        app.eval("return GetInvokingResource() == nil").unwrap(),
+        json!(true)
+    );
+
+    calls.withdraw("core");
+    assert_eq!(
+        app.eval("return GetResourceState('core')").unwrap(),
+        json!("missing")
+    );
+}
+
 /// The chat suggestions a resource passed on, in order, of `said`.
 fn suggested(said: &Said, event: &str) -> Vec<Json> {
     let name = format!("others {event}");

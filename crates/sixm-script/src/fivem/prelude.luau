@@ -468,8 +468,9 @@ function ExecuteCommand(line) sixm_execute(line) end
 
 -- resource facts and what a resource keeps --------------------------------
 
+local self_invoking = {}
 function GetCurrentResourceName() return me_name end
-function GetInvokingResource() return me_name end
+function GetInvokingResource() return host.invoking() or self_invoking[#self_invoking] end
 function GetResourceMetadata(res, key, i)
     local list = res == me_name and host.meta[key]
     return if list then list[(i or 0) + 1] else nil
@@ -478,7 +479,10 @@ function GetNumResourceMetadata(res, key)
     local list = res == me_name and host.meta[key]
     return if list then #list else 0
 end
-function GetResourceState(res) return if res == me_name then "started" else "missing" end
+function GetResourceState(res)
+    if res == me_name then return "started" end
+    return host.resource_state(tostring(res))
+end
 function GetResourcePath(res) return res end
 function LoadResourceFile(res, path)
     if res ~= me_name then return nil end
@@ -636,7 +640,11 @@ exports = setmetatable({}, {
                     if res == me_name then
                         local f = own_export(name)
                         if not f then error(`no export {name} in resource {res}`, 2) end
-                        return f(...)
+                        table.insert(self_invoking, me_name)
+                        local ok, r1, r2, r3, r4 = pcall(f, ...)
+                        table.remove(self_invoking)
+                        if not ok then error(r1, 2) end
+                        return r1, r2, r3, r4
                     end
                     return host.call(res, name, ...)
                 end
