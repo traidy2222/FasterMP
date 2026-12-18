@@ -40,27 +40,64 @@ const TAKE_EVERY: Duration = Duration::from_secs(1);
 const SPAWN_NOTICE: Duration = Duration::from_secs(8);
 const PARKED_INNER: f32 = 160.0;
 const PARKED_OUTER_SLOTS: usize = 8;
+/// Receiver-side cap on remote driverless traffic vehicle copies (total and beyond `PARKED_INNER`).
+const TRAFFIC_COPIES_MAX: usize = 32;
+const TRAFFIC_OUTER_SLOTS: usize = 8;
+/// A waiting traffic car must be at least this much nearer (m) than the farthest
+/// active traffic copy before the farthest copy gives way.
+const TRAFFIC_EVICT_MARGIN: f32 = 40.0;
+/// Send intervals for owned driverless traffic cars: 10 Hz watched, 5 Hz unwatched.
+const SEND_TRAFFIC_WATCHED: Duration = Duration::from_millis(100);
+const SEND_TRAFFIC_UNWATCHED: Duration = Duration::from_millis(200);
 
 fn parked_spawn_near(distance: Option<f32>) -> bool {
     distance.is_some_and(|d| (0.0..=larp_net::server::RELEVANT).contains(&d))
 }
 
-/// Queue priority (`0 = manual`, `1 = player/driven/moving traffic`, `2 = stationary parked`),
-/// whether this vehicle is ambient (subject to relevance/boat guards), and whether it uses
-/// a limited outer parked slot (`> PARKED_INNER`). Moving traffic (`TRAFFIC_TAG`) is exempt
-/// from the outer parked slot cap.
-fn queue_kind(net: &larp_net::NetObject, owner_driving: bool, remote: bool, distance: Option<f32>) -> (u8, bool, bool) {
+/// Queue classification for a shared vehicle:
+/// - `priority`: `0 = manual`, `1 = player/driven/street`, `2 = ambient (parked or traffic)`
+/// - `ambient`: subject to relevance/boat/train guards
+/// - `traffic`: ambient moving traffic (`TRAFFIC_TAG`), subject to receiver traffic caps
+/// - `outer_parked`: remote parked vehicle beyond [`PARKED_INNER`] (160 m)
+/// - `outer_traffic`: remote traffic vehicle beyond [`PARKED_INNER`] (160 m)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct QueueKind {
+    priority: u8,
+    ambient: bool,
+    traffic: bool,
+    outer_parked: bool,
+    outer_traffic: bool,
+}
+
+fn queue_kind(net: &larp_net::NetObject, owner_driving: bool, remote: bool, distance: Option<f32>) -> QueueKind {
     if manual(net) {
-        return (0, false, false);
+        return QueueKind { priority: 0, ambient: false, traffic: false, outer_parked: false, outer_traffic: false };
     }
     let ambient = net.is_ambient_vehicle() && net.street.is_none() && !owner_driving;
     if !ambient {
-        return (1, false, false);
+        return QueueKind { priority: 1, ambient: false, traffic: false, outer_parked: false, outer_traffic: false };
     }
+    let far = remote && distance.is_some_and(|d| d > PARKED_INNER);
     if net.is_traffic_vehicle() {
-        return (1, true, false);
+        return QueueKind { priority: 2, ambient: true, traffic: true, outer_parked: false, outer_traffic: far };
     }
-    (2, true, remote && distance.is_some_and(|d| d > PARKED_INNER))
+    QueueKind { priority: 2, ambient: true, traffic: false, outer_parked: far, outer_traffic: false }
+}
+
+/// Owner state send interval for a shared vehicle:
+/// - Locally driven cars always send at 20 Hz ([`SEND_EVERY`]).
+/// - Stopped ambient cars send at 1 Hz.
+/// - Moving traffic cars send at 10 Hz when watched (<= 100 m), 5 Hz beyond 100 m.
+fn send_interval(parked: bool, traffic: bool, driving_here: bool, watched: bool, speed: f32) -> Duration {
+    if driving_here {
+        SEND_EVERY
+    } else if parked && speed < 0.3 {
+        Duration::from_secs(1)
+    } else if traffic {
+        if watched { SEND_TRAFFIC_WATCHED } else { SEND_TRAFFIC_UNWATCHED }
+    } else {
+        SEND_EVERY
+    }
 }
 
 #[test]
@@ -500,6 +537,14 @@ pub fn is_object(g: Guid) -> bool {
     objects().by_id.values().any(|l| l.slot.guid() == Some(g))
 }
 
+/// Whether `g` is bound to or being verified for any shared object here.
+pub(crate) fn is_bound_or_verifying(g: Guid) -> bool {
+    objects().by_id.values().any(|l| matches!(
+        l.slot,
+        Slot::Have { guid, .. } | Slot::VerifyVehicle { guid, .. } if guid == g
+    ))
+}
+
 /// Never bind a relay-rejected seat claim even if a lookup key could collide.
 pub(crate) fn cabin_track(id: u32, veh: Guid) -> Option<(f32, bool)> {
     let state = objects();
@@ -927,6 +972,138 @@ fn make_room(m: &Mod, view: &View, me: u32, here: Option<Vector3>) {
     }
 }
 
+/// Selects farthest evictable active traffic copies to retire when a traffic
+/// copy budget (`cap`) is full and much nearer waiting cars (`need + margin < far`)
+/// need slots.
+fn traffic_budget_evictions(
+    active_total: usize,
+    mut evictable: Vec<(f32, u32)>,
+    mut waiting_near: Vec<f32>,
+    cap: usize,
+    margin: f32,
+    max_evict: usize,
+) -> Vec<u32> {
+    if max_evict == 0 {
+        return Vec::new();
+    }
+    waiting_near.retain(|d| d.is_finite());
+    waiting_near.sort_by(f32::total_cmp);
+    let free = cap.saturating_sub(active_total);
+    if waiting_near.len() <= free {
+        return Vec::new();
+    }
+    evictable.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    let mut out = Vec::new();
+    for (need, (far, id)) in waiting_near.into_iter().skip(free).zip(evictable) {
+        if out.len() >= max_evict {
+            break;
+        }
+        if !far.is_finite() || need + margin < far {
+            out.push(id);
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+/// When the receiver traffic copy budget (total or outer-ring) is full and a
+/// much nearer traffic car needs a slot, retires the farthest clear traffic
+/// copies with [`ROOM_HOLD`] so they do not thrash. Returns `(total_freed, outer_freed)`.
+#[allow(clippy::too_many_arguments)]
+fn make_traffic_room(
+    m: &Mod,
+    view: &View,
+    me: u32,
+    here: Option<Vector3>,
+    total_traffic: usize,
+    outer_traffic: usize,
+    waiting_inner: &[f32],
+    waiting_outer: &[f32],
+) -> (usize, usize) {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    let need_total = total_traffic >= TRAFFIC_COPIES_MAX && (!waiting_inner.is_empty() || (!waiting_outer.is_empty() && outer_traffic < TRAFFIC_OUTER_SLOTS));
+    let need_outer = outer_traffic >= TRAFFIC_OUTER_SLOTS && !waiting_outer.is_empty();
+    if !need_total && !need_outer {
+        return (0, 0);
+    }
+    {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|t| t.elapsed() < ROOM_EVERY) {
+            return (0, 0);
+        }
+        *last = Some(Instant::now());
+    }
+    let mut o = objects();
+    let copies: Vec<(f32, u32)> = o.by_id.iter().filter_map(|(id, l)| {
+        let net = view.objects.get(id)?;
+        if !net.is_traffic_vehicle() || net.owner == me || net.street.is_some()
+            || l.street_native || l.parked_native || driven_by_owner(view, *id, net.owner)
+        {
+            return None;
+        }
+        let g = l.slot.guid()?;
+        if !puppets::car_is_clear(m, g) {
+            return None;
+        }
+        let d = here.zip(game::coords(m, g)).map_or(f32::INFINITY, |(a, b)| a.distance(b));
+        Some((d, *id))
+    }).collect();
+    let mut evict = Vec::new();
+    if need_total {
+        let mut waiting: Vec<f32> = waiting_inner.to_vec();
+        if outer_traffic < TRAFFIC_OUTER_SLOTS {
+            waiting.extend_from_slice(waiting_outer);
+        }
+        evict.extend(traffic_budget_evictions(
+            total_traffic,
+            copies.clone(),
+            waiting,
+            TRAFFIC_COPIES_MAX,
+            TRAFFIC_EVICT_MARGIN,
+            ROOM_AT_ONCE,
+        ));
+    }
+    if need_outer && evict.len() < ROOM_AT_ONCE {
+        let outer_copies: Vec<(f32, u32)> = copies.iter().copied()
+            .filter(|(d, id)| (!d.is_finite() || *d > PARKED_INNER) && !evict.contains(id))
+            .collect();
+        let outer_already = copies.iter().filter(|(d, id)| (!d.is_finite() || *d > PARKED_INNER) && evict.contains(id)).count();
+        evict.extend(traffic_budget_evictions(
+            outer_traffic.saturating_sub(outer_already),
+            outer_copies,
+            waiting_outer.to_vec(),
+            TRAFFIC_OUTER_SLOTS,
+            TRAFFIC_EVICT_MARGIN,
+            ROOM_AT_ONCE - evict.len(),
+        ));
+    }
+    let mut taken = Vec::new();
+    let mut outer_freed = 0usize;
+    let now = Instant::now();
+    for id in evict {
+        let Some(l) = o.by_id.get_mut(&id) else { continue };
+        let Some(g) = l.slot.guid() else { continue };
+        let was_outer = copies.iter().find(|(_, cid)| *cid == id).is_some_and(|(d, _)| !d.is_finite() || *d > PARKED_INNER);
+        l.copied.stop_horn_and_reset_lights(m, g);
+        l.slot = Slot::None;
+        l.copied = Default::default();
+        l.looks_receiver = Default::default();
+        l.paint_playback = Default::default();
+        l.room_until = Some(now + ROOM_HOLD);
+        if was_outer {
+            outer_freed += 1;
+        }
+        taken.push(g);
+    }
+    drop(o);
+    for &g in &taken {
+        crate::vehicle_lights::forget_vehicle(g);
+        puppets::retire_car(m, g);
+    }
+    (taken.len(), outer_freed)
+}
+
 #[test]
 fn room_is_made_by_the_farthest_copies_first() {
     assert_eq!(room_order(vec![(10.0, 1), (500.0, 2), (f32::INFINITY, 3), (80.0, 4), (300.0, 5), (5.0, 6)]), vec![3, 2, 5, 4]);
@@ -967,8 +1144,13 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
     let here = player.and_then(|p| game::coords(m, p));
     let motion = crate::arrival::observer(here, Instant::now());
     let start = *objects().start.get_or_insert_with(Instant::now);
+    let now = Instant::now();
     let mut queue = Vec::new();
     let mut outer_parked = 0;
+    let mut total_traffic = 0;
+    let mut outer_traffic = 0;
+    let mut waiting_traffic_inner = Vec::new();
+    let mut waiting_traffic_outer = Vec::new();
     {
         let locals = objects();
         for (id, net) in tick_vehicles(&view.objects, only) {
@@ -977,32 +1159,84 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
             let pos = view.object_states.get(id).map_or(net.pos, |(s, _)| s.pos);
             let distance = here.map(|at| at.distance(Vector3::new(pos[0], pos[1], pos[2])));
             let owner_driving = driven_by_owner(view, *id, net.owner);
-            let (priority, ambient, outer) = queue_kind(net, owner_driving, net.owner != me, distance);
-            let continuing = locals.by_id.get(id).is_some_and(|l| !matches!(l.slot, Slot::None));
+            let qk = queue_kind(net, owner_driving, net.owner != me, distance);
+            let local = locals.by_id.get(id);
+            let continuing = local.is_some_and(|l| !matches!(l.slot, Slot::None));
             // Honor existing handle proofs and ownership first. A distant new
             // ambient replica must not compete with requested and occupied cars.
-            if ambient && net.owner != me && !continuing && !parked_spawn_near(distance) { continue; }
+            if qk.ambient && net.owner != me && !continuing && !parked_spawn_near(distance) { continue; }
             // Moored boats stay each game's own (parked.rs): an older
             // client's share of one is not copied here.
-            if ambient && net.owner != me && !continuing && crate::flight::floats(m, net.model) { continue; }
-            if outer && continuing { outer_parked += 1; }
-            let waiting = priority == 2 && net.owner != me && !continuing;
-            let rank = if waiting {
+            if qk.ambient && net.owner != me && !continuing && crate::flight::floats(m, net.model) { continue; }
+            // Never create a train, boat, aircraft, or unreadable model as a traffic copy.
+            if net.is_traffic_vehicle() && net.owner != me && !continuing
+                && (crate::traffic_vehicles::is_train(m, net.model) != Some(false)
+                    || crate::flight::try_kind(m, net.model) != Some(crate::flight::Kind::Ground))
+            {
+                continue;
+            }
+            if qk.outer_parked && continuing { outer_parked += 1; }
+            if qk.traffic && net.owner != me && continuing {
+                total_traffic += 1;
+                if qk.outer_traffic { outer_traffic += 1; }
+            }
+            let held_or_away = local.is_some_and(|l| {
+                l.away || (matches!(l.slot, Slot::None) && l.room_until.is_some_and(|until| now < until))
+            });
+            let waiting = qk.priority == 2 && net.owner != me && !continuing;
+            if qk.traffic && net.owner != me && !continuing && !held_or_away
+                && let Some(d) = distance.filter(|d| d.is_finite())
+            {
+                if d > PARKED_INNER {
+                    waiting_traffic_outer.push(d);
+                } else {
+                    waiting_traffic_inner.push(d);
+                }
+            }
+            // Order ambient creation by distance (arrival::score <= distance for parked,
+            // raw distance for traffic) so a distant traffic copy never jumps ahead of
+            // a nearer parked or moving copy.
+            let rank = if waiting && !qk.traffic {
                 here.zip(distance).map(|(at, d)| crate::arrival::score(at, motion, pos, [0.; 3], d))
-            } else { distance };
-            queue.push((priority, waiting, rank.unwrap_or(f32::INFINITY), id, net, outer && !continuing));
+            } else {
+                distance
+            };
+            let traffic_new = qk.traffic && net.owner != me && !continuing && !held_or_away;
+            queue.push((
+                qk.priority,
+                waiting,
+                rank.unwrap_or(f32::INFINITY),
+                id,
+                net,
+                qk.outer_parked && !continuing,
+                traffic_new,
+                qk.outer_traffic && traffic_new,
+            ));
         }
     }
     queue.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1))
         .then_with(|| a.2.total_cmp(&b.2)).then(a.3.cmp(b.3)));
-    if only.is_none() { make_room(m, view, me, here); }
+    if only.is_none() {
+        make_room(m, view, me, here);
+        let (freed_total, freed_outer) = make_traffic_room(
+            m, view, me, here, total_traffic, outer_traffic, &waiting_traffic_inner, &waiting_traffic_outer,
+        );
+        total_traffic = total_traffic.saturating_sub(freed_total);
+        outer_traffic = outer_traffic.saturating_sub(freed_outer);
+    }
     phases[1] = began.elapsed();
     let queued = queue.len();
-    for (_, _, _, id, net, outer_new) in queue {
+    for (_, _, _, id, net, outer_parked_new, traffic_new, outer_traffic_new) in queue {
         let _lap = Lap { at: Instant::now(), id: *id, laps: &laps };
-        if outer_new {
+        if outer_parked_new {
             if outer_parked >= PARKED_OUTER_SLOTS { continue; }
             outer_parked += 1;
+        }
+        if traffic_new {
+            if total_traffic >= TRAFFIC_COPIES_MAX { continue; }
+            if outer_traffic_new && outer_traffic >= TRAFFIC_OUTER_SLOTS { continue; }
+            total_traffic += 1;
+            if outer_traffic_new { outer_traffic += 1; }
         }
         let kept = objects().by_id.remove(id);
         if !crate::story::free(m) && kept.as_ref().and_then(|l| l.slot.guid())
@@ -1297,20 +1531,17 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
             };
             // A parked car standing still says so once a second, unless post-exit grace
             // spotted a door/lights change or scheduled a 250 ms settle tick.
-            // Unwatched moving traffic (> 100 m from other players) sends at 5 Hz like NPCs.
+            // Driverless moving traffic sends at 10 Hz when watched (<= 100 m) and
+            // 5 Hz beyond 100 m; an owner driving their own traffic car stays at 20 Hz.
             let watched = !net.is_traffic_vehicle()
+                || driving_here
                 || game::coords(m, veh).is_none_or(|c| view.states.iter().any(|(pid, (s, _))| {
                     *pid != me && c.distance(Vector3::new(s.pos[0], s.pos[1], s.pos[2])) <= 100.0
                 }));
-            let every = if l.parked && world::speed(m, veh) < 0.3 {
-                Duration::from_secs(1)
-            } else if net.is_traffic_vehicle() && !watched {
-                Duration::from_millis(200)
-            } else {
-                SEND_EVERY
-            };
+            let speed = if l.parked && !driving_here { world::speed(m, veh) } else { 1.0 };
+            let every = send_interval(l.parked, net.is_traffic_vehicle(), driving_here, watched, speed);
             let send_due = post_exit_sample.is_some() || l.last_sent.is_none_or(|t| t.elapsed() >= every);
-            let on_time = post_exit_sample.is_none() && every == SEND_EVERY;
+            let on_time = post_exit_sample.is_none() && (every == SEND_EVERY || every == SEND_TRAFFIC_WATCHED);
             // A remote rider can be announced before their ped appears here.
             if net.owner_epoch != 0 { l.settle = None; }
             let remote = l.settle.is_some() && view.states.values().any(|(s, seen)| {
@@ -1590,7 +1821,7 @@ mod spawn_tests {
     }
 
     #[test]
-    fn traffic_vehicles_are_exempt_from_outer_parked_cap() {
+    fn traffic_vehicles_share_ambient_distance_ordering_and_have_outer_cap() {
         let make = |tag| NetObject {
             auto_place: false, id: 1, kind: ObjectKind::Vehicle, tag, owner: 2, model: 123,
             pos: [0.0; 3], heading: 0.0, parked_source: None, street: None, paint_epoch: None,
@@ -1599,11 +1830,81 @@ mod spawn_tests {
         let parked = make(PARKED_TAG | 1);
         let traffic = make(PARKED_TAG | larp_net::TRAFFIC_TAG | 1);
         let manual_car = make(0);
-        // Beyond PARKED_INNER (160 m): parked uses an outer slot (priority 2); traffic does not (priority 1).
-        assert_eq!(queue_kind(&parked, false, true, Some(220.0)), (2, true, true));
-        assert_eq!(queue_kind(&parked, false, true, Some(100.0)), (2, true, false));
-        assert_eq!(queue_kind(&traffic, false, true, Some(220.0)), (1, true, false));
-        assert_eq!(queue_kind(&traffic, false, true, Some(100.0)), (1, true, false));
-        assert_eq!(queue_kind(&manual_car, false, true, Some(220.0)), (0, false, false));
+
+        // Both parked and traffic are ambient priority 2 so distance orders them together;
+        // each has its own outer-ring flag beyond PARKED_INNER (160 m).
+        assert_eq!(queue_kind(&parked, false, true, Some(220.0)), QueueKind { priority: 2, ambient: true, traffic: false, outer_parked: true, outer_traffic: false });
+        assert_eq!(queue_kind(&parked, false, true, Some(100.0)), QueueKind { priority: 2, ambient: true, traffic: false, outer_parked: false, outer_traffic: false });
+        assert_eq!(queue_kind(&traffic, false, true, Some(220.0)), QueueKind { priority: 2, ambient: true, traffic: true, outer_parked: false, outer_traffic: true });
+        assert_eq!(queue_kind(&traffic, false, true, Some(100.0)), QueueKind { priority: 2, ambient: true, traffic: true, outer_parked: false, outer_traffic: false });
+        assert_eq!(queue_kind(&traffic, true, true, Some(220.0)), QueueKind { priority: 1, ambient: false, traffic: false, outer_parked: false, outer_traffic: false });
+        assert_eq!(queue_kind(&manual_car, false, true, Some(220.0)), QueueKind { priority: 0, ambient: false, traffic: false, outer_parked: false, outer_traffic: false });
+
+        // A distant traffic copy (220 m) must never sort ahead of a nearer parked (80 m) or traffic (100 m) copy.
+        let mut entries = [
+            (queue_kind(&traffic, false, true, Some(220.0)).priority, 220.0_f32, "far_traffic"),
+            (queue_kind(&parked, false, true, Some(80.0)).priority, 80.0_f32, "near_parked"),
+            (queue_kind(&traffic, false, true, Some(100.0)).priority, 100.0_f32, "near_traffic"),
+        ];
+        entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+        assert_eq!(entries.map(|e| e.2), ["near_parked", "near_traffic", "far_traffic"]);
+    }
+
+    #[test]
+    fn traffic_budget_evicts_farthest_only_when_full_and_much_nearer() {
+        // Under cap: no evictions.
+        assert!(traffic_budget_evictions(10, vec![(240.0, 1)], vec![30.0], TRAFFIC_COPIES_MAX, TRAFFIC_EVICT_MARGIN, ROOM_AT_ONCE).is_empty());
+
+        // Full, waiting car within margin (200 + 40 >= 230): no thrashing eviction.
+        assert!(traffic_budget_evictions(
+            TRAFFIC_COPIES_MAX,
+            vec![(230.0, 1), (180.0, 2)],
+            vec![200.0],
+            TRAFFIC_COPIES_MAX,
+            TRAFFIC_EVICT_MARGIN,
+            ROOM_AT_ONCE,
+        ).is_empty());
+
+        // Full, much nearer cars waiting: farthest active traffic copies give way first, up to max_evict.
+        assert_eq!(
+            traffic_budget_evictions(
+                TRAFFIC_COPIES_MAX,
+                vec![(120.0, 1), (245.0, 2), (210.0, 3), (230.0, 4)],
+                vec![40.0, 50.0],
+                TRAFFIC_COPIES_MAX,
+                TRAFFIC_EVICT_MARGIN,
+                ROOM_AT_ONCE,
+            ),
+            vec![2, 4],
+        );
+
+        // Outer-ring cap full: much nearer outer car displaces farthest outer copy.
+        assert_eq!(
+            traffic_budget_evictions(
+                TRAFFIC_OUTER_SLOTS,
+                vec![(185.0, 10), (245.0, 11)],
+                vec![170.0],
+                TRAFFIC_OUTER_SLOTS,
+                TRAFFIC_EVICT_MARGIN,
+                ROOM_AT_ONCE,
+            ),
+            vec![11],
+        );
+    }
+
+    #[test]
+    fn traffic_send_rate_uses_10hz_watched_5hz_unwatched_and_20hz_when_owner_drives() {
+        // Watched moving traffic car (empty): 10 Hz (100 ms).
+        assert_eq!(send_interval(true, true, false, true, 12.0), Duration::from_millis(100));
+        // Unwatched moving traffic car (> 100 m): 5 Hz (200 ms).
+        assert_eq!(send_interval(true, true, false, false, 12.0), Duration::from_millis(200));
+        // Owner driving their own traffic car (even beyond 100 m or stopped): full 20 Hz (50 ms).
+        assert_eq!(send_interval(true, true, true, false, 12.0), SEND_EVERY);
+        assert_eq!(send_interval(true, true, true, false, 0.0), SEND_EVERY);
+        // Stopped empty parked/traffic car: 1 Hz.
+        assert_eq!(send_interval(true, true, false, true, 0.0), Duration::from_secs(1));
+        assert_eq!(send_interval(true, false, false, true, 0.0), Duration::from_secs(1));
+        // Regular non-traffic car: 20 Hz.
+        assert_eq!(send_interval(false, false, false, false, 12.0), SEND_EVERY);
     }
 }

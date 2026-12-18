@@ -291,6 +291,14 @@ fn ambient(o: &NetObject) -> bool {
     o.kind == ObjectKind::Ped || o.is_ambient_vehicle()
 }
 
+fn peer_sees_traffic(bits: u32) -> bool {
+    bits & crate::world::SHARED_TRAFFIC_VEHICLES != 0
+}
+
+fn peer_sees_object(o: &NetObject, bits: u32) -> bool {
+    !o.is_traffic_vehicle() || peer_sees_traffic(bits)
+}
+
 /// A shared object for a server resource ([`Handle::objects`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ObjectView {
@@ -1128,8 +1136,8 @@ impl Hub {
             for object in &gone {
                 if let Some(o) = self.remove_object(*object) {
                     bump(&mut self.object_window.removed, o.kind);
+                    self.tell_removed(zone, 0, *object, o.is_traffic_vehicle());
                 }
-                self.tell_zone(zone, 0, &ServerMsg::Removed { object: *object });
             }
             gone
         };
@@ -1312,28 +1320,67 @@ impl Hub {
     /// Tells everyone in `zone` but `except` (0: all of them).
     fn tell_zone(&self, zone: u32, except: u32, msg: &ServerMsg) {
         for (id, p) in &self.peers {
-            if p.zone == zone && *id != except && (p.street_session.is_some() || !matches!(msg, ServerMsg::Object{object} if object.street.is_some())) {
+            if p.zone == zone && *id != except
+                && (p.street_session.is_some() || !matches!(msg, ServerMsg::Object { object } if object.street.is_some()))
+                && (peer_sees_traffic(p.mod_bits) || !matches!(msg, ServerMsg::Object { object } if object.is_traffic_vehicle()))
+            {
                 let _ = p.tx.send(msg.clone());
             }
         }
     }
 
+    /// Tells peers in `zone` (except `except`) that `object` was removed,
+    /// omitting peers that never saw a hidden `TRAFFIC_TAG` vehicle.
+    fn tell_removed(&self, zone: u32, except: u32, object: u32, traffic: bool) {
+        let msg = ServerMsg::Removed { object };
+        for (id, p) in &self.peers {
+            if p.zone == zone && *id != except && (!traffic || peer_sees_traffic(p.mod_bits)) {
+                let _ = p.tx.send(msg.clone());
+            }
+        }
+    }
+
+    /// Whether a remaining player in `zone` (other than `but`) is freshly seated in `oid`.
+    fn traffic_occupied_in_zone(&self, oid: u32, but: u32, zone: u32) -> bool {
+        self.peers.iter().any(|(&pid, p)| {
+            pid != but
+                && p.zone == zone
+                && p.seat_parent == Some(oid)
+                && p.driver_at.into_iter().chain(p.passenger_at).any(|t| t.elapsed() < Duration::from_secs(2))
+        })
+    }
+
     /// `id` is going from `zone`: each of its objects goes to the player
     /// there nearest it, or away. An NPC goes on only in a game near it
-    /// (whose clone becomes the real one).
-    fn give_up(&mut self, id: u32, zone: u32) -> (Vec<NetObject>, Vec<u32>) {
+    /// (whose clone becomes the real one). A `TRAFFIC_TAG` vehicle is handed
+    /// over only when a player is seated in it, and only to a capable peer;
+    /// otherwise it is removed.
+    fn give_up(&mut self, id: u32, zone: u32) -> (Vec<NetObject>, Vec<(u32, bool)>) {
         let mine: Vec<u32> = self.objects.values().filter(|o| o.owner == id).map(|o| o.id).collect();
         let (mut handed, mut removed) = (Vec::new(), Vec::new());
         for oid in mine {
+            let traffic = self.objects[&oid].is_traffic_vehicle();
             // There is no safe position to hand over until the first owner reports one.
-            if self.objects[&oid].auto_place || (self.objects[&oid].street.is_some() && !self.object_relays.contains_key(&oid)) { self.remove_object(oid); removed.push(oid); continue; }
+            if self.objects[&oid].auto_place || (self.objects[&oid].street.is_some() && !self.object_relays.contains_key(&oid)) {
+                self.remove_object(oid);
+                removed.push((oid, traffic));
+                continue;
+            }
+            if traffic && !self.traffic_occupied_in_zone(oid, id, zone) {
+                if let Some(o) = self.remove_object(oid) { bump(&mut self.object_window.removed, o.kind); }
+                removed.push((oid, true));
+                continue;
+            }
             let at = self.objects[&oid].pos;
             let reach = match &self.objects[&oid] {
                 o if o.kind == ObjectKind::Ped => PED_HANDOVER,
                 o if ambient(o) => HANDOVER_NEAR,
                 _ => f32::INFINITY,
             };
-            match self.nearest_unblocked(oid, at, id, zone, self.objects[&oid].street.is_some()).filter(|n| self.peers[n].pos.is_none_or(|p| dist(p, at) <= reach)) {
+            let required_bits = if traffic { crate::world::SHARED_TRAFFIC_VEHICLES } else { 0 };
+            match self.nearest_unblocked(oid, at, id, zone, self.objects[&oid].street.is_some(), required_bits)
+                .filter(|n| self.peers[n].pos.is_none_or(|p| dist(p, at) <= reach))
+            {
                 Some(n) => {
                     let o = self.objects.get_mut(&oid).expect("object");
                     o.assign_owner(n);
@@ -1343,7 +1390,7 @@ impl Hub {
                 }
                 None => {
                     if let Some(o) = self.remove_object(oid) { bump(&mut self.object_window.removed, o.kind); }
-                    removed.push(oid);
+                    removed.push((oid, traffic));
                 }
             }
         }
@@ -1369,7 +1416,10 @@ impl Hub {
             for (id,rev) in std::mem::take(view) { let _=tx.send(ServerMsg::ThingGone{id,rev}); }
         }
         // What was seen there goes from their game, and they from the others'.
-        let seen: Vec<u32> = self.objects.values().filter(|o| self.zone_of(o.owner) == old).map(|o| o.id).collect();
+        let seen: Vec<u32> = self.objects.values()
+            .filter(|o| self.zone_of(o.owner) == old && peer_sees_object(o, mod_bits))
+            .map(|o| o.id)
+            .collect();
         self.release_cars((id, self.peers[&id].conn.stable_id()), old);
         let (handed, removed) = self.give_up(id, old);
         for object in seen {
@@ -1382,8 +1432,8 @@ impl Hub {
         for object in handed {
             self.tell_zone(old, id, &ServerMsg::Object { object });
         }
-        for object in removed {
-            self.tell_zone(old, id, &ServerMsg::Removed { object });
+        for (object, traffic) in removed {
+            self.tell_removed(old, id, object, traffic);
         }
         let base_world = self.world_now();
         let old_world = world_for_peer(self.world_for_zone(old, base_world), mod_bits);
@@ -1433,7 +1483,9 @@ impl Hub {
                 let _ = tx.send(ServerMsg::Look { from: *other, items: theirs.clone(), variants: variants.clone() });
             }
         }
-        for o in self.objects.values().filter(|o| o.owner != id && self.zone_of(o.owner) == zone && (o.street.is_none() || (modern && self.object_relays.contains_key(&o.id)))) {
+        for o in self.objects.values().filter(|o| o.owner != id && self.zone_of(o.owner) == zone
+            && peer_sees_object(o, mod_bits)
+            && (o.street.is_none() || (modern && self.object_relays.contains_key(&o.id)))) {
             let _ = tx.send(ServerMsg::Object { object: o.clone() });
         }
         self.sync_things();
@@ -1452,8 +1504,9 @@ impl Hub {
                 .filter(|(other, p)| **other != id && p.zone == zone)
                 .filter_map(|(&other, p)| Some((other, near(p.pos?)?)))
                 .collect();
+            let mod_bits = self.peers.get(&id).map_or(0, |p| p.mod_bits);
             let objects = self.objects.values()
-                .filter(|o| o.owner != id && self.zone_of(o.owner) == zone)
+                .filter(|o| o.owner != id && self.zone_of(o.owner) == zone && peer_sees_object(o, mod_bits))
                 .filter_map(|o| Some((o.id, near(o.pos)?, o.kind == ObjectKind::Ped, !ambient(o))))
                 .collect();
             if let Some(p) = self.peers.get_mut(&id) {
@@ -1485,14 +1538,16 @@ impl Hub {
     fn state_audience(&mut self, thing: Thing, at: [f32; 3], but: u32, changed: bool, everyone: bool) -> Vec<(Outbox, bool)> {
         let (zone, now) = (self.zone_of(but), Instant::now());
         self.rank_feeds(now);
-        let (street, vehicle) = match thing {
-            Thing::Object(id) => self.objects.get(&id).map_or((false, None), |o|
-                (o.street.is_some(), (o.kind == ObjectKind::Vehicle).then_some(id))),
-            Thing::Player(_) => (false, None),
+        let (street, traffic, vehicle) = match thing {
+            Thing::Object(id) => self.objects.get(&id).map_or((false, false, None), |o|
+                (o.street.is_some(), o.is_traffic_vehicle(), (o.kind == ObjectKind::Vehicle).then_some(id))),
+            Thing::Player(_) => (false, false, None),
         };
         self.peers
             .iter_mut()
-            .filter(|(id, p)| **id != but && p.zone == zone && (!street || p.street_session.is_some()))
+            .filter(|(id, p)| **id != but && p.zone == zone
+                && (!street || p.street_session.is_some())
+                && (!traffic || peer_sees_traffic(p.mod_bits)))
             .filter_map(|(_, p)| {
                 // A car they ride in: all of it, always.
                 let riding = subscribed_passenger(vehicle, p.seat_parent, p.passenger_at);
@@ -1577,25 +1632,27 @@ impl Hub {
             sender.pos,
             sender.car.is_some_and(|(_, driving, seat, _)| driving && seat == -1),
         );
-        let (stamped, at, street, vehicle, epoch) = match target {
+        let (stamped, at, street, traffic, vehicle, epoch) = match target {
             EntityRef::Player(_) => {
                 if !sender_driving {
                     return None;
                 }
-                (EntityRef::Player(id), sender_pos?, false, None, 0)
+                (EntityRef::Player(id), sender_pos?, false, false, None, 0)
             }
             EntityRef::Object(oid) => {
                 let o = self.objects.get(&oid)?;
                 if o.kind != ObjectKind::Vehicle || o.owner != id {
                     return None;
                 }
-                (EntityRef::Object(oid), o.pos, o.street.is_some(), Some(oid), o.owner_epoch)
+                (EntityRef::Object(oid), o.pos, o.street.is_some(), o.is_traffic_vehicle(), Some(oid), o.owner_epoch)
             }
         };
         let out = self
             .peers
             .iter()
-            .filter(|(other, p)| **other != id && p.zone == zone && (!street || p.street_session.is_some()))
+            .filter(|(other, p)| **other != id && p.zone == zone
+                && (!street || p.street_session.is_some())
+                && (!traffic || peer_sees_traffic(p.mod_bits)))
             .filter(|(_, p)| {
                 let riding = subscribed_passenger(vehicle, p.seat_parent, p.passenger_at);
                 let near = p.pos.is_none_or(|q| dist(q, at) <= RELEVANT);
@@ -1682,10 +1739,13 @@ impl Hub {
         self.cull_blocks.get(&object).is_some_and(|b| b.iter().any(|(p, until)| *p == peer && *until > now))
     }
     /// [`Self::nearest_for`], leaving out the games that culled `object` lately.
-    fn nearest_unblocked(&self, object: u32, at: [f32; 3], but: u32, zone: u32, street: bool) -> Option<u32> {
+    fn nearest_unblocked(&self, object: u32, at: [f32; 3], but: u32, zone: u32, street: bool, required_bits: u32) -> Option<u32> {
         let mut best: Option<(u32, f32)> = None;
         for (id, p) in &self.peers {
-            if *id == but || p.zone != zone || (street && p.street_session.is_none()) || self.cull_blocked(object, *id) {
+            if *id == but || p.zone != zone || (street && p.street_session.is_none())
+                || (p.mod_bits & required_bits != required_bits)
+                || self.cull_blocked(object, *id)
+            {
                 continue;
             }
             let d = p.pos.map_or(f32::MAX, |q| dist(q, at));
@@ -2700,7 +2760,7 @@ impl Handle {
         let mut h = hub(&self.hub);
         let Some(o) = h.remove_object(object) else { return false };
         bump(&mut h.object_window.removed, o.kind);
-        h.tell_zone(h.zone_of(o.owner), 0, &ServerMsg::Removed { object });
+        h.tell_removed(h.zone_of(o.owner), 0, object, o.is_traffic_vehicle());
         true
     }
 
@@ -3069,9 +3129,9 @@ async fn keep(shared: Shared, log: Log) {
                 let owner_at = h.peers.get(&o.owner).and_then(|p| p.pos);
                 if ambient(o) {
                     if owner_at.is_some_and(|p| dist(p, o.pos) > PED_FAR) && !occupied_parked(&h, o) {
-                        let (owner, at, ped) = (o.owner, o.pos, o.kind == ObjectKind::Ped);
+                        let (owner, at, ped, traffic) = (o.owner, o.pos, o.kind == ObjectKind::Ped, o.is_traffic_vehicle());
                         // A person goes on in the game of whoever is still by them.
-                        let near = h.nearest_unblocked(id, at, owner, h.zone_of(owner), false).filter(|n| ped && h.peers[n].pos.is_some_and(|p| dist(p, at) <= PED_HANDOVER));
+                        let near = h.nearest_unblocked(id, at, owner, h.zone_of(owner), false, 0).filter(|n| ped && h.peers[n].pos.is_some_and(|p| dist(p, at) <= PED_HANDOVER));
                         match near {
                             Some(n) => {
                                 let o = h.objects.get_mut(&id).expect("object");
@@ -3083,7 +3143,7 @@ async fn keep(shared: Shared, log: Log) {
                                 h.remove_object(id);
                                 bump(&mut h.object_window.removed, kind);
                                 if due { registry[class] -= 1; }
-                                gone_peds.push((owner, id));
+                                gone_peds.push((owner, id, traffic));
                             }
                         }
                     }
@@ -3110,8 +3170,8 @@ async fn keep(shared: Shared, log: Log) {
                 if o.kind != ObjectKind::Ped { moved_cars.push((o.id, o.owner)); }
                 h.tell_zone(h.zone_of(o.owner), 0, &ServerMsg::Object { object: o });
             }
-            for (owner, object) in gone_peds {
-                h.tell_zone(h.zone_of(owner), 0, &ServerMsg::Removed { object });
+            for (owner, object, traffic) in gone_peds {
+                h.tell_removed(h.zone_of(owner), 0, object, traffic);
             }
             if due {
                 let events = std::mem::take(&mut h.object_window);
@@ -3773,6 +3833,7 @@ fn console_refusal(shared: &Shared, roles: &Roles, id: u32, msg: &ClientMsg) -> 
 /// and what to tell everyone.
 fn object_msg(shared: &Shared, id: u32, msg: ClientMsg) -> (String, Option<ServerMsg>) {
     let mut h = hub(shared);
+    let mut removed_traffic = false;
     let result = match msg {
         ClientMsg::Spawn { kind, model, pos, heading, auto_place } => h.spawn_object(id, kind, model, pos, heading, auto_place),
         ClientMsg::Share { kind, model, pos, heading, tag } => {
@@ -3826,6 +3887,7 @@ fn object_msg(shared: &Shared, id: u32, msg: ClientMsg) -> (String, Option<Serve
             let zone = h.zone_of(id);
             if h.objects.get(&object).is_some_and(|o|o.auto_place || (o.street.is_some() && !h.object_relays.contains_key(&object))){return (String::new(),None);}
             if h.objects.get(&object).is_some_and(|o|o.street.is_some()) && !h.peers.get(&id).is_some_and(|p|p.street_session.is_some()) {return (String::new(),None);}
+            if h.objects.get(&object).is_some_and(|o| o.is_traffic_vehicle()) && !h.peers.get(&id).is_some_and(|p| peer_sees_traffic(p.mod_bits)) {return (String::new(), None);}
             if h.objects.get(&object).is_some_and(|o| h.zone_of(o.owner) != zone) {
                 return (String::new(), None);
             }
@@ -3871,6 +3933,7 @@ fn object_msg(shared: &Shared, id: u32, msg: ClientMsg) -> (String, Option<Serve
                     (format!("object {object} handed to #{heir} (#{id}'s game culled it)"), Some(ServerMsg::Object { object: o }))
                 } else {
                     let o = h.remove_object(object).expect("object");
+                    removed_traffic = o.is_traffic_vehicle();
                     bump(&mut h.object_window.removed, o.kind);
                     let said = if o.kind == ObjectKind::Ped { String::new() } else { format!("#{id} removed object {object}") };
                     (said, Some(ServerMsg::Removed { object }))
@@ -3882,8 +3945,10 @@ fn object_msg(shared: &Shared, id: u32, msg: ClientMsg) -> (String, Option<Serve
         _ => (String::new(), None),
     };
     // Join sees this change in the snapshot or in its FIFO, never both.
-    if let Some(tell) = &result.1 {
-        h.tell_zone(h.zone_of(id), 0, tell);
+    match &result.1 {
+        Some(ServerMsg::Removed { object }) => h.tell_removed(h.zone_of(id), 0, *object, removed_traffic),
+        Some(tell) => h.tell_zone(h.zone_of(id), 0, tell),
+        None => {}
     }
     result
 }
@@ -4733,7 +4798,9 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
         });
         // Serialize the tail and initial looks with all later zone updates.
         let tx = &h.peers[&id].tx;
+        let peer_bits = bits.unwrap_or(0);
         let visible = h.objects.values().filter(|o| h.zone_of(o.owner) == zone
+            && peer_sees_object(o, peer_bits)
             && (o.street.is_none() || (street_session.is_some() && h.object_relays.contains_key(&o.id))));
         fill_welcome(&mut welcome, base, visible, stale.as_ref().and_then(|p| p.pos), tx);
         for p in h.peers.values().filter(|p| receives_looks && p.info.key != key && p.zone == zone) {
@@ -5664,17 +5731,13 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
     Ok(())
 }
 
-fn project_object(o: &mut NetObject, bits: u32) {
-    if let Some(looks) = &mut o.looks { looks.for_peer(bits); }
-    if bits & crate::world::SHARED_TRAFFIC_VEHICLES == 0 && o.is_traffic_vehicle() {
-        o.tag = (o.tag & !TRAFFIC_TAG) | PARKED_TAG;
-    }
-}
-
 fn project_looks(msg: &mut ServerMsg, bits: u32) {
+    let project = |o: &mut NetObject| {
+        if let Some(looks) = &mut o.looks { looks.for_peer(bits); }
+    };
     match msg {
-        ServerMsg::Welcome { objects, .. } => objects.iter_mut().for_each(|o| project_object(o, bits)),
-        ServerMsg::Object { object } => project_object(object, bits),
+        ServerMsg::Welcome { objects, .. } => objects.iter_mut().for_each(project),
+        ServerMsg::Object { object } => project(object),
         _ => {}
     }
 }
@@ -5793,7 +5856,7 @@ fn depart(shared: &Shared, me: &PlayerInfo, connection: usize, reason: &'static 
         let (handed, removed) = h.give_up(id, zone);
         if peer.announced { h.tell_zone(zone, id, &ServerMsg::Left { id }); }
         for o in &handed { h.tell_zone(zone, 0, &ServerMsg::Object { object: o.clone() }); }
-        for &object in &removed { h.tell_zone(zone, 0, &ServerMsg::Removed { object }); }
+        for &(object, traffic) in &removed { h.tell_removed(zone, 0, object, traffic); }
         let scripts = if peer.announced { h.scripts.clone() } else { None };
         let drain = h.wanted_drain_if_pending();
         (handed, removed, scripts, drain)
@@ -5804,7 +5867,7 @@ fn depart(shared: &Shared, me: &PlayerInfo, connection: usize, reason: &'static 
     }
     if let Some(s) = scripts { s.left(me, reason); }
     for o in handed { log(format!("object {} handed to #{} (#{id} left)", o.id, o.owner)); }
-    for oid in removed { log(format!("object {oid} removed (no one left)")); }
+    for (oid, _) in removed { log(format!("object {oid} removed (no one left)")); }
     true
 }
 

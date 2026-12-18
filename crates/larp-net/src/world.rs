@@ -55,8 +55,8 @@ pub const STREAM_SOUNDS: u32 = 2097152;
 pub const BIG_BUNDLES: u32 = 1 << 27;
 /// Ambient moving traffic shared as first-class vehicle objects marked with
 /// [`crate::proto::TRAFFIC_TAG`] (paired with [`crate::proto::PARKED_TAG`]).
-/// Without it, peers receive traffic vehicles as ordinary ambient vehicles with
-/// `TRAFFIC_TAG` stripped and never emit `TRAFFIC_TAG` shares.
+/// Without it, peers never receive `TRAFFIC_TAG` objects (until a player takes
+/// one, clearing the ambient tags) and never emit `TRAFFIC_TAG` shares.
 pub const SHARED_TRAFFIC_VEHICLES: u32 = 1 << 28;
 /// Private invitations and responses for two players on foot.
 pub const GESTURES: u32 = 1 << 22;

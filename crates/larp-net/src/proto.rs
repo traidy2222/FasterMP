@@ -2885,8 +2885,9 @@ mod tests {
 pub const PARKED_TAG: u32 = 1 << 31;
 
 /// In a shared vehicle's tag: ambient moving traffic (such as distant
-/// driverless traffic cars). Always paired with [`PARKED_TAG`] on the wire so
-/// older peers treat it as an ambient street vehicle rather than a manual car.
+/// driverless traffic cars). Paired with [`PARKED_TAG`] so ambient
+/// classification stays unified; hidden from peers that did not negotiate
+/// [`crate::world::SHARED_TRAFFIC_VEHICLES`] until a player takes the car.
 pub const TRAFFIC_TAG: u32 = 1 << 30;
 
 /// Tag bits marking any ambient street vehicle (parked or moving traffic).

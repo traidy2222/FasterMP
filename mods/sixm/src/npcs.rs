@@ -1248,7 +1248,7 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
     cars.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut cleared = 0;
     let mut new_moving = 0;
-    for (_, car, c) in cars {
+    for &(_, car, c) in &cars {
         let Some(driver) = traffic_driver(m, car, player).filter(|&d| !is_shared(d)) else { continue };
         let Some(model) = world::model_of(m, driver) else { continue };
         if game::coords(m, driver).is_some_and(|at| puppets::pending_player_ped(driver, model, at)) {
@@ -1289,7 +1289,7 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
         new_moving += 1;
     }
     crate::traffic_vehicles::scan_candidates(
-        m, client, view, player, here, MAX_NEW_MOVING_PER_SCAN.saturating_sub(new_moving),
+        m, client, view, player, &cars, MAX_NEW_MOVING_PER_SCAN.saturating_sub(new_moving),
         &ours_at, &seen_by_others,
         &|model, at| near_replica(&replicas.cars, model, at, SAME_SPOT), &shared_vehicle_spot,
     );
@@ -1444,7 +1444,13 @@ pub fn delete_car(m: &Mod, car: Guid) {
 /// The game's own driver of `car`, if it is traffic nothing of ours claims
 /// and our player is not in it.
 fn traffic_driver(m: &Mod, car: Guid, player: Guid) -> Option<Guid> {
-    if puppets::is_puppet(car) || crate::objects::is_object(car) || crate::is_ours(car) || world::vehicle_of(m, player) == Some(car) {
+    if puppets::is_puppet(car)
+        || puppets::verifying_car(car)
+        || crate::objects::is_bound_or_verifying(car)
+        || crate::is_ours(car)
+        || crate::traffic_vehicles::pending_car(car)
+        || world::vehicle_of(m, player) == Some(car)
+    {
         return None;
     }
     let driver = world::ped_in_seat(m, car, -1)?;

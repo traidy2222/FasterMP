@@ -5430,7 +5430,7 @@ mod tests {
     }
 
     #[test]
-    fn shared_traffic_vehicles_negotiate_and_project_to_old_peers() {
+    fn shared_traffic_vehicles_hidden_from_old_peers_until_taken() {
         let (_rt, server, addr) = serve();
         let new_sharer = Client::connect(&addr, "new-owner", Identity::generate().unwrap()).unwrap();
         let new_peer = Client::connect(&addr, "new-obs", Identity::generate().unwrap()).unwrap();
@@ -5440,6 +5440,8 @@ mod tests {
         let sv = wait_for(&new_sharer, |v| v.players.len() == 2);
         let nv = wait_for(&new_peer, |v| v.players.len() == 2);
         let ov = wait_for(&old_peer, |v| v.players.len() == 2);
+        let new_peer_id = nv.id.unwrap();
+        let old_peer_id = ov.id.unwrap();
         assert_ne!(sv.mod_bits & world::SHARED_TRAFFIC_VEHICLES, 0);
         assert_ne!(nv.mod_bits & world::SHARED_TRAFFIC_VEHICLES, 0);
         assert_eq!(ov.mod_bits & world::SHARED_TRAFFIC_VEHICLES, 0);
@@ -5449,48 +5451,186 @@ mod tests {
         old_peer.share(ObjectKind::Vehicle, 0xbbbb, [8.0, 0.0, 0.0], 0.0, PARKED_TAG | 1);
         let v = wait_for(&new_peer, |v| v.objects.values().any(|o| o.model == 0xbbbb));
         assert!(!v.objects.values().any(|o| o.model == 0xaaaa), "old peer must not admit TRAFFIC_TAG vehicles");
+        let _ = old_peer.events();
 
-        // New sharer shares a driverless moving traffic car.
-        let traffic_tag = PARKED_TAG | TRAFFIC_TAG | 7;
-        new_sharer.share(ObjectKind::Vehicle, 0xcccc, [20.0, 0.0, 0.0], 1.5, traffic_tag);
-        let nv = wait_for(&new_peer, |v| v.objects.values().any(|o| o.model == 0xcccc));
-        let new_obj = nv.objects.values().find(|o| o.model == 0xcccc).unwrap();
-        assert_eq!(new_obj.tag, traffic_tag);
-        assert!(new_obj.is_traffic_vehicle());
-        assert!(new_obj.is_ambient_vehicle());
+        // New sharer shares two driverless moving traffic cars plus a visible parked marker car.
+        let tag_a = PARKED_TAG | TRAFFIC_TAG | 7;
+        let tag_b = PARKED_TAG | TRAFFIC_TAG | 8;
+        new_sharer.share(ObjectKind::Vehicle, 0xcccc, [20.0, 0.0, 0.0], 1.5, tag_a);
+        new_sharer.share(ObjectKind::Vehicle, 0xdddd, [25.0, 0.0, 0.0], 1.5, tag_b);
+        new_sharer.share(ObjectKind::Vehicle, 0xee01, [20.0, 0.0, 0.0], 0.0, PARKED_TAG | 10);
 
-        // Old peer in the same zone receives it with TRAFFIC_TAG stripped and PARKED_TAG kept.
-        let ov = wait_for(&old_peer, |v| v.objects.contains_key(&new_obj.id));
-        let old_obj = &ov.objects[&new_obj.id];
-        assert_eq!(old_obj.tag, PARKED_TAG | 7);
-        assert!(!old_obj.is_traffic_vehicle());
-        assert!(old_obj.is_ambient_vehicle());
+        let nv = wait_for(&new_peer, |v| {
+            v.objects.values().any(|o| o.model == 0xcccc)
+                && v.objects.values().any(|o| o.model == 0xdddd)
+                && v.objects.values().any(|o| o.model == 0xee01)
+        });
+        let obj_a = nv.objects.values().find(|o| o.model == 0xcccc).unwrap();
+        let obj_b = nv.objects.values().find(|o| o.model == 0xdddd).unwrap();
+        let marker_a = nv.objects.values().find(|o| o.model == 0xee01).unwrap();
+        let (oid_a, oid_b, marker_id) = (obj_a.id, obj_b.id, marker_a.id);
+        assert_eq!(obj_a.tag, tag_a);
+        assert!(obj_a.is_traffic_vehicle());
+        assert!(obj_a.is_ambient_vehicle());
 
-        // Late-joining old peer also gets the projected tag in Welcome.
+        // Old peer sees the marker parked car, never the TRAFFIC_TAG creates.
+        let ov = wait_for(&old_peer, |v| v.objects.contains_key(&marker_id));
+        assert!(!ov.objects.contains_key(&oid_a), "create for TRAFFIC_TAG must stay hidden from old peer");
+        assert!(!ov.objects.contains_key(&oid_b), "create for TRAFFIC_TAG must stay hidden from old peer");
+        let old_ev = old_peer.events();
+        assert!(!old_ev.iter().any(|e| matches!(e, Event::Object(o) if o.id == oid_a || o.id == oid_b)));
+
+        // Object state updates for TRAFFIC_TAG cars reach new peers and are hidden from old peers.
+        for c in [&new_sharer, &new_peer, &old_peer] {
+            c.send_state(PlayerState { seq: 1, pos: [20.0, 0.0, 0.0], ..Default::default() });
+        }
+        wait_for(&new_sharer, |v| v.states.len() == 2);
+        new_sharer.send_object_state(oid_a, PlayerState {
+            seq: 1, pos: [21.0, 0.0, 0.0], heading: 1.5, speed: 12.0, vehicle: 0xcccc, ..Default::default()
+        });
+        new_sharer.send_object_state(marker_id, PlayerState {
+            seq: 1, pos: [20.0, 0.0, 0.0], heading: 0.0, speed: 0.0, vehicle: 0xee01, ..Default::default()
+        });
+        wait_for(&new_peer, |v| v.object_states.contains_key(&oid_a));
+        wait_for(&old_peer, |v| v.object_states.contains_key(&marker_id));
+        assert!(!old_peer.view().object_states.contains_key(&oid_a), "state update for TRAFFIC_TAG must stay hidden from old peer");
+
+        // Late-joining old peer does not see TRAFFIC_TAG objects in Welcome.
         let old_late = Client::connect_with_mod_bits(&addr, "old-late", Identity::generate().unwrap(), old_offer).unwrap();
-        let lv = wait_for(&old_late, |v| v.objects.contains_key(&new_obj.id));
-        assert_eq!(lv.objects[&new_obj.id].tag, PARKED_TAG | 7);
-        assert!(!lv.objects[&new_obj.id].is_traffic_vehicle());
+        let lv = wait_for(&old_late, |v| v.objects.contains_key(&marker_id));
+        assert!(!lv.objects.contains_key(&oid_a), "Welcome must hide TRAFFIC_TAG from old peer");
+        assert!(!lv.objects.contains_key(&oid_b), "Welcome must hide TRAFFIC_TAG from old peer");
 
         // Server ObjectView marks it ambient and not parked.
-        let view = server.handle().objects().into_iter().find(|o| o.id == new_obj.id).unwrap();
+        let view = server.handle().objects().into_iter().find(|o| o.id == oid_a).unwrap();
         assert!(view.ambient && !view.parked);
 
-        // Taking the traffic vehicle clears both PARKED_TAG and TRAFFIC_TAG.
-        let oid = new_obj.id;
+        // Removing a TRAFFIC_TAG car does not send Removed to old peers.
+        let _ = old_peer.events();
+        new_sharer.remove_object(oid_b);
+        new_sharer.share(ObjectKind::Vehicle, 0xee02, [22.0, 0.0, 0.0], 0.0, PARKED_TAG | 11);
+        wait_for(&new_peer, |v| !v.objects.contains_key(&oid_b));
+        wait_for(&old_peer, |v| v.objects.values().any(|o| o.model == 0xee02));
+        let old_ev = old_peer.events();
+        assert!(!old_ev.iter().any(|e| matches!(e, Event::Removed(id) if *id == oid_b)), "Removed for TRAFFIC_TAG must not reach old peer");
+
+        // Zone change: leaving and re-entering the zone never sends Removed or Object for hidden TRAFFIC_TAG cars.
+        let _ = old_peer.events();
+        assert!(server.handle().set_zone(old_peer_id, 1));
+        wait_for(&old_peer, |v| !v.objects.contains_key(&marker_id));
+        let left_ev = old_peer.events();
+        assert!(left_ev.iter().any(|e| matches!(e, Event::Removed(id) if *id == marker_id)));
+        assert!(!left_ev.iter().any(|e| matches!(e, Event::Removed(id) if *id == oid_a)), "zone leave must not emit Removed for hidden TRAFFIC_TAG");
+
+        assert!(server.handle().set_zone(old_peer_id, 0));
+        wait_for(&old_peer, |v| v.objects.contains_key(&marker_id));
+        let joined_ev = old_peer.events();
+        assert!(!old_peer.view().objects.contains_key(&oid_a), "zone enter must hide TRAFFIC_TAG from old peer");
+        assert!(!joined_ev.iter().any(|e| matches!(e, Event::Object(o) if o.id == oid_a)));
+
+        // Taking the traffic vehicle clears both PARKED_TAG and TRAFFIC_TAG and sends a create to old peers.
+        let _ = old_peer.events();
         new_peer.send_state(PlayerState {
-            seq: 1,
-            pos: [20.0, 0.0, 0.0],
+            seq: 2,
+            pos: [21.0, 0.0, 0.0],
             vehicle: 0xcccc,
             seat: -1,
-            seat_parent: oid,
+            seat_parent: oid_a,
             flags: flags::IN_VEHICLE | flags::DRIVER,
             ..Default::default()
         });
-        wait_for(&new_sharer, |v| v.states.values().any(|(s, _)| s.seat_parent == oid));
-        new_peer.take(oid);
-        let taken = wait_for(&new_sharer, |v| v.objects.get(&oid).is_some_and(|o| o.owner == nv.id.unwrap()));
-        assert_eq!(taken.objects[&oid].tag & AMBIENT_VEHICLE_BITS, 0);
+        wait_for(&new_sharer, |v| v.states.values().any(|(s, _)| s.seat_parent == oid_a));
+        new_peer.take(oid_a);
+        let taken = wait_for(&new_sharer, |v| v.objects.get(&oid_a).is_some_and(|o| o.owner == new_peer_id));
+        assert_eq!(taken.objects[&oid_a].tag & AMBIENT_VEHICLE_BITS, 0);
+
+        let ov = wait_for(&old_peer, |v| v.objects.contains_key(&oid_a));
+        assert_eq!(ov.objects[&oid_a].owner, new_peer_id);
+        assert_eq!(ov.objects[&oid_a].tag & AMBIENT_VEHICLE_BITS, 0);
+        assert!(!ov.objects[&oid_a].is_traffic_vehicle());
+        let taken_ev = old_peer.events();
+        assert!(taken_ev.iter().any(|e| matches!(e, Event::Object(o) if o.id == oid_a)));
+
+        // Once taken, state updates also reach old peers as a normal player car.
+        new_peer.send_object_state(oid_a, PlayerState {
+            seq: 2, pos: [22.0, 0.0, 0.0], heading: 1.5, speed: 15.0, vehicle: 0xcccc, ..Default::default()
+        });
+        wait_for(&old_peer, |v| v.object_states.contains_key(&oid_a));
+    }
+
+    #[test]
+    fn shared_traffic_vehicles_give_up_only_hands_over_occupied_to_capable_peer() {
+        let (_rt, server, addr) = serve();
+        let new_peer = Client::connect(&addr, "new-peer", Identity::generate().unwrap()).unwrap();
+        let old_offer = world::offer_without(world::SHARED_TRAFFIC_VEHICLES);
+        let old_peer = Client::connect_with_mod_bits(&addr, "old-peer", Identity::generate().unwrap(), old_offer).unwrap();
+        let nv = wait_for(&new_peer, |v| v.players.len() == 1);
+        let new_peer_id = nv.id.unwrap();
+        let old_peer_id = wait_for(&old_peer, |v| v.players.len() == 1).id.unwrap();
+
+        // Case 1: owner disconnects with an EMPTY traffic car -> removed, NOT handed over.
+        let owner1 = Client::connect(&addr, "owner1", Identity::generate().unwrap()).unwrap();
+        let owner1_id = wait_for(&owner1, |v| v.players.len() == 2).id.unwrap();
+        owner1.send_state(PlayerState { seq: 1, pos: [20.0, 0.0, 0.0], ..Default::default() });
+        new_peer.send_state(PlayerState { seq: 1, pos: [20.0, 0.0, 0.0], ..Default::default() });
+        old_peer.send_state(PlayerState { seq: 1, pos: [20.0, 0.0, 0.0], ..Default::default() });
+        owner1.share(ObjectKind::Vehicle, 0xc001, [20.0, 0.0, 0.0], 0.0, PARKED_TAG | TRAFFIC_TAG | 1);
+        let oid_empty = wait_for(&new_peer, |v| v.objects.values().any(|o| o.model == 0xc001))
+            .objects.values().find(|o| o.model == 0xc001).unwrap().id;
+        drop(owner1);
+        let nv = wait_for(&new_peer, |v| !v.players.contains_key(&owner1_id) && !v.objects.contains_key(&oid_empty));
+        assert!(!nv.objects.contains_key(&oid_empty));
+        assert!(!server.handle().objects().iter().any(|o| o.id == oid_empty), "empty traffic car must be removed on disconnect");
+
+        // Case 2: owner leaves the zone with an EMPTY traffic car -> removed, NOT handed over.
+        let owner2 = Client::connect(&addr, "owner2", Identity::generate().unwrap()).unwrap();
+        let owner2_id = wait_for(&owner2, |v| v.players.len() == 2).id.unwrap();
+        owner2.send_state(PlayerState { seq: 1, pos: [20.0, 0.0, 0.0], ..Default::default() });
+        owner2.share(ObjectKind::Vehicle, 0xc002, [20.0, 0.0, 0.0], 0.0, PARKED_TAG | TRAFFIC_TAG | 1);
+        let oid_zone = wait_for(&new_peer, |v| v.objects.values().any(|o| o.model == 0xc002))
+            .objects.values().find(|o| o.model == 0xc002).unwrap().id;
+        assert!(server.handle().set_zone(owner2_id, 1));
+        let nv = wait_for(&new_peer, |v| !v.players.contains_key(&owner2_id) && !v.objects.contains_key(&oid_zone));
+        assert!(!nv.objects.contains_key(&oid_zone));
+        assert!(!server.handle().objects().iter().any(|o| o.id == oid_zone), "empty traffic car must be removed on zone leave");
+        drop(owner2);
+
+        // Case 3: owner disconnects while a player is seated in the traffic car ->
+        // handed over to the capable peer, NEVER to a closer peer lacking SHARED_TRAFFIC_VEHICLES.
+        let owner3 = Client::connect(&addr, "owner3", Identity::generate().unwrap()).unwrap();
+        let owner3_id = wait_for(&owner3, |v| v.players.len() == 2).id.unwrap();
+        owner3.send_state(PlayerState { seq: 1, pos: [20.0, 0.0, 0.0], ..Default::default() });
+        // Put old_peer right on top of the car (0 m) and new_peer slightly further (5 m) and seated in it.
+        old_peer.send_state(PlayerState { seq: 2, pos: [20.0, 0.0, 0.0], ..Default::default() });
+        owner3.share(ObjectKind::Vehicle, 0xc003, [20.0, 0.0, 0.0], 0.0, PARKED_TAG | TRAFFIC_TAG | 1);
+        let oid_occ = wait_for(&new_peer, |v| v.objects.values().any(|o| o.model == 0xc003))
+            .objects.values().find(|o| o.model == 0xc003).unwrap().id;
+        new_peer.send_state(PlayerState {
+            seq: 2,
+            pos: [25.0, 0.0, 0.0],
+            vehicle: 0xc003,
+            seat: 0,
+            seat_parent: oid_occ,
+            flags: flags::IN_VEHICLE,
+            ..Default::default()
+        });
+        wait_for(&owner3, |v| v.states.get(&new_peer_id).is_some_and(|(s, _)| s.seat_parent == oid_occ));
+        drop(owner3);
+        let nv = wait_for(&new_peer, |v| {
+            !v.players.contains_key(&owner3_id)
+                && v.objects.get(&oid_occ).is_some_and(|o| o.owner == new_peer_id)
+        });
+        assert_eq!(nv.objects[&oid_occ].owner, new_peer_id);
+        assert!(nv.objects[&oid_occ].is_traffic_vehicle());
+        assert!(!old_peer.view().objects.contains_key(&oid_occ));
+
+        // Case 4: when the only remaining peer in the zone lacks SHARED_TRAFFIC_VEHICLES,
+        // the traffic car is removed rather than assigned to the incapable peer.
+        assert!(server.handle().set_zone(new_peer_id, 2));
+        wait_for(&old_peer, |v| !v.players.contains_key(&new_peer_id));
+        assert!(!server.handle().objects().iter().any(|o| o.id == oid_occ), "traffic car must never be assigned to an incapable peer");
+        assert!(!old_peer.view().objects.contains_key(&oid_occ));
+        let _ = old_peer_id;
     }
 
     #[test]
