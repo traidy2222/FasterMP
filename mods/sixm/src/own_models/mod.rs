@@ -194,8 +194,27 @@ static NEXT_ASK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 /// resource: a newer start replaces the one waiting.
 type Job = (String, u64, Vec<(String, String)>);
 static JOBS: Mutex<std::collections::VecDeque<Job>> = Mutex::new(std::collections::VecDeque::new());
-/// The most resources waiting at once; past it the oldest wait is dropped, said.
+/// The most resources waiting at once; past it a newcomer is refused aloud, never one waiting.
 const MOST_JOBS: usize = 64;
+
+/// Takes `job` in the queue: in place of the same resource's wait, else at the end while there
+/// is room. Back again when there is none.
+fn enqueue(jobs: &mut std::collections::VecDeque<Job>, job: Job) -> Result<(), Job> {
+    if let Some(at) = jobs.iter().position(|(o, _, _)| *o == job.0) {
+        jobs[at] = job;
+        return Ok(());
+    }
+    if jobs.len() >= MOST_JOBS {
+        return Err(job);
+    }
+    jobs.push_back(job);
+    Ok(())
+}
+
+/// What a stop takes out of the queue at once: that resource's wait (`None`: every one).
+fn unqueue(jobs: &mut std::collections::VecDeque<Job>, owner: Option<&str>) {
+    jobs.retain(|(o, _, _)| owner.is_some_and(|w| w != o));
+}
 /// The one worker, while it runs: joined before the mod goes.
 static WORKER: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
 /// A worker takes jobs: set and cleared only with [`JOBS`] held, so no job waits without one.
@@ -695,20 +714,24 @@ pub(crate) fn serve(m: &larp_mod_api::Mod, owner: &str, files: &[(&String, &Stri
     let n = ask(Some(owner));
     let owner = owner.to_owned();
     let mut jobs = JOBS.lock().unwrap_or_else(|e| e.into_inner());
-    jobs.retain(|(o, _, _)| *o != owner);
-    if files.is_empty() {
-        // Nothing to read (most resources): done here, no copy, no thread.
-        drop(jobs);
-        READY.lock().unwrap_or_else(|e| e.into_inner()).push((owner, n, Vec::new(), Vec::new()));
+    // Nothing to read (most resources): done here, no copy, no thread. A full queue: this one is
+    // refused aloud, its earlier models go, and a restart of it tries again.
+    let done = |said: Vec<String>| {
+        READY.lock().unwrap_or_else(|e| e.into_inner()).push((owner.clone(), n, Vec::new(), said));
         BUSY.store(true, Release);
+    };
+    if files.is_empty() {
+        unqueue(&mut jobs, Some(&owner));
+        drop(jobs);
+        done(Vec::new());
         return;
     }
-    if jobs.len() >= MOST_JOBS
-        && let Some((o, _, _)) = jobs.pop_front()
-    {
-        m.log(&format!("models: [{o}] left out: more than {MOST_JOBS} resources' models waiting"));
+    let job = (owner.clone(), n, files.iter().map(|(p, t)| ((*p).clone(), (*t).clone())).collect());
+    if enqueue(&mut jobs, job).is_err() {
+        drop(jobs);
+        done(vec![format!("models: [{owner}] not used: {MOST_JOBS} resources' models are being read already; restart it to try again")]);
+        return;
     }
-    jobs.push_back((owner, n, files.iter().map(|(p, t)| ((*p).clone(), (*t).clone())).collect()));
     let start = !RUNNING.swap(true, AcqRel);
     drop(jobs);
     if !start {
@@ -730,8 +753,9 @@ pub(crate) fn serve(m: &larp_mod_api::Mod, owner: &str, files: &[(&String, &Stri
 
 /// A resource stopped (`None`: the player left the server): its models are no longer used.
 pub(crate) fn release(owner: Option<&str>) {
-    // Anything still being read for it is dropped when it's ready.
+    // Anything still being read for it is dropped when it's ready, and its wait now.
     ask(owner);
+    unqueue(&mut JOBS.lock().unwrap_or_else(|e| e.into_inner()), owner);
     let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let before = s.served.len();
     s.served.retain(|(o, _)| owner.is_some_and(|w| w != o));
@@ -772,6 +796,29 @@ mod sent_tests {
         }
         super::place(&mut served, "beta".to_owned(), Vec::new());
         assert_eq!(served.iter().map(|(o, _)| o.as_str()).collect::<Vec<_>>(), ["alpha", "gamma"]);
+    }
+
+    #[test]
+    fn a_full_queue_refuses_the_newcomer_and_stops_free_their_room() {
+        let job = |o: &str| (o.to_owned(), 1, Vec::new());
+        let mut q = std::collections::VecDeque::new();
+        for i in 0..super::MOST_JOBS {
+            assert!(super::enqueue(&mut q, job(&format!("r{i}"))).is_ok());
+        }
+        // Full: the newcomer comes back, nobody waiting is dropped.
+        assert_eq!(super::enqueue(&mut q, job("late")).map_err(|j| j.0), Err("late".to_owned()));
+        assert_eq!((q.len(), q[0].0.as_str()), (super::MOST_JOBS, "r0"));
+        // A restart of one waiting takes its place, not a new one.
+        let mut newer = job("r5");
+        newer.1 = 2;
+        assert!(super::enqueue(&mut q, newer).is_ok());
+        assert_eq!((q.len(), q[5].1), (super::MOST_JOBS, 2));
+        // A stop frees its room at once; then the newcomer fits.
+        super::unqueue(&mut q, Some("r7"));
+        assert_eq!(q.len(), super::MOST_JOBS - 1);
+        assert!(super::enqueue(&mut q, job("late")).is_ok());
+        super::unqueue(&mut q, None);
+        assert!(q.is_empty());
     }
 
     #[test]

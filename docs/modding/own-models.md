@@ -90,7 +90,10 @@ A model file is the list entry from step 2 plus your shape, as JSON:
 - Players get it when they join, from the first load on. It stops when the resource stops or the
   player leaves. A player can turn it off with `models server off` (back on with
   `models server on`). While the server's models are on, the player's own `models on` waits.
-- If two resources change the same stock part, the first one to start keeps it.
+- If two resources change the same stock part, the one first by name keeps it (in every game the
+  same, whatever order they started in).
+- A game reads up to 64 resources' models at once, off its main thread; a resource started while
+  64 are being read is refused with a line in the log (restart it to try again).
 
 Tested in the game: a resource on a local server turned six kiosks into diamonds for a player
 with no files of their own.
