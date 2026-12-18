@@ -363,7 +363,7 @@ struct Half {
     seen: AtomicUsize,
     /// A model of a key of its own ([`super::keys`]): its blocks are those placed into this shape
     /// slot (kind, slot), never the template's own, which look the same.
-    slot: Option<(u8, u32)>,
+    slot: Option<(u64, SlotRoute)>,
 }
 /// A part grown whole (`grow`), per pair: its clusters, then each half as first made.
 #[derive(Default)]
@@ -410,20 +410,28 @@ pub(super) struct Lazy {
 }
 /// Why a corner half didn't grow, by code: what `models` status shows per pair.
 const WHY: [&str; 8] = ["", "no plan", "unknown layout", "no table beside the block", "plan padding", "planes", "triangles", "in place too"];
+/// An unbound keyed route never matches stock buffers. Bind it once, before
+/// publishing the new engine key.
+pub(super) type SlotRoute = std::sync::Arc<std::sync::OnceLock<(u8, u32)>>;
+
 impl Lazy {
     pub(super) fn add(&mut self, p: &Part, s: Stock) -> R<()> {
         self.add_planned(p, s, grow::plan(p), None)
     }
     /// As [`Lazy::add`], with the part's plan made beforehand (off the game's thread).
     /// `slot`: the shape slot of a model of its own key, whose blocks alone are ours.
-    pub(super) fn add_planned(&mut self, p: &Part, s: Stock, plan: R<grow::Plan>, slot: Option<(u8, u32)>) -> R<()> {
+    pub(super) fn check_plan(p: &Part, s: Stock, plan: &R<grow::Plan>) -> R<()> {
         if p.target != s.target {
             return Err("target changed");
         }
         // A part over what a grown part can hold is over any stock part too: said, not kept.
         if let Err(e @ ("too many clusters for one part (at most 2048)" | "part too big: at most about 65,000 corners and triangles")) = plan {
-            return Err(e);
+            return Err(*e);
         }
+        Ok(())
+    }
+    pub(super) fn add_planned(&mut self, p: &Part, s: Stock, plan: R<grow::Plan>, slot: Option<(u64, SlotRoute)>) -> R<()> {
+        Self::check_plan(p, s, &plan)?;
         let pair = self.corners.len();
         self.corners.push(AtomicUsize::new(0));
         self.failed.push(false.into());
@@ -441,7 +449,7 @@ impl Lazy {
                 after: std::sync::OnceLock::new(),
                 offered: AtomicUsize::new(0),
                 seen: AtomicUsize::new(0),
-                slot,
+                slot: slot.clone(),
             });
         }
         Ok(())
@@ -482,9 +490,17 @@ impl Lazy {
     }
     /// The shapes of the corner halves grown so far: what the game's boxes must hold.
     pub(super) fn shapes(&self) -> Vec<super::bounds::Shape> {
+        self.shapes_for(None)
+    }
+    pub(super) fn shapes_for(&self, key: Option<u64>) -> Vec<super::bounds::Shape> {
         self.big
             .iter()
             .enumerate()
+            .filter(|(i, _)| key.is_none_or(|key| {
+                let half = &self.halves[i * 2];
+                half.slot.as_ref().is_some_and(|(owner, route)| *owner == key && route.get().is_some())
+                    && !self.failed[*i].load(Relaxed)
+            }))
             .filter_map(|(i, b)| Some((i, b, b.corners.get().and_then(Option::as_ref)?)))
             .filter_map(|(_, b, (g, _, _))| {
                 let mut s = super::bounds::Shape::of(g.bytes())?;
@@ -583,8 +599,9 @@ impl Find for Lazy {
         let sha = super::watch::digest(b);
         // A slot's own model wins; else a stock part changed wherever it loads. The template of
         // keyed models stays stock outside their slots.
-        let matches = self.halves.iter().filter(|h| h.key.len as usize == b.len() && h.key.sha256 == sha);
-        let Some(h) = prefer_slot(matches, super::slots::loading(), |h| h.slot) else {
+        let matches = self.halves.iter().filter(|h| h.key.len as usize == b.len() && h.key.sha256 == sha
+            && h.slot.as_ref().is_none_or(|(_, route)| route.get().is_some()));
+        let Some(h) = prefer_slot(matches, super::slots::loading(), |h| h.slot.as_ref().and_then(|(_, route)| route.get().copied())) else {
             return Found::No;
         };
         h.seen.fetch_add(1, Relaxed);

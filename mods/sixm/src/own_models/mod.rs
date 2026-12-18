@@ -152,6 +152,9 @@ trait Live: hook::Find {
     fn shapes(&self) -> Vec<bounds::Shape> {
         Vec::new()
     }
+    fn keyed_shapes(&self, _key: u64) -> Vec<bounds::Shape> {
+        Vec::new()
+    }
 }
 impl Live for Swaps {
     fn disable(&self) {
@@ -170,6 +173,9 @@ impl Live for swaps::Lazy {
     }
     fn shapes(&self) -> Vec<bounds::Shape> {
         swaps::Lazy::shapes(self)
+    }
+    fn keyed_shapes(&self, key: u64) -> Vec<bounds::Shape> {
+        self.shapes_for(Some(key))
     }
 }
 
@@ -712,11 +718,24 @@ fn fit_bounds(m: &larp_mod_api::Mod, a: &dyn Live) {
     }
 }
 
+/// The range reserved by the server for keyed models. Do not use the stock
+/// placement fallback for keys in this range, even after a client reload.
+pub(crate) fn is_keyed(key: u64) -> bool {
+    key >> 48 == 0x5a5a
+}
+
 /// Grows model `key`'s boxes around its grown parts now ([`bounds`]), if it has any.
 /// Whether the model has grown parts (its collision then comes from their shape).
 pub(crate) fn fit_model(m: &larp_mod_api::Mod, key: u64) -> bool {
     let Some(a) = STATE.lock().unwrap_or_else(|e| e.into_inner()).active.clone() else { return false };
-    let shapes = a.shapes();
+    let shapes = if is_keyed(key) {
+        if keys::known_slot(key).is_none() {
+            return false;
+        }
+        a.keyed_shapes(key)
+    } else {
+        a.shapes()
+    };
     if let Some(base) = (!shapes.is_empty()).then(crate::pool::title_at_hand).flatten() {
         let f = bounds::fit(base, key, &shapes);
         if f.info_grew || f.drawable_grew || f.buffer_grew {
@@ -1014,7 +1033,7 @@ fn sent(text: &str) -> Result<(Vec<(format::Part, Stock)>, Option<Own>), String>
     let hex = |k: &str| u64::from_str_radix(k.strip_prefix("0x").unwrap_or(k), 16).ok().filter(|&k| k != 0);
     let own = match (m.key.as_deref(), m.like.as_deref()) {
         (None, None) => None,
-        (Some(k), Some(l)) => Some((hex(k).ok_or("a bad key")?, hex(l).ok_or("a bad template key")?)),
+        (Some(k), Some(l)) => Some((hex(k).filter(|&key| is_keyed(key)).ok_or("a bad key")?, hex(l).ok_or("a bad template key")?)),
         _ => return Err("a key without its template, or a template without its key".into()),
     };
     let mut out = Vec::new();
@@ -1067,29 +1086,63 @@ fn refresh(m: &larp_mod_api::Mod, s: &mut State) -> bool {
     }
     let mut lazy = swaps::Lazy::default();
     let mut taken = Vec::new();
+    let mut keyed = std::collections::BTreeMap::<u64, Vec<(&str, &Served)>>::new();
     for (owner, parts) in &s.served {
-        for (p, st, plan, own) in parts {
-            // A model of its own key: its shape slot, made now if it's new.
-            let slot = match own.map(|(key, like)| keys::make(key, like)) {
-                None => None,
-                Some(Ok(slot)) => Some(slot),
-                Some(Err(e)) => {
-                    m.log(&format!("models: [{owner}] {:016x}: {e}", own.map_or(0, |o| o.0)));
-                    continue;
-                }
-            };
-            if taken.contains(&(st.target.vertices, slot)) {
+        for part @ (p, st, plan, own) in parts {
+            if let Some((key, _)) = own {
+                keyed.entry(*key).or_default().push((owner, part));
+                continue;
+            }
+            if taken.contains(&st.target.vertices) {
                 m.log(&format!("models: [{owner}] a stock part another resource already changes, skipped"));
                 continue;
             }
-            taken.push((st.target.vertices, slot));
-            if let Err(e) = lazy.add_planned(p, *st, plan.clone(), slot) {
+            taken.push(st.target.vertices);
+            if let Err(e) = lazy.add_planned(p, *st, plan.clone(), None) {
                 m.log(&format!("models: [{owner}] {e}"));
             }
         }
     }
+    let mut staged = Vec::new();
+    for (key, parts) in keyed {
+        let Some(&(owner, (_, _, _, Some((_, like))))) = parts.first() else { continue };
+        let mut seen = Vec::new();
+        if parts.iter().any(|(o, (p, st, plan, own))| {
+            let vertex = st.target.vertices;
+            let conflict = *o != owner || *own != Some((key, *like)) || seen.contains(&vertex);
+            seen.push(vertex);
+            conflict || swaps::Lazy::check_plan(p, *st, plan).is_err()
+        }) {
+            m.log(&format!("models: [{owner}] {key:016x}: conflicting or invalid keyed parts"));
+            continue;
+        }
+        let route = swaps::SlotRoute::default();
+        let complete = parts.into_iter().all(|(_, (p, st, plan, _))| {
+            lazy.add_planned(p, *st, plan.clone(), Some((key, route.clone()))).is_ok()
+        });
+        if complete {
+            if let Some(slot) = keys::known_slot(key) {
+                // A fresh route has never been bound.
+                let _ = route.set(slot);
+            }
+            staged.push((owner, key, *like, route));
+        } else {
+            m.log(&format!("models: [{owner}] {key:016x}: could not stage every part"));
+        }
+    }
     let a: Arc<dyn Live> = Arc::new(lazy);
-    match hook::set(Some(a.clone() as Arc<dyn hook::Find>)) {
+    match after_shape_hook(
+        || hook::set(Some(a.clone() as Arc<dyn hook::Find>)),
+        || {
+            // make verifies the slot hook before calling the allocator. Each
+            // reserved shape slot binds its route before the key is published.
+            for (owner, key, like, route) in staged {
+                if let Err(e) = keys::make(key, like, &route) {
+                    m.log(&format!("models: [{owner}] {key:016x}: {e}"));
+                }
+            }
+        },
+    ) {
         Ok(()) => {
             s.active = Some(a);
             s.from_server = true;
@@ -1098,12 +1151,37 @@ fn refresh(m: &larp_mod_api::Mod, s: &mut State) -> bool {
         }
         Err(e) => {
             if !s.stuck {
-                m.log(&format!("models: the server's models can't be used here ({e}); tried again when something changes"));
+                m.log(&format!("models: the server's models can't be used here ({e}); no keys registered"));
             }
             s.stuck = true;
         }
     }
     true
+}
+
+fn after_shape_hook<E>(
+    install: impl FnOnce() -> Result<(), E>,
+    register: impl FnOnce(),
+) -> Result<(), E> {
+    install()?;
+    register();
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn refused_shape_hook_never_starts_key_registration() {
+    let called = std::cell::Cell::new(false);
+    assert_eq!(
+        after_shape_hook(|| Err("shape hook refused"), || called.set(true)),
+        Err("shape hook refused"),
+    );
+    assert!(!called.get());
+    assert_eq!(
+        after_shape_hook(|| Ok::<(), &str>(()), || called.set(true)),
+        Ok(()),
+    );
+    assert!(called.get());
 }
 
 /// A resource started: take its declared model files (path, text), if any. At most

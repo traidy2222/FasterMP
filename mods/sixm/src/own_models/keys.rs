@@ -86,10 +86,11 @@ pub(super) fn supported() -> bool {
 }
 
 /// The shape slot of `key`, made now if it isn't yet, from `like`'s info.
-pub(super) fn make(key: u64, like: u64) -> Result<(u8, u32), String> {
+pub(super) fn make(key: u64, like: u64, route: &super::swaps::SlotRoute) -> Result<(u8, u32), String> {
     let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
     let made = made.get_or_insert_with(HashMap::new);
     if let Some(&s) = made.get(&key) {
+        if route.get() != Some(&s) { bind(route, s)?; }
         return Ok(s);
     }
     let mut abandoned = ABANDONED.lock().unwrap_or_else(|e| e.into_inner());
@@ -102,11 +103,20 @@ pub(super) fn make(key: u64, like: u64) -> Result<(u8, u32), String> {
     let s = crate::pool::with_native_lock(|base| {
         // SAFETY: the build and entry points were checked above; every table read is
         // checked readable first (`at`), and written only where the game itself keeps it.
-        unsafe { make_locked(base, key, like, &mut abandoned) }
+        unsafe { make_locked(base, key, like, &mut abandoned, route) }
     })
     .ok_or("the game's lock isn't there")??;
     made.insert(key, s);
     Ok(s)
+}
+
+/// Route an already published key before swapping in a new finder.
+pub(super) fn known_slot(key: u64) -> Option<(u8, u32)> {
+    MADE.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(&key).copied()
+}
+
+fn bind(route: &super::swaps::SlotRoute, slot: (u8, u32)) -> Result<(), String> {
+    route.set(slot).map_err(|_| "the shape route was already bound".into())
 }
 
 /// The keys made this session.
@@ -463,6 +473,7 @@ fn check_budget(abandoned: &[u64], key: u64) -> Result<(), String> {
 
 trait Registration {
     fn shape(&mut self) -> Result<u32, String>;
+    fn stage(&mut self, slot: u32) -> Result<(), String>;
     fn definition(&mut self, slot: u32) -> Result<usize, String>;
     fn reserve(&mut self) -> Result<u32, String>;
     fn publish(self, slot: u32, info: usize, tagged: u32) -> Result<(u8, u32), String>;
@@ -476,6 +487,7 @@ fn finish(
     check_budget(abandoned, key)?;
     let result = (|| {
         let slot = tx.shape()?;
+        tx.stage(slot)?;
         let info = tx.definition(slot)?;
         let tagged = tx.reserve()?;
         tx.publish(slot, info, tagged)
@@ -491,7 +503,8 @@ type Reserve = extern "system" fn(*const u32, *mut u32, usize, u64) -> usize;
 type Allocate = extern "system" fn(usize, *mut u32, usize, u64) -> usize;
 type NewInfo = extern "system" fn(usize, *const usize) -> usize;
 
-struct GameRegistration {
+struct GameRegistration<'a> {
+    route: &'a super::swaps::SlotRoute,
     key: u64,
     kind: u8,
     store: usize,
@@ -519,7 +532,7 @@ struct GameRegistration {
     new_info: NewInfo,
 }
 
-impl Registration for GameRegistration {
+impl Registration for GameRegistration<'_> {
     fn shape(&mut self) -> Result<u32, String> {
         let mut tagged = u32::MAX;
         (self.allocate)(self.store, &raw mut tagged, 0, self.key);
@@ -530,6 +543,10 @@ impl Registration for GameRegistration {
             return Err("the shape store did not reserve the requested record".into());
         }
         Ok(slot)
+    }
+
+    fn stage(&mut self, slot: u32) -> Result<(), String> {
+        bind(self.route, (self.kind, slot))
     }
 
     fn definition(&mut self, slot: u32) -> Result<usize, String> {
@@ -601,6 +618,7 @@ unsafe fn make_locked(
     key: u64,
     like: u64,
     abandoned: &mut Vec<u64>,
+    route: &super::swaps::SlotRoute,
 ) -> Result<(u8, u32), String> {
     let lookup: Lookup = unsafe { std::mem::transmute(base + LOOKUP.rva) };
     let mut tagged = u32::MAX;
@@ -695,6 +713,7 @@ unsafe fn make_locked(
     finish(
         key,
         GameRegistration {
+            route,
             key,
             kind,
             store,
@@ -750,6 +769,10 @@ mod transaction_tests {
             self.record("shape")?;
             Ok(7)
         }
+        fn stage(&mut self, _: u32) -> Result<(), String> {
+            self.record("shape route")
+        }
+
         fn definition(&mut self, slot: u32) -> Result<usize, String> {
             assert_eq!(slot, 7);
             self.record("private definition")?;
@@ -772,6 +795,7 @@ mod transaction_tests {
     fn failed_native_stages_do_not_publish_and_success_lists_last() {
         let order = [
             "shape",
+            "shape route",
             "private definition",
             "empty cell",
             "stream tables",
@@ -779,7 +803,7 @@ mod transaction_tests {
             "sorted file map",
             "lookup",
         ];
-        for (i, &fail) in order[..3].iter().enumerate() {
+        for (i, &fail) in order[..4].iter().enumerate() {
             let (mut trace, mut failures) = (Vec::new(), Vec::new());
             assert!(
                 finish(
