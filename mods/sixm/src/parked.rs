@@ -54,7 +54,7 @@ struct VacatedStats {
     attempted: u32,
     shared: u32,
     gave_up: u32,
-    skip_unseen: u32,
+    skip_no_viewer: u32,
     skip_cap: u32,
     skip_range: u32,
     skip_room: u32,
@@ -65,14 +65,13 @@ struct VacatedStats {
 
 impl VacatedStats {
     fn has_skips(&self) -> bool {
-        self.skip_unseen
-            + self.skip_cap
-            + self.skip_range
-            + self.skip_room
-            + self.skip_rate
-            + self.skip_scan_cap
-            + self.skip_role_leave
-            > 0
+        self.skip_no_viewer != 0
+            || self.skip_cap != 0
+            || self.skip_range != 0
+            || self.skip_room != 0
+            || self.skip_rate != 0
+            || self.skip_scan_cap != 0
+            || self.skip_role_leave != 0
     }
 
     fn take_skip_line(&mut self) -> Option<String> {
@@ -80,8 +79,8 @@ impl VacatedStats {
             return None;
         }
         let line = format!(
-            "dispatch: vacated police car skipped (unseen={} cap={} range={} room={} rate={} scan_cap={} role_leave={})",
-            self.skip_unseen,
+            "dispatch: vacated police car skipped (no_viewer={} cap={} range={} room={} rate={} scan_cap={} role_leave={})",
+            self.skip_no_viewer,
             self.skip_cap,
             self.skip_range,
             self.skip_room,
@@ -89,7 +88,7 @@ impl VacatedStats {
             self.skip_scan_cap,
             self.skip_role_leave,
         );
-        self.skip_unseen = 0;
+        self.skip_no_viewer = 0;
         self.skip_cap = 0;
         self.skip_range = 0;
         self.skip_room = 0;
@@ -450,7 +449,7 @@ pub fn scan(
                         let under_cap = spot_is_ours
                             || dispatch_have < larp_net::server::MAX_DISPATCH_VEHICLES_FOLLOWER;
                         if !seen(c) {
-                            with(|s| s.vacated_stats.skip_unseen += 1);
+                            with(|s| s.vacated_stats.skip_no_viewer += 1);
                         } else if added >= NEW_PER_SCAN {
                             with(|s| s.vacated_stats.skip_scan_cap += 1);
                         } else if !in_range {
@@ -812,7 +811,7 @@ mod tests {
         let mut s = VacatedStats::default();
         assert!(!s.has_skips());
         assert_eq!(s.take_skip_line(), None);
-        s.skip_unseen = 1;
+        s.skip_no_viewer = 1;
         s.skip_cap = 2;
         s.skip_range = 3;
         s.skip_room = 4;
@@ -822,7 +821,7 @@ mod tests {
         assert!(s.has_skips());
         assert_eq!(
             s.take_skip_line().as_deref(),
-            Some("dispatch: vacated police car skipped (unseen=1 cap=2 range=3 room=4 rate=5 scan_cap=6 role_leave=7)")
+            Some("dispatch: vacated police car skipped (no_viewer=1 cap=2 range=3 room=4 rate=5 scan_cap=6 role_leave=7)")
         );
         assert!(!s.has_skips());
         assert_eq!(s.take_skip_line(), None);

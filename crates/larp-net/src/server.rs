@@ -705,6 +705,7 @@ impl Peer {
             self.wanted_level = 0;
             self.pending_wanted_level = None;
             self.wanted = None;
+            self.dispatch_seen_vehicles.clear();
         } else {
             if self.wanted_level > max {
                 self.wanted_level = max;
@@ -1220,6 +1221,7 @@ impl Hub {
                     p.wanted_level = clamped;
                     if clamped == 0 {
                         p.wanted = None;
+                        p.dispatch_seen_vehicles.clear();
                     }
                     Some((p.info.clone(), clamped, previous))
                 }
@@ -4052,23 +4054,27 @@ fn handle_object_datagram(
         } else {
             false
         };
-        if state.vehicle != 0 {
-            let can_record = if in_dispatch_shares {
-                true
-            } else if driving
-                && crate::world::police_service_model(model)
-                && crate::world::police_vehicle_model(state.vehicle)
-            {
-                h.peers.get(&id).is_some_and(|p| {
-                    if p.mod_bits & crate::world::POLICE_DISPATCH == 0 || !p.alive {
-                        return false;
-                    }
-                    let (wanted_enabled, cops_enabled, wanted) = peer_wanted_state(h, p, now);
-                    wanted_enabled && cops_enabled && wanted
-                })
-            } else {
-                false
-            };
+        if state.vehicle != 0 && driving && state.flags & DEAD == 0 {
+            let can_record = h.peers.get(&id).is_some_and(|p| {
+                if !p.alive {
+                    return false;
+                }
+                let (wanted_enabled, cops_enabled, wanted) = peer_wanted_state(h, p, now);
+                if !(wanted_enabled && cops_enabled && wanted) {
+                    return false;
+                }
+                if in_dispatch_shares {
+                    true
+                } else {
+                    p.mod_bits & crate::world::POLICE_DISPATCH != 0
+                        && crate::world::police_service_model(model)
+                        && crate::world::police_vehicle_model(state.vehicle)
+                        && p.raw_pose.is_some_and(|(at, stamp)| {
+                            stamp.elapsed() <= Duration::from_secs(2)
+                                && dist(at, state.pos) <= RELEVANT
+                        })
+                }
+            });
             if can_record {
                 if let Some(peer) = h.peers.get_mut(&id) {
                     record_dispatch_vehicle(&mut peer.dispatch_seen_vehicles, state.vehicle, now);
@@ -5632,6 +5638,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                                     p.wanted_level = clamped;
                                     if clamped == 0 {
                                         p.wanted = None;
+                                        p.dispatch_seen_vehicles.clear();
                                     }
                                     Some((p.info.clone(), clamped, previous))
                                 }
@@ -5701,6 +5708,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                                 p.wanted_level = 0;
                                 p.pending_wanted_level = None;
                                 p.wanted = None;
+                                p.dispatch_seen_vehicles.clear();
                                 (p.info.clone(), pre_bust, wanted, committed)
                             };
                             h.queue_arrest(arrest.0, arrest.1, pos, arrest.2, arrest.3);
@@ -5958,7 +5966,11 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                             let peer=h.peers.get_mut(&id).expect("same locked peer");
                             peer.seat=if admitted.is_some() { state.seat } else { crate::proto::NO_SEAT };
                             peer.on_foot=state.vehicle==0 && state.flags & crate::proto::flags::IN_VEHICLE==0 && admitted.is_none();
+                            let was_alive = peer.alive;
                             peer.alive=map_alive(&state);
+                            if was_alive && !peer.alive {
+                                peer.dispatch_seen_vehicles.clear();
+                            }
                             peer.raw_pose=Some((raw,Instant::now()));
                             peer.last_state_seq=Some(state.seq);
                             peer.mobility.sample(state.time, state.flags);
@@ -8124,6 +8136,191 @@ mod wanted_policy_tests {
             ClientMsg::Share { kind: ObjectKind::Vehicle, model: police_buffalo, pos: inside_vacated, heading: 0.0, tag: PARKED_TAG | 5 },
         ).1.is_none());
         assert_eq!(hub(&server.hub).dispatch_refusals.unseen, 2);
+
+        drop((leader, follower, server));
+    }
+
+    #[test]
+    fn dispatch_seen_vehicles_guards_dead_range_and_clears_on_death_and_wanted_zero() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let options = ServerOptions {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            max_players: 8,
+            world: World {
+                wanted: Some(true),
+                max_wanted: Some(5),
+                ..World::default()
+            },
+            ..Default::default()
+        };
+        let server = rt.block_on(start(options, |_| {})).unwrap();
+        let addr = server.addr.to_string();
+        let handle = server.handle();
+
+        let leader = Client::connect(&addr, "leader", Identity::generate().unwrap()).unwrap();
+        let follower = Client::connect(&addr, "follower", Identity::generate().unwrap()).unwrap();
+        let (il, ifol) = (id_of(&leader), id_of(&follower));
+        let origin = [0.0, 0.0, 5.0];
+        let outside = [245.0, 0.0, 5.0]; // inside RELEVANT (400 m), outside 200 m owner area
+        let far_out = [RELEVANT + 50.0, 0.0, 5.0]; // beyond RELEVANT (400 m)
+        let inside_vacated = [30.0, 0.0, 5.0];
+        set_pos(&leader, &handle, il, origin);
+        set_pos(&follower, &handle, ifol, origin);
+        let seed_peer = |h: &mut Hub| {
+            let now = Instant::now();
+            for &id in &[il, ifol] {
+                let p = h.peers.get_mut(&id).unwrap();
+                p.pos = Some(origin);
+                p.alive = true;
+                p.population_source = Some(il);
+                p.raw_pose = Some((origin, now));
+            }
+            let pf = h.peers.get_mut(&ifol).unwrap();
+            pf.wanted_level = 3;
+            pf.pending_wanted_level = None;
+            pf.wanted = None;
+            pf.population = Some((Some(il), 0));
+            pf.wanted_limit = Allowance::new(Some(Limit { burst: 20.0, every: Duration::from_millis(10) }));
+            pf.dispatch_share_limit =
+                Allowance::new(Some(Limit { burst: 30.0, every: Duration::from_millis(10) }));
+        };
+        seed_peer(&mut hub(&server.hub));
+
+        let cop = 0xe0d2_27a4_4387_b3e9; // s_f_x_ab_policedispatch_00
+        let police_car = 0x006f_b871_5d52_8cae; // Buffalo police
+        let cop_ped = match object_msg(
+            &server.hub,
+            ifol,
+            ClientMsg::Share { kind: ObjectKind::Ped, model: cop, pos: outside, heading: 0.0, tag: 1 },
+        ).1 {
+            Some(ServerMsg::Object { object }) => object.id,
+            other => panic!("expected ordinary officer share, got {other:?}"),
+        };
+        let dispatch_ped = match object_msg(
+            &server.hub,
+            ifol,
+            ClientMsg::Share { kind: ObjectKind::Ped, model: cop, pos: inside_vacated, heading: 0.0, tag: 2 },
+        ).1 {
+            Some(ServerMsg::Object { object }) => object.id,
+            other => panic!("expected dispatch_shares officer share, got {other:?}"),
+        };
+        assert!(!hub(&server.hub).dispatch_shares.contains_key(&cop_ped));
+        assert!(hub(&server.hub).dispatch_shares.contains_key(&dispatch_ped));
+
+        let mut seq_b = 0u32;
+        let mut send_b = |pos: [f32; 3], flags: u16, seat: i8| {
+            seq_b += 1;
+            let mut h = hub(&server.hub);
+            let conn_id = h.peers[&ifol].conn.stable_id();
+            let mut st = PlayerState { seq: seq_b, pos, vehicle: police_car, seat, flags, ..Default::default() };
+            assert!(handle_object_datagram(&mut h, ifol, conn_id, cop_ped, &mut st, Instant::now()).is_some());
+        };
+        let mut seq_a = 0u32;
+        let mut send_a = |pos: [f32; 3], flags: u16, seat: i8| {
+            seq_a += 1;
+            let mut h = hub(&server.hub);
+            let conn_id = h.peers[&ifol].conn.stable_id();
+            let mut st = PlayerState { seq: seq_a, pos, vehicle: police_car, seat, flags, ..Default::default() };
+            assert!(handle_object_datagram(&mut h, ifol, conn_id, dispatch_ped, &mut st, Instant::now()).is_some());
+        };
+        let driving = crate::proto::flags::IN_VEHICLE | crate::proto::flags::DRIVER;
+        let seen_car = || hub(&server.hub).peers[&ifol].dispatch_seen_vehicles.contains_key(&police_car);
+
+        // 1. Dead ordinary-path ped does not record.
+        send_b(outside, driving | crate::proto::flags::DEAD, -1);
+        assert!(!seen_car(), "dead ordinary-path officer must not record vehicle");
+
+        // 2. Out-of-range ordinary-path ped (> RELEVANT) does not record.
+        send_b(far_out, driving, -1);
+        assert!(!seen_car(), "out-of-range ordinary-path officer must not record vehicle");
+
+        // 3. Path A passenger / calm / dead ped do not record either.
+        send_a(inside_vacated, crate::proto::flags::IN_VEHICLE, 0);
+        assert!(!seen_car(), "dispatch_shares passenger must not record vehicle");
+        hub(&server.hub).peers.get_mut(&ifol).unwrap().wanted_level = 0;
+        send_a(inside_vacated, driving, -1);
+        assert!(!seen_car(), "dispatch_shares officer while calm must not record vehicle");
+        hub(&server.hub).peers.get_mut(&ifol).unwrap().wanted_level = 3;
+        send_a(inside_vacated, driving | crate::proto::flags::DEAD, -1);
+        assert!(!seen_car(), "dead dispatch_shares officer must not record vehicle");
+
+        // 4. Alive, wanted, driving ordinary-path ped inside RELEVANT records,
+        //    and vacated car while still wanted is admitted.
+        send_b(outside, driving, -1);
+        assert!(seen_car());
+        assert!(matches!(
+            object_msg(
+                &server.hub,
+                ifol,
+                ClientMsg::Share { kind: ObjectKind::Vehicle, model: police_car, pos: inside_vacated, heading: 0.0, tag: PARKED_TAG | 1 },
+            ).1,
+            Some(ServerMsg::Object { object }) if object.model == police_car && object.owner == ifol
+        ));
+
+        // 5. Cleared on death (alive true -> false via PlayerState datagram).
+        let dead_state = PlayerState {
+            seq: 100,
+            pos: origin,
+            health: 0,
+            flags: crate::proto::flags::DEAD,
+            ..Default::default()
+        };
+        follower.send_state(dead_state);
+        until(|| !hub(&server.hub).peers[&ifol].alive);
+        assert!(!seen_car(), "death must clear dispatch_seen_vehicles");
+
+        // 6. Cleared on WantedChanged -> 0.
+        seed_peer(&mut hub(&server.hub));
+        send_b(outside, driving, -1);
+        assert!(seen_car());
+        follower.wanted_changed(0);
+        until(|| hub(&server.hub).peers[&ifol].wanted_level == 0);
+        assert!(!seen_car(), "WantedChanged(0) must clear dispatch_seen_vehicles");
+
+        // 7. Cleared on Busted.
+        seed_peer(&mut hub(&server.hub));
+        send_b(outside, driving, -1);
+        assert!(seen_car());
+        {
+            let mut h = hub(&server.hub);
+            let p = h.peers.get_mut(&ifol).unwrap();
+            p.busted_at = None;
+        }
+        follower.busted(origin, 3);
+        until(|| hub(&server.hub).peers[&ifol].wanted_level == 0);
+        assert!(!seen_car(), "Busted must clear dispatch_seen_vehicles");
+
+        // 8. Cleared on flush_pending_wanted -> 0.
+        seed_peer(&mut hub(&server.hub));
+        send_b(outside, driving, -1);
+        assert!(seen_car());
+        {
+            let mut h = hub(&server.hub);
+            h.peers.get_mut(&ifol).unwrap().pending_wanted_level = Some(0);
+            h.flush_pending_wanted();
+            assert_eq!(h.peers[&ifol].wanted_level, 0);
+        }
+        assert!(!seen_car(), "flush_pending_wanted(0) must clear dispatch_seen_vehicles");
+
+        // 9. Cleared on clamp_wanted_policy disabling wanted / max = 0.
+        seed_peer(&mut hub(&server.hub));
+        send_b(outside, driving, -1);
+        assert!(seen_car());
+        {
+            let mut h = hub(&server.hub);
+            let changed = h.peers.get_mut(&ifol).unwrap().clamp_wanted_policy(false, 5);
+            assert_eq!(changed, Some((0, 3)));
+        }
+        assert!(!seen_car(), "clamp_wanted_policy(false) must clear dispatch_seen_vehicles");
+        seed_peer(&mut hub(&server.hub));
+        send_b(outside, driving, -1);
+        assert!(seen_car());
+        {
+            let mut h = hub(&server.hub);
+            let changed = h.peers.get_mut(&ifol).unwrap().clamp_wanted_policy(true, 0);
+            assert_eq!(changed, Some((0, 3)));
+        }
+        assert!(!seen_car(), "clamp_wanted_policy(max=0) must clear dispatch_seen_vehicles");
 
         drop((leader, follower, server));
     }
