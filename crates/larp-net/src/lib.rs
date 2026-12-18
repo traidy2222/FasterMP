@@ -3245,6 +3245,117 @@ mod tests {
         }
     }
 
+    #[test]
+    fn ambient_shadow_observes_near_and_far_sharing_clients() {
+        let (_rt_near, near_server, near_addr) = serve();
+        let (_rt_far, far_server, far_addr) = serve();
+        let near_handle = near_server.handle();
+        let far_handle = far_server.handle();
+
+        // Near pair: 30 m apart inside cell (0, 0, 0). Connect A first so A has
+        // higher claim priority when both dwell past CLAIM_HOLDOFF.
+        let near_a = Client::connect(&near_addr, "shadow-near-a", Identity::generate().unwrap()).unwrap();
+        let _near_aid = wait_for(&near_a, |v| v.id.is_some()).id.unwrap();
+        let near_b = Client::connect(&near_addr, "shadow-near-b", Identity::generate().unwrap()).unwrap();
+        let near_b_session = wait_for(&near_b, |v| v.id.is_some() && v.street_session.is_some())
+            .street_session
+            .unwrap();
+
+        // Far pair: 1280 m apart (exact centres of cells (0,0,0) and (0,10,0)).
+        let far_a = Client::connect(&far_addr, "shadow-far-a", Identity::generate().unwrap()).unwrap();
+        let _far_aid = wait_for(&far_a, |v| v.id.is_some()).id.unwrap();
+        let far_b = Client::connect(&far_addr, "shadow-far-b", Identity::generate().unwrap()).unwrap();
+        let _far_bid = wait_for(&far_b, |v| v.id.is_some()).id.unwrap();
+
+        let alive_at = |seq, x| PlayerState {
+            seq,
+            health: 200,
+            pos: [x, 64.0, 0.0],
+            ..PlayerState::default()
+        };
+
+        // Birth during hold-off (before any cell is leased) counts as unheld.
+        near_a.send_state(alive_at(1, 64.0));
+        near_b.send_state(alive_at(1, 94.0));
+        far_a.send_state(alive_at(1, 64.0));
+        far_b.send_state(alive_at(1, 1344.0));
+        near_a.share(ObjectKind::Ped, 99, [65.0, 64.0, 0.0], 0.0, 1);
+        until(|| near_handle.ambient_shadow_snapshot().births_unheld == 1);
+        assert_eq!(near_handle.ambient_shadow_snapshot().cells_held, 0);
+
+        // Keep poses fresh until both servers pass the 3 s claim hold-off.
+        let deadline = Instant::now() + Duration::from_secs(12);
+        let mut seq = 1u32;
+        while Instant::now() < deadline {
+            seq += 1;
+            near_a.send_state(alive_at(seq, 64.0));
+            near_b.send_state(alive_at(seq, 94.0));
+            far_a.send_state(alive_at(seq, 64.0));
+            far_b.send_state(alive_at(seq, 1344.0));
+            if near_handle.ambient_shadow_snapshot().cells_held >= 13
+                && far_handle.ambient_shadow_snapshot().cells_held == 26
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        assert!(
+            near_handle.ambient_shadow_snapshot().cells_held >= 13,
+            "near cells_held={}",
+            near_handle.ambient_shadow_snapshot().cells_held
+        );
+        assert_eq!(far_handle.ambient_shadow_snapshot().cells_held, 26);
+
+        // Near pair (30 m apart): holder A shares a ped + parked car in cell (0,0,0),
+        // while non-holder B enrolls a street vehicle in the same cell (0,0,0).
+        near_a.share(ObjectKind::Ped, 100, [66.0, 64.0, 0.0], 0.0, 2);
+        near_a.share(ObjectKind::Vehicle, 101, [67.0, 64.0, 0.0], 0.0, PARKED_TAG | 1);
+        near_b.enroll_street(near_b_session, 1, 102, [94.0, 64.0, 0.0], 0.0);
+        until(|| {
+            let s = near_handle.ambient_shadow_snapshot();
+            s.births_holder == 2 && s.births_non_holder == 1 && s.multi_creator_cells == 1
+        });
+        let near_snap = near_handle.ambient_shadow_snapshot();
+        assert_eq!(near_snap.births_unheld, 1);
+        assert_eq!(near_snap.entities, 4);
+        assert!(near_snap.lease_changes >= 13);
+
+        // Removal feeds through as a death.
+        let ped_id = wait_for(&near_a, |v| {
+            v.objects.values().any(|o| o.kind == ObjectKind::Ped && o.model == 100)
+        })
+        .objects
+        .values()
+        .find(|o| o.kind == ObjectKind::Ped && o.model == 100)
+        .unwrap()
+        .id;
+        near_a.remove_object(ped_id);
+        until(|| near_handle.ambient_shadow_snapshot().deaths == 1);
+        assert_eq!(near_handle.ambient_shadow_snapshot().entities, 3);
+
+        // Disconnecting holder A triggers lease changes while dwelling B keeps coverage.
+        let changes_before_leave = near_handle.ambient_shadow_snapshot().lease_changes;
+        seq += 1;
+        near_b.send_state(alive_at(seq, 94.0));
+        near_a.close();
+        until(|| near_handle.ambient_shadow_snapshot().lease_changes > changes_before_leave);
+        assert!(near_handle.ambient_shadow_snapshot().cells_held > 0);
+
+        // Far pair (1280 m apart): each player holds their own cells -> zero conflicts.
+        far_a.share(ObjectKind::Ped, 200, [65.0, 64.0, 0.0], 0.0, 1);
+        far_a.share(ObjectKind::Vehicle, 201, [66.0, 64.0, 0.0], 0.0, PARKED_TAG | 1);
+        far_b.share(ObjectKind::Ped, 202, [1345.0, 64.0, 0.0], 0.0, 1);
+        far_b.share(ObjectKind::Vehicle, 203, [1346.0, 64.0, 0.0], 0.0, PARKED_TAG | 1);
+        until(|| far_handle.ambient_shadow_snapshot().births_holder == 4);
+        let far_snap = far_handle.ambient_shadow_snapshot();
+        assert_eq!(far_snap.births_holder, 4);
+        assert_eq!(far_snap.births_non_holder, 0);
+        assert_eq!(far_snap.births_unheld, 0);
+        assert_eq!(far_snap.multi_creator_cells, 0);
+        assert_eq!(far_snap.cells_held, 26);
+        assert_eq!(far_snap.entities, 4);
+    }
+
     /// A zone told to be quiet takes none of its games' street life: what
     /// was shared there goes, nobody there leads a population, and a new
     /// share of a ped or a parked car is refused. A player's own car is
