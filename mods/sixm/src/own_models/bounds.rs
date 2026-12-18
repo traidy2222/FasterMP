@@ -173,16 +173,23 @@ fn piece_at(at: usize) -> Option<super::collision::Piece> {
         .then(|| super::collision::thick(super::collision::Piece { low, high }))
 }
 
+/// At most this many part slots are looked at in one model's walk.
+const MOST_PROBES: usize = 4096;
+
 /// A stock model placed solid by a map file: collision pieces from drawable `d`'s own boxes. Its
 /// drawable carries no bound (see [`super::collision`]) and its triangles are gone once it has
 /// loaded, but each finest-level part's corner buffer keeps its box (+50/+60, in the model's own
-/// space): one piece per part, the same box once, the walk ending at [`MOST_PIECES`] pieces. The
-/// drawable's box (+30/+40) when no part has one. At most 64 models of 256 parts are looked at.
+/// space): one piece per part, the same box once. More boxes than [`MOST_PIECES`] are merged
+/// (neighbours into one box around them) until they fit, so every part stays covered. The
+/// drawable's own box (+30/+40) when no part has one, or when the walk runs past
+/// [`MOST_PROBES`] part slots before its end: one box around all of it, never parts left open.
 ///
 /// [`MOST_PIECES`]: super::collision::MOST_PIECES
 pub(super) fn stock_pieces(d: usize) -> Vec<super::collision::Piece> {
     use super::collision::MOST_PIECES;
     let mut out = Vec::new();
+    let mut probes = 0;
+    let mut whole = true;
     if let Some(list) = ptr(d + 0x50)
         && let (Some(models), Some(count)) = (ptr(list), get::<u16>(list + 8))
     {
@@ -190,22 +197,58 @@ pub(super) fn stock_pieces(d: usize) -> Vec<super::collision::Piece> {
             let Some(model) = ptr(models + 8 * i) else { continue };
             let (Some(n), Some(parts)) = (get::<u16>(model + 0x36), ptr(model + 8)) else { continue };
             for j in 0..usize::from(n).min(256) {
+                probes += 1;
+                if probes > MOST_PROBES {
+                    whole = false;
+                    break 'walk;
+                }
                 let Some(p) = ptr(parts + 8 * j).and_then(|p| ptr(p + 8)).and_then(|v| piece_at(v + 0x50)) else { continue };
                 if !out.contains(&p) {
                     out.push(p);
-                    if out.len() == MOST_PIECES {
-                        break 'walk;
-                    }
                 }
             }
         }
     }
-    if out.is_empty()
-        && let Some(p) = piece_at(d + 0x30)
-    {
-        out.push(p);
+    if out.is_empty() || !whole {
+        return piece_at(d + 0x30).into_iter().collect();
+    }
+    if out.len() > MOST_PIECES {
+        out = merged(out, MOST_PIECES);
     }
     out
+}
+
+/// `pieces` in at most `most` boxes, each around the pieces whose centres share a cell of a grid
+/// made coarser until they fit: every piece stays inside one.
+fn merged(pieces: Vec<super::collision::Piece>, most: usize) -> Vec<super::collision::Piece> {
+    use super::collision::Piece;
+    let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+    for p in &pieces {
+        for a in 0..3 {
+            lo[a] = lo[a].min(p.low[a]);
+            hi[a] = hi[a].max(p.high[a]);
+        }
+    }
+    let longest = (0..3).map(|a| hi[a] - lo[a]).fold(0f32, f32::max).max(1e-3);
+    let mut cell = longest / (most as f32).cbrt();
+    loop {
+        let mut cells: std::collections::BTreeMap<[i64; 3], Piece> = Default::default();
+        for p in &pieces {
+            let at = [0, 1, 2].map(|a| (((p.low[a] + p.high[a]) / 2. - lo[a]) / cell).floor() as i64);
+            cells.entry(at)
+                .and_modify(|c| {
+                    for a in 0..3 {
+                        c.low[a] = c.low[a].min(p.low[a]);
+                        c.high[a] = c.high[a].max(p.high[a]);
+                    }
+                })
+                .or_insert(*p);
+        }
+        if cells.len() <= most || cell > longest * 2. {
+            return cells.into_values().take(most.max(1)).collect();
+        }
+        cell *= 1.25;
+    }
 }
 
 /// What [`fit`] did for one model.
@@ -349,15 +392,27 @@ mod tests {
     }
 
     #[test]
-    fn stock_pieces_end_at_the_cap() {
+    fn stock_pieces_over_the_cap_are_merged_and_cover_every_part() {
         use super::super::collision::MOST_PIECES;
         let mut f = Fake(Vec::new());
-        let parts = |m: usize| (0..256).map(|j| ([m as f32, j as f32, 0.], [m as f32 + 0.5, j as f32 + 0.5, 1.])).collect::<Vec<_>>();
-        // Three models of 256 distinct boxes: the walk stops when the cap is full.
+        let parts = |m: usize| (0..256).map(|j| ([m as f32, j as f32 * 0.1, 0.], [m as f32 + 0.5, j as f32 * 0.1 + 0.05, 1.])).collect::<Vec<_>>();
+        // Three models of 256 distinct boxes: 768, merged to fit, none left open.
+        let all: Vec<_> = (0..3).flat_map(parts).collect();
         let d = f.drawable(None, &[parts(0), parts(1), parts(2)]);
         let p = stock_pieces(d);
-        assert_eq!(p.len(), MOST_PIECES);
-        assert_eq!(p[MOST_PIECES - 1].low, [1., (MOST_PIECES - 257) as f32, 0.]);
+        assert!(!p.is_empty() && p.len() <= MOST_PIECES, "{}", p.len());
+        for (lo, hi) in all {
+            assert!(p.iter().any(|q| (0..3).all(|a| q.low[a] <= lo[a] && q.high[a] >= hi[a])), "{lo:?} not covered");
+        }
+    }
+
+    #[test]
+    fn stock_pieces_past_the_probe_budget_take_the_whole_box() {
+        let mut f = Fake(Vec::new());
+        let model = (0..256).map(|j| ([0., j as f32, 0.], [0.5, j as f32 + 0.5, 1.])).collect::<Vec<_>>();
+        // 17 models of 256 slots: past MOST_PROBES before the end, so one box around it all.
+        let d = f.drawable(Some(([-1., -1., 0.], [9., 300., 2.])), &vec![model; 17]);
+        assert_eq!(stock_pieces(d).iter().map(|p| (p.low, p.high)).collect::<Vec<_>>(), [([-1., -1., 0.], [9., 300., 2.])]);
     }
 
     #[test]

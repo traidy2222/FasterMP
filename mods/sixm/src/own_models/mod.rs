@@ -707,15 +707,19 @@ pub(crate) fn fit_model(m: &larp_mod_api::Mod, key: u64) -> bool {
     false
 }
 
-/// A stock model a map file places solid gets collision from its own parts' boxes before its first
-/// object ([`bounds::stock_pieces`]): placed objects have none otherwise. A grown model got its
-/// own from its shape in [`fit_model`] (never call this for one: other boxes would replace its
-/// shape's), and one with collision of its own keeps it. Only the boxes the game already keeps are
-/// read (at most 64 models of 256 parts): nothing is sampled or built on the game's thread. Tried
-/// once per model a run; the outcome is logged once.
+/// A stock model a map file places solid gets collision from its own parts' boxes before each of
+/// its objects is made ([`bounds::stock_pieces`]): placed objects have none otherwise. A grown model
+/// got its own from its shape in [`fit_model`] (never call this for one: other boxes would replace
+/// its shape's), and one with collision of its own keeps it.
+///
+/// [`collision::install`] decides each time from what is on the model now (its bound, its
+/// archetype and our flags, under the native lock): done, put on again after a reload, retried
+/// after a failed maker, or refused. Only the boxes are kept here, per model: a stock model's own
+/// boxes don't change, and they are read once (a bounded walk; nothing is sampled or built on the
+/// game's thread). Each outcome is logged when it differs from the model's last one.
 pub(crate) fn solid_stock(m: &larp_mod_api::Mod, key: u64) {
-    // Each model's drawable once: a model streamed back in has a new one, looked at again.
-    static TRIED: Mutex<Vec<(u64, usize)>> = Mutex::new(Vec::new());
+    static BOXES: Mutex<Vec<(u64, Arc<Vec<collision::Piece>>)>> = Mutex::new(Vec::new());
+    static SAID: Mutex<Vec<(u64, String)>> = Mutex::new(Vec::new());
     if !collision::ON.load(Relaxed) {
         return;
     }
@@ -724,22 +728,35 @@ pub(crate) fn solid_stock(m: &larp_mod_api::Mod, key: u64) {
     if drawable == 0 {
         return;
     }
-    {
-        let mut tried = TRIED.lock().unwrap_or_else(|e| e.into_inner());
-        if tried.contains(&(key, drawable)) {
-            return;
+    let known = BOXES.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|b| b.0 == key).map(|b| b.1.clone());
+    let pieces = match known {
+        Some(p) => p,
+        None => {
+            // None found (parts not in yet): looked for again at its next object.
+            let p = Arc::new(bounds::stock_pieces(drawable));
+            if p.is_empty() {
+                return;
+            }
+            BOXES.lock().unwrap_or_else(|e| e.into_inner()).push((key, p.clone()));
+            p
         }
-        tried.retain(|t| t.0 != key);
-        tried.push((key, drawable));
-    }
-    let pieces = bounds::stock_pieces(drawable);
-    if pieces.is_empty() {
-        return;
-    }
-    match collision::install(base, key, info, drawable, &pieces) {
-        Ok(what) => m.log(&format!("models: {key:016x} collision from its stock boxes: {what}")),
-        Err("off" | "done") => {}
-        Err(why) => m.log(&format!("models: {key:016x} {why}")),
+    };
+    let said = match collision::install(base, key, info, drawable, &pieces) {
+        Ok(what) => format!("collision from its stock boxes: {what}"),
+        Err("off" | "done") => return,
+        Err(why) => why.to_string(),
+    };
+    let mut last = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    match last.iter_mut().find(|l| l.0 == key) {
+        Some(l) if l.1 == said => {}
+        Some(l) => {
+            l.1 = said.clone();
+            m.log(&format!("models: {key:016x} {said}"));
+        }
+        None => {
+            last.push((key, said.clone()));
+            m.log(&format!("models: {key:016x} {said}"));
+        }
     }
 }
 
