@@ -121,6 +121,7 @@ pub fn apply(m: &Mod) {
         return m.log("crashfix: another build of the title; no guards");
     };
     crate::car_count::probe_startup_pools(m, base, "crashfix_apply");
+    crate::car_count::apply_pool_raise(m, base);
     let mut entry = vec![
         0x49, 0xBC, 0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, // mov r12, 0FFFFFFFF00000000h
         0x48, 0x8B, 0x47, 0x10, // mov rax, [rdi+10h]
@@ -326,7 +327,7 @@ fn guard_part(at: usize, head: &[u8]) -> Vec<u8> {
 /// runs the replaced instructions itself: for whoever checks a function's
 /// first bytes before calling it. Compared with what is there and not with
 /// what this run put there, as the guard may be an earlier load's.
-fn leads_to(at: usize, stub: &[u8]) -> bool {
+pub(crate) fn leads_to(at: usize, stub: &[u8]) -> bool {
     let mut head = [0; 14];
     if !crate::pool::copy(at, &mut head) || head[..6] != jump(0)[..6] { return false; }
     let to = usize::from_le_bytes([head[6], head[7], head[8], head[9], head[10], head[11], head[12], head[13]]);
@@ -461,6 +462,102 @@ pub(crate) fn install_with(
         crate::crash_place::register_code(tag, mem as usize, stub.len());
     }
     "the guard is in".into()
+}
+
+/// Installs all sites or none. Every site is validated and every stub is
+/// allocated, flushed, and marked executable before any title byte is patched.
+/// If a patch fails before writing, previously patched sites are rolled back.
+pub(crate) fn install_batch(sites: &[(&str, usize, &[u8], usize, &[u8])]) -> Result<(), String> {
+    if sites.is_empty() {
+        return Ok(());
+    }
+    let mut originals = Vec::with_capacity(sites.len());
+    for &(what, at, expect, len, _) in sites {
+        if len < 14 || expect.len() > len {
+            return Err(format!("{what}: invalid patch length {len}"));
+        }
+        let now = code(at, len);
+        if now.is_empty() {
+            return Err(format!("{what}: code unreadable at 0x{at:x}"));
+        }
+        if now[..2] == [0xFF, 0x25] {
+            return Err(format!("{what}: already patched at 0x{at:x}"));
+        }
+        if now[..expect.len()] != *expect {
+            return Err(format!("{what}: bytes mismatch at 0x{at:x}"));
+        }
+        originals.push(now);
+    }
+
+    let mut stubs: Vec<(*mut u8, usize)> = Vec::with_capacity(sites.len());
+    let mut overs: Vec<Vec<u8>> = Vec::with_capacity(sites.len());
+    // SAFETY: allocates private RWX stub memory, copies stub bytes, flushes
+    // icache, and drops protection to RX before any jump points to it.
+    unsafe {
+        for &(what, _, _, len, stub) in sites {
+            let mem = VirtualAlloc(std::ptr::null(), stub.len(), COMMIT_RESERVE, EXECUTE_READWRITE);
+            if mem.is_null() {
+                for (m, _) in stubs {
+                    VirtualFree(m, 0, 0x8000);
+                }
+                return Err(format!("{what}: VirtualAlloc failed for stub"));
+            }
+            std::ptr::copy_nonoverlapping(stub.as_ptr(), mem, stub.len());
+            if FlushInstructionCache(-1, mem, stub.len()) == 0 {
+                VirtualFree(mem, 0, 0x8000);
+                for (m, _) in stubs {
+                    VirtualFree(m, 0, 0x8000);
+                }
+                return Err(format!("{what}: FlushInstructionCache failed"));
+            }
+            let mut old = 0;
+            if VirtualProtect(mem, stub.len(), 0x20, &mut old) == 0 {
+                VirtualFree(mem, 0, 0x8000);
+                for (m, _) in stubs {
+                    VirtualFree(m, 0, 0x8000);
+                }
+                return Err(format!("{what}: VirtualProtect RX failed"));
+            }
+            let mut over = vec![0x90u8; len];
+            over[..14].copy_from_slice(&jump(mem as usize));
+            stubs.push((mem, stub.len()));
+            overs.push(over);
+        }
+
+        let mut patched = 0usize;
+        for (idx, &(what, at, _, _, _)) in sites.iter().enumerate() {
+            match crate::code_patch::replace(at as *mut u8, &originals[idx], &overs[idx]) {
+                Ok(()) => {
+                    patched += 1;
+                }
+                Err(fault) => {
+                    if fault.written {
+                        patched += 1;
+                    }
+                    // Roll back every site that may have been written.
+                    let mut keep_stubs = vec![false; stubs.len()];
+                    for j in (0..patched).rev() {
+                        let (_, at_j, _, _, _) = sites[j];
+                        if crate::code_patch::replace(at_j as *mut u8, &overs[j], &originals[j]).is_err() {
+                            keep_stubs[j] = true;
+                        }
+                    }
+                    for (j, (mem, slen)) in stubs.into_iter().enumerate() {
+                        if keep_stubs[j] {
+                            crate::crash_place::register_code("guard_pool_raise", mem as usize, slen);
+                        } else {
+                            VirtualFree(mem, 0, 0x8000);
+                        }
+                    }
+                    return Err(format!("{what}: {}", fault.reason));
+                }
+            }
+        }
+        for (mem, slen) in stubs {
+            crate::crash_place::register_code("guard_pool_raise", mem as usize, slen);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
