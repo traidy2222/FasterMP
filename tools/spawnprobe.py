@@ -5,12 +5,13 @@
     python tools/spawnprobe.py <sixm-spawnprobe-*.txt>
 
 Prints tables per site, per thread id, per (population type, source tag) pair,
-per caller title offset, and per-site distance distributions from the first
-logged player position.
+per caller title offset, and per-site distance distributions from the
+nearest-in-time logged player position.
 """
 
 from __future__ import annotations
 
+import bisect
 import math
 import sys
 from collections import defaultdict
@@ -34,7 +35,7 @@ class Hit:
     tid: int
     caller: str
     via: str | None
-    ret: int
+    ret: int | None
     refused: bool
     model: str
     pop: str
@@ -108,14 +109,19 @@ def parse_lines(lines: Iterable[str]) -> ParsedLog:
                 parsed.bad_lines += 1
         elif kind == "hit":
             try:
+                ret_tok = fields.get("ret", "0")
+                ret_val = None if ret_tok == "?" else int(ret_tok)
+                ref_tok = fields.get("refused", "0")
+                if ref_tok not in ("0", "1", "?", "-"):
+                    raise ValueError(ref_tok)
                 hit = Hit(
                     tick_ms=tick_ms,
                     site=fields["site"],
                     tid=int(fields["tid"]),
                     caller=fields.get("caller", "ext"),
                     via=fields.get("via"),
-                    ret=int(fields.get("ret", "0")),
-                    refused=fields.get("refused", "0") == "1",
+                    ret=ret_val,
+                    refused=(ref_tok == "1"),
                     model=fields.get("model", "-"),
                     pop=fields.get("pop", "-"),
                     src=fields.get("src", "-"),
@@ -178,6 +184,25 @@ class Summary:
     dist2_by_site: dict[str, list[float]]
 
 
+def nearest_player_pos(
+    players: list[tuple[int, tuple[float, float, float]]],
+    player_ts: list[int],
+    tick_ms: int,
+) -> tuple[float, float, float] | None:
+    if not players:
+        return None
+    idx = bisect.bisect_left(player_ts, tick_ms)
+    if idx == 0:
+        return players[0][1]
+    if idx == len(players):
+        return players[-1][1]
+    before_ts, before_pos = players[idx - 1]
+    after_ts, after_pos = players[idx]
+    if tick_ms - before_ts <= after_ts - tick_ms:
+        return before_pos
+    return after_pos
+
+
 def summarise(parsed: ParsedLog) -> Summary:
     by_site: dict[str, Counts] = defaultdict(Counts)
     site_with_pos: dict[str, int] = defaultdict(int)
@@ -189,11 +214,10 @@ def summarise(parsed: ParsedLog) -> Summary:
     dist3_by_site: dict[str, list[float]] = defaultdict(list)
     dist2_by_site: dict[str, list[float]] = defaultdict(list)
 
-    first_player = parsed.players[0][1] if parsed.players else None
-    max_ms = 0
-    for ts, _ in parsed.players:
-        if ts > max_ms:
-            max_ms = ts
+    players_sorted = sorted(parsed.players, key=lambda p: p[0])
+    player_ts = [ts for ts, _ in players_sorted]
+    first_player = players_sorted[0][1] if players_sorted else None
+    max_ms = player_ts[-1] if player_ts else 0
 
     total_refused = 0
     for h in parsed.hits:
@@ -211,9 +235,10 @@ def summarise(parsed: ParsedLog) -> Summary:
         by_caller[(h.site, h.caller, h.via)].add(h.refused)
         if h.pos is not None:
             site_with_pos[h.site] += 1
-            if first_player is not None:
-                dist3_by_site[h.site].append(dist3(h.pos, first_player))
-                dist2_by_site[h.site].append(dist2(h.pos, first_player))
+            player_pos = nearest_player_pos(players_sorted, player_ts, h.tick_ms)
+            if player_pos is not None:
+                dist3_by_site[h.site].append(dist3(h.pos, player_pos))
+                dist2_by_site[h.site].append(dist2(h.pos, player_pos))
 
     for vals in dist3_by_site.values():
         vals.sort()
@@ -307,7 +332,7 @@ def format_summary(s: Summary) -> str:
             f"{_pct_str(c.refused, c.hits):>7s}"
         )
 
-    lines.append("\n== Distance from first logged player position (3D / 2D metres) ==")
+    lines.append("\n== Distance from nearest-in-time logged player position (3D / 2D metres) ==")
     if s.first_player is None:
         lines.append("  (no player position logged)")
     else:

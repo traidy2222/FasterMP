@@ -57,7 +57,8 @@ class SpawnProbeSummaryTests(unittest.TestCase):
         self.assertEqual(s.by_pop_src[("veh_create", "7", "0x6")], sp.Counts(hits=1, refused=0))
         self.assertEqual(s.by_caller[("veh_create", "0x310bb08", "0x792138")], sp.Counts(hits=2, refused=1))
 
-        # Distances from first player position (100, 200, 10):
+        # All hits (t=600, 700, 800, 900) are closer in time to the t=500 player sample (100, 200, 10)
+        # than to the t=1500 sample (150, 200, 10):
         # (103, 204, 10) -> 5.0m; (130, 240, 10) -> 50.0m; (200, 200, 10) -> 100.0m
         self.assertEqual(s.dist3_by_site["veh_create"], [5.0, 50.0, 100.0])
         self.assertEqual(s.dist3_by_site["car_gen"], [500.0])
@@ -85,6 +86,33 @@ class SpawnProbeSummaryTests(unittest.TestCase):
         self.assertIsNone(s.first_player)
         report = sp.format_summary(s)
         self.assertIn("(no player position logged)", report)
+
+    def test_nearest_in_time_player_sample_is_used_when_player_moves(self) -> None:
+        raw = [
+            "0 start unix_s=1 build=195 main_tid=1 v=2",
+            "1000 player pos=0.00,0.00,0.00",
+            "3000 player pos=1000.00,0.00,0.00",
+            "5000 player pos=2000.00,0.00,0.00",
+            # Before first sample (t=200 -> uses t=1000 at x=0): dist = 10m
+            "200 hit site=veh_create tid=1 caller=0x1 ret=1 refused=0 model=0x1 pop=5 src=0x9 tag=- pos=10.00,0.00,0.00",
+            # Closer to t=1000 than t=3000 (t=1800 -> uses t=1000 at x=0): dist = 20m
+            "1800 hit site=veh_create tid=1 caller=0x1 ret=2 refused=0 model=0x1 pop=5 src=0x9 tag=- pos=20.00,0.00,0.00",
+            # Exact midpoint between t=1000 and t=3000 (t=2000 -> ties to earlier t=1000 at x=0): dist = 30m
+            "2000 hit site=veh_create tid=1 caller=0x1 ret=3 refused=0 model=0x1 pop=5 src=0x9 tag=- pos=30.00,0.00,0.00",
+            # Closer to t=3000 (t=2500 -> uses t=3000 at x=1000): dist = 40m (NOT 1040m!)
+            "2500 hit site=veh_create tid=1 caller=0x1 ret=4 refused=0 model=0x1 pop=5 src=0x9 tag=- pos=1040.00,0.00,0.00",
+            # After last sample (t=6500 -> uses t=5000 at x=2000): dist = 50m
+            "6500 hit site=veh_create tid=1 caller=0x1 ret=5 refused=0 model=0x1 pop=5 src=0x9 tag=- pos=2050.00,0.00,0.00",
+            # Tail-jump site with ret=? refused=? parses cleanly without error or refusal
+            "3100 hit site=ambient_ped tid=1 caller=0x2 ret=? refused=? model=0x2 pop=- src=- tag=0x3 pos=1006.00,8.00,0.00",
+        ]
+        parsed = sp.parse_lines(raw)
+        self.assertEqual(parsed.bad_lines, 0)
+        s = sp.summarise(parsed)
+        self.assertEqual(s.dist3_by_site["veh_create"], [10.0, 20.0, 30.0, 40.0, 50.0])
+        self.assertEqual(s.dist3_by_site["ambient_ped"], [10.0])
+        self.assertEqual(s.by_site["ambient_ped"], sp.Counts(hits=1, refused=0))
+        self.assertEqual(s.total_refused, 0)
 
     def test_parse_pos_rejects_nan_and_bad_values(self) -> None:
         self.assertIsNone(sp.parse_pos("-"))

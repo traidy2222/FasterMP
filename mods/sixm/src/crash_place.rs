@@ -71,12 +71,34 @@ const NAMES: &[(&str, &str)] = &[
 
 type Module = (&'static str, usize, usize);
 /// Only process-lifetime executable bytes, not data or page padding.
-/// Populated before watch(), never locked or allocated in the filter.
+/// Never locked or allocated in the exception filter (the filter only reads
+/// `MODULES` atomically).
 static CODE: Mutex<Vec<Module>> = Mutex::new(Vec::new());
+/// Serializes updates to `MODULES` so late `register_code` calls and `look`
+/// cannot overwrite each other. Never locked in the exception filter.
+static MODULES_UPDATE: Mutex<()> = Mutex::new(());
 
 pub(super) fn register_code(tag: &'static str, start: usize, len: usize) {
-    if let Some(end) = start.checked_add(len).filter(|&end| end > start) {
-        CODE.lock().unwrap_or_else(PoisonError::into_inner).push((tag, start, end));
+    let Some(end) = start.checked_add(len).filter(|&end| end > start) else { return };
+    let entry = (tag, start, end);
+    let _guard = MODULES_UPDATE.lock().unwrap_or_else(PoisonError::into_inner);
+    {
+        let mut code = CODE.lock().unwrap_or_else(PoisonError::into_inner);
+        if !code.contains(&entry) {
+            code.push(entry);
+        }
+    }
+    // If `MODULES` is already published (e.g. a diagnostic hook enabled after
+    // `start()`/`joined()`), publish a fresh snapshot that includes this span
+    // immediately. The previous list stays leaked as in `look()`.
+    if !MODULES.load(Ordering::Acquire).is_null() {
+        let current = known_modules();
+        if !current.contains(&entry) {
+            let mut next = Vec::with_capacity(current.len() + 1);
+            next.push(entry);
+            next.extend_from_slice(current);
+            MODULES.store(Box::into_raw(Box::new(next)), Ordering::Release);
+        }
     }
 }
 
@@ -225,6 +247,7 @@ fn modules(title: Option<usize>) -> (Vec<Module>, bool) {
 }
 
 fn look(title: Option<usize>) {
+    let _guard = MODULES_UPDATE.lock().unwrap_or_else(PoisonError::into_inner);
     let (found, listed) = modules(title);
     // A look that failed takes no names away.
     if !listed && !known_modules().is_empty() { return; }
@@ -495,6 +518,14 @@ mod tests {
         assert_eq!(place(ntdll + 0x1234), ("ntdll", 0x1234));
         assert_eq!(place(0x18), ("null", 0x18));
         assert_eq!(place(0x7FFF_FFFF_0000), ("nowhere", 0));
+    }
+
+    #[test]
+    fn late_registered_code_is_visible_immediately() {
+        look(None);
+        let fake_stub = 0x5555_0000usize;
+        register_code("spawn_probe", fake_stub, 0x1200);
+        assert_eq!(place((fake_stub + 0x42) as u64), ("spawn_probe", 0x42));
     }
 
     #[test]
