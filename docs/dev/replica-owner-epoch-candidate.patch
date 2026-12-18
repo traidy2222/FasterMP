@@ -1,0 +1,75 @@
+diff --git a/crates/larp-net/src/client.rs b/crates/larp-net/src/client.rs
+index 549f8bfd..dc3fec03 100644
+--- a/crates/larp-net/src/client.rs
++++ b/crates/larp-net/src/client.rs
+@@ -392,7 +392,7 @@ impl View {
+     }
+ 
+     /// An object update: a new owner has its own pose sequence, and a new
+-    /// ownership period its own radio sequence.
++    /// ownership period its own radio sequence and light confirmation.
+     fn heard_object_owner(&mut self, id: u32, owner: u32, epoch: u32) {
+         if Some(owner) != self.id || epoch != 1 {
+             self.patrol_returns.retain(|&ped, car| ped != id && *car != id);
+@@ -401,10 +401,9 @@ impl View {
+         if (o.owner,o.owner_epoch) != (owner,epoch) {
+             self.object_poses.remove(&id);
+             self.pose_windows.remove(&(true,id));
+-        }
+-        if (o.owner, o.owner_epoch) != (owner, epoch) {
+             self.object_radios.remove(&id);
+             self.forget_parked_patrol(id);
++            self.owner_changed(id, Instant::now());
+         }
+     }
+ 
+@@ -1760,10 +1759,6 @@ async fn run(
+                     let mut v=lock(&view);
+                     let old=v.objects.get(&object.id).map(|o|(o.owner,o.tag));
+                     v.heard_object_owner(object.id, object.owner, object.owner_epoch);
+-                    // The old owner's lights are not the new owner's.
+-                    if old.is_some_and(|(owner, _)| owner != object.owner) {
+-                        v.owner_changed(object.id, Instant::now());
+-                    }
+                     object.tag=ped_tag::observed_tag(object.kind==ObjectKind::Ped,old,object.owner,object.tag);
+                     v.objects.insert(object.id,object.clone());
+                     drop(v);
+@@ -1927,6 +1922,38 @@ pub const HANDOFF_LIGHTS_QUIET: Duration = Duration::from_millis(500);
+ mod order_tests {
+     use super::*;
+ 
++    #[test]
++    fn a_new_period_of_the_same_owner_resets_lights_but_a_repeat_keeps_them() {
++        use crate::proto::VehicleLights;
++        let id = 9;
++        let mut v = View::default();
++        v.objects.insert(id, NetObject { auto_place: false, id, owner: 2, kind: ObjectKind::Vehicle,
++            model: 3, pos: [0.; 3], heading: 0., tag: 0, parked_source: None, street: None,
++            paint_epoch: None, paint: None, owner_epoch: 0, looks: None });
++        let lit = Some(VehicleLights { flags: 1, siren: 2 });
++        v.heard_motion(id, PlayerState { seq: 10, lights: lit, ..Default::default() }, true);
++
++        // A repeated record is not a handoff and must not restart the quiet window.
++        v.heard_object_owner(id, 2, 0);
++        assert_eq!(v.object_states[&id].0.lights, lit);
++        assert!(!v.object_handoff.contains_key(&id));
++
++        // The intermediate owner record may be absent from this observer's view.
++        v.heard_object_owner(id, 2, 2);
++        assert_eq!(v.object_states[&id].0.lights, None);
++        assert!(v.object_history[&id].iter().all(|(s, _)| s.lights.is_none()));
++        assert!(v.object_handoff.contains_key(&id));
++        assert_eq!(v.object_lights_unconfirmed.get(&id), Some(&None));
++        v.objects.get_mut(&id).unwrap().owner_epoch = 2;
++        let handoff = v.object_handoff[&id];
++
++        // A reordered legacy motion sample cannot immediately restore the old lights.
++        v.heard_motion(id, PlayerState { seq: 11, lights: lit, ..Default::default() }, true);
++        assert_eq!(v.object_states[&id].0.lights, None);
++        v.heard_object_owner(id, 2, 2);
++        assert_eq!(v.object_handoff[&id], handoff);
++    }
++
+     #[test]
+     fn membership_bounds_samples_and_a_rejoin_resets_pose_order() {
+         let mut v = View::default();

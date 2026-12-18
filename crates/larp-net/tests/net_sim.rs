@@ -76,6 +76,7 @@ fn shared_drive_on_a_bad_link() {
     let car = *rider.view().objects.keys().next().unwrap();
     let origin = Instant::now();
     let mut samples = 0;
+    let mut unique_samples = 0;
     let mut age = 0;
     let mut err = 0.0_f32;
     let mut jumps = std::collections::BTreeMap::<u32, f32>::new();
@@ -98,6 +99,9 @@ fn shared_drive_on_a_bad_link() {
         if let Some((s, _)) = rider.view().object_states.get(&car) {
             if s.seq > 0 {
                 samples += 1;
+                if previous.is_none_or(|(prev_seq, _)| s.seq > prev_seq) {
+                    unique_samples += 1;
+                }
                 age = age.max(ms.saturating_sub(s.time));
                 err = err.max((x - s.pos[0]).abs());
                 if let Some((prev_seq, prev_x)) = previous {
@@ -113,13 +117,13 @@ fn shared_drive_on_a_bad_link() {
     }
     let jump = jumps.values().copied().fold(0f32, f32::max);
     println!(
-        "case samples max_age_ms max_raw_error_m peak_step_m/sec_bucket up/down UDP bytes per peer\nroad {samples} {age} {err:.1} {jump:.1} {:?} {:?}",
+        "case samples unique_samples max_age_ms max_raw_error_m peak_step_m/sec_bucket up/down UDP bytes per peer\nroad {samples} {unique_samples} {age} {err:.1} {jump:.1} {:?} {:?}",
         da.bytes(),
         db.bytes()
     );
     assert!(
-        samples >= 30 && age < 1800 && err < 65. && jump < 60.,
-        "stalled replication: {samples}/{age}/{err}/{jump}"
+        samples >= 30 && unique_samples >= 20 && age < 1800 && err < 65. && jump < 60.,
+        "stalled replication: {samples}/{unique_samples}/{age}/{err}/{jump}"
     );
     assert_eq!(seen_seats, [true, true]);
     // Go outside ordinary interest while seated: the cabin is still relevant.
@@ -138,6 +142,27 @@ fn shared_drive_on_a_bad_link() {
     });
     let (late, late_link) = join(&host, 3, &key(), p);
     eventually("late join sees one car", || late.view().objects.len() == 1);
+    let expected_owner = driver
+        .view()
+        .objects
+        .get(&car)
+        .map(|o| (o.owner, o.owner_epoch));
+    assert_eq!(expected_owner, Some((did, 0)));
+    assert_eq!(
+        rider
+            .view()
+            .objects
+            .get(&car)
+            .map(|o| (o.owner, o.owner_epoch)),
+        expected_owner
+    );
+    assert_eq!(
+        late.view()
+            .objects
+            .get(&car)
+            .map(|o| (o.owner, o.owner_epoch)),
+        expected_owner
+    );
     assert_eq!(late.view().objects[&car].owner, did);
     driver.close();
     eventually("owner leaving hands car to another peer", || {
@@ -187,7 +212,12 @@ fn shared_drive_on_a_bad_link() {
 fn a_stopping_server_says_goodbye() {
     let rt = runtime();
     let mut server = start(&rt);
-    let client = Client::connect(&server.addr.to_string(), "stays", Identity::generate().unwrap()).unwrap();
+    let client = Client::connect(
+        &server.addr.to_string(),
+        "stays",
+        Identity::generate().unwrap(),
+    )
+    .unwrap();
     eventually("joined", || client.joined());
     client.events();
     let at = Instant::now();
@@ -222,26 +252,48 @@ fn a_non_finite_object_position_never_blocks_new_joins() {
     eventually("attacker joined", || attacker.joined());
     let id = attacker.view().id.unwrap();
     // A place is needed before an object can be shared.
-    attacker.send_state(PlayerState { seq: 1, time: 1, ..Default::default() });
+    attacker.send_state(PlayerState {
+        seq: 1,
+        time: 1,
+        ..Default::default()
+    });
     attacker.spawn_object(ObjectKind::Vehicle, 99, [0.; 3], 0.);
-    eventually("owner sees its car", || attacker.view().objects.values().any(|o| o.owner == id));
-    let car = *attacker.view().objects.iter().find(|(_, o)| o.owner == id).unwrap().0;
+    eventually("owner sees its car", || {
+        attacker.view().objects.values().any(|o| o.owner == id)
+    });
+    let car = *attacker
+        .view()
+        .objects
+        .iter()
+        .find(|(_, o)| o.owner == id)
+        .unwrap()
+        .0;
     // Push a poisoned object state a few times.
     for seq in 1..=4 {
         attacker.send_object_state(
             car,
-            PlayerState { seq, time: seq, pos: [f32::NAN, 0., 0.], vehicle: 99, ..Default::default() },
+            PlayerState {
+                seq,
+                time: seq,
+                pos: [f32::NAN, 0., 0.],
+                vehicle: 99,
+                ..Default::default()
+            },
         );
         thread::sleep(Duration::from_millis(40));
     }
     // The server kept the object's last finite position, not the NaN.
     assert!(
-        host.objects().iter().all(|o| o.pos.iter().all(|v| v.is_finite()) && o.heading.is_finite()),
+        host.objects()
+            .iter()
+            .all(|o| o.pos.iter().all(|v| v.is_finite()) && o.heading.is_finite()),
         "a non-finite object position was stored",
     );
     // A newcomer still receives a decodable Welcome and joins.
     let (late, _rl) = join(&host, 2, &key(), Profile::WAN);
-    eventually("newcomer joins despite the poisoned object", || late.joined() && late.view().id.is_some());
+    eventually("newcomer joins despite the poisoned object", || {
+        late.joined() && late.view().id.is_some()
+    });
     drop((attacker, late));
     host.task.abort();
 }
