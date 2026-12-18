@@ -6,7 +6,31 @@ use std::{
     process::{Command, Stdio},
 };
 
+/// A folder of this test's own: made new (never one that was there
+/// before), and only then removed when done.
 struct Temp(PathBuf);
+impl Temp {
+    fn new(name: &str) -> Temp {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos());
+        loop {
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "sixm-refused-{name}-{}-{nanos}-{n}",
+                std::process::id()
+            ));
+            // `create_dir` fails if it exists: whatever is there isn't ours.
+            match fs::create_dir(&path) {
+                Ok(()) => return Temp(path),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("{}: {e}", path.display()),
+            }
+        }
+    }
+}
 impl Drop for Temp {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
@@ -14,9 +38,7 @@ impl Drop for Temp {
 }
 
 fn refused(name: &str, toml: &str) {
-    let dir =
-        Temp(std::env::temp_dir().join(format!("sixm-refused-{name}-{}", std::process::id())));
-    fs::create_dir_all(&dir.0).unwrap();
+    let dir = Temp::new(name);
     fs::write(dir.0.join("bad.toml"), toml).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_sixm-server"))
         .args(["--config", "bad.toml"])
