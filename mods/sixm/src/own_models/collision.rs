@@ -302,8 +302,12 @@ pub(super) fn install(base: usize, key: u64, info: usize, drawable: usize, piece
         return Err("not this game build: no collision");
     }
     let slot = drawable + 0xC8;
-    if !(super::hook::writable(slot, 8) && super::hook::writable(info + 8, 8) && super::hook::writable(base + NATIVE_LOCK, 0x20)) {
+    if !(super::hook::writable(slot, 8) && super::hook::writable(info + 8, 8)) {
         return Err("model not writable: no collision");
+    }
+    // The lock is the image's own data (not heap memory): there to be read.
+    if !crate::pool::readable(base + NATIVE_LOCK, 0x20) {
+        return Err("not this game build: no collision");
     }
     let comp = composite(base, pieces).ok_or("no memory for its collision")?.as_ptr() as usize;
     // SAFETY: every function was checked against its bytes for this build; the drawable, the

@@ -377,7 +377,7 @@ struct Big {
 pub(super) fn triangles_of(p: &Part) -> Vec<[[f32; 3]; 3]> {
     p.triangles
         .iter()
-        .filter_map(|t| Some(t.map(|i| p.corners.get(i as usize).map(|c| c.position)).into_iter().collect::<Option<Vec<_>>>()?.try_into().ok()?))
+        .filter_map(|t| t.map(|i| p.corners.get(i as usize).map(|c| c.position)).into_iter().collect::<Option<Vec<_>>>()?.try_into().ok())
         .collect()
 }
 
