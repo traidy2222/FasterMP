@@ -104,8 +104,65 @@ fn kept(slot: &OnceLock<usize>, look: impl FnOnce() -> Option<usize>) -> Option<
     slot.get().copied().or_else(|| look().map(|found| *slot.get_or_init(|| found)))
 }
 
+/// This build's `TimeDateStamp` and `SizeOfImage`.
+const STAMP: u32 = 0x6AF7_83D4;
+const IMAGE_SIZE: u32 = 0x0B06_D000;
+
+/// Why the last image that was this build was not taken, for the log.
+static REFUSED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
 fn is_title(base: usize) -> bool {
-    [LOCK, UNLOCK, GUID_OF].iter().all(|(rva, code)| holds(base + rva, code))
+    let entries = [("lock", LOCK), ("unlock", UNLOCK), ("guid", GUID_OF)];
+    if entries.iter().all(|(_, (rva, code))| holds(base + rva, code)) {
+        return true;
+    }
+    if !this_build(base) {
+        return false;
+    }
+    // This build, with an entry another mod has jumped away from (seen on
+    // three players' runners, builds 192-195: every pool read, and so every
+    // other player and shared car, was lost). The jump goes on to the
+    // title's own code, so calling the entry still does what it did.
+    let mut why = Vec::new();
+    for (name, (rva, code)) in entries {
+        let mut there = [0; 14];
+        if !copy(base + rva, &mut there) {
+            why.push(format!("{name} unreadable"));
+        } else if there[..8] != code {
+            why.push(format!("{name} {} ({:02x?})", if jumps(&there) { "detoured" } else { "differs" }, &there[..8]));
+        }
+    }
+    let taken = why.iter().all(|w| w.contains("detoured"));
+    *REFUSED.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some(format!("{}: {}", if taken { "taken" } else { "refused" }, why.join(", ")));
+    taken
+}
+
+/// Whether the image at `base` says it is this build.
+fn this_build(base: usize) -> bool {
+    let mut dos = [0; 0x40];
+    if !copy(base, &mut dos) || dos[..2] != *b"MZ" {
+        return false;
+    }
+    let pe = base + u32::from_le_bytes(dos[0x3C..0x40].try_into().unwrap()) as usize;
+    let mut nt = [0; 0x54];
+    copy(pe, &mut nt) && nt[..4] == *b"PE\0\0"
+        && u32::from_le_bytes(nt[8..12].try_into().unwrap()) == STAMP
+        && u32::from_le_bytes(nt[0x50..0x54].try_into().unwrap()) == IMAGE_SIZE
+}
+
+/// Whether `code` starts with a jump a detour writes: `jmp rel32`,
+/// `jmp [rip+x]`, or `mov rax|r11, imm64; jmp rax|r11`.
+fn jumps(code: &[u8; 14]) -> bool {
+    matches!(code, [0xE9, ..] | [0xFF, 0x25, ..])
+        || (code[..2] == [0x48, 0xB8] && code[10..12] == [0xFF, 0xE0])
+        || (code[..2] == [0x49, 0xBB] && code[10..13] == [0x41, 0xFF, 0xE3])
+}
+
+/// Why this build's image was taken although its entries were changed, or
+/// refused: for the log line of a mod that found no title.
+pub(crate) fn title_note() -> Option<String> {
+    REFUSED.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 /// The title under the name larp and its forks give it.
@@ -648,4 +705,23 @@ mod search_stop {
         assert_eq!(super::find_title_until(&AtomicBool::new(true)), None);
         assert!(started.elapsed() < std::time::Duration::from_millis(50));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_detour_is_told_from_other_code() {
+    let mut j = [0u8; 14];
+    j[0] = 0xE9;
+    assert!(jumps(&j));
+    j[..2].copy_from_slice(&[0xFF, 0x25]);
+    assert!(jumps(&j));
+    let mut abs = [0x48, 0xB8, 1, 2, 3, 4, 5, 6, 7, 8, 0xFF, 0xE0, 0, 0];
+    assert!(jumps(&abs));
+    abs[11] = 0xE1;
+    assert!(!jumps(&abs));
+    let r11 = [0x49, 0xBB, 1, 2, 3, 4, 5, 6, 7, 8, 0x41, 0xFF, 0xE3, 0];
+    assert!(jumps(&r11));
+    let mut lock = [0u8; 14];
+    lock[..8].copy_from_slice(&LOCK.1);
+    assert!(!jumps(&lock));
 }

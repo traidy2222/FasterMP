@@ -117,8 +117,14 @@ pub fn apply(m: &Mod) {
     // Whatever its loader calls the image: each guard goes only over the
     // exact bytes it expects.
     let Some(base) = crate::pool::title_if_there() else {
-        return m.log("crashfix: another build of the title; no guards");
+        return m.log(&match crate::pool::title_note() {
+            Some(note) => format!("crashfix: no guards; this build's image {note}"),
+            None => "crashfix: another build of the title; no guards".to_owned(),
+        });
     };
+    if let Some(note) = crate::pool::title_note() {
+        m.log(&format!("crashfix: this build's image {note}"));
+    }
     let mut entry = vec![
         0x49, 0xBC, 0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, // mov r12, 0FFFFFFFF00000000h
         0x48, 0x8B, 0x47, 0x10, // mov rax, [rdi+10h]
