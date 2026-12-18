@@ -90,7 +90,7 @@ pub(super) struct Grown {
     block: Vec<u8>,
     /// What the title is handed instead of its own `init`: our bytes and their length, no memory.
     init: [u64; 6],
-    half: Half,
+    pub(super) half: Half,
     /// A corner half's shape box, part space: written into the corner buffer's own box before
     /// the title makes it, as the title takes it then ([`super::bounds`]).
     shape: Option<([f32; 3], [f32; 3])>,
@@ -106,6 +106,10 @@ pub(super) enum Half {
     /// Puts the part's counts in the table, over the grown corners `corners` ([`Grown::id`]) of
     /// `corner_len` bytes only, made last on the same thread.
     Triangles { stock: [u32; 3], new: [u32; 3], corners: usize, corner_len: usize },
+    /// A stock-sized block of ours (every face a point), copied in place of the stock one: no
+    /// table is touched, the counts stay stock. For triangles that can't go in over our corners
+    /// when the stock block can't be written either.
+    Blank,
 }
 
 impl Grown {
@@ -728,6 +732,7 @@ fn grow_inner(buffer: usize, stride: usize, g: &Grown) -> usize {
                 super::bounds::grow_box(buffer + 0x50, low, high);
             }
         }
+        Half::Blank => LAST.with(|c| c.set([0; 4])),
         Half::Triangles { stock, new, corners, corner_len } => {
             let [id, v, table, planes] = LAST.with(std::cell::Cell::get);
             if id != corners || !crate::pool::readable(v, 16) || read_table(table, planes).is_none_or(|t| t != Table::of(stock) && t != Table::of(new)) {

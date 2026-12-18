@@ -370,6 +370,8 @@ struct Big {
     /// The stock triangle half with every face a point: for the one load whose grown corners
     /// went in and whose triangles then couldn't.
     collapsed: std::sync::OnceLock<Option<Vec<u8>>>,
+    /// The same, handed out of place where the stock block can't be written.
+    collapsed_out: std::sync::OnceLock<Option<Grown>>,
 }
 /// Swaps that need no capture: a block of a listed length is hashed, and on a match our shape is
 /// fitted into a copy of it there and then. The corner half comes first and gives the triangle
@@ -555,11 +557,14 @@ impl Find for Lazy {
                         return Found::No;
                     }
                     self.failed[h.pair].store(true, Relaxed);
-                    let none = big.collapsed.get_or_init(|| points_only(b));
-                    match none {
-                        Some(none) if writable => Found::Write(none),
-                        _ => Found::No,
+                    if writable {
+                        return big.collapsed.get_or_init(|| points_only(b)).as_ref().map_or(Found::No, |n| Found::Write(n));
                     }
+                    // Not writable: the title copies a blanked block of ours instead of its own.
+                    big.collapsed_out
+                        .get_or_init(|| points_only(b).map(|n| Grown::new(n, GrownHalf::Blank)))
+                        .as_ref()
+                        .map_or(Found::No, Found::Grow)
                 }
             };
         }

@@ -658,6 +658,24 @@ mod tests {
         let (k, t) = header(&none, 142).unwrap();
         assert!((0..t).all(|r| word(&none, 12 + 16 * k + 4 * r).unwrap() & 0x1F_FFFF == 0));
         assert!(!matches!(lazy.find(&sc, true, &stock), Found::Grow(_)), "the pair is stock from then on");
+        // The same where the stock triangle block can't be written: a blanked block of ours goes
+        // in out of place, its counts left stock.
+        let mut ro = Lazy::default();
+        ro.add(&p, s).unwrap();
+        let id = match ro.find(&sc, true, &stock) {
+            Found::Grow(g) => g.id(),
+            _ => panic!("corners grown"),
+        };
+        let other = fake(Some(Table::of([5, 5, 142])));
+        other.1.store(id, std::sync::atomic::Ordering::Relaxed);
+        match ro.find(&st, false, &other) {
+            Found::Grow(g) => {
+                assert!(matches!(g.half, crate::own_models::hook::Half::Blank));
+                assert_eq!(g.bytes(), &none[..], "the same blanked faces, out of place");
+            }
+            _ => panic!("blanked out of place"),
+        }
+        assert!(!matches!(ro.find(&sc, true, &stock), Found::Grow(_)), "that pair is stock from then on");
         // No table to put counts in: fitted in place as before (here too big: collapsed).
         let mut fresh = Lazy::default();
         fresh.add(&p, s).unwrap();
