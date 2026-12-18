@@ -159,14 +159,14 @@ test("goodbye and renewal in either order; old copies learn of a goodbye", async
     await two.all();
     const time = Math.floor(at.ms / 1000) + 1;
     if (removeFirst) await one.remove("a", { beatTime: time });
-    at.ms += 65000;
+    at.ms += SYNC_EVERY_MS + 5000;
     await beat(two, "a");
     await two.all();
     if (!removeFirst) await one.remove("a", { beatTime: time });
     assert.deepEqual(await names(make(db)), ["a"]);
     at.ms += GOODBYE_EVERY_MS;
     await one.remove("a", { beatTime: Math.floor(at.ms / 1000) + 1 });
-    at.ms += 65000;
+    at.ms += SYNC_EVERY_MS + 5000;
     assert.deepEqual(await names(two), []);
     at.ms += 600000;
     await two.all();
@@ -182,9 +182,9 @@ test("a stale copy cannot restore a listing or clean up a newer version", async 
   assert.deepEqual(await names(one), []);
   at.ms += 2000;
   await beat(one, "a");
-  at.ms += 65000;
+  at.ms += SYNC_EVERY_MS + 5000;
   await one.all();
-  at.ms += 120000;
+  at.ms += SYNC_EVERY_MS + 1000;
   await beat(two, "a");
   await two.all();
   assert.deepEqual(await names(one), ["a"]);
@@ -206,7 +206,7 @@ test("an update arriving during a copy survives its reply", async () => {
   const instance = make(db);
   await Promise.all([instance.all(), beat(instance, "a")]);
   assert.deepEqual(await names(instance), ["a"]);
-  at.ms += 61000;
+  at.ms += SYNC_EVERY_MS + 1000;
   await instance.all();
   assert.deepEqual(await names(make(db)), ["a"]);
 });
@@ -299,4 +299,27 @@ test("full goodbye allowance leaves every live slot available across instances",
   assert.equal(JSON.parse(db.hash.get("a")).gone, true);
   assert.equal(db.hash.size, 2001);
   assert.deepEqual(await names(two), ["b"]);
+});
+
+test("a server beating every 90 s to changing copies never drops off another copy", async () => {
+  const { KEEP_FOR } = await import("../lib/listing.js");
+  const db = database();
+  const copies = [make(db), make(db), make(db)];
+  const reader = make(db);
+  const keep = (store, key) => {
+    const time = Math.floor(at.ms / 1000);
+    return store.put(key, { key, time, seen: time, players: [] }, KEEP_FOR, { ownerIp: "192.0.2.9", beatTime: time, nowSec: time });
+  };
+  await keep(copies[0], "steady");
+  await copies[0].all();
+  let seenOnce = false;
+  for (let s = 0; s < 1800; s += 10) {
+    at.ms += 10_000;
+    if (s % 90 === 0) await keep(copies[(s / 90) % 3], "steady");
+    for (const c of copies) await c.all();
+    const shown = (await names(reader)).includes("steady");
+    if (shown) seenOnce = true;
+    if (seenOnce) assert.ok(shown, `dropped at ${s} s`);
+  }
+  assert.ok(seenOnce);
 });

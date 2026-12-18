@@ -671,11 +671,11 @@ export function createUpstashStore({ url, token, fetchImpl = fetch, now = () => 
 }
 
 /** How often an instance copies its listings to the database and reads the others'. */
-export const SYNC_EVERY_MS = 60_000;
+export const SYNC_EVERY_MS = 150_000;
 /** After the database failed (its monthly allowance used up, say), how long it is left alone. */
 export const SYNC_PAUSE_MS = 15 * 60_000;
 /** A goodbye is copied at once, but not more often than this. */
-export const GOODBYE_EVERY_MS = 10_000;
+export const GOODBYE_EVERY_MS = 60_000;
 /** Goodbyes kept for servers nobody here has seen: anybody can sign one. */
 export const UNSEEN_GOODBYES = 200;
 /** How long a request waits for the database at most. */
