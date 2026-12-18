@@ -57,6 +57,38 @@ const PLACE_EXPECT: [u8; 15] = [0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 
 const GET_AT: usize = 0x4E3_FA80;
 const GET_EXPECT: [u8; 16] = [0x48, 0x8B, 0x41, 0x68, 0xC5, 0xFA, 0x10, 0x40, 0x40, 0xC3, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC];
 
+/// A per-frame flip of two buffers resets the one it moves to, and deletes that buffer's object
+/// at +18h through its vtable (`mov rcx,[rsi+18h]; test; jz; mov rax,[rcx]; mov edx,1; call
+/// [rax]`). Sometimes the object is already torn down: its vtable is then an abstract base's,
+/// whose first entry is the title's stop (`ud2` at title+0x21B9C40), and the game ends (in a
+/// tour of fast teleports, 2026-12-18; the same stop as the teleport fault of build 187).
+const FLIP_AT: usize = 0x9B_2AF4;
+const FLIP_BYTES: [u8; 19] = [0x48, 0x8B, 0x4E, 0x18, 0x48, 0x85, 0xC9, 0x74, 0x0A, 0x48, 0x8B, 0x01, 0xBA, 0x01, 0x00, 0x00, 0x00, 0xFF, 0x10];
+/// The title's stop, and its bytes (`ud2`).
+const STOP_AT: usize = 0x21B_9C40;
+const STOP_BYTES: [u8; 2] = [0x0F, 0x0B];
+
+/// The flip's delete, skipped for an object whose first vtable entry is the stop (it is gone
+/// already, or going; the slot is cleared after as before). `back`: right after the bytes.
+fn flip(back: usize, stop: usize) -> Vec<u8> {
+    let mut v = vec![
+        0x48, 0x8B, 0x4E, 0x18, // mov rcx, [rsi+18h]
+        0x48, 0x85, 0xC9, // test rcx, rcx
+        0x74, 0x19, // jz done
+        0x48, 0x8B, 0x01, // mov rax, [rcx]
+        0x49, 0xB8, // mov r8, stop
+    ];
+    v.extend_from_slice(&(stop as u64).to_le_bytes());
+    v.extend_from_slice(&[
+        0x4C, 0x39, 0x00, // cmp [rax], r8
+        0x74, 0x07, // je done
+        0xBA, 0x01, 0x00, 0x00, 0x00, // mov edx, 1
+        0xFF, 0x10, // call [rax]
+    ]);
+    v.extend_from_slice(&jump(back)); // done:
+    v
+}
+
 const EXECUTE_READWRITE: u32 = 0x40;
 const COMMIT_RESERVE: u32 = 0x3000;
 
@@ -257,6 +289,9 @@ fn later_guards(base: usize, put: &dyn Fn(&str, usize, &[u8], &[u8])) {
         &guards::nothing(&guards::CONTROL_BYTES, after(guards::CONTROL_AT, &guards::CONTROL_BYTES)));
     put("blip lookup", base + guards::BLIP_AT, &guards::BLIP_BYTES,
         &guards::nothing(&guards::BLIP_BYTES, after(guards::BLIP_AT, &guards::BLIP_BYTES)));
+    if code(base + STOP_AT, STOP_BYTES.len()) == STOP_BYTES {
+        put("frame flip", base + FLIP_AT, &FLIP_BYTES, &flip(after(FLIP_AT, &FLIP_BYTES), base + STOP_AT));
+    }
     let none = code(base + guards::MODEL_FLAGS_NONE, guards::MODEL_FLAGS_NONE_BYTES.len());
     if none == guards::MODEL_FLAGS_NONE_BYTES {
         put("missing model info", base + guards::MODEL_FLAGS_AT, &guards::MODEL_FLAGS_BYTES,
@@ -400,6 +435,7 @@ pub(crate) fn install_with(
             "pause" => "guard_pause",
             "crash camera" => "guard_crashcam",
             "own models" => "guard_models",
+            "frame flip" => "guard_flip",
             _ => "guard",
         };
         if let Err(fault)=crate::code_patch::replace(at,&original,&over) {
@@ -422,6 +458,23 @@ pub(crate) fn install_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_flip_skips_a_torn_down_object_and_goes_back_after_its_bytes() {
+        let v = flip(0x1111_2222_3333_4444, 0xAAAA_BBBB_CCCC_DDDD);
+        let done = v.len() - 14;
+        // Both skips land on the way back, which goes right after the replaced bytes.
+        assert_eq!(v[7], 0x74);
+        assert_eq!(9 + v[8] as usize, done);
+        assert_eq!(&v[22..25], &[0x4C, 0x39, 0x00]);
+        assert_eq!(v[25], 0x74);
+        assert_eq!(27 + v[26] as usize, done);
+        assert_eq!(&v[14..22], &0xAAAA_BBBB_CCCC_DDDDu64.to_le_bytes());
+        assert_eq!(&v[done..], &jump(0x1111_2222_3333_4444));
+        // The delete itself is the title's own instructions.
+        assert_eq!(&v[27..done], &FLIP_BYTES[12..]);
+        assert_eq!(&v[..4], &FLIP_BYTES[..4]);
+    }
 
     #[test]
     fn a_site_that_cannot_be_read_gets_no_guard() {
