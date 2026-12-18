@@ -56,7 +56,10 @@ impl Log {
         if let Some(writer) = old.file.as_mut()
             && let Err(e) = writer.flush()
         {
-            self.stopped = Some(format!("flush failed: {e}"));
+            self.stopped = Some(match self.stopped.take() {
+                Some(prev) => format!("{prev}; flush failed: {e}"),
+                None => format!("flush failed: {e}"),
+            });
             return Err(e);
         }
         Ok(())
@@ -79,10 +82,15 @@ impl Log {
                 Err(e) => return Err(e),
             }
         };
-        let writer = self.file.insert(BufWriter::with_capacity(32 * 1024, file));
+        self.open_file(path, file, wall)
+    }
+
+    fn open_file(&mut self, path: PathBuf, file: File, wall: Duration) -> io::Result<()> {
+        let mut writer = BufWriter::with_capacity(32 * 1024, file);
         let head = format_start(wall.as_millis(), crate::update::BUILD);
         writer.write_all(head.as_bytes())?;
         writer.flush()?;
+        self.file = Some(writer);
         self.path = Some(path);
         self.bytes = head.len() as u64;
         Ok(())
@@ -188,7 +196,7 @@ pub fn command(words: &[&str]) -> Result<String, String> {
             if on() { "on" } else { "off" },
             status(&log())
         )),
-        _ => Err("census on|off".into()),
+        _ => Err("census [on|off]".into()),
     }
 }
 
@@ -261,6 +269,7 @@ pub(crate) struct VehicleRow {
     pub has_driver: bool,
     pub cop_driver: bool,
     pub origin: String,
+    pub player_owner: Option<u32>,
 }
 
 pub(crate) fn format_start(wall_ms: u128, build: u32) -> String {
@@ -315,8 +324,8 @@ pub(crate) fn format_vehicle(wall_ms: u128, v: &VehicleRow) -> String {
         None => ("none".to_owned(), "none".to_owned()),
     };
     let spd = if v.speed.is_finite() { v.speed } else { 0.0 };
-    format!(
-        "{wall_ms} veh id={id} role={} src={} model={:016x} preset={preset} kit={kit} pos={:.2},{:.2},{:.2} spd={spd:.2} drv={} cop={} origin={}\n",
+    let mut line = format!(
+        "{wall_ms} veh id={id} role={} src={} model={:016x} preset={preset} kit={kit} pos={:.2},{:.2},{:.2} spd={spd:.2} drv={} cop={} origin={}",
         v.role.as_str(),
         v.src.as_str(),
         v.model,
@@ -326,7 +335,13 @@ pub(crate) fn format_vehicle(wall_ms: u128, v: &VehicleRow) -> String {
         u8::from(v.has_driver),
         u8::from(v.cop_driver),
         v.origin,
-    )
+    );
+    if let Some(owner) = v.player_owner {
+        use std::fmt::Write as _;
+        let _ = write!(line, " owner={owner}");
+    }
+    line.push('\n');
+    line
 }
 
 /// Takes a snapshot every 2 seconds while enabled.
@@ -409,9 +424,11 @@ pub fn tick(m: &Mod) {
         .into_iter()
         .map(|(pid, car)| (car, pid))
         .collect();
+    let local_player_car = world::vehicle_of(m, player);
 
     let (pool_ok, mut rows): (bool, Vec<(f32, VehicleRow)>) = match pool::vehicle_snapshot() {
         Some(all) => {
+            let mut cars = Vec::new();
             let mut out = Vec::new();
             for car in all {
                 if world::existence(m, car) != Some(true) {
@@ -430,16 +447,17 @@ pub fn tick(m: &Mod) {
                 let model = world::model_of(m, car).unwrap_or(0);
                 let speed = world::speed(m, car);
                 let driver = world::ped_in_seat(m, car, -1);
-                let (shared_id, role, src) = resolve_vehicle(
+                let (shared_id, role, src, player_owner) = resolve_vehicle(
                     car,
                     driver,
+                    local_player_car,
+                    my_id,
                     &veh_objs,
                     &own_npc_by_ped,
                     &copy_npc_by_car,
                     &copy_npc_by_ped,
                     &player_cars,
                 );
-                let version = paint_factory::vehicle_version(car);
                 let pop = m
                     .call(n::GET_ENTITY_POPULATION_TYPE, &Args::new().guid(car))
                     .map(|r| r.int());
@@ -450,6 +468,7 @@ pub fn tick(m: &Mod) {
                     m.call(n::GET_PED_RELATIONSHIP_GROUP_HASH, &Args::new().guid(d))
                         .is_some_and(|r| world::is_law_rel_group(r.0[0] as u32))
                 });
+                cars.push(car);
                 out.push((
                     dist,
                     VehicleRow {
@@ -457,14 +476,20 @@ pub fn tick(m: &Mod) {
                         role,
                         src,
                         model,
-                        version,
+                        version: None,
                         pos: [at.x, at.y, at.z],
                         speed,
                         has_driver: driver.is_some(),
                         cop_driver,
                         origin: origin_label(pop, mission),
+                        player_owner,
                     },
                 ));
+            }
+            let mut versions = vec![None; cars.len()];
+            paint_factory::vehicle_versions(&cars, &mut versions);
+            for ((_, row), version) in out.iter_mut().zip(versions) {
+                row.version = version;
             }
             (true, out)
         }
@@ -488,49 +513,69 @@ pub fn tick(m: &Mod) {
         block.push_str(&format_vehicle(wall_ms, row));
     }
 
-    let mut l = log();
-    if !ON.load(Ordering::Relaxed) {
-        return;
-    }
-    if let Err(e) = l.write_block(&block, wall, MOST_BYTES) {
-        let _ = l.close(Some(format!("write failed: {e}")));
-    }
-    if l.stopped.is_some() {
-        ON.store(false, Ordering::Relaxed);
+    let stopped_reason = {
+        let mut l = log();
+        if !ON.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Err(e) = l.write_block(&block, wall, MOST_BYTES)
+            && l.stopped.is_none()
+        {
+            let _ = l.close(Some(format!("write failed: {e}")));
+        }
+        if l.stopped.is_some() {
+            ON.store(false, Ordering::Relaxed);
+        }
+        l.stopped.clone()
+    };
+    if let Some(why) = stopped_reason {
+        m.log(&format!("census: stopped ({why})"));
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_vehicle(
     car: Guid,
     driver: Option<Guid>,
+    local_player_car: Option<Guid>,
+    my_id: u32,
     veh_objs: &HashMap<Guid, (u32, bool)>,
     own_npc_by_ped: &HashMap<Guid, u32>,
     copy_npc_by_car: &HashMap<Guid, u32>,
     copy_npc_by_ped: &HashMap<Guid, u32>,
     player_cars: &HashMap<Guid, u32>,
-) -> (Option<u32>, Role, Source) {
+) -> (Option<u32>, Role, Source, Option<u32>) {
     if let Some(&(id, is_own)) = veh_objs.get(&car) {
         return (
             Some(id),
             if is_own { Role::Own } else { Role::Copy },
             Source::Obj,
+            None,
         );
     }
     if let Some(&id) = copy_npc_by_car.get(&car) {
-        return (Some(id), Role::Copy, Source::Npc);
+        return (Some(id), Role::Copy, Source::Npc, None);
     }
     if let Some(d) = driver {
         if let Some(&id) = own_npc_by_ped.get(&d) {
-            return (Some(id), Role::Own, Source::Npc);
+            return (Some(id), Role::Own, Source::Npc, None);
         }
         if let Some(&id) = copy_npc_by_ped.get(&d) {
-            return (Some(id), Role::Copy, Source::Npc);
+            return (Some(id), Role::Copy, Source::Npc, None);
         }
     }
-    if player_cars.contains_key(&car) {
-        return (None, Role::Copy, Source::Player);
+    if let Some(&pid) = player_cars.get(&car) {
+        return (None, Role::Copy, Source::Player, Some(pid));
     }
-    (None, Role::Local, Source::Local)
+    if local_player_car == Some(car) {
+        return (
+            None,
+            Role::Own,
+            Source::Player,
+            (my_id != 0).then_some(my_id),
+        );
+    }
+    (None, Role::Local, Source::Local, None)
 }
 
 #[cfg(test)]
@@ -562,6 +607,7 @@ mod tests {
             has_driver: true,
             cop_driver: true,
             origin: origin_label(Some(4), Some(false)),
+            player_owner: None,
         };
         assert_eq!(
             format_vehicle(1_700_000_002_000, &row),
@@ -578,15 +624,33 @@ mod tests {
             has_driver: false,
             cop_driver: false,
             origin: origin_label(Some(8), Some(true)),
+            player_owner: None,
         };
         assert_eq!(
             format_vehicle(1_700_000_002_000, &local_row),
             "1700000002000 veh id=local role=local src=local model=0000000000001234 preset=none kit=none pos=0.00,0.00,0.00 spd=0.00 drv=0 cop=0 origin=pop8m\n"
         );
+        let player_row = VehicleRow {
+            shared_id: None,
+            role: Role::Own,
+            src: Source::Player,
+            model: 0x1234,
+            version: None,
+            pos: [1.0, 2.0, 3.0],
+            speed: 5.0,
+            has_driver: true,
+            cop_driver: false,
+            origin: origin_label(Some(7), Some(true)),
+            player_owner: Some(3),
+        };
+        assert_eq!(
+            format_vehicle(1_700_000_002_000, &player_row),
+            "1700000002000 veh id=local role=own src=player model=0000000000001234 preset=none kit=none pos=1.00,2.00,3.00 spd=5.00 drv=1 cop=0 origin=pop7m owner=3\n"
+        );
     }
 
     #[test]
-    fn resolve_vehicle_prioritizes_shared_objects_then_npc_then_local() {
+    fn resolve_vehicle_prioritizes_shared_objects_then_npc_then_player_then_local() {
         let car = Guid { low: 1, high: 0 };
         let drv = Guid { low: 2, high: 0 };
         let mut veh_objs = HashMap::new();
@@ -596,37 +660,125 @@ mod tests {
         let mut player_cars = HashMap::new();
 
         assert_eq!(
-            resolve_vehicle(car, Some(drv), &veh_objs, &own_npc, &copy_car, &copy_ped, &player_cars),
-            (None, Role::Local, Source::Local)
+            resolve_vehicle(
+                car,
+                Some(drv),
+                None,
+                5,
+                &veh_objs,
+                &own_npc,
+                &copy_car,
+                &copy_ped,
+                &player_cars
+            ),
+            (None, Role::Local, Source::Local, None)
+        );
+        assert_eq!(
+            resolve_vehicle(
+                car,
+                Some(drv),
+                Some(car),
+                5,
+                &veh_objs,
+                &own_npc,
+                &copy_car,
+                &copy_ped,
+                &player_cars
+            ),
+            (None, Role::Own, Source::Player, Some(5))
         );
         player_cars.insert(car, 9);
         assert_eq!(
-            resolve_vehicle(car, Some(drv), &veh_objs, &own_npc, &copy_car, &copy_ped, &player_cars),
-            (None, Role::Copy, Source::Player)
+            resolve_vehicle(
+                car,
+                Some(drv),
+                Some(car),
+                5,
+                &veh_objs,
+                &own_npc,
+                &copy_car,
+                &copy_ped,
+                &player_cars
+            ),
+            (None, Role::Copy, Source::Player, Some(9))
         );
         own_npc.insert(drv, 77);
         assert_eq!(
-            resolve_vehicle(car, Some(drv), &veh_objs, &own_npc, &copy_car, &copy_ped, &player_cars),
-            (Some(77), Role::Own, Source::Npc)
+            resolve_vehicle(
+                car,
+                Some(drv),
+                Some(car),
+                5,
+                &veh_objs,
+                &own_npc,
+                &copy_car,
+                &copy_ped,
+                &player_cars
+            ),
+            (Some(77), Role::Own, Source::Npc, None)
         );
         copy_car.insert(car, 88);
         assert_eq!(
-            resolve_vehicle(car, None, &veh_objs, &own_npc, &copy_car, &copy_ped, &player_cars),
-            (Some(88), Role::Copy, Source::Npc)
+            resolve_vehicle(
+                car,
+                None,
+                Some(car),
+                5,
+                &veh_objs,
+                &own_npc,
+                &copy_car,
+                &copy_ped,
+                &player_cars
+            ),
+            (Some(88), Role::Copy, Source::Npc, None)
         );
         veh_objs.insert(car, (99, true));
         assert_eq!(
-            resolve_vehicle(car, Some(drv), &veh_objs, &own_npc, &copy_car, &copy_ped, &player_cars),
-            (Some(99), Role::Own, Source::Obj)
+            resolve_vehicle(
+                car,
+                Some(drv),
+                Some(car),
+                5,
+                &veh_objs,
+                &own_npc,
+                &copy_car,
+                &copy_ped,
+                &player_cars
+            ),
+            (Some(99), Role::Own, Source::Obj, None)
         );
         copy_ped.insert(drv, 55);
         veh_objs.clear();
         copy_car.clear();
         own_npc.clear();
         assert_eq!(
-            resolve_vehicle(car, Some(drv), &veh_objs, &own_npc, &copy_car, &copy_ped, &player_cars),
-            (Some(55), Role::Copy, Source::Npc)
+            resolve_vehicle(
+                car,
+                Some(drv),
+                None,
+                5,
+                &veh_objs,
+                &own_npc,
+                &copy_car,
+                &copy_ped,
+                &player_cars
+            ),
+            (Some(55), Role::Copy, Source::Npc, None)
         );
+    }
+
+    #[test]
+    fn open_file_leaves_no_handle_when_header_write_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("readonly.txt");
+        File::create(&path).unwrap();
+        let ro = File::open(&path).unwrap();
+        let mut l = Log::new();
+        let err = l.open_file(path, ro, Duration::from_secs(1_700_000_000));
+        assert!(err.is_err());
+        assert!(l.file.is_none());
+        assert!(l.path.is_none());
+        assert_eq!(l.bytes, 0);
     }
 
     #[test]
