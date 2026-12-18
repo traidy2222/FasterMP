@@ -388,7 +388,35 @@ fn take_rejected(ped: Guid) -> usize {
 /// wear now, as [`dress`] last got it from the network or the script: the
 /// authoritative outfit, read by the nudity cover so it never takes off a
 /// piece someone chose, even one it had lent them first.
-static WANTED: LazyLock<Mutex<std::collections::HashMap<Guid, Vec<u32>>>> = LazyLock::new(Default::default);
+/// Entries leave with their owner (retire, stream-out, resource stop via
+/// [`cancel_ped`], disconnect via [`clear_queue`]); the cap is a backstop.
+/// Kept whether or not the nudity filter is on.
+static WANTED: LazyLock<Mutex<WantedLooks>> = LazyLock::new(Default::default);
+
+/// Most authoritative outfits kept at once; the oldest goes first.
+const WANTED_CAP: usize = 512;
+
+#[derive(Default)]
+struct WantedLooks {
+    seq: u64,
+    map: std::collections::HashMap<Guid, (u64, Vec<u32>)>,
+}
+
+impl WantedLooks {
+    fn get(&self, ped: &Guid) -> Option<&Vec<u32>> { self.map.get(ped).map(|e| &e.1) }
+    fn insert(&mut self, ped: Guid, items: Vec<u32>) {
+        self.seq += 1;
+        if !self.map.contains_key(&ped) && self.map.len() >= WANTED_CAP {
+            if let Some(oldest) = self.map.iter().min_by_key(|(_, e)| e.0).map(|(g, _)| *g) {
+                self.map.remove(&oldest);
+            }
+        }
+        self.map.insert(ped, (self.seq, items));
+    }
+    fn remove(&mut self, ped: &Guid) { self.map.remove(ped); }
+    fn clear(&mut self) { self.map.clear(); }
+    fn len(&self) -> usize { self.map.len() }
+}
 
 /// The items `ped` is asked to wear now by its player or script (empty when
 /// it is nobody's copy).
@@ -399,12 +427,15 @@ pub(crate) fn wanted_items(ped: Guid) -> Vec<u32> {
 /// Cancels any pending queued clothing items for `ped` (on retire or model swap).
 pub(crate) fn cancel_ped(ped: Guid) {
     QUEUE.lock().unwrap_or_else(|e| e.into_inner()).queue.cancel_ped(ped);
+    WANTED.lock().unwrap_or_else(|e| e.into_inner()).remove(&ped);
 }
 
 /// Clears all pending queued clothing items (on disconnect or purge).
 pub(crate) fn clear_queue() {
     let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     q.queue.clear();
+    drop(q);
+    WANTED.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
 struct GameMetaPedOps<'a> {
@@ -725,7 +756,6 @@ pub fn dress(m: &Mod, dressed: &mut Dressed, ped: Guid, model:u64, items: &[u32]
     if dressed.ped != Some(ped) {
         if let Some(old) = dressed.ped {
             cancel_ped(old);
-            WANTED.lock().unwrap_or_else(|e| e.into_inner()).remove(&old);
         }
         let bare = dressed.hat.bare;
         dressed.clear_hat(m);
@@ -1171,6 +1201,25 @@ pub fn report(m: &Mod, id: Option<u32>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn wanted_looks_leave_with_owners_and_stay_bounded() {
+        // Filter off or on, the record is kept and retired the same way.
+        let mut w = WantedLooks::default();
+        let g = |n: u64| Guid { low: n, high: 7 };
+        for round in 0..50u64 {
+            for n in 0..20 { w.insert(g(n), vec![n as u32]); }
+            for n in 0..20 { w.insert(g(1000 + round * 20 + n), vec![]); w.remove(&g(1000 + round * 20 + n)); }
+            for n in 0..20 { w.remove(&g(n)); }
+            assert_eq!(w.len(), 0, "retire empties round {round}");
+            for n in 0..20 { w.insert(g(n), vec![1]); }
+        }
+        for n in 0..(WANTED_CAP as u64 * 3) { w.insert(g(5000 + n), vec![]); }
+        assert_eq!(w.len(), WANTED_CAP);
+        assert!(w.get(&g(5000)).is_none(), "oldest evicted");
+        assert!(w.get(&g(5000 + WANTED_CAP as u64 * 3 - 1)).is_some());
+        w.clear();
+        assert_eq!(w.len(), 0);
+    }
     #[test]
     fn spawned_models_can_wear_garments_without_inventory_entries() {
         let visible=[7,8];
