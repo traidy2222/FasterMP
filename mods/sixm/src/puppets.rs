@@ -1446,6 +1446,8 @@ struct Puppet {
     freed_at: Option<Instant>,
     /// Since when a car copy has been more than [`DESYNC_M`] off its owner's.
     far_since: Option<Instant>,
+    /// Catching up after its owner's hitch, and the correction in use ([`Catch`]).
+    catch: Catch,
     /// A vehicle copy that does not take the velocity written to it, glided
     /// along its owner's path instead ([`glide_state`]).
     glide: Glide,
@@ -1547,7 +1549,7 @@ impl Puppet {
     }
 
     fn new() -> Self {
-        Puppet { bullet_block: None, moves: Default::default(), move_refused_at: None, caught_since: None, fought_at: None, left_since: None, blow_at: None, felled: None, aim_kept: None, seat_deferred: false, player_spawn: Default::default(), npc_spawn: Default::default(), model_swap: model_swap::ModelSwapTracker::new(), pending_swap: None, ped: Slot::None, ped_missing_since: None, look: None, look_epoch: Default::default(), look_variants: Vec::new(), look_preset:None, dressed: Default::default(), vehicle: Slot::None, lights: Default::default(), walk: Default::default(), health: 0, weapon: 0, armed_at: None, phone: None, phone_at: None, phone_checked: None, phone_remade: 0, seated_check: None, copy_renewed: None, held_since: None, boat_freed: None, seat_fails: (None, 0), boat_born: None, road_born: None, road_woken: None, rotor_at: None, doors: 0, engine: None, doing: "new", wanted: None, asked: None, error: 0.0, ticks: 0, error_sum: 0.0, error_max: 0.0, snaps: 0, vehicle_tick: None, cabin_bias: (0.0, 0.0), cabin_track: None, cabin_probe: None, cabin_write_probe: None, cabin_travel: Default::default(), last_at: None, fresh_time: None, seat_miss: None, seat_said: None, prev_target_z: None, sunk_since: None, player_floor_attempt: None, player_hard_floor_since: None, last_rtt_ms: 0.0, still_since: None, freed_at: None, ambient_wake_at: None, ambient_burst: None, yields: 0, air: crate::takeoff::PuppetAirState::new(), jumps: 0, shot_at: None, shot_seen: None, shots: Vec::new(), died_at: None, ducked_at: None, riding: None, last_ride_seat: None, ride_status:"seat unverified", base: None, dead: false, hurt: 0, ped_since: None, held: 0, fights_stopped: 0, swung_at: None, swing_queued: None, local_frame: None, aim: None, fall: Default::default(), distant:true, action: None, firing: None, owner: None, swing_retried: 0, swing_dropped: 0, fight_cleared_at: None, swings: 0, hurt_by_vehicle: false, reaction_level: None, hit_visual: None, struck_at: None, melee_reaction: false, observed: false, eligible_fall: false, stale_knockdown: None, knockdown_repair_at: None, owner_walking_now: false, owner_grounded_now: false, handback: Handback::Idle, impact: None, impacts: 0, events_open: false, aiming: None, boarding: None, occupant_relation: None, friend_check: None, shake: (None, 0.0, 0.0, 0), clock: None, motion_lead: None, steering: None, yaw_track: None, far_since: None, glide: Glide::default(), held_on: None, window: Default::default() }
+        Puppet { bullet_block: None, moves: Default::default(), move_refused_at: None, caught_since: None, fought_at: None, left_since: None, blow_at: None, felled: None, aim_kept: None, seat_deferred: false, player_spawn: Default::default(), npc_spawn: Default::default(), model_swap: model_swap::ModelSwapTracker::new(), pending_swap: None, ped: Slot::None, ped_missing_since: None, look: None, look_epoch: Default::default(), look_variants: Vec::new(), look_preset:None, dressed: Default::default(), vehicle: Slot::None, lights: Default::default(), walk: Default::default(), health: 0, weapon: 0, armed_at: None, phone: None, phone_at: None, phone_checked: None, phone_remade: 0, seated_check: None, copy_renewed: None, held_since: None, boat_freed: None, seat_fails: (None, 0), boat_born: None, road_born: None, road_woken: None, rotor_at: None, doors: 0, engine: None, doing: "new", wanted: None, asked: None, error: 0.0, ticks: 0, error_sum: 0.0, error_max: 0.0, snaps: 0, vehicle_tick: None, cabin_bias: (0.0, 0.0), cabin_track: None, cabin_probe: None, cabin_write_probe: None, cabin_travel: Default::default(), last_at: None, fresh_time: None, seat_miss: None, seat_said: None, prev_target_z: None, sunk_since: None, player_floor_attempt: None, player_hard_floor_since: None, last_rtt_ms: 0.0, still_since: None, freed_at: None, ambient_wake_at: None, ambient_burst: None, yields: 0, air: crate::takeoff::PuppetAirState::new(), jumps: 0, shot_at: None, shot_seen: None, shots: Vec::new(), died_at: None, ducked_at: None, riding: None, last_ride_seat: None, ride_status:"seat unverified", base: None, dead: false, hurt: 0, ped_since: None, held: 0, fights_stopped: 0, swung_at: None, swing_queued: None, local_frame: None, aim: None, fall: Default::default(), distant:true, action: None, firing: None, owner: None, swing_retried: 0, swing_dropped: 0, fight_cleared_at: None, swings: 0, hurt_by_vehicle: false, reaction_level: None, hit_visual: None, struck_at: None, melee_reaction: false, observed: false, eligible_fall: false, stale_knockdown: None, knockdown_repair_at: None, owner_walking_now: false, owner_grounded_now: false, handback: Handback::Idle, impact: None, impacts: 0, events_open: false, aiming: None, boarding: None, occupant_relation: None, friend_check: None, shake: (None, 0.0, 0.0, 0), clock: None, motion_lead: None, steering: None, yaw_track: None, far_since: None, catch: Catch::default(), glide: Glide::default(), held_on: None, window: Default::default() }
     }
 }
 
@@ -1768,6 +1770,7 @@ pub(crate) fn steer_copy(m: &Mod, veh: Guid, id:u32, history: &VecDeque<(PlayerS
     measure_local_pace(m, now);
     real_time(&mut s, &history, local_pace());
     note_pace(if ambient { "ambient_shared" } else { "shared" }, id, &history, local_pace(), s.speed);
+    note_hitch(&mut kept.puppet, if ambient { "ambient_shared" } else { "shared" }, id, &history, now);
     // What moment of the owner's run that was, as `sample_at` worked it out.
     let cursor = compensation.as_secs_f64() - DELAY.as_secs_f64() - (offset_of(&history, now) + trim);
     let me = game::player_ped(m);
@@ -2550,13 +2553,25 @@ fn lead_parts(rtt: Option<Duration>, driving: bool, history: &VecDeque<(PlayerSt
 /// its copy was guessed most of the time and jumped back at each state.
 /// Played this much later it is shown between real states instead.
 fn slow_sender(history: &VecDeque<(PlayerState, Instant)>) -> Duration {
-    let mut gaps: Vec<u32> = history.iter().zip(history.iter().skip(1))
+    usual_gap_ms(history).map_or(Duration::ZERO, |ms| {
+        Duration::from_millis(u64::from(ms.saturating_sub(50)))
+    })
+}
+
+/// An owner's usual interval: the median time (ms) between their recent states,
+/// when there are enough of them to say.
+fn usual_gap_ms(history: &VecDeque<(PlayerState, Instant)>) -> Option<u32> {
+    let mut gaps: Vec<u32> = history
+        .iter()
+        .zip(history.iter().skip(1))
         .map(|((a, _), (b, _))| b.time.saturating_sub(a.time))
         .filter(|g| *g > 0 && *g < 2000)
         .collect();
-    if gaps.len() < 4 { return Duration::ZERO; }
+    if gaps.len() < 4 {
+        return None;
+    }
     gaps.sort_unstable();
-    Duration::from_millis(u64::from(gaps[gaps.len() / 2].saturating_sub(50)))
+    Some(gaps[gaps.len() / 2])
 }
 
 /// How fast the sender's game runs against its clock: its game seconds per
@@ -3181,8 +3196,10 @@ pub fn fighting_tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Gu
             (motion_lead(rtt, driving, history), Duration::ZERO)
         };
         let trim = trim + later.as_secs_f64();
-        let compensation = puppets().by_player.get_mut(id)
-            .map_or(desired, |p| steady_lead(&mut p.motion_lead, desired, now));
+        let compensation = puppets().by_player.get_mut(id).map_or(desired, |p| {
+            note_hitch(&mut *p, "player", *id, history, now);
+            steady_lead(&mut p.motion_lead, desired, now)
+        });
         let Some(mut s) = sample_body(view, false, *id, history, now, compensation, trim) else { continue };
         real_time(&mut s, history, local_pace());
         if s.vehicle != 0 { note_pace("player", *id, history, local_pace(), s.speed); }
@@ -5989,9 +6006,14 @@ pub static CARGAIN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32:
 // Limit the correction on top of actual driver velocity, not the driver's
 // speed itself. Vector limiting keeps a diagonal error from getting two caps.
 fn vehicle_correction(dx: f32, dy: f32, gain: f32, speed: f32) -> (f32, f32) {
+    correction_within(dx, dy, gain, (2.5 + 0.20 * speed.abs()).min(7.0))
+}
+
+/// The same with another cap: [`catch_cap`] after an owner's hitch.
+fn correction_within(dx: f32, dy: f32, gain: f32, cap: f32) -> (f32, f32) {
     let gain = gain.clamp(0.0, 12.0);
     let (x, y) = (dx * gain, dy * gain);
-    let scale = ((2.5 + 0.20 * speed.abs()).min(7.0) / x.hypot(y).max(0.001)).min(1.0);
+    let scale = (cap / x.hypot(y).max(0.001)).min(1.0);
     (x * scale, y * scale)
 }
 /// Whether a copy's pitch or roll (`pitch_off`, `roll_off`: degrees from the
@@ -6138,6 +6160,158 @@ fn desync_due(far: f32, speed: f32, for_: Option<Duration>, eligible: bool, cool
 /// third of a second of lag is 10 m off with nothing wrong).
 fn desync_limit(speed: f32) -> f32 {
     DESYNC_M + SNAP_PER_SPEED * if speed.is_finite() { speed.abs() } else { 0.0 }
+}
+
+/// An owner's hitch: their newest state this long (s) or more after the one
+/// before it. Past the carry horizon ([`EXTRAPOLATE`]) their copy is stopped
+/// meanwhile, and the next state shows where they got to: the copy is far off
+/// at once, behind if their game went on (the network stalled), ahead if it
+/// stood still.
+const HITCH_S: f64 = 0.4;
+
+/// How long after a hitch a copy behind its owner catches up instead of being
+/// put in place.
+const CATCH_FOR: Duration = Duration::from_secs(2);
+
+/// How long a recovery lasts at the most from its first hitch, whatever comes
+/// in between: a copy that cannot catch up is put in place as before.
+const CATCH_MOST: Duration = Duration::from_secs(4);
+
+/// How fast (m/s²) the correction a copy is steered by moves to what the gap
+/// asks for.
+const CATCH_RATE: f32 = 30.0;
+
+/// A copy after its owner's hitch (see [`note_hitch`]).
+#[derive(Debug, Default)]
+struct Catch {
+    /// Until when it closes a gap faster, and is not put in place.
+    until: Option<Instant>,
+    /// When the recovery ends at the latest; `None` once the copy is back
+    /// within its owner's put-in-place distance ([`steer_vehicle`]).
+    by: Option<Instant>,
+    /// The owner's clock (ms) of the gap consumed last.
+    said: Option<u32>,
+    /// The correction in use (m/s), eased toward what the gap asks.
+    steer: (f32, f32),
+}
+
+/// The owner's hitch, as their newest states say it: how long (s) the newest
+/// came after the one before it, and how far they went (m), when that is
+/// [`HITCH_S`] or more, three times their usual interval or more (a feed that
+/// is sparse by design is no hitch), and the same motion (a car swapped in the
+/// gap is a handoff, not a hitch).
+fn hitch_of(history: &VecDeque<(PlayerState, Instant)>) -> Option<(f64, f32)> {
+    let mut last = history.iter().rev();
+    let ((newest, _), (before, _)) = (last.next()?, last.next()?);
+    let gap = newest.time.saturating_sub(before.time);
+    let usual = usual_gap_ms(history).unwrap_or(0);
+    let secs = f64::from(gap) / 1000.0;
+    (same_motion(before, newest) && secs >= HITCH_S && gap >= usual.saturating_mul(3))
+        .then_some((secs, v3(before.pos).distance(v3(newest.pos))))
+}
+
+/// On unless `SIXM_CATCH_UP=0`.
+fn catch_on() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("SIXM_CATCH_UP").as_deref() != Ok("0"));
+    *ON
+}
+
+/// Notes an owner's hitch in their copy. Each gap is consumed once: said in
+/// the flight recorder (`ev=gap src=… id=… secs=… leap_m=…`), and it opens the
+/// catch-up for [`CATCH_FOR`] ([`steer_vehicle`]); read again on the ticks
+/// while it is the newest pair, it says nothing more. A later gap may keep the
+/// catch-up open, but no later than [`CATCH_MOST`] after the first; past that,
+/// a gap opens a new one only once the copy is back within its owner's
+/// put-in-place distance, so a copy that cannot catch up is put in place as
+/// before.
+fn note_hitch(
+    p: &mut Puppet,
+    source: &str,
+    id: u32,
+    history: &VecDeque<(PlayerState, Instant)>,
+    now: Instant,
+) {
+    let Some((secs, leap)) = hitch_of(history) else {
+        return;
+    };
+    let newest = history.back().map_or(0, |(s, _)| s.time);
+    if p.catch.said == Some(newest) {
+        return;
+    }
+    p.catch.said = Some(newest);
+    crate::stats::event(format!(
+        "ev=gap src={source} id={id} secs={secs:.2} leap_m={leap:.0}"
+    ));
+    match p.catch.by {
+        Some(by) if now < by => p.catch.until = Some((now + CATCH_FOR).min(by)),
+        None => {
+            p.catch.by = Some(now + CATCH_MOST);
+            p.catch.until = Some(now + CATCH_FOR);
+        }
+        _ => {}
+    }
+}
+
+/// The most (m/s) a copy closes a gap by after its owner's hitch: more at
+/// speed, never more than 20. Thirty metres behind at 30 m/s, a copy is with
+/// its owner again in two seconds; at the usual 7 it was put in place after one.
+fn catch_cap(speed: f32) -> f32 {
+    (7.0 + 0.5 * speed.abs()).min(20.0)
+}
+
+/// Whether a correction pushes along an owner's travel: within about 45
+/// degrees of their `velocity`. A gap behind them on the road does; one across
+/// it, or ahead of them, does not.
+fn along_travel(correction: (f32, f32), velocity: [f32; 3]) -> bool {
+    let whole = correction.0.hypot(correction.1) * velocity[0].hypot(velocity[1]);
+    whole > 0.0 && correction.0 * velocity[0] + correction.1 * velocity[1] > 0.7 * whole
+}
+
+/// The correction a copy is steered by this tick. It may only grow toward what
+/// the gap asks (`desired`), by at most [`CATCH_RATE`] m/s², so it never leaps
+/// to its cap: a copy stopped by its owner's hitch was given 37 m/s in one tick
+/// when the next state came. It is never more than the cap in force for the
+/// correction itself: [`catch_cap`] while the copy catches up and both the gap
+/// and the eased correction push along the owner's travel (`velocity`), the
+/// usual cap otherwise. And it never pushes on along their travel further than
+/// the gap asks now: after a brake, an overshoot or a snap back a forward
+/// correction left over from the boost would only carry the copy past its
+/// owner, so it is the gap's own at once. Under a metre a second it is the
+/// gap's own too, so after a put in place the copy does not drive on ahead of
+/// where it was put.
+fn eased_correction(
+    previous: (f32, f32),
+    desired: (f32, f32),
+    velocity: [f32; 3],
+    speed: f32,
+    catching: bool,
+    dt: f32,
+) -> (f32, f32) {
+    if desired.0.hypot(desired.1) < 1.0 {
+        return desired;
+    }
+    let (dx, dy) = (desired.0 - previous.0, desired.1 - previous.1);
+    let f = (CATCH_RATE * dt.clamp(0.0, 0.10) / dx.hypot(dy).max(0.001)).min(1.0);
+    let eased = (previous.0 + dx * f, previous.1 + dy * f);
+    let cap = if catching && along_travel(desired, velocity) && along_travel(eased, velocity) {
+        catch_cap(speed)
+    } else {
+        (2.5 + 0.20 * speed.abs()).min(7.0)
+    };
+    let scale = (cap / eased.0.hypot(eased.1).max(0.001)).min(1.0);
+    let eased = (eased.0 * scale, eased.1 * scale);
+    let travel = velocity[0].hypot(velocity[1]);
+    let ahead = (eased.0 - desired.0) * velocity[0] + (eased.1 - desired.1) * velocity[1];
+    if travel > 0.0 && ahead > 0.0 {
+        let cut = ahead / travel;
+        (
+            eased.0 - velocity[0] / travel * cut,
+            eased.1 - velocity[1] / travel * cut,
+        )
+    } else {
+        eased
+    }
 }
 
 /// How long a copy must fail to take its velocity before it glides.
@@ -6969,6 +7143,7 @@ fn steer_vehicle(m: &Mod, place: Option<&mut bool>, p: &mut Puppet, veh: Guid, s
     let now = Instant::now();
     let prior = p.vehicle_tick.replace((veh, now)).filter(|(g, _)| *g == veh);
     if prior.is_none() || !protect { p.cabin_bias = (0.0, 0.0); }
+    if prior.is_none() || protect { p.catch.steer = (0.0, 0.0); }
     let dt = prior.map_or(1.0 / 30.0, |(_, t)| now.saturating_duration_since(t).as_secs_f32());
     let driver = p.ped.guid();
     // A boat with nobody at its helm, or far from the camera, is anchored by
@@ -7125,6 +7300,13 @@ fn steer_vehicle(m: &Mod, place: Option<&mut bool>, p: &mut Puppet, veh: Guid, s
         p.cabin_track = Some((veh, now, error, precise));
     }
     let correction = vehicle_correction(target.x - at.x, target.y - at.y, gain, s.speed);
+    // After its owner's hitch a copy behind them closes the gap faster (`note_hitch`).
+    let catching = catch_on() && !protect && p.catch.until.is_some_and(|t| now < t);
+    let correction = if catching && along_travel(correction, s.velocity) {
+        correction_within(target.x - at.x, target.y - at.y, gain, catch_cap(s.speed))
+    } else {
+        correction
+    };
     let assist = if precise && (target.z-at.z).abs() <= 0.85
         && crate::drive::braking(s) == Some(false)
         && let Some(w)=travel_window {
@@ -7136,7 +7318,13 @@ fn steer_vehicle(m: &Mod, place: Option<&mut bool>, p: &mut Puppet, veh: Guid, s
         let cap=(7.0/desired.0.hypot(desired.1).max(0.001)).min(1.0);
         p.cabin_bias = cabin_correction(p.cabin_bias, (desired.0*cap,desired.1*cap), dt);
         p.cabin_bias
-    } else { correction };
+    } else if catch_on() {
+        p.catch.steer =
+            eased_correction(p.catch.steer, correction, s.velocity, s.speed, catching, dt);
+        p.catch.steer
+    } else {
+        correction
+    };
     let v = Vector3::new(
         s.velocity[0] + cx,
         s.velocity[1] + cy,
@@ -7201,7 +7389,16 @@ fn steer_vehicle(m: &Mod, place: Option<&mut bool>, p: &mut Puppet, veh: Guid, s
     // to hit, and nothing put it back. Only to a place with no car, no one
     // and not us in it, and only on fresh word of where its owner is.
     let far = (target.x - at.x).hypot(target.y - at.y);
-    p.far_since = (far > desync_limit(s.speed)).then(|| p.far_since.unwrap_or(now));
+    // Back within its owner's put-in-place distance: a recovery that ran its course is over.
+    if far <= desync_limit(s.speed) {
+        p.catch.by = None;
+    }
+    // Catching up after a hitch: not put in place meanwhile.
+    p.far_since = if catching {
+        None
+    } else {
+        (far > desync_limit(s.speed)).then(|| p.far_since.unwrap_or(now))
+    };
     if desync_due(far, s.speed, p.far_since.map(|t| now.saturating_duration_since(t)), local_rider || source == "player_copy" || watched,
         p.freed_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(3)))
         && !someone_at(m, target, 2.5, driver)
@@ -8644,6 +8841,350 @@ mod tests {
             put >= 3,
             "without it a slow owner's copy is put in place {put} times in 30 s"
         );
+    }
+
+    /// An owner's hitch is their newest states a [`HITCH_S`] or more apart, three times their usual
+    /// interval or more, in one motion: said once a gap, and it opens the catch-up for [`CATCH_FOR`].
+    /// A later gap may keep it open, never past [`CATCH_MOST`] after the first; past that, a gap opens
+    /// a new one only once the copy is back within its owner's put-in-place distance.
+    #[test]
+    fn an_owner_s_hitch_is_seen_once_a_gap() {
+        let t = Instant::now();
+        let state = |ms: u32, x: f32| PlayerState {
+            time: ms,
+            pos: [x, 0.0, 0.0],
+            velocity: [30.0, 0.0, 0.0],
+            speed: 30.0,
+            vehicle: 7,
+            ..Default::default()
+        };
+        let on = |from: u32| {
+            (0..20u32)
+                .map(|i| (state(from + i * 50, (from + i * 50) as f32 * 0.03), t))
+                .collect::<VecDeque<_>>()
+        };
+        assert_eq!(hitch_of(&on(1000)), None);
+        assert_eq!(hitch_of(&on(1900).iter().take(1).cloned().collect()), None);
+        // The newest state 350 ms after the one before it: a late state, not a hitch.
+        let mut late = on(1000);
+        late.pop_back();
+        late.push_back((state(2250, 67.5), t));
+        assert_eq!(hitch_of(&late), None);
+        // 400 ms: a hitch, and it says how far the owner got.
+        let mut gap = late.clone();
+        gap.pop_back();
+        gap.push_back((state(2300, 69.0), t));
+        let (secs, leap) = hitch_of(&gap).unwrap();
+        assert!(
+            (secs - 0.4).abs() < 1e-6 && (leap - 12.0).abs() < 0.01,
+            "{secs} s, {leap} m"
+        );
+        // Another car in the gap: a handoff, not a hitch.
+        let mut swapped = gap.clone();
+        swapped.back_mut().unwrap().0.vehicle = 8;
+        assert_eq!(hitch_of(&swapped), None);
+        // A feed that is sparse by design is no hitch: every 400 ms is how this owner sends. A long
+        // silence after their states is. Nor is a still player's 250 ms heartbeat with one state late.
+        let sparse: VecDeque<_> = (0..20u32)
+            .map(|i| (state(i * 400, i as f32 * 12.0), t))
+            .collect();
+        assert_eq!(hitch_of(&sparse), None);
+        let mut silent = sparse.clone();
+        silent.pop_back();
+        silent.push_back((state(19 * 400 + 900, 19.0 * 12.0 + 27.0), t));
+        assert_eq!(hitch_of(&silent).map(|hitch| hitch.0), Some(1.3));
+        let mut still: VecDeque<_> = (0..20u32).map(|i| (state(i * 250, 0.0), t)).collect();
+        still.pop_back();
+        still.push_back((state(19 * 250 + 250, 0.0), t));
+        assert_eq!(hitch_of(&still), None);
+        // Said once, and the catch-up opened for CATCH_FOR: the same gap on the next ticks is consumed.
+        let mut p = Puppet::new();
+        note_hitch(&mut p, "shared", 7, &gap, t);
+        assert_eq!(
+            (p.catch.until, p.catch.by, p.catch.said),
+            (Some(t + CATCH_FOR), Some(t + CATCH_MOST), Some(2300))
+        );
+        note_hitch(&mut p, "shared", 7, &gap, t + Duration::from_millis(16));
+        assert_eq!(
+            (p.catch.until, p.catch.by, p.catch.said),
+            (Some(t + CATCH_FOR), Some(t + CATCH_MOST), Some(2300))
+        );
+        // A second hitch a second in keeps it open, no later than CATCH_MOST after the first.
+        let mut again = gap.clone();
+        again.push_back((state(2350, 70.5), t));
+        again.push_back((state(2850, 85.5), t));
+        note_hitch(&mut p, "shared", 7, &again, t + Duration::from_secs(1));
+        assert_eq!(
+            (p.catch.until, p.catch.by, p.catch.said),
+            (
+                Some(t + Duration::from_secs(3)),
+                Some(t + CATCH_MOST),
+                Some(2850)
+            )
+        );
+        // A third at 3.5 s: still no later than that.
+        let mut more = again.clone();
+        more.push_back((state(2900, 87.0), t));
+        more.push_back((state(4050, 121.5), t));
+        note_hitch(&mut p, "shared", 7, &more, t + Duration::from_millis(3500));
+        assert_eq!(
+            (p.catch.until, p.catch.by),
+            (Some(t + CATCH_MOST), Some(t + CATCH_MOST))
+        );
+        // Past it, a copy not back within its owner's put-in-place distance gets no new recovery, though
+        // the gap is still said: the usual rule holds until the copy is put in place.
+        let mut later = more.clone();
+        later.push_back((state(4100, 123.0), t));
+        later.push_back((state(5600, 168.0), t));
+        note_hitch(&mut p, "shared", 7, &later, t + Duration::from_secs(6));
+        assert_eq!(
+            (p.catch.until, p.catch.by, p.catch.said),
+            (Some(t + CATCH_MOST), Some(t + CATCH_MOST), Some(5600))
+        );
+        // Back in place (`steer_vehicle` clears `by`): a hitch opens a new one.
+        p.catch.by = None;
+        let mut anew = later.clone();
+        anew.push_back((state(5650, 169.5), t));
+        anew.push_back((state(6250, 187.5), t));
+        note_hitch(&mut p, "shared", 7, &anew, t + Duration::from_secs(7));
+        assert_eq!(
+            (p.catch.until, p.catch.by),
+            (
+                Some(t + Duration::from_secs(9)),
+                Some(t + Duration::from_secs(11))
+            )
+        );
+    }
+
+    /// After a hitch a copy closes a gap at up to [`catch_cap`] along its owner's travel, and its
+    /// correction gets there at [`CATCH_RATE`]: never past the cap in force for the correction
+    /// itself, so nothing of a boost stays on after a turn or once the catch-up ends; never on
+    /// further than the gap asks, so none outlives a brake, an overshoot or a snap back; and under
+    /// a metre a second it is the gap's own, so a copy put in place does not drive on ahead.
+    #[test]
+    fn a_copy_closes_at_a_bounded_pace_and_without_a_leap() {
+        assert_eq!(catch_cap(0.0), 7.0);
+        assert_eq!(catch_cap(10.0), 12.0);
+        assert_eq!(catch_cap(30.0), 20.0);
+        assert_eq!(catch_cap(80.0), 20.0);
+        assert_eq!(correction_within(6.0, 8.0, 2.0, 20.0), (12.0, 16.0));
+        // Along the travel: a gap behind on the road yes, across it or ahead no; a still owner, no.
+        assert!(along_travel((20.0, 0.0), [30.0, 0.0, 0.0]));
+        assert!(!along_travel((-7.0, 0.0), [30.0, 0.0, 0.0]));
+        assert!(!along_travel((19.5, 0.1), [0.0, 30.0, 0.0]));
+        assert!(!along_travel((0.0, 7.0), [0.0, 0.0, 0.0]));
+        let road = [30.0, 0.0, 0.0];
+        // 30 m/s²: a metre a second each 33 ms, and twenty takes over half a second.
+        let first = eased_correction((0.0, 0.0), (20.0, 0.0), road, 30.0, true, 0.033);
+        assert!(
+            (first.0 - 0.99).abs() < 0.001 && first.1 == 0.0,
+            "{first:?}"
+        );
+        let (mut c, mut ticks) = ((0.0f32, 0.0f32), 0u32);
+        while c.0 < 19.99 {
+            c = eased_correction(c, (20.0, 0.0), road, 30.0, true, 0.016);
+            ticks += 1;
+        }
+        assert!((41..=42).contains(&ticks), "{ticks} ticks to twenty");
+        // A long frame is not a leap: a tenth of a second at most.
+        assert!(
+            (eased_correction((0.0, 0.0), (20.0, 0.0), road, 30.0, true, 1.0).0 - 3.0).abs()
+                < 0.001
+        );
+        // Down: what the gap asks now, at once. Under a metre a second, the gap's own too.
+        let nearer = eased_correction((20.0, 0.0), (4.0, 0.0), road, 30.0, true, 0.016);
+        assert!((nearer.0 - 4.0).abs() < 0.001, "{nearer:?}");
+        assert_eq!(
+            eased_correction((20.0, 0.0), (0.5, -0.5), road, 30.0, true, 0.016),
+            (0.5, -0.5)
+        );
+        // The gap reverses under the boost with the heading unchanged: the owner braked, the copy
+        // overshot, or the target snapped back. The gap asks to be pulled back, and the correction
+        // is the gap's own at once: no forward boost outlives the gap it was for.
+        let braked = eased_correction(c, (-3.7, 0.0), road, 30.0, true, 0.016);
+        assert!((braked.0 + 3.7).abs() < 0.001, "{braked:?}");
+        let snapped = eased_correction(c, (-7.0, 0.0), road, 30.0, true, 0.016);
+        assert!(
+            (snapped.0 + 7.0).abs() < 0.001 && snapped.1 == 0.0,
+            "{snapped:?}"
+        );
+        // A turn: boosted to twenty behind an owner going along x, the owner now goes along y and the
+        // gap lies across their travel. What is left of the boost is cut to the usual cap at once.
+        let turned = eased_correction(c, (-5.0, 6.0), [0.0, 30.0, 0.0], 30.0, true, 0.016);
+        assert!(turned.0.hypot(turned.1) <= 7.0 + 0.001, "{turned:?}");
+        assert!(turned.1 > 0.0, "{turned:?}");
+        // And once the catch-up ends while the copy is still behind: the usual cap at once.
+        let ended = eased_correction(c, (20.0, 0.0), road, 30.0, false, 0.016);
+        assert!((ended.0 - 7.0).abs() < 0.001 && ended.1 == 0.0, "{ended:?}");
+    }
+
+    /// A copy after its owner's hitch, steered as `steer_vehicle` steers one: the owner's velocity
+    /// and what closes the gap, put in place by `desync_due`. The owner drives at 30 m/s, a state
+    /// every `every` ms, and in a run every seven seconds nothing comes from them for `hitch` ms
+    /// while their game goes on (or stands still); `stuck` is a span in which the copy does not
+    /// move however it is steered. As it was, a copy left far behind is put in place a second after
+    /// each hitch; catching up, it is with its owner again in two or three seconds and never ahead
+    /// of them; a copy carried on past a frozen owner is pulled back as gently as before; and on a
+    /// feed that is sparse by design no gap is a hitch, so a stuck copy is still put in place.
+    #[test]
+    fn a_copy_rides_through_its_owner_s_hitch() {
+        let base = Instant::now();
+        let lead_of = |history: &VecDeque<(PlayerState, Instant)>,
+                       now: Instant,
+                       kept: &mut Option<(Instant, Duration)>| {
+            steady_lead(
+                kept,
+                motion_lead(Some(Duration::from_millis(150)), true, history),
+                now,
+            )
+        };
+        let drive = |hitch: Option<u64>,
+                     froze: bool,
+                     catching: bool,
+                     every: u64,
+                     stuck: Option<(u64, u64)>| {
+            let state = |ms: u32, x: f32| PlayerState {
+                time: ms,
+                pos: [x, 0.0, 0.0],
+                velocity: [30.0, 0.0, 0.0],
+                speed: 30.0,
+                vehicle: 7,
+                ..Default::default()
+            };
+            let (mut sent, mut place, mut t) = (Vec::new(), 0.0f32, 0u64);
+            while t < 42_000 {
+                let silent = hitch.is_some_and(|h| t % 7_000 >= 7_000 - h);
+                if !silent {
+                    sent.push((t as u32, place));
+                }
+                if !(silent && froze) {
+                    place += 1.5 * every as f32 / 50.0;
+                }
+                t += every;
+            }
+            let mut history: VecDeque<(PlayerState, Instant)> = VecDeque::new();
+            let mut p = Puppet::new();
+            let (mut lead, mut clock, mut far_since, mut off) = (None, None, None, None);
+            let (mut copy, mut put, mut top, mut pull, mut ahead, mut closed) =
+                (0.0f32, 0u32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
+            for frame in 0..1600u64 {
+                let now = base + Duration::from_millis(frame * 25);
+                for (ms, x) in &sent {
+                    if f64::from(*ms) / 1000.0 + 0.075 <= frame as f64 * 0.025
+                        && history.back().is_none_or(|(s, _)| s.time < *ms)
+                    {
+                        history.push_back((
+                            state(*ms, *x),
+                            base + Duration::from_secs_f64(f64::from(*ms) / 1000.0 + 0.075),
+                        ));
+                    }
+                }
+                while history.len() > 20 {
+                    history.pop_front();
+                }
+                if history.len() < 5 {
+                    continue;
+                }
+                if catching {
+                    note_hitch(&mut p, "player", 7, &history, now);
+                }
+                if hitch_of(&history).is_some() && off.is_none() {
+                    off = Some(now);
+                }
+                let s = sample_at(
+                    &history,
+                    now,
+                    lead_of(&history, now, &mut lead),
+                    steady(&mut clock, &history, now),
+                )
+                .unwrap();
+                if frame < 120 {
+                    copy = s.pos[0];
+                    continue;
+                } // the first seconds find their clock
+                let correction = vehicle_correction(s.pos[0] - copy, 0.0, 2.0, s.speed);
+                let window = catching && p.catch.until.is_some_and(|t| now < t);
+                let correction = if window && along_travel(correction, s.velocity) {
+                    correction_within(s.pos[0] - copy, 0.0, 2.0, catch_cap(s.speed))
+                } else {
+                    correction
+                };
+                p.catch.steer = if catching {
+                    eased_correction(
+                        p.catch.steer,
+                        correction,
+                        s.velocity,
+                        s.speed,
+                        window,
+                        0.025,
+                    )
+                } else {
+                    correction
+                };
+                if !stuck.is_some_and(|(from, for_)| (from..from + for_).contains(&(frame * 25))) {
+                    copy += (s.velocity[0] + p.catch.steer.0) * 0.025;
+                }
+                top = top.max(s.velocity[0] + p.catch.steer.0);
+                pull = pull.min(p.catch.steer.0);
+                let far = (s.pos[0] - copy).abs();
+                ahead = ahead.max(copy - s.pos[0]);
+                if let Some(at) = off
+                    && far < 3.0
+                {
+                    closed = closed.max(now.saturating_duration_since(at).as_secs_f32());
+                    off = None;
+                }
+                if far <= desync_limit(s.speed) {
+                    p.catch.by = None;
+                }
+                if window {
+                    far_since = None;
+                } else if desync_due(
+                    far,
+                    s.speed,
+                    far_since.map(|t: Instant| now.saturating_duration_since(t)),
+                    true,
+                    true,
+                ) {
+                    put += 1;
+                    copy = s.pos[0];
+                    far_since = None;
+                } else if far > desync_limit(s.speed) {
+                    far_since = Some(far_since.unwrap_or(now));
+                } else {
+                    far_since = None;
+                }
+            }
+            (put, top, pull, ahead, closed, p.catch.said.is_none())
+        };
+        let (put, top, _, ahead, closed, _) = drive(Some(1500), false, true, 50, None);
+        assert_eq!(put, 0, "a 1.5 s hitch: put in place {put} times");
+        assert!(
+            (45.0..51.0).contains(&top) && ahead < 4.0 && closed < 3.0,
+            "1.5 s hitch: {top} m/s at most, {ahead} m ahead, closed in {closed} s"
+        );
+        let (put, _, _, _, closed, _) = drive(Some(800), false, true, 50, None);
+        assert_eq!(put, 0);
+        assert!(closed < 1.5, "a 0.8 s hitch closed in {closed} s");
+        // As it was: put in place after every long hitch.
+        let (put, _, _, _, _, _) = drive(Some(1500), false, false, 50, None);
+        assert!(put >= 4, "without it {put} times in 40 s");
+        // A frozen owner: the copy was carried on ahead, and is pulled back by no more than the usual
+        // seven: the raised cap is for a copy behind its owner.
+        let (put, _, pull, ahead, _, _) = drive(Some(1500), true, true, 50, None);
+        assert_eq!(put, 0);
+        assert!(
+            pull > -7.5 && ahead < 13.0,
+            "frozen owner: {pull} m/s of pull at the most, {ahead} m ahead"
+        );
+        // A feed sparse by design: no gap is a hitch (nothing said, no catch-up), so a copy that
+        // cannot move is put in place as before instead of being left never put back.
+        let (put, _, _, _, _, quiet) = drive(None, false, true, 400, Some((10_000, 12_000)));
+        assert!(
+            put >= 3,
+            "a stuck copy on a 400 ms feed: put in place {put} times"
+        );
+        assert!(quiet, "a 400 ms feed said a hitch");
     }
     #[test]
     fn on_foot_teleport_uses_the_arrival_before_new_poses() {

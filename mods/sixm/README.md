@@ -105,6 +105,11 @@ holds the id 15 s) and joins again at load. Dying never disconnects: the player 
     playback keeps its own room. `SIXM_PEER_DELAY=0` turns it off.
   - In a vehicle a copy is driven at its owner's real-time speed in this game's units: a game below real
     time moves less far per second than its velocity says (`pace_of`, `local_pace`). `SIXM_REAL_TIME=0` turns it off.
+  - After an owner's hitch (their states 0.4 s or more apart, and three times their usual interval: a
+    sparse feed is no hitch) a copy left behind closes the gap at up to 20 m/s for two seconds, four at
+    the most across a run of hitches, and is not put in place meanwhile (`note_hitch`); the correction
+    eases to what the gap asks at 30 m/s² and never past the cap in force (`eased_correction`).
+    `SIXM_CATCH_UP=0` turns it off.
   - On foot it is steered with TASK_GO_STRAIGHT_TO_COORD, aimed ahead of where it should be and at the
     sender's pace (walk 1, run 2, sprint 3). More than 6 m off, it is put in place.
 - **Vehicles are synced by their driver.**

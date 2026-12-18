@@ -133,6 +133,8 @@ old fixed timing, start the game with the environment variable
 
 A copy in a vehicle is also driven at its owner's real-time speed. A game that runs below real time (under about 15 fps, in slow motion) moves its cars less far per second than their velocity says; driven at that velocity as it came, its copies ran ahead of where they were shown, and on a slow game every copy fell behind, until they were put back in place. `SIXM_REAL_TIME=0` turns this off.
 
+When another player's game freezes for a moment (a long frame, a loading stutter), their car used to be put in place tens of metres ahead a second later. Now, left behind, it drives up to its owner over the next two seconds and is not put in place meanwhile; one that still cannot make it is put in place a few seconds later, as before. `SIXM_CATCH_UP=0` turns this off.
+
 ## No sound or microphone
 
 Check Windows' default input and output devices. If you have more than
