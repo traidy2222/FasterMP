@@ -3422,6 +3422,14 @@ impl Runtime {
                 crate::menu::open_rebinds(&settings, false);
                 Ok(())
             })?;
+            // Who talked a moment ago: player `id`, or this one with none. Kept
+            // for voice scripts after the range map went (documented API). Only
+            // what the Players list already shows; someone muted is not lit.
+            vm.function("voice", "talking", |_, id: Option<u32>| {
+                Ok(voice_running()
+                    && crate::voice::talking(id)
+                    && !id.is_some_and(|id| crate::voice::mutes().contains(&id)))
+            })?;
         }
         // The player list's microphone buttons. Who this player muted is theirs
         // to say: no other resource can read or change it.

@@ -335,6 +335,7 @@ The functions down to `race.world` are limited to the named resources. The rest 
 |---|---|---|---|
 | `voice.wideband` | none | Void. Windows `voice` only; flags wideband support. | `voice.wideband()` |
 | `voice.settings` | none | Void. Windows `voice` only; opens settings. | `voice.settings()` |
+| `voice.talking` | `id?` | Windows `voice` only. Boolean: that player (yourself without `id`) talked a moment ago; false for someone you muted or without voice. | `voice.talking(3)` |
 | `voice.mutes` | none | Windows `roster` only. Sorted muted ID list, nil without voice. | `voice.mutes()` |
 | `voice.mute` | `id, muted` | Windows `roster` only. Boolean success; requires voice and a player in view. Session only. | `voice.mute(id, true)` |
 | `chat.show_ids` | none | Only `chat`. Boolean: the player ticked Settings > Players > Show player IDs in chat. Read it each draw; older games lack it. | `chat.show_ids()` |
