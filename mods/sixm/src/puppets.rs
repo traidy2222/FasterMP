@@ -663,16 +663,21 @@ fn a_spawned_car_is_overdue_for_its_spot_after_two_seconds_only() {
 static AWAITED: Mutex<Vec<Awaited>>=Mutex::new(Vec::new());
 
 const MAX_CREATION_CATALOG_DEFERS: u8 = 3;
+/// Short bounded wait for an allowlisted police-base model's initial
+/// `VehicleLooks` before creating it plain.
+const MAX_CREATION_LOOKS_WAIT: Duration = Duration::from_millis(1500);
 
 /// Tracks vehicle slots whose creation-time preset attempt already failed
 /// (synchronous refusal, asynchronous failure, or timeout) so the next attempt
 /// asks for the plain model instead of looping or sticking in `HeldVehicle`,
-/// and caps per-slot creation defers when the preset catalog is transiently
-/// unreadable or unsorted.
+/// caps per-slot creation defers when the preset catalog is transiently
+/// unreadable or unsorted, and holds allowlisted police-base models briefly
+/// when initial looks have not arrived yet.
 #[derive(Default)]
 struct PresetFallback {
     failed: std::collections::HashMap<VehicleKey, u64>,
     catalog_defers: std::collections::HashMap<(VehicleKey, u64), u8>,
+    looks_wait_since: std::collections::HashMap<(VehicleKey, u64), Instant>,
 }
 
 impl PresetFallback {
@@ -682,6 +687,7 @@ impl PresetFallback {
 
     fn mark_failed(&mut self, key: VehicleKey, model: u64) -> bool {
         self.catalog_defers.remove(&(key, model));
+        self.looks_wait_since.remove(&(key, model));
         if self.failed.len() >= 1024 && !self.failed.contains_key(&key) {
             self.failed.clear();
         }
@@ -705,9 +711,29 @@ impl PresetFallback {
         self.catalog_defers.remove(&(key, model));
     }
 
+    /// Returns `(should_wait, timed_out)` for an allowlisted police-base model
+    /// whose `VehicleLooks` is still `None`.
+    fn check_looks_wait(&mut self, key: VehicleKey, model: u64, now: Instant) -> (bool, bool) {
+        if self.looks_wait_since.len() >= 1024 && !self.looks_wait_since.contains_key(&(key, model))
+        {
+            self.looks_wait_since.clear();
+        }
+        let started = *self.looks_wait_since.entry((key, model)).or_insert(now);
+        if now.saturating_duration_since(started) < MAX_CREATION_LOOKS_WAIT {
+            (true, false)
+        } else {
+            (false, true)
+        }
+    }
+
+    fn clear_looks_wait(&mut self, key: VehicleKey, model: u64) {
+        self.looks_wait_since.remove(&(key, model));
+    }
+
     fn clear_all(&mut self) {
         self.failed.clear();
         self.catalog_defers.clear();
+        self.looks_wait_since.clear();
     }
 }
 
@@ -778,6 +804,20 @@ fn defer_creation_preset_check(key: VehicleKey, model: u64) -> bool {
 fn clear_creation_preset_defer(key: VehicleKey, model: u64) {
     if let Some(f) = PRESET_FALLBACK.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         f.clear_catalog_defer(key, model);
+    }
+}
+
+fn check_creation_looks_wait(key: VehicleKey, model: u64, now: Instant) -> (bool, bool) {
+    PRESET_FALLBACK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(PresetFallback::default)
+        .check_looks_wait(key, model, now)
+}
+
+fn clear_creation_looks_wait(key: VehicleKey, model: u64) {
+    if let Some(f) = PRESET_FALLBACK.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        f.clear_looks_wait(key, model);
     }
 }
 
@@ -892,6 +932,25 @@ fn preset_creation_failure_falls_back_to_plain_car_for_direct_and_search_paths()
     assert!(!fb.defer_catalog_check(other_key, model));
     fb.clear_catalog_defer(other_key, model);
     assert!(fb.defer_catalog_check(other_key, model));
+
+    // Creation looks wait holds until MAX_CREATION_LOOKS_WAIT, then reports timeout
+    // across retries until explicitly cleared or reset.
+    let wait_key = VehicleKey::Shared(910_005);
+    assert_eq!(fb.check_looks_wait(wait_key, model, now), (true, false));
+    assert_eq!(
+        fb.check_looks_wait(wait_key, model, now + MAX_CREATION_LOOKS_WAIT - Duration::from_millis(1)),
+        (true, false)
+    );
+    assert_eq!(
+        fb.check_looks_wait(wait_key, model, now + MAX_CREATION_LOOKS_WAIT),
+        (false, true)
+    );
+    assert_eq!(
+        fb.check_looks_wait(wait_key, model, now + MAX_CREATION_LOOKS_WAIT + Duration::from_secs(1)),
+        (false, true)
+    );
+    fb.clear_looks_wait(wait_key, model);
+    assert_eq!(fb.check_looks_wait(wait_key, model, now), (true, false));
 
     // 2. Direct AND search preset timeouts in `awaited()` drop the request and
     // mark per-slot fallback so the retry asks for the plain model.
@@ -4402,6 +4461,23 @@ fn drive_slot_with_player(m:&Mod,slot:&mut Slot,key:Option<VehicleKey>,model:u64
             // for a car or a person on its spot (2026-12-11).
             // The budget first: it costs nothing, the searches below do.
             if vehicle && let Some(key) = key && !vehicle_turn_open(key, background) { gate(5); return; }
+            let looks_enabled = crate::vehicle_looks::session_enabled();
+            let mut looks_timed_out = false;
+            if vehicle
+                && let Some(key) = key
+                && matches!(key, VehicleKey::Shared(_) | VehicleKey::Npc(_))
+            {
+                if crate::vehicle_looks::needs_creation_looks_wait(model, looks_enabled, looks) {
+                    let (hold, timed_out) = check_creation_looks_wait(key, model, Instant::now());
+                    if hold {
+                        gate(5);
+                        return;
+                    }
+                    looks_timed_out = timed_out;
+                } else {
+                    clear_creation_looks_wait(key, model);
+                }
+            }
             let overdue = vehicle && !story_vehicle && manual_overdue(key);
             if vehicle && !overdue && someone_at(m, at, 3.0, driver) { gate(1); return; }
             let site = if vehicle { world::closest_vehicle_read(m, at, 2.5, 0) } else { Some(None) };
@@ -4479,8 +4555,11 @@ fn drive_slot_with_player(m:&Mod,slot:&mut Slot,key:Option<VehicleKey>,model:u64
                 }
                 // Asked directly, the car comes back by its request id: no
                 // pool snapshot to tell it from the cars already there.
+                let mut creation_decision = crate::vehicle_looks::PresetDecision::None;
                 let vetted_preset = if vehicle {
-                    match crate::vehicle_looks::resolve_creation_preset(m, model, looks) {
+                    let d = crate::vehicle_looks::resolve_creation_preset(m, model, looks);
+                    creation_decision = d;
+                    match d {
                         crate::vehicle_looks::PresetDecision::Allow(p) => {
                             clear_creation_preset_defer(key, model);
                             preset_for_slot(key, model, Some(p))
@@ -4528,6 +4607,24 @@ fn drive_slot_with_player(m:&Mod,slot:&mut Slot,key:Option<VehicleKey>,model:u64
                         Slot::NotQueued { since }
                     } else { Slot::Failed { since } };
                     return;
+                }
+                if vehicle
+                    && matches!(key, VehicleKey::Shared(_) | VehicleKey::Npc(_))
+                {
+                    clear_creation_looks_wait(key, model);
+                    if let Some(reason) = crate::vehicle_looks::creation_without_preset_reason(
+                        model,
+                        looks_enabled,
+                        looks,
+                        creation_decision,
+                        vetted_preset,
+                        used_preset,
+                        looks_timed_out,
+                    ) {
+                        m.log(&format!(
+                            "vehicle_looks: creation without preset for {key:?} model={model:016x} reason={reason}"
+                        ));
+                    }
                 }
                 let there = if direct.is_some() { std::collections::HashSet::new() } else {
                     let Some(pool)=crate::pool::vehicle_snapshot() else {

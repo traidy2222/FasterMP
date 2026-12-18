@@ -26,7 +26,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use larp_mod_api::natives as n;
@@ -92,6 +92,7 @@ const MAX_BACKGROUND_APPLIES_PER_FRAME: u8 = 1;
 
 static FRAME_APPLIES: AtomicU8 = AtomicU8::new(0);
 static FRAME_BG_APPLIES: AtomicU8 = AtomicU8::new(0);
+static SESSION_ENABLED: AtomicBool = AtomicBool::new(false);
 static NEWCOMER_EPOCH: AtomicU64 = AtomicU64::new(0);
 static NEWCOMER_AT: Mutex<Option<Instant>> = Mutex::new(None);
 static PACER: Mutex<Pacer> = Mutex::new(Pacer::new());
@@ -125,9 +126,20 @@ pub(crate) fn note_newcomer_joined() {
     NEWCOMER_EPOCH.fetch_add(1, Ordering::Release);
 }
 
+/// Records whether the current session negotiated `vehicle_looks`.
+pub(crate) fn set_session_enabled(enabled: bool) {
+    SESSION_ENABLED.store(enabled, Ordering::Release);
+}
+
+/// Returns whether the current session negotiated `vehicle_looks`.
+pub(crate) fn session_enabled() -> bool {
+    SESSION_ENABLED.load(Ordering::Acquire)
+}
+
 /// Clears session-scoped markers on connect/disconnect.
 pub(crate) fn reset_session() {
     begin_frame();
+    SESSION_ENABLED.store(false, Ordering::Release);
     *NEWCOMER_AT.lock().unwrap_or_else(|e| e.into_inner()) = None;
     *PACER.lock().unwrap_or_else(|e| e.into_inner()) = Pacer::new();
     *LOGGED_UNLISTED_PRESETS
@@ -345,6 +357,65 @@ fn peer_preset_for_kit(model: u64, kit: u32) -> Option<u32> {
         .iter()
         .find(|&&(m, k, _)| m == model && k == Some(kit))
         .map(|&(_, _, base)| base)
+}
+
+/// Returns `true` when `model` has an allowlisted police/sheriff preset in
+/// [`PEER_PRESETS`].
+pub fn is_peer_preset_model(model: u64) -> bool {
+    model != 0 && PEER_PRESETS.iter().any(|&(m, _, _)| m == model)
+}
+
+/// Whether creation of `model` should pause briefly until the owner's initial
+/// `VehicleLooks` arrives so a police variant is created with its preset.
+pub fn needs_creation_looks_wait(
+    model: u64,
+    looks_enabled: bool,
+    looks: Option<&VehicleLooks>,
+) -> bool {
+    looks_enabled && looks.is_none() && is_peer_preset_model(model)
+}
+
+/// Returns a short reason when a police-kit vehicle (or a [`PEER_PRESETS`]
+/// model whose looks never arrived before timeout) is created without a preset,
+/// or `None` for confirmed civilian variants, disabled sessions, and cars
+/// created with a preset.
+pub fn creation_without_preset_reason(
+    model: u64,
+    looks_enabled: bool,
+    looks: Option<&VehicleLooks>,
+    decision: PresetDecision,
+    vetted_preset: Option<u32>,
+    used_preset: Option<u32>,
+    looks_timed_out: bool,
+) -> Option<&'static str> {
+    if !looks_enabled || used_preset.is_some() || !is_peer_preset_model(model) {
+        return None;
+    }
+    let Some(want) = looks else {
+        return looks_timed_out.then_some("no_looks_timeout");
+    };
+    let is_police_looks = peer_preset_for_kit(model, want.kit).is_some()
+        || (want.preset != 0 && peer_preset_allowed(model, want.preset));
+    if !is_police_looks {
+        return None;
+    }
+    if vetted_preset.is_some() {
+        return Some("submit_fallback_plain");
+    }
+    match decision {
+        PresetDecision::Allow(_) => Some("failed_previously"),
+        PresetDecision::Unlisted(_) => Some("unlisted_preset"),
+        PresetDecision::NonGround(_) => Some("non_ground"),
+        PresetDecision::CatalogRejected(_, verdict) => Some(match verdict {
+            PresetCatalogVerdict::StoreUnreadable => "catalog_store_unreadable",
+            PresetCatalogVerdict::StoreUnsorted => "catalog_store_unsorted",
+            PresetCatalogVerdict::EntryMissing => "catalog_entry_missing",
+            PresetCatalogVerdict::EntryDisabled => "catalog_entry_disabled",
+            PresetCatalogVerdict::ModelMismatch => "catalog_model_mismatch",
+            PresetCatalogVerdict::Allowed => "catalog_rejected",
+        }),
+        PresetDecision::None => Some("decision_none"),
+    }
 }
 
 /// Whether the copy needs the sender's preset: only a server-stamped
@@ -4134,6 +4205,236 @@ mod tests {
                 c.name
             );
         }
+    }
+
+    #[test]
+    fn creation_looks_wait_and_without_preset_reason_cover_police_cases() {
+        let (listed_model, Some(listed_kit), listed_preset) = PEER_PRESETS[0] else {
+            panic!()
+        };
+        let civilian_model = 0x1234_5678_9abc_def0u64;
+        let civilian_kit = 0x9b60_22cfu32;
+        let unlisted_preset = 0x33a3_6a69u32;
+
+        // Wait only when looks are enabled, still absent, and the model is in PEER_PRESETS.
+        assert!(needs_creation_looks_wait(listed_model, true, None));
+        assert!(!needs_creation_looks_wait(listed_model, false, None));
+        assert!(!needs_creation_looks_wait(civilian_model, true, None));
+        assert!(!needs_creation_looks_wait(0, true, None));
+
+        let full_police_zero_preset = VehicleLooks {
+            version: 1,
+            model: listed_model,
+            kit: listed_kit,
+            preset: 0,
+            parts: vec![(1, 2)],
+            ..Default::default()
+        };
+        assert!(!needs_creation_looks_wait(
+            listed_model,
+            true,
+            Some(&full_police_zero_preset)
+        ));
+        // Once full police looks arrive with preset=0 and an allowlisted kit,
+        // vet_creation_preset resolves the allowlisted preset at creation.
+        assert_eq!(
+            vet_creation_preset(listed_model, true, Some(&full_police_zero_preset), |_, _| {
+                PresetCatalogVerdict::Allowed
+            }),
+            PresetDecision::Allow(listed_preset)
+        );
+        // An unlisted preset on the same police model is still refused.
+        let police_unlisted = VehicleLooks {
+            version: 1,
+            model: listed_model,
+            kit: listed_kit,
+            preset: unlisted_preset,
+            ..Default::default()
+        };
+        assert_eq!(
+            vet_creation_preset(listed_model, true, Some(&police_unlisted), |_, _| {
+                PresetCatalogVerdict::Allowed
+            }),
+            PresetDecision::Unlisted(unlisted_preset)
+        );
+
+        let civilian_looks = VehicleLooks {
+            version: 1,
+            model: listed_model,
+            kit: civilian_kit,
+            preset: 0,
+            ..Default::default()
+        };
+        let police_version_only = VehicleLooks {
+            version: 1,
+            model: listed_model,
+            kit: 0,
+            preset: listed_preset,
+            ..Default::default()
+        };
+
+        // Suppressed cases: disabled, used a preset, non-allowlisted model, or confirmed civilian.
+        assert_eq!(
+            creation_without_preset_reason(
+                listed_model,
+                false,
+                None,
+                PresetDecision::None,
+                None,
+                None,
+                true
+            ),
+            None
+        );
+        assert_eq!(
+            creation_without_preset_reason(
+                listed_model,
+                true,
+                Some(&full_police_zero_preset),
+                PresetDecision::Allow(listed_preset),
+                Some(listed_preset),
+                Some(listed_preset),
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            creation_without_preset_reason(
+                civilian_model,
+                true,
+                None,
+                PresetDecision::None,
+                None,
+                None,
+                true
+            ),
+            None
+        );
+        assert_eq!(
+            creation_without_preset_reason(
+                listed_model,
+                true,
+                Some(&civilian_looks),
+                PresetDecision::None,
+                None,
+                None,
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            creation_without_preset_reason(
+                listed_model,
+                true,
+                None,
+                PresetDecision::None,
+                None,
+                None,
+                false
+            ),
+            None
+        );
+
+        // Logged reasons for police-kit or timed-out allowlisted models created plain.
+        assert_eq!(
+            creation_without_preset_reason(
+                listed_model,
+                true,
+                None,
+                PresetDecision::None,
+                None,
+                None,
+                true
+            ),
+            Some("no_looks_timeout")
+        );
+        assert_eq!(
+            creation_without_preset_reason(
+                listed_model,
+                true,
+                Some(&full_police_zero_preset),
+                PresetDecision::Allow(listed_preset),
+                Some(listed_preset),
+                None,
+                false
+            ),
+            Some("submit_fallback_plain")
+        );
+        assert_eq!(
+            creation_without_preset_reason(
+                listed_model,
+                true,
+                Some(&police_version_only),
+                PresetDecision::Allow(listed_preset),
+                None,
+                None,
+                false
+            ),
+            Some("failed_previously")
+        );
+        assert_eq!(
+            creation_without_preset_reason(
+                listed_model,
+                true,
+                Some(&police_unlisted),
+                PresetDecision::Unlisted(unlisted_preset),
+                None,
+                None,
+                false
+            ),
+            Some("unlisted_preset")
+        );
+        assert_eq!(
+            creation_without_preset_reason(
+                listed_model,
+                true,
+                Some(&full_police_zero_preset),
+                PresetDecision::NonGround(listed_preset),
+                None,
+                None,
+                false
+            ),
+            Some("non_ground")
+        );
+        assert_eq!(
+            creation_without_preset_reason(
+                listed_model,
+                true,
+                Some(&full_police_zero_preset),
+                PresetDecision::CatalogRejected(listed_preset, PresetCatalogVerdict::EntryMissing),
+                None,
+                None,
+                false
+            ),
+            Some("catalog_entry_missing")
+        );
+        assert_eq!(
+            creation_without_preset_reason(
+                listed_model,
+                true,
+                Some(&full_police_zero_preset),
+                PresetDecision::CatalogRejected(
+                    listed_preset,
+                    PresetCatalogVerdict::StoreUnreadable
+                ),
+                None,
+                None,
+                false
+            ),
+            Some("catalog_store_unreadable")
+        );
+        assert_eq!(
+            creation_without_preset_reason(
+                listed_model,
+                true,
+                Some(&full_police_zero_preset),
+                PresetDecision::None,
+                None,
+                None,
+                false
+            ),
+            Some("decision_none")
+        );
     }
 
     #[test]

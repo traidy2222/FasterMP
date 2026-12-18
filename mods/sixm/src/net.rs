@@ -1260,6 +1260,7 @@ pub fn tick(m: &Mod) {
         }
         let events = client.events();
         let view_now = frame_view(client);
+        crate::vehicle_looks::set_session_enabled(view_now.vehicle_looks);
         let empty_world = empty_world(&view_now);
         if empty_world && crate::story::must_switch(m, false)
         {
