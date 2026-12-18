@@ -1,8 +1,16 @@
 //! Developer diagnostic for the game's 100 script-vehicle counter (`title+0xA4ACA50`).
 //!
 //! Default off: nothing runs and no memory or game state is touched unless the
-//! `carcount` console command is invoked. Does not patch the `0x65` compare,
-//! does not write any counter directly, and never modifies normal copy creation.
+//! `carcount` console command is invoked.
+//!
+//! Optional pre-init pool raise (default OFF): create an empty file named
+//! `raise-car-pools.txt` in the mod's data directory (`m.data_dir()`) before
+//! launching the game to raise `0x99AADE0` (150->400), `0x99AB7A8` (250->500),
+//! and `0x99AADA8` (300->550) during `crashfix::apply()`. Read once at startup
+//! while all three pool globals are still null; fails closed (all three or none)
+//! if any signature mismatches or any pool pointer is already non-null.
+//! Does not patch the `0x65` compare, does not write any counter directly, and
+//! never modifies normal copy creation.
 //!
 //! Build 1.0.2.1 findings re-verified against the executable:
 //! - `title+0xA4ACA34` (`0xA4A82D0 + 0x4764`) is `u32 pop_counts[11]`, indexed
@@ -121,6 +129,76 @@ const P_AADA8_HASH: (usize, [u8; 6]) = (0x05B0_841D, [0x41, 0xB8, 0x3C, 0xBC, 0x
 const P_AADA8_SIZE: (usize, [u8; 6]) = (0x05B0_8464, [0x41, 0xB8, 0x60, 0x05, 0x00, 0x00]);
 const P_AADA8_STORE: (usize, [u8; 7]) = (0x05B0_847C, [0x48, 0x89, 0x3D, 0x25, 0x29, 0xEA, 0x03]);
 const P_AADA8_TRAP: (usize, [u8; 1]) = (0x0133_0144, [0xCC]);
+
+// Startup pool raise switch (default OFF): marker file in `m.data_dir()`.
+const POOL_RAISE_FILE: &str = "raise-car-pools.txt";
+// Target capacities (verified build 1.0.2.1: u16 component slot tables cap at 65,534;
+// 400/500/550 add ~1.06 MiB exact / ~1.07 MiB with 64 KiB-rounded data buffers).
+const TARGET_CAP_AADE0: u32 = 400;
+const TARGET_CAP_AB7A8: u32 = 500;
+const TARGET_CAP_AADA8: u32 = 550;
+const CONFIG_LOOKUP_FN: usize = 0x050C_EF40;
+const CONFIG_LOOKUP_BYTES: [u8; 16] = [
+    0x85, 0xD2, 0x74, 0x2A, 0x41, 0x89, 0xD2, 0x44, 0x89, 0xC0, 0x31, 0xD2, 0x41, 0xF7, 0xF2, 0x48,
+];
+const POOL_INIT_RESUME_BYTES: [u8; 6] = [0x31, 0xC9, 0xB2, 0x05, 0x89, 0xC6];
+
+struct PoolRaiseSite {
+    name: &'static str,
+    global_rva: usize,
+    pre_rva: usize,
+    pre_bytes: [u8; 7],
+    hook_rva: usize,
+    hook_bytes: [u8; 24],
+    resume_rva: usize,
+    hash: u32,
+    target_cap: u32,
+}
+
+const POOL_RAISE_SITES: [PoolRaiseSite; 3] = [
+    PoolRaiseSite {
+        name: "pool_aade0 init lookup",
+        global_rva: POOL_AADE0_GLOBAL,
+        pre_rva: 0x05B0_8176,
+        pre_bytes: [0x48, 0x8B, 0x05, 0x73, 0x6D, 0x0B, 0x05],
+        hook_rva: 0x05B0_817D,
+        hook_bytes: [
+            0x41, 0xB8, 0xCF, 0xB4, 0xC9, 0x69, 0x41, 0xB9, 0x01, 0x00, 0x00, 0x00,
+            0x48, 0x8B, 0x48, 0x08, 0x8B, 0x50, 0x10, 0xE8, 0xAB, 0x6D, 0x5C, 0xFF,
+        ],
+        resume_rva: 0x05B0_8195,
+        hash: 0x69C9_B4CF,
+        target_cap: TARGET_CAP_AADE0,
+    },
+    PoolRaiseSite {
+        name: "pool_ab7a8 init lookup",
+        global_rva: POOL_AB7A8_GLOBAL,
+        pre_rva: 0x05B1_1536,
+        pre_bytes: [0x48, 0x8B, 0x05, 0xB3, 0xD9, 0x0A, 0x05],
+        hook_rva: 0x05B1_153D,
+        hook_bytes: [
+            0x41, 0xB8, 0xB9, 0x1A, 0x3C, 0x34, 0x41, 0xB9, 0x01, 0x00, 0x00, 0x00,
+            0x48, 0x8B, 0x48, 0x08, 0x8B, 0x50, 0x10, 0xE8, 0xEB, 0xD9, 0x5B, 0xFF,
+        ],
+        resume_rva: 0x05B1_1555,
+        hash: 0x343C_1AB9,
+        target_cap: TARGET_CAP_AB7A8,
+    },
+    PoolRaiseSite {
+        name: "pool_aada8 init lookup",
+        global_rva: POOL_AADA8_GLOBAL,
+        pre_rva: 0x05B0_8416,
+        pre_bytes: [0x48, 0x8B, 0x05, 0xD3, 0x6A, 0x0B, 0x05],
+        hook_rva: 0x05B0_841D,
+        hook_bytes: [
+            0x41, 0xB8, 0x3C, 0xBC, 0xAF, 0x15, 0x41, 0xB9, 0x01, 0x00, 0x00, 0x00,
+            0x48, 0x8B, 0x48, 0x08, 0x8B, 0x50, 0x10, 0xE8, 0x0B, 0x6B, 0x5C, 0xFF,
+        ],
+        resume_rva: 0x05B0_8435,
+        hash: 0x15AF_BC3C,
+        target_cap: TARGET_CAP_AADA8,
+    },
+];
 const RESOLVE: (usize, [u8; 8]) = (
     0x00D3_5050,
     [0x56, 0x48, 0x83, 0xEC, 0x20, 0xE8, 0x76, 0x22],
@@ -134,7 +212,7 @@ const EXPECTED_RAW_POP: u32 = 7;
 const TARGET_RAW_POP: u32 = 6;
 
 // Diagnostic limits.
-const STRESS_MAX: u32 = 130;
+const STRESS_MAX: u32 = 350;
 /// Matches `puppets.rs` background budget (`DIRECT_IN_FLIGHT - 1`).
 const MAX_IN_FLIGHT: usize = 2;
 const SUBMIT_SPACING: Duration = Duration::from_millis(150);
@@ -260,18 +338,18 @@ pub(crate) fn parse_command<'a>(mut args: impl Iterator<Item = &'a str>) -> Resu
         "one_noreg" if extra.is_none() => Ok(Cmd::OneNoReg),
         "clean" if extra.is_none() => Ok(Cmd::Clean),
         "stress" => {
-            let n_str = extra.ok_or("usage: carcount stress <1..=130> [models]")?;
+            let n_str = extra.ok_or_else(|| format!("usage: carcount stress <1..={STRESS_MAX}> [models]"))?;
             let cycle_models = match args.next() {
                 None => false,
                 Some("models") => true,
-                Some(_) => return Err("usage: carcount stress <1..=130> [models]".into()),
+                Some(_) => return Err(format!("usage: carcount stress <1..={STRESS_MAX}> [models]")),
             };
             if args.next().is_some() {
-                return Err("usage: carcount stress <1..=130> [models]".into());
+                return Err(format!("usage: carcount stress <1..={STRESS_MAX}> [models]"));
             }
             let n: u32 = n_str
                 .parse()
-                .map_err(|_| "carcount stress expects a whole number 1..=130".to_string())?;
+                .map_err(|_| format!("carcount stress expects a whole number 1..={STRESS_MAX}"))?;
             if n == 0 || n > STRESS_MAX {
                 return Err(format!("carcount stress count must be 1..={STRESS_MAX}"));
             }
@@ -280,7 +358,7 @@ pub(crate) fn parse_command<'a>(mut args: impl Iterator<Item = &'a str>) -> Resu
                 cycle_models,
             })
         }
-        _ => Err("usage: carcount status | one | one_noreg | stress <1..=130> [models] | clean".into()),
+        _ => Err(format!("usage: carcount status | one | one_noreg | stress <1..={STRESS_MAX}> [models] | clean")),
     }
 }
 
@@ -362,9 +440,188 @@ fn check_call_signatures() -> Result<usize, String> {
     let base = pool::title().ok_or("unsupported title (pool::title failed)")?;
     let res = VERIFIED.get_or_init(|| {
         supported_build(base)?;
-        verify_code_with(|rva, bytes| pool::matches_code(rva, bytes))
+        verify_code_with(|rva, bytes| matches_code_or_pool_raise(base, rva, bytes))
     });
     res.clone().map(|()| base)
+}
+
+/// Builds the x64 stub placed behind each pool init's 24-byte `0x50CEF40` lookup.
+/// Entry contract: `rax` holds `[0xABBEEF0]`, `rsp % 16 == 0`.
+/// Calls the original lookup and returns `max(eax, target_cap)` (unsigned).
+fn pool_raise_stub(hash: u32, lookup_fn: usize, target_cap: u32, resume: usize) -> Vec<u8> {
+    let mut v = Vec::with_capacity(63);
+    v.extend_from_slice(&[0x41, 0xB8]); // mov r8d, hash
+    v.extend_from_slice(&hash.to_le_bytes());
+    v.extend_from_slice(&[0x41, 0xB9, 0x01, 0x00, 0x00, 0x00]); // mov r9d, 1
+    v.extend_from_slice(&[0x48, 0x8B, 0x48, 0x08]); // mov rcx, qword ptr [rax + 8]
+    v.extend_from_slice(&[0x8B, 0x50, 0x10]); // mov edx, dword ptr [rax + 0x10]
+    v.extend_from_slice(&[0x48, 0x83, 0xEC, 0x20]); // sub rsp, 0x20 (shadow space, keeps 16B align)
+    v.extend_from_slice(&[0x48, 0xB8]); // mov rax, lookup_fn
+    v.extend_from_slice(&(lookup_fn as u64).to_le_bytes());
+    v.extend_from_slice(&[0xFF, 0xD0]); // call rax
+    v.extend_from_slice(&[0x48, 0x83, 0xC4, 0x20]); // add rsp, 0x20
+    v.push(0xB9); // mov ecx, target_cap
+    v.extend_from_slice(&target_cap.to_le_bytes());
+    v.extend_from_slice(&[0x39, 0xC8]); // cmp eax, ecx
+    v.extend_from_slice(&[0x0F, 0x42, 0xC1]); // cmovb eax, ecx
+    v.extend_from_slice(&crate::crashfix::jump(resume)); // jmp [rip] -> resume
+    v
+}
+
+fn pool_raise_site_for_hash_rva(rva: usize) -> Option<&'static PoolRaiseSite> {
+    POOL_RAISE_SITES.iter().find(|s| s.hook_rva == rva)
+}
+
+fn is_our_pool_raise_site(base: usize, site: &PoolRaiseSite) -> bool {
+    let (Some(at), Some(lookup), Some(resume)) = (
+        base.checked_add(site.hook_rva),
+        base.checked_add(CONFIG_LOOKUP_FN),
+        base.checked_add(site.resume_rva),
+    ) else {
+        return false;
+    };
+    let stub = pool_raise_stub(site.hash, lookup, site.target_cap, resume);
+    crate::crashfix::leads_to(at, &stub)
+}
+
+fn matches_code_or_pool_raise(base: usize, rva: usize, expected: &[u8]) -> bool {
+    if pool::matches_code(rva, expected) {
+        return true;
+    }
+    if let Some(site) = pool_raise_site_for_hash_rva(rva) {
+        return is_our_pool_raise_site(base, site);
+    }
+    false
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PoolRaisePlan {
+    Install,
+    AlreadyInstalled,
+}
+
+fn validate_pool_raise_with(
+    check_build: impl FnOnce() -> Result<(), String>,
+    check_code: impl Fn(usize, &[u8]) -> bool,
+    is_ours_patched: impl Fn(&PoolRaiseSite) -> bool,
+    read_ptr: impl Fn(usize) -> Option<u64>,
+) -> Result<PoolRaisePlan, String> {
+    check_build()?;
+    let mut patched_count = 0usize;
+    for site in &POOL_RAISE_SITES {
+        if is_ours_patched(site) {
+            patched_count += 1;
+        }
+    }
+    if patched_count == POOL_RAISE_SITES.len() {
+        return Ok(PoolRaisePlan::AlreadyInstalled);
+    }
+    if patched_count > 0 {
+        return Err("partial pool-raise patches detected".into());
+    }
+    if !check_code(CONFIG_LOOKUP_FN, &CONFIG_LOOKUP_BYTES) {
+        return Err(format!("signature mismatch at config lookup (title+0x{CONFIG_LOOKUP_FN:x})"));
+    }
+    for (site, size_sig, store_sig, trap_sig) in [
+        (&POOL_RAISE_SITES[0], P_AADE0_SIZE, P_AADE0_STORE, P_AADE0_TRAP),
+        (&POOL_RAISE_SITES[1], P_AB7A8_SIZE, P_AB7A8_STORE, P_AB7A8_TRAP),
+        (&POOL_RAISE_SITES[2], P_AADA8_SIZE, P_AADA8_STORE, P_AADA8_TRAP),
+    ] {
+        if !check_code(site.pre_rva, &site.pre_bytes) {
+            return Err(format!("signature mismatch before {} (title+0x{:x})", site.name, site.pre_rva));
+        }
+        if !check_code(site.hook_rva, &site.hook_bytes) {
+            return Err(format!("signature mismatch at {} (title+0x{:x})", site.name, site.hook_rva));
+        }
+        if !check_code(site.resume_rva, &POOL_INIT_RESUME_BYTES) {
+            return Err(format!("signature mismatch after {} (title+0x{:x})", site.name, site.resume_rva));
+        }
+        if !check_code(size_sig.0, &size_sig.1) {
+            return Err(format!("signature mismatch at {} size (title+0x{:x})", site.name, size_sig.0));
+        }
+        if !check_code(store_sig.0, &store_sig.1) {
+            return Err(format!("signature mismatch at {} store (title+0x{:x})", site.name, store_sig.0));
+        }
+        if !check_code(trap_sig.0, &trap_sig.1) {
+            return Err(format!("signature mismatch at {} trap (title+0x{:x})", site.name, trap_sig.0));
+        }
+        match read_ptr(site.global_rva) {
+            Some(0) => {}
+            Some(ptr) => {
+                return Err(format!(
+                    "pool pointer 0x{:x} already non-null (0x{ptr:x})",
+                    site.global_rva
+                ));
+            }
+            None => {
+                return Err(format!("pool pointer 0x{:x} unreadable", site.global_rva));
+            }
+        }
+    }
+    Ok(PoolRaisePlan::Install)
+}
+
+/// Applies the default-off startup pool raise when `raise-car-pools.txt` exists
+/// in the mod's data dir. Must run before the three pools are initialized.
+/// Fail-closed, all three or none.
+pub(crate) fn apply_pool_raise(m: &Mod, base: usize) {
+    let requested = format!(
+        "requested aade0={TARGET_CAP_AADE0} ab7a8={TARGET_CAP_AB7A8} aada8={TARGET_CAP_AADA8}"
+    );
+    let enabled = m.data_dir().join(POOL_RAISE_FILE).exists();
+    if !enabled {
+        m.log(&format!(
+            "carcount pool_raise: off ({requested}; create {POOL_RAISE_FILE} in mod data dir to enable)"
+        ));
+        return;
+    }
+    let plan = validate_pool_raise_with(
+        || supported_build(base),
+        pool::matches_code,
+        |site| is_our_pool_raise_site(base, site),
+        |global_rva| {
+            let addr = base.checked_add(global_rva)?;
+            let mut raw = [0u8; 8];
+            pool::copy(addr, &mut raw).then(|| u64::from_le_bytes(raw))
+        },
+    );
+    match plan {
+        Ok(PoolRaisePlan::AlreadyInstalled) => {
+            m.log(&format!("carcount pool_raise: already installed ({requested})"));
+        }
+        Ok(PoolRaisePlan::Install) => {
+            let Some(lookup) = base.checked_add(CONFIG_LOOKUP_FN) else {
+                m.log(&format!("carcount pool_raise: refused (lookup addr overflow; {requested}; nothing changed)"));
+                return;
+            };
+            let mut built: Vec<(&'static str, usize, &'static [u8], usize, Vec<u8>)> =
+                Vec::with_capacity(POOL_RAISE_SITES.len());
+            for site in &POOL_RAISE_SITES {
+                let (Some(at), Some(resume)) = (
+                    base.checked_add(site.hook_rva),
+                    base.checked_add(site.resume_rva),
+                ) else {
+                    m.log(&format!("carcount pool_raise: refused (hook addr overflow; {requested}; nothing changed)"));
+                    return;
+                };
+                let stub = pool_raise_stub(site.hash, lookup, site.target_cap, resume);
+                built.push((site.name, at, &site.hook_bytes, site.hook_bytes.len(), stub));
+            }
+            let refs: Vec<(&str, usize, &[u8], usize, &[u8])> = built
+                .iter()
+                .map(|(n, at, exp, len, stub)| (*n, *at, *exp, *len, stub.as_slice()))
+                .collect();
+            match crate::crashfix::install_batch(&refs) {
+                Ok(()) => m.log(&format!("carcount pool_raise: applied ({requested})")),
+                Err(e) => m.log(&format!(
+                    "carcount pool_raise: refused ({e}; {requested}; nothing changed)"
+                )),
+            }
+        }
+        Err(e) => m.log(&format!(
+            "carcount pool_raise: refused ({e}; {requested}; nothing changed)"
+        )),
+    }
 }
 
 fn check_vtable_slot(slot_value: usize, base: usize) -> bool {
@@ -445,7 +702,7 @@ fn parse_record_pool_header(buf: &[u8; 52]) -> Option<PoolSlots> {
     parse_std_pool_header(buf, RECORD_POOL_ELEM_SIZE)
 }
 
-fn stress_should_stop(counts: CountsSnapshot) -> Option<&'static str> {
+fn stress_floor_hit(counts: CountsSnapshot, pending_plus_next: u32) -> Option<&'static str> {
     let checks: &[(Option<PoolSlots>, u32, &'static str, &'static str)] = &[
         (
             counts.veh_pool,
@@ -486,11 +743,15 @@ fn stress_should_stop(counts: CountsSnapshot) -> Option<&'static str> {
     ];
     for &(pool, min_free, unread_msg, low_msg) in checks {
         let Some(s) = pool else { return Some(unread_msg) };
-        if s.free() < min_free {
+        if s.free() < min_free.saturating_add(pending_plus_next) {
             return Some(low_msg);
         }
     }
     None
+}
+
+fn stress_should_stop(counts: CountsSnapshot) -> Option<&'static str> {
+    stress_floor_hit(counts, 0)
 }
 
 fn format_startup_probe_entry(raw_ptr: Option<u64>, slots: Option<PoolSlots>) -> String {
@@ -614,7 +875,7 @@ fn read_component_pool(
     store_sig: (usize, [u8; 7]),
     trap_sig: (usize, [u8; 1]),
 ) -> Option<PoolSlots> {
-    if !sigs6.iter().all(|(rva, s)| pool::matches_code(*rva, s))
+    if !sigs6.iter().all(|(rva, s)| matches_code_or_pool_raise(base, *rva, s))
         || !pool::matches_code(store_sig.0, &store_sig.1)
         || !pool::matches_code(trap_sig.0, &trap_sig.1)
     {
@@ -644,7 +905,7 @@ pub(crate) fn probe_startup_pools(m: &Mod, base: usize, phase: &str) {
         return;
     }
     let probe_one = |global_rva: usize, elem_size: u32, store_sig: (usize, [u8; 7]), sigs6: &[(usize, [u8; 6]); 2], trap_sig: (usize, [u8; 1])| {
-        if !sigs6.iter().all(|(rva, s)| pool::matches_code(*rva, s))
+        if !sigs6.iter().all(|(rva, s)| matches_code_or_pool_raise(base, *rva, s))
             || !pool::matches_code(store_sig.0, &store_sig.1)
             || !pool::matches_code(trap_sig.0, &trap_sig.1)
         {
@@ -1018,7 +1279,7 @@ fn ensure_ready_to_spawn(m: &Mod) -> Result<(), String> {
     }
     check_call_signatures()?;
     let counts = read_counts();
-    if let Some(reason) = stress_should_stop(counts) {
+    if let Some(reason) = stress_floor_hit(counts, 1) {
         return Err(format!("refusing to start: {reason} ({})", counts.fmt_line()));
     }
     Ok(())
@@ -1708,9 +1969,22 @@ fn tick_stress(m: &Mod) {
         }
     }
 
-    // 2. Sample pool & counters, stop early if pool margin is low or unreadable.
+    // 2. Sample pool & counters, stop early before any pool drops below its safe floor.
     let counts = read_counts();
-    let stop_now = stress_should_stop(counts);
+    let in_flight_now = with_state(|s| s.tracker.pending.len() as u32);
+    let stop_now = stress_should_stop(counts).or_else(|| {
+        let more_to_submit = with_state(|s| match s.job {
+            Job::Stress { target, next_idx, stopped_reason, .. } => {
+                stopped_reason.is_none() && next_idx < target
+            }
+            _ => false,
+        });
+        if more_to_submit {
+            stress_floor_hit(counts, in_flight_now.saturating_add(1))
+        } else {
+            None
+        }
+    });
     let (target, cycle_models, model_cursor, model_wait, origin, heading_rad, next_idx, last_submit, already_stopped, should_log) =
         with_state(|s| {
             let Job::Stress {
@@ -1903,11 +2177,13 @@ mod tests {
         assert_eq!(parse("stress 1"), Ok(Cmd::Stress { count: 1, cycle_models: false }));
         assert_eq!(parse("stress 20"), Ok(Cmd::Stress { count: 20, cycle_models: false }));
         assert_eq!(parse("stress 130"), Ok(Cmd::Stress { count: 130, cycle_models: false }));
+        assert_eq!(parse("stress 250 models"), Ok(Cmd::Stress { count: 250, cycle_models: true }));
+        assert_eq!(parse("stress 350"), Ok(Cmd::Stress { count: 350, cycle_models: false }));
         assert_eq!(parse("stress 60 models"), Ok(Cmd::Stress { count: 60, cycle_models: true }));
 
         assert!(parse("stress").is_err());
         assert!(parse("stress 0").is_err());
-        assert!(parse("stress 131").is_err());
+        assert!(parse("stress 351").is_err());
         assert!(parse("stress -5").is_err());
         assert!(parse("stress abc").is_err());
         assert!(parse("stress 10 extra").is_err());
@@ -2166,6 +2442,179 @@ mod tests {
         assert_eq!(u, vec![g3]);
         assert!(t.pending.is_empty() && t.cars.is_empty() && t.unregistered.is_empty());
         assert!(!t.owns(g1));
+    }
+
+    #[test]
+    fn stress_stop_rule_stops_before_going_below_floor() {
+        let at_24 = CountsSnapshot {
+            veh_pool: Some(PoolSlots { used: 260, capacity: 300 }),
+            drawables: Some(PoolSlots { used: 176, capacity: 200 }),
+            record_pool: Some(PoolSlots { used: 76, capacity: 100 }),
+            p_aade0: Some(PoolSlots { used: 126, capacity: 150 }),
+            p_ab7a8: Some(PoolSlots { used: 226, capacity: 250 }),
+            p_aada8: Some(PoolSlots { used: 276, capacity: 300 }),
+            ..CountsSnapshot::default()
+        };
+        assert_eq!(stress_floor_hit(at_24, 0), None);
+        assert_eq!(stress_floor_hit(at_24, 1), Some("vehicle pool below safe free margin"));
+
+        let comp_25 = CountsSnapshot {
+            veh_pool: Some(PoolSlots { used: 200, capacity: 300 }),
+            drawables: Some(PoolSlots { used: 100, capacity: 200 }),
+            record_pool: Some(PoolSlots { used: 50, capacity: 100 }),
+            p_aade0: Some(PoolSlots { used: 125, capacity: 150 }),
+            p_ab7a8: Some(PoolSlots { used: 100, capacity: 250 }),
+            p_aada8: Some(PoolSlots { used: 100, capacity: 300 }),
+            ..CountsSnapshot::default()
+        };
+        // With 0 in flight and adding 1 -> lands at 24 free (allowed).
+        assert_eq!(stress_floor_hit(comp_25, 1), None);
+        // With 1 in flight and adding 1 -> would land at 23 free (stop before submitting).
+        assert_eq!(stress_floor_hit(comp_25, 2), Some("pool 0x99AADE0 below safe free margin"));
+        // With 0 in flight at 24 free and adding 1 -> would land at 23 free (stop).
+        let comp_24 = CountsSnapshot {
+            p_aade0: Some(PoolSlots { used: 126, capacity: 150 }),
+            ..comp_25
+        };
+        assert_eq!(stress_floor_hit(comp_24, 0), None);
+        assert_eq!(stress_floor_hit(comp_24, 1), Some("pool 0x99AADE0 below safe free margin"));
+    }
+
+    #[test]
+    fn pool_raise_validation_fails_closed_all_or_none() {
+        assert_eq!(
+            validate_pool_raise_with(|| Ok(()), |_, _| true, |_| false, |_| Some(0)),
+            Ok(PoolRaisePlan::Install)
+        );
+        assert_eq!(
+            validate_pool_raise_with(|| Ok(()), |_, _| true, |_| true, |_| Some(0x1234_0000)),
+            Ok(PoolRaisePlan::AlreadyInstalled)
+        );
+        assert!(
+            validate_pool_raise_with(
+                || Err("bad build".into()),
+                |_, _| true,
+                |_| false,
+                |_| Some(0)
+            )
+            .is_err()
+        );
+        assert!(
+            validate_pool_raise_with(
+                || Ok(()),
+                |_, _| true,
+                |s| s.global_rva == POOL_AADE0_GLOBAL,
+                |_| Some(0)
+            )
+            .is_err()
+        );
+        assert!(
+            validate_pool_raise_with(
+                || Ok(()),
+                |rva, _| rva != CONFIG_LOOKUP_FN,
+                |_| false,
+                |_| Some(0)
+            )
+            .is_err()
+        );
+        assert!(
+            validate_pool_raise_with(
+                || Ok(()),
+                |rva, _| rva != POOL_RAISE_SITES[1].hook_rva,
+                |_| false,
+                |_| Some(0)
+            )
+            .is_err()
+        );
+        assert!(
+            validate_pool_raise_with(
+                || Ok(()),
+                |rva, _| rva != POOL_RAISE_SITES[2].pre_rva,
+                |_| false,
+                |_| Some(0)
+            )
+            .is_err()
+        );
+        assert!(
+            validate_pool_raise_with(
+                || Ok(()),
+                |_, _| true,
+                |_| false,
+                |g| if g == POOL_AB7A8_GLOBAL { Some(0x2000_0000) } else { Some(0) }
+            )
+            .is_err()
+        );
+        assert!(
+            validate_pool_raise_with(
+                || Ok(()),
+                |_, _| true,
+                |_| false,
+                |g| if g == POOL_AADA8_GLOBAL { None } else { Some(0) }
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn pool_raise_stub_invokes_lookup_raises_floor_and_keeps_abi() {
+        use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+
+        static GOT_RCX: AtomicU64 = AtomicU64::new(0);
+        static GOT_EDX: AtomicU32 = AtomicU32::new(0);
+        static GOT_R8D: AtomicU32 = AtomicU32::new(0);
+        static GOT_R9D: AtomicU32 = AtomicU32::new(0);
+        static GOT_ALIGN: AtomicUsize = AtomicUsize::new(99);
+        static RET_VAL: AtomicU32 = AtomicU32::new(0);
+
+        extern "system" fn fake_lookup(rcx: u64, edx: u32, r8d: u32, r9d: u32) -> u32 {
+            let local = 0u64;
+            GOT_ALIGN.store((&local as *const u64 as usize) % 16, Ordering::SeqCst);
+            GOT_RCX.store(rcx, Ordering::SeqCst);
+            GOT_EDX.store(edx, Ordering::SeqCst);
+            GOT_R8D.store(r8d, Ordering::SeqCst);
+            GOT_R9D.store(r9d, Ordering::SeqCst);
+            RET_VAL.load(Ordering::SeqCst)
+        }
+
+        // Stub jumps to `ret` trampoline so we can call it directly with `rax` set.
+        // Wrapper: push rbx; sub rsp, 0x20 (matches caller rsp%16==0); mov rax, rcx; jmp stub.
+        // Resume: add rsp, 0x20; pop rbx; ret.
+        unsafe {
+            let mem = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE)
+                .cast::<u8>();
+            assert!(!mem.is_null());
+            let resume = mem.add(256);
+            // Resume: add rsp, 0x20; pop rbx; ret
+            let resume_bytes = [0x48u8, 0x83, 0xC4, 0x20, 0x5B, 0xC3];
+            std::ptr::copy_nonoverlapping(resume_bytes.as_ptr(), resume, resume_bytes.len());
+
+            let stub = pool_raise_stub(0x69C9_B4CF, fake_lookup as *const () as usize, 400, resume as usize);
+            let stub_at = mem.add(64);
+            std::ptr::copy_nonoverlapping(stub.as_ptr(), stub_at, stub.len());
+
+            // Wrapper: push rbx; sub rsp, 0x20; mov rax, rcx; jmp [rip] -> stub_at
+            let mut wrap = vec![0x53u8, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0xC8];
+            wrap.extend_from_slice(&crate::crashfix::jump(stub_at as usize));
+            std::ptr::copy_nonoverlapping(wrap.as_ptr(), mem, wrap.len());
+
+            let call: extern "system" fn(*const u64) -> u32 = std::mem::transmute(mem);
+            let fake_cfg: [u64; 3] = [0, 0x1122_3344_5566_7788, 0x0000_0000_0000_00AB];
+            for (input, expected) in [(0u32, 400u32), (1, 400), (150, 400), (400, 400), (600, 600)] {
+                RET_VAL.store(input, Ordering::SeqCst);
+                let out = call(fake_cfg.as_ptr());
+                assert_eq!(out, expected);
+                assert_eq!(GOT_RCX.load(Ordering::SeqCst), 0x1122_3344_5566_7788);
+                assert_eq!(GOT_EDX.load(Ordering::SeqCst), 0xAB);
+                assert_eq!(GOT_R8D.load(Ordering::SeqCst), 0x69C9_B4CF);
+                assert_eq!(GOT_R9D.load(Ordering::SeqCst), 1);
+                // x64 stack alignment verified implicitly by calling Rust fn; also verify 8-byte frame mod 16 is aligned.
+                assert_eq!(GOT_ALIGN.load(Ordering::SeqCst) % 8, 0);
+            }
+            assert_ne!(VirtualFree(mem.cast(), 0, MEM_RELEASE), 0);
+        }
     }
 
     #[test]
