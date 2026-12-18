@@ -662,12 +662,17 @@ fn a_spawned_car_is_overdue_for_its_spot_after_two_seconds_only() {
 }
 static AWAITED: Mutex<Vec<Awaited>>=Mutex::new(Vec::new());
 
+const MAX_CREATION_CATALOG_DEFERS: u8 = 3;
+
 /// Tracks vehicle slots whose creation-time preset attempt already failed
 /// (synchronous refusal, asynchronous failure, or timeout) so the next attempt
-/// asks for the plain model instead of looping or sticking in `HeldVehicle`.
+/// asks for the plain model instead of looping or sticking in `HeldVehicle`,
+/// and caps per-slot creation defers when the preset catalog is transiently
+/// unreadable or unsorted.
 #[derive(Default)]
 struct PresetFallback {
     failed: std::collections::HashMap<VehicleKey, u64>,
+    catalog_defers: std::collections::HashMap<(VehicleKey, u64), u8>,
 }
 
 impl PresetFallback {
@@ -676,14 +681,33 @@ impl PresetFallback {
     }
 
     fn mark_failed(&mut self, key: VehicleKey, model: u64) -> bool {
+        self.catalog_defers.remove(&(key, model));
         if self.failed.len() >= 1024 && !self.failed.contains_key(&key) {
             self.failed.clear();
         }
         self.failed.insert(key, model) != Some(model)
     }
 
+    fn defer_catalog_check(&mut self, key: VehicleKey, model: u64) -> bool {
+        if self.catalog_defers.len() >= 1024 && !self.catalog_defers.contains_key(&(key, model)) {
+            self.catalog_defers.clear();
+        }
+        let n = self.catalog_defers.entry((key, model)).or_insert(0);
+        if *n < MAX_CREATION_CATALOG_DEFERS {
+            *n += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn clear_catalog_defer(&mut self, key: VehicleKey, model: u64) {
+        self.catalog_defers.remove(&(key, model));
+    }
+
     fn clear_all(&mut self) {
         self.failed.clear();
+        self.catalog_defers.clear();
     }
 }
 
@@ -740,6 +764,20 @@ fn mark_preset_failed(key: VehicleKey, model: u64, preset: u32, reason: &str) {
         crate::stats::event(format!(
             "ev=direct_car phase=preset_fallback model={model:016x} preset={preset:08x} reason={reason}"
         ));
+    }
+}
+
+fn defer_creation_preset_check(key: VehicleKey, model: u64) -> bool {
+    PRESET_FALLBACK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(PresetFallback::default)
+        .defer_catalog_check(key, model)
+}
+
+fn clear_creation_preset_defer(key: VehicleKey, model: u64) {
+    if let Some(f) = PRESET_FALLBACK.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        f.clear_catalog_defer(key, model);
     }
 }
 
@@ -846,6 +884,14 @@ fn preset_creation_failure_falls_back_to_plain_car_for_direct_and_search_paths()
     assert_eq!(fb.preset_for(key, model, Some(preset)), None);
     assert_eq!(fb.preset_for(other_key, model, Some(preset)), Some(preset));
     assert_eq!(fb.preset_for(key, model + 1, Some(preset)), Some(preset));
+
+    // Indeterminate catalog defers are bounded per (key, model) and clear cleanly.
+    for _ in 0..MAX_CREATION_CATALOG_DEFERS {
+        assert!(fb.defer_catalog_check(other_key, model));
+    }
+    assert!(!fb.defer_catalog_check(other_key, model));
+    fb.clear_catalog_defer(other_key, model);
+    assert!(fb.defer_catalog_check(other_key, model));
 
     // 2. Direct AND search preset timeouts in `awaited()` drop the request and
     // mark per-slot fallback so the retry asks for the plain model.
@@ -4436,10 +4482,19 @@ fn drive_slot_with_player(m:&Mod,slot:&mut Slot,key:Option<VehicleKey>,model:u64
                 let vetted_preset = if vehicle {
                     match crate::vehicle_looks::resolve_creation_preset(m, model, looks) {
                         crate::vehicle_looks::PresetDecision::Allow(p) => {
+                            clear_creation_preset_defer(key, model);
                             preset_for_slot(key, model, Some(p))
                         }
-                        crate::vehicle_looks::PresetDecision::CatalogRejected(bad) => {
-                            m.log(&format!("vehicle_looks: creation preset {bad:#x} rejected for {key:?} model={model:016x}; spawning plain"));
+                        crate::vehicle_looks::PresetDecision::CatalogRejected(bad, verdict) => {
+                            if verdict.is_indeterminate() && defer_creation_preset_check(key, model) {
+                                gate(5);
+                                return;
+                            }
+                            clear_creation_preset_defer(key, model);
+                            m.log(&format!(
+                                "vehicle_looks: creation preset {bad:#x} rejected for {key:?} model={model:016x} ({}); spawning plain",
+                                verdict.reason()
+                            ));
                             None
                         }
                         crate::vehicle_looks::PresetDecision::Unlisted(_)

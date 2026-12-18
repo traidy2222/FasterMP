@@ -49,6 +49,12 @@ const VEHICLE_LOOKS_NEWCOMER_RESEND_COALESCE: Duration = Duration::from_millis(2
 const VEHICLE_LOOKS_NOT_READY_RETRY: Duration = Duration::from_millis(250);
 /// Readiness checks before giving up on a copy's current looks version.
 const VEHICLE_LOOKS_MAX_NOT_READY_TRIES: u8 = 40;
+/// Retry interval when the preset catalog is transiently unreadable or unsorted.
+const VEHICLE_LOOKS_CATALOG_INDETERMINATE_RETRY: Duration = Duration::from_millis(500);
+/// Retry interval after a negative catalog miss (longer than the 2 s negative cache TTL).
+const VEHICLE_LOOKS_CATALOG_NEGATIVE_RETRY: Duration = Duration::from_millis(2200);
+/// Bounded catalog retries before skipping a copy's current looks version.
+const VEHICLE_LOOKS_MAX_CATALOG_TRIES: u8 = 4;
 /// Retry interval after a pass whose items did not all read back yet.
 const VEHICLE_LOOKS_RETRY_INTERVAL: Duration = Duration::from_secs(2);
 /// Apply passes per looks version on a copy before logging once and stopping.
@@ -109,6 +115,7 @@ fn note_unlisted_preset(model: u64, preset: u32) -> bool {
 pub(crate) fn begin_frame() {
     FRAME_APPLIES.store(0, Ordering::Relaxed);
     FRAME_BG_APPLIES.store(0, Ordering::Relaxed);
+    crate::paint_factory::begin_frame();
 }
 
 /// Records that another player joined so active owned vehicles schedule a
@@ -390,6 +397,8 @@ fn base_preset(want: &VehicleLooks, have: &VehicleLooks) -> Option<u32> {
     (base != have.preset).then_some(base)
 }
 
+pub use crate::paint_factory::PresetCatalogVerdict;
+
 /// Outcome of deciding whether a preset may be requested at creation or applied
 /// live on an existing copy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -402,8 +411,8 @@ pub enum PresetDecision {
     Unlisted(u32),
     /// Refused because the model is not a ground vehicle.
     NonGround(u32),
-    /// Refused by this build's preset/kit catalog for the model.
-    CatalogRejected(u32),
+    /// Refused or not yet confirmed by this build's preset/kit catalog for the model.
+    CatalogRejected(u32, PresetCatalogVerdict),
 }
 
 /// Builds the small initial version-only [`VehicleLooks`] sent with `Share` or
@@ -444,7 +453,7 @@ pub fn vet_creation_preset(
     model: u64,
     is_ground: bool,
     looks: Option<&VehicleLooks>,
-    catalog_allows: impl FnOnce(u64, u32) -> bool,
+    catalog_allows: impl FnOnce(u64, u32) -> PresetCatalogVerdict,
 ) -> PresetDecision {
     if model == 0 {
         return PresetDecision::None;
@@ -478,10 +487,9 @@ pub fn vet_creation_preset(
     if !is_ground {
         return PresetDecision::NonGround(candidate);
     }
-    if catalog_allows(model, candidate) {
-        PresetDecision::Allow(candidate)
-    } else {
-        PresetDecision::CatalogRejected(candidate)
+    match catalog_allows(model, candidate) {
+        PresetCatalogVerdict::Allowed => PresetDecision::Allow(candidate),
+        verdict => PresetDecision::CatalogRejected(candidate, verdict),
     }
 }
 
@@ -496,7 +504,7 @@ pub fn vet_live_preset(
     is_ground: bool,
     want: &VehicleLooks,
     have: &VehicleLooks,
-    catalog_allows: impl FnOnce(u64, u32) -> bool,
+    catalog_allows: impl FnOnce(u64, u32) -> PresetCatalogVerdict,
 ) -> PresetDecision {
     if model == 0 || want.version == 0 || (want.model != 0 && want.model != model) {
         return PresetDecision::None;
@@ -504,10 +512,9 @@ pub fn vet_live_preset(
     if !is_ground {
         let valid = want.preset != 0 && want.preset != u32::MAX;
         if names_version(want) && valid && want.spawn_preset == Some(want.preset) {
-            return if catalog_allows(model, want.preset) {
-                PresetDecision::Allow(want.preset)
-            } else {
-                PresetDecision::CatalogRejected(want.preset)
+            return match catalog_allows(model, want.preset) {
+                PresetCatalogVerdict::Allowed => PresetDecision::Allow(want.preset),
+                verdict => PresetDecision::CatalogRejected(want.preset, verdict),
             };
         }
         if valid && (names_version(want) || !kit_matches(want.kit, have.kit)) {
@@ -516,10 +523,9 @@ pub fn vet_live_preset(
         return PresetDecision::None;
     }
     if let Some(preset) = base_preset(want, have) {
-        return if catalog_allows(model, preset) {
-            PresetDecision::Allow(preset)
-        } else {
-            PresetDecision::CatalogRejected(preset)
+        return match catalog_allows(model, preset) {
+            PresetCatalogVerdict::Allowed => PresetDecision::Allow(preset),
+            verdict => PresetDecision::CatalogRejected(preset, verdict),
         };
     }
     if names_version(want)
@@ -643,8 +649,24 @@ pub enum VehicleLooksApplyOutcome {
         has_draw_handler: bool,
         has_mod_comp: bool,
     },
+    /// Preset catalog lookup did not confirm the preset yet (unreadable/unsorted store or
+    /// potentially unloaded pack entry); nothing was written, retry boundedly.
+    CatalogPending(PresetCatalogVerdict),
     /// Attempted apply (or confirmed already converged) against the live mod component.
     Applied(VehicleLooksApplyReport),
+}
+
+fn catalog_skip_reason(verdict: PresetCatalogVerdict) -> &'static str {
+    match verdict {
+        PresetCatalogVerdict::StoreUnreadable => {
+            "preset not in catalog for model (store unreadable)"
+        }
+        PresetCatalogVerdict::StoreUnsorted => "preset not in catalog for model (store unsorted)",
+        PresetCatalogVerdict::EntryMissing => "preset not in catalog for model (entry missing)",
+        PresetCatalogVerdict::EntryDisabled => "preset not in catalog for model (entry disabled)",
+        PresetCatalogVerdict::ModelMismatch => "preset not in catalog for model (model mismatch)",
+        PresetCatalogVerdict::Allowed => "preset not in catalog for model",
+    }
 }
 
 /// Reads only the car's kit and preset ONCE at share/enroll time (no parts
@@ -897,14 +919,23 @@ pub(crate) fn apply_detailed(
             model,
             ..Default::default()
         };
-        let PresetDecision::Allow(preset) = vet_live_preset(
+        let preset = match vet_live_preset(
             model,
             false,
             want,
             &empty_have,
             crate::paint_factory::preset_for_model,
-        ) else {
-            return VehicleLooksApplyOutcome::Skipped("preset not allowed for non-road vehicle");
+        ) {
+            PresetDecision::Allow(preset) => preset,
+            PresetDecision::CatalogRejected(_, verdict) if verdict.is_retryable() => {
+                return VehicleLooksApplyOutcome::CatalogPending(verdict);
+            }
+            PresetDecision::CatalogRejected(_, verdict) => {
+                return VehicleLooksApplyOutcome::Skipped(catalog_skip_reason(verdict));
+            }
+            _ => {
+                return VehicleLooksApplyOutcome::Skipped("preset not allowed for non-road vehicle");
+            }
         };
         let sent = LiveCopy { m, car, model }.apply_preset(preset);
         // A call that did not go out is tried again; one that did is not read.
@@ -964,7 +995,7 @@ fn fit_copy(
     siren_on: bool,
     slot_of: impl Fn(u32) -> Option<u32>,
     paint_ok: impl Fn(u32) -> bool,
-    preset_ok: impl FnOnce(u64, u32) -> bool,
+    preset_ok: impl FnOnce(u64, u32) -> PresetCatalogVerdict,
     on_unlisted: impl FnOnce(u64, u32),
 ) -> VehicleLooksApplyOutcome {
     let (mut have, mut siren_on) = (have, siren_on);
@@ -1009,9 +1040,17 @@ fn fit_copy(
                 return VehicleLooksApplyOutcome::Skipped("preset not in peer allowlist");
             }
         }
-        PresetDecision::CatalogRejected(_) | PresetDecision::NonGround(_) => {
+        PresetDecision::CatalogRejected(_, verdict) => {
+            if verdict.is_retryable() {
+                return VehicleLooksApplyOutcome::CatalogPending(verdict);
+            }
             if names_version(want) {
-                return VehicleLooksApplyOutcome::Skipped("preset not in catalog for model");
+                return VehicleLooksApplyOutcome::Skipped(catalog_skip_reason(verdict));
+            }
+        }
+        PresetDecision::NonGround(_) => {
+            if names_version(want) {
+                return VehicleLooksApplyOutcome::Skipped("non-road vehicle class");
             }
         }
         PresetDecision::None => {}
@@ -1556,6 +1595,7 @@ pub struct RemoteVehicleLooksState {
     apply_tries: u8,
     preset_waiting: bool,
     not_ready_tries: u8,
+    catalog_tries: u8,
     defer_tries: u8,
     next_try_at: Option<Instant>,
     done: bool,
@@ -1661,6 +1701,7 @@ impl RemoteVehicleLooksState {
         self.apply_tries = 0;
         self.preset_waiting = false;
         self.not_ready_tries = 0;
+        self.catalog_tries = 0;
         self.defer_tries = 0;
         self.next_try_at = None;
         self.done = false;
@@ -1757,6 +1798,23 @@ impl RemoteVehicleLooksState {
                     });
                 } else {
                     self.next_try_at = Some(now + VEHICLE_LOOKS_NOT_READY_RETRY);
+                }
+            }
+            VehicleLooksApplyOutcome::CatalogPending(verdict) => {
+                self.catalog_tries = self.catalog_tries.saturating_add(1);
+                if self.catalog_tries >= VEHICLE_LOOKS_MAX_CATALOG_TRIES {
+                    self.exact = false;
+                    let reason = catalog_skip_reason(verdict);
+                    self.terminal(&mut res, || {
+                        format!("vehicle_looks: object {object_id} skipped ({want_summary}): {reason}")
+                    });
+                } else {
+                    let wait = if verdict.is_indeterminate() {
+                        VEHICLE_LOOKS_CATALOG_INDETERMINATE_RETRY
+                    } else {
+                        VEHICLE_LOOKS_CATALOG_NEGATIVE_RETRY
+                    };
+                    self.next_try_at = Some(now + wait);
                 }
             }
             VehicleLooksApplyOutcome::Applied(report) => {
@@ -3215,8 +3273,16 @@ mod tests {
         }
     }
 
-    fn fake_preset_ok(copy: &FakeCopy, preset: u32) -> bool {
-        copy.presets.iter().any(|&(p, _)| p == preset)
+    fn fake_preset_verdict(ok: bool) -> PresetCatalogVerdict {
+        if ok {
+            PresetCatalogVerdict::Allowed
+        } else {
+            PresetCatalogVerdict::ModelMismatch
+        }
+    }
+
+    fn fake_preset_ok(copy: &FakeCopy, preset: u32) -> PresetCatalogVerdict {
+        fake_preset_verdict(copy.presets.iter().any(|&(p, _)| p == preset))
     }
 
     fn fit(copy: &mut FakeCopy, want: &VehicleLooks) -> VehicleLooksApplyOutcome {
@@ -3230,7 +3296,7 @@ mod tests {
             false,
             catalog,
             paint,
-            |_, p| known.contains(&p),
+            |_, p| fake_preset_verdict(known.contains(&p)),
             |_, _| {},
         )
     }
@@ -3508,7 +3574,7 @@ mod tests {
                 siren_on,
                 catalog,
                 paint,
-                |_, p| known.contains(&p),
+                |_, p| fake_preset_verdict(known.contains(&p)),
                 |_, _| {},
             )
         })
@@ -3939,7 +4005,10 @@ mod tests {
                     ..Default::default()
                 }),
                 catalog: false,
-                expect: PresetDecision::CatalogRejected(listed_preset),
+                expect: PresetDecision::CatalogRejected(
+                    listed_preset,
+                    PresetCatalogVerdict::ModelMismatch,
+                ),
             },
             Case {
                 name: "listed zero-preset police kit accepted",
@@ -4048,13 +4117,18 @@ mod tests {
                     ..Default::default()
                 }),
                 catalog: false,
-                expect: PresetDecision::CatalogRejected(other_preset),
+                expect: PresetDecision::CatalogRejected(
+                    other_preset,
+                    PresetCatalogVerdict::ModelMismatch,
+                ),
             },
         ];
 
         for c in cases {
             assert_eq!(
-                vet_creation_preset(c.model, c.is_ground, c.looks.as_ref(), |_, _| c.catalog),
+                vet_creation_preset(c.model, c.is_ground, c.looks.as_ref(), |_, _| {
+                    fake_preset_verdict(c.catalog)
+                }),
                 c.expect,
                 "case: {}",
                 c.name
@@ -4177,7 +4251,10 @@ mod tests {
                     ..Default::default()
                 },
                 catalog: false,
-                expect: PresetDecision::CatalogRejected(unlisted_preset),
+                expect: PresetDecision::CatalogRejected(
+                    unlisted_preset,
+                    PresetCatalogVerdict::ModelMismatch,
+                ),
             },
             Case {
                 name: "server-stamped preset on non-ground accepted when catalog allows",
@@ -4204,14 +4281,19 @@ mod tests {
                     ..Default::default()
                 },
                 catalog: false,
-                expect: PresetDecision::CatalogRejected(listed_preset),
+                expect: PresetDecision::CatalogRejected(
+                    listed_preset,
+                    PresetCatalogVerdict::ModelMismatch,
+                ),
             },
         ];
 
         for c in cases {
             let have = plain_have(c.model);
             assert_eq!(
-                vet_live_preset(c.model, c.is_ground, &c.want, &have, |_, _| c.catalog),
+                vet_live_preset(c.model, c.is_ground, &c.want, &have, |_, _| {
+                    fake_preset_verdict(c.catalog)
+                }),
                 c.expect,
                 "case: {}",
                 c.name
@@ -4222,6 +4304,114 @@ mod tests {
         let unique = (0xDEAD_BEEF_1234_5678u64, 0xCAFE_BABEu32);
         assert!(note_unlisted_preset(unique.0, unique.1));
         assert!(!note_unlisted_preset(unique.0, unique.1));
+    }
+
+    #[test]
+    fn live_catalog_pending_retries_boundedly_and_distinguishes_skip_reasons() {
+        let model = 0xa018_97a6_cc17_886au64;
+        let preset = 0x33a3_6a69u32;
+        let want = VehicleLooks {
+            version: 1,
+            model,
+            preset,
+            spawn_preset: Some(preset),
+            ..Default::default()
+        };
+        let have = VehicleLooks {
+            model,
+            kit: 0x100,
+            preset: 0x10,
+            ..Default::default()
+        };
+        let mut copy = FakeCopy {
+            looks: have.clone(),
+            presets: vec![(preset, 0x1aca_e664)],
+            ..Default::default()
+        };
+
+        // Transient StoreUnsorted and EntryMissing return CatalogPending (nothing written),
+        // then Allowed succeeds on a later retry.
+        let mut state = RemoteVehicleLooksState::default();
+        state.sync_entity(Guid { low: 1, high: 99 });
+        assert!(state.accept(1, &want));
+
+        let t0 = Instant::now();
+        let step1 = state.pass(1908, t0, |w, aw, siren| {
+            fit_copy(
+                &mut copy,
+                w,
+                have.clone(),
+                aw,
+                siren,
+                catalog,
+                paint,
+                |_, _| PresetCatalogVerdict::StoreUnsorted,
+                |_, _| {},
+            )
+        });
+        assert!(!state.is_done() && step1.log_line.is_none());
+        assert_eq!(copy.looks.preset, 0x10, "must fail closed on unsorted store");
+        assert!(!state.is_due(model, t0 + Duration::from_millis(100)));
+        assert!(state.is_due(model, t0 + VEHICLE_LOOKS_CATALOG_INDETERMINATE_RETRY));
+
+        let t1 = t0 + VEHICLE_LOOKS_CATALOG_INDETERMINATE_RETRY;
+        let step2 = state.pass(1908, t1, |w, aw, siren| {
+            fit_copy(
+                &mut copy,
+                w,
+                have.clone(),
+                aw,
+                siren,
+                catalog,
+                paint,
+                |_, _| PresetCatalogVerdict::EntryMissing,
+                |_, _| {},
+            )
+        });
+        assert!(!state.is_done() && step2.log_line.is_none());
+        assert_eq!(copy.looks.preset, 0x10, "must fail closed on missing entry");
+        assert!(!state.is_due(model, t1 + Duration::from_secs(1)));
+        assert!(state.is_due(model, t1 + VEHICLE_LOOKS_CATALOG_NEGATIVE_RETRY));
+
+        let t2 = t1 + VEHICLE_LOOKS_CATALOG_NEGATIVE_RETRY;
+        let step3 = state.pass(1908, t2, |w, aw, siren| {
+            fit_copy(
+                &mut copy,
+                w,
+                have.clone(),
+                aw,
+                siren,
+                catalog,
+                paint,
+                |_, _| PresetCatalogVerdict::Allowed,
+                |_, _| {},
+            )
+        });
+        assert!(state.is_done() && step3.counted_applied);
+        assert_eq!(copy.looks.preset, preset);
+
+        // Persistent refusal hits bounded retry cap and logs the distinguishing reason.
+        for (verdict, needle) in [
+            (PresetCatalogVerdict::StoreUnreadable, "store unreadable"),
+            (PresetCatalogVerdict::StoreUnsorted, "store unsorted"),
+            (PresetCatalogVerdict::EntryMissing, "entry missing"),
+            (PresetCatalogVerdict::EntryDisabled, "entry disabled"),
+        ] {
+            let mut s = RemoteVehicleLooksState::default();
+            s.sync_entity(Guid { low: 2, high: 99 });
+            assert!(s.accept(1, &want));
+            let mut last = RemoteLooksStepResult::default();
+            for i in 0..VEHICLE_LOOKS_MAX_CATALOG_TRIES {
+                last = s.record_outcome(
+                    2000,
+                    VehicleLooksApplyOutcome::CatalogPending(verdict),
+                    t0 + Duration::from_secs(u64::from(i) * 3),
+                );
+            }
+            assert!(s.is_done() && last.counted_failed);
+            let line = last.log_line.expect("terminal skip log");
+            assert!(line.contains(needle), "expected '{needle}' in '{line}'");
+        }
     }
 
     #[test]
