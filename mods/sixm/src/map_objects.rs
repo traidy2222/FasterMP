@@ -56,7 +56,7 @@ const LATE_FOR: Duration = Duration::from_secs(30);
 const CHECK_A_LOOK: usize = 32;
 
 /// The most hide entries in this game at once.
-const HIDES_MAX: usize = 32_768;
+const HIDES_MAX: usize = 1024;
 /// The most hides applied or taken back in one look.
 const HIDE_A_LOOK: usize = 64;
 /// A hide is kept while the player is this far beyond its sphere (m).

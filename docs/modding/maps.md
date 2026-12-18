@@ -56,7 +56,7 @@ the sphere goes, so keep `radius` small where the same model stands nearby.
   keeps it up while they are within 500 m of the sphere. It is made again
   every 2 s, so a part that streams in may show for up to 2 s.
 - Stopping the resource or leaving the server brings the parts back.
-- At most 32768 hides in a game at once.
+- At most 1024 hides in a game at once (of the 32768 entries a resource may have).
 
 ### Finding a part's model key
 
