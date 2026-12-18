@@ -448,13 +448,18 @@ fn objects() -> std::sync::MutexGuard<'static, Objects> {
     OBJECTS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+#[cfg(test)]
+fn local_for_test(net: &larp_net::NetObject, car: Guid) -> Local {
+    let slot = Slot::Have { guid: car, model: net.model };
+    Local { settle: None, slot, last_sent: None, asked_take: None, owner: net.owner, doing: "test", parked: false, parked_native: false, street_native: false, away: false, room_until: None, owner_epoch: net.owner_epoch, granted_at: None, steered: None, copied: Default::default(),
+        received: Instant::now(), waited: false, unconfirmed: false, queue_notice: false, spot_notice: false, bound: true, blocked_until: None, next_paint_read: Instant::now(), paint_playback: Default::default(),
+        looks_sender: Default::default(), looks_receiver: Default::default(), local_sync: Default::default() }
+}
+
 /// For tests elsewhere: this game's `car` is the shared car `net`, granted.
 #[cfg(test)]
 pub(crate) fn bind_for_test(net: &larp_net::NetObject, car: Guid) {
-    let slot = Slot::Have { guid: car, model: net.model };
-    objects().by_id.insert(net.id, Local { settle: None, slot, last_sent: None, asked_take: None, owner: net.owner, doing: "test", parked: false, parked_native: false, street_native: false, away: false, room_until: None, owner_epoch: net.owner_epoch, granted_at: None, steered: None, copied: Default::default(),
-        received: Instant::now(), waited: false, unconfirmed: false, queue_notice: false, spot_notice: false, bound: true, blocked_until: None, next_paint_read: Instant::now(), paint_playback: Default::default(),
-        looks_sender: Default::default(), looks_receiver: Default::default(), local_sync: Default::default() });
+    objects().by_id.insert(net.id, local_for_test(net, car));
 }
 
 #[cfg(test)]
@@ -462,14 +467,18 @@ pub(crate) fn unbind_for_test(id: u32) {
     objects().by_id.remove(&id);
 }
 
+fn audit_bindings(bound: &[Guid], players: &[Guid]) -> (usize, usize) {
+    let twice = bound.iter().enumerate().filter(|(i, g)| bound[..*i].contains(g)).count();
+    (twice, bound.iter().filter(|g| players.contains(g)).count())
+}
+
 /// Registry audit (vehicle design step 2): game cars bound to two shared
 /// objects here, and shared cars that are also a player's puppet car (two
 /// identities, one body). Both should stay 0.
 pub(crate) fn binding_audit() -> (usize, usize) {
     let bound: Vec<Guid> = objects().by_id.values().filter_map(|l| l.slot.guid()).collect();
-    let twice = bound.iter().enumerate().filter(|(i, g)| bound[..*i].contains(g)).count();
     let players = crate::puppets::player_cars();
-    (twice, bound.iter().filter(|g| players.contains(g)).count())
+    audit_bindings(&bound, &players)
 }
 
 /// Whether `g` is a shared object's vehicle here.
@@ -1669,10 +1678,23 @@ mod reconcile_tests {
         static ENGINE: RefCell<FakeEngine> = RefCell::new(FakeEngine::default());
     }
 
-    static OBJECTS_TEST_LOCK: Mutex<()> = Mutex::new(());
+    struct TestBinding(u32);
 
-    fn lock_objects() -> std::sync::MutexGuard<'static, ()> {
-        OBJECTS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    impl TestBinding {
+        fn bind(net: &larp_net::NetObject, car: Guid) -> Self {
+            bind_for_test(net, car);
+            Self(net.id)
+        }
+    }
+
+    impl Drop for TestBinding {
+        fn drop(&mut self) {
+            unbind_for_test(self.0);
+        }
+    }
+
+    fn test_handle(low: u64) -> Guid {
+        Guid { low, high: 0x7b_0001 }
     }
 
     fn reset_engine(state: FakeEngine) {
@@ -1772,14 +1794,12 @@ mod reconcile_tests {
 
     #[test]
     fn reconcile_waits_for_pose_readbacks_before_grant_is_ready() {
-        let _guard = lock_objects();
-        objects().by_id.clear();
         let m = Mod::new(&API, "reconcile-readbacks").unwrap();
-        let car = Guid { low: 11, high: 21 };
+        let car = test_handle(11);
         let at = Vector3::new(400., 500., 25.);
         let heading = 90.0_f32;
         let net = larp_net::NetObject {
-            auto_place: false, id: 5, owner: 1, owner_epoch: 2,
+            auto_place: false, id: 9801, owner: 1, owner_epoch: 2,
             kind: larp_net::ObjectKind::Vehicle, model: 777,
             pos: [at.x, at.y, at.z], heading, tag: 0,
             parked_source: None, street: None, paint_epoch: None, paint: None, looks: None,
@@ -1794,7 +1814,7 @@ mod reconcile_tests {
             post_set_heading_rad: Some(heading.to_radians()),
             ..Default::default()
         });
-        bind_for_test(&net, car);
+        let _bound = TestBinding::bind(&net, car);
         objects().by_id.get_mut(&net.id).unwrap().granted_at = Some(Instant::now());
 
         assert!(!reconcile(&m, car, 777, at, heading));
@@ -1830,7 +1850,6 @@ mod reconcile_tests {
             n::GET_ENTITY_COORDS,
             n::GET_ENTITY_HEADING,
         ]);
-        unbind_for_test(net.id);
     }
 
     struct FakeSink {
@@ -1865,15 +1884,13 @@ mod reconcile_tests {
 
     #[test]
     fn publish_owned_at_respects_grant_reconcile_and_controlled_clock() {
-        let _guard = lock_objects();
-        objects().by_id.clear();
         let m = Mod::new(&API, "publish-boundary").unwrap();
-        let car = Guid { low: 13, high: 23 };
+        let car = test_handle(13);
         let at = Vector3::new(400., 500., 25.);
         let pos = [at.x, at.y, at.z];
         let heading = 90.0_f32;
         let net = larp_net::NetObject {
-            auto_place: false, id: 6, owner: 1, owner_epoch: 2,
+            auto_place: false, id: 9802, owner: 1, owner_epoch: 2,
             kind: larp_net::ObjectKind::Vehicle, model: 777,
             pos, heading, tag: 0,
             parked_source: None, street: None, paint_epoch: None, paint: None, looks: None,
@@ -1889,9 +1906,8 @@ mod reconcile_tests {
             post_set_heading_rad: Some(heading.to_radians()),
             ..Default::default()
         });
-        bind_for_test(&net, car);
-        objects().by_id.get_mut(&net.id).unwrap().granted_at = Some(start);
-        let mut local = objects().by_id.remove(&net.id).unwrap();
+        let mut local = local_for_test(&net, car);
+        local.granted_at = Some(start);
         let view = View::default();
         let sink = FakeSink::new();
 
@@ -1917,7 +1933,6 @@ mod reconcile_tests {
         assert_eq!(sink.sent.borrow().len(), 2);
         assert_eq!(sink.sent.borrow()[1].1.time, 100);
         assert_eq!(sink.sent.borrow()[1].1.seq, first_state.seq.wrapping_add(1));
-        objects().by_id.clear();
     }
 
     #[test]
@@ -1946,18 +1961,16 @@ mod reconcile_tests {
 
     #[test]
     fn current_motion_and_grant_ready_reject_stale_epochs_and_pre_grant_packets() {
-        let _guard = lock_objects();
-        objects().by_id.clear();
-        let car = Guid { low: 14, high: 24 };
-        let other = Guid { low: 15, high: 25 };
+        let car = test_handle(14);
+        let other = test_handle(15);
         let grant_time = Instant::now();
         let net = larp_net::NetObject {
-            auto_place: false, id: 9, owner: 3, owner_epoch: 4,
+            auto_place: false, id: 9803, owner: 3, owner_epoch: 4,
             kind: larp_net::ObjectKind::Vehicle, model: 777,
             pos: [0.; 3], heading: 0., tag: 0,
             parked_source: None, street: None, paint_epoch: None, paint: None, looks: None,
         };
-        bind_for_test(&net, car);
+        let _bound = TestBinding::bind(&net, car);
         objects().by_id.get_mut(&net.id).unwrap().granted_at = Some(grant_time);
 
         assert!(!grant_ready(&net, car));
@@ -1970,34 +1983,24 @@ mod reconcile_tests {
         assert!(grant_ready(&net, car));
         assert!(!grant_ready(&net, other));
         assert!(!grant_ready(&larp_net::NetObject { owner_epoch: 5, ..net }, car));
-        objects().by_id.clear();
     }
 
     #[test]
     fn binding_audit_detects_duplicate_shared_object_handles() {
-        let _guard = lock_objects();
-        objects().by_id.clear();
-        let car = Guid { low: 16, high: 26 };
-        let make = |id| larp_net::NetObject {
-            auto_place: false, id, owner: 1, owner_epoch: 0,
-            kind: larp_net::ObjectKind::Vehicle, model: 777,
-            pos: [0.; 3], heading: 0., tag: 0,
-            parked_source: None, street: None, paint_epoch: None, paint: None, looks: None,
-        };
-        bind_for_test(&make(101), car);
-        assert_eq!(binding_audit().0, 0);
-        bind_for_test(&make(102), car);
-        assert_eq!(binding_audit().0, 1);
-        objects().by_id.clear();
+        let a = test_handle(16);
+        let b = test_handle(17);
+        assert_eq!(audit_bindings(&[a, b], &[]), (0, 0));
+        assert_eq!(audit_bindings(&[a, b, a], &[]), (1, 0));
+        assert_eq!(audit_bindings(&[a, b], &[b]), (0, 1));
     }
 
     #[test]
     fn is_remotely_driven_protects_remote_driver_in_seat_or_view() {
         let m = Mod::new(&API, "remote-driver-guard").unwrap();
-        let car = Guid { low: 17, high: 27 };
+        let car = test_handle(18);
         let me = Guid { low: 1, high: 1 };
         let other_ped = Guid { low: 9, high: 9 };
-        let oid = 55;
+        let oid = 9804;
         let mut view = View::default();
         view.id = Some(1);
 
@@ -2027,15 +2030,13 @@ mod reconcile_tests {
 
     #[test]
     fn publish_owned_at_uses_one_second_cadence_when_parked_and_still() {
-        let _guard = lock_objects();
-        objects().by_id.clear();
         let m = Mod::new(&API, "publish-parked-cadence").unwrap();
-        let car = Guid { low: 18, high: 28 };
+        let car = test_handle(19);
         let at = Vector3::new(100., 200., 10.);
         let pos = [at.x, at.y, at.z];
         let heading = 0.0_f32;
         let net = larp_net::NetObject {
-            auto_place: false, id: 77, owner: 1, owner_epoch: 0,
+            auto_place: false, id: 9805, owner: 1, owner_epoch: 0,
             kind: larp_net::ObjectKind::Vehicle, model: 777,
             pos, heading, tag: 0,
             parked_source: None, street: None, paint_epoch: None, paint: None, looks: None,
@@ -2044,8 +2045,7 @@ mod reconcile_tests {
         reset_engine(FakeEngine {
             model: Some(777), coords: Some(at), heading_rad: Some(0.0), ..Default::default()
         });
-        bind_for_test(&net, car);
-        let mut local = objects().by_id.remove(&net.id).unwrap();
+        let mut local = local_for_test(&net, car);
         local.parked = true;
         let view = View::default();
         let sink = FakeSink::new();
@@ -2056,6 +2056,5 @@ mod reconcile_tests {
         assert_eq!(sink.sent.borrow().len(), 1);
         assert!(publish_owned_at(&m, &view, None, &net, &mut local, car, pos, at, heading, start, start + Duration::from_millis(1000), &sink));
         assert_eq!(sink.sent.borrow().len(), 2);
-        objects().by_id.clear();
     }
 }
