@@ -594,6 +594,11 @@ fn spawnmanagers_exports_are_answered_in_the_game() {
     vm.load("t", "gone = false").unwrap();
     assert!(run_for(&vm, 30).is_empty());
     assert_eq!(vm.eval("return got").unwrap(), json!([30]), "only the newer spawn is heard");
+    // Two asked before either starts, the newer refused: the older one never moves the player.
+    vm.load("t", "got, moved = {}, {} teleport.to = function(x, y, z) if x == 50 then error('refused') end moved[#moved + 1] = x at = { x, y, z } end").unwrap();
+    vm.load_fivem("j.lua", "exports.spawnmanager:spawnPlayer({ x = 2, y = 2, z = 2 }) exports.spawnmanager:spawnPlayer({ x = 50, y = 50, z = 50 })").unwrap();
+    assert!(run_for(&vm, 30).is_empty());
+    assert_eq!(vm.eval("return { #got, #moved }").unwrap(), json!([0, 0]), "the older spawn touched nothing");
 }
 
 #[test]

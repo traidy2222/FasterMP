@@ -1113,6 +1113,8 @@ do
     -- once the game shows them alive there (both read from one ped), within 10 s.
     local asked = 0
     local function place(at, mine)
+        -- Taken over before it started: it never touches the game.
+        if mine ~= asked then return false end
         if at then
             if not (sixm_health and sixm_health.revive(at.x, at.y, at.z)) then
                 if is_dead() or not sixm_teleport then return false end
