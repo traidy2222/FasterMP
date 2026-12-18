@@ -1,0 +1,50 @@
+name: test build
+
+# Hands a pull request's test build to testers once a maintainer puts the `test-build` label on
+# it: a pre-release `test-pr-<N>` with a download that needs no GitHub sign-in, one comment on the
+# pull request, and a post in Fluxer's test-builds channel. See tools/test_build_publish.py and
+# docs/dev/test-builds.md.
+#
+# Both events run in this repository with its token and secrets, so nothing from the pull request
+# is checked out or run here: the script comes from the default branch, the build is passed on as
+# a file, and the title and description are only ever text.
+on:
+  # A pull request's `test` run finished: publish its build if the label is on.
+  workflow_run:
+    workflows: [test]
+    types: [completed]
+  # The label put on (publish) or taken off, or the pull request closed (remove).
+  pull_request_target:
+    types: [labeled, unlabeled, closed]
+
+permissions:
+  contents: write       # the pre-release and its tag
+  pull-requests: write  # the comment
+  issues: write         # (comments go through the issues API)
+  actions: read         # the build's artifact
+
+concurrency:
+  group: test-build-${{ github.event.pull_request.number || github.event.workflow_run.head_sha }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    # Only this repository's own runs: a fork's copy of this workflow has nothing to publish to.
+    if: >-
+      github.repository == 'traidy2222/FasterMP' && (
+        github.event_name == 'workflow_run' ||
+        github.event.action == 'closed' ||
+        github.event.label.name == 'test-build')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+          sparse-checkout: tools/test_build_publish.py
+          sparse-checkout-cone-mode: false
+      - name: Publish or remove
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FLUXER_WEBHOOK: ${{ secrets.FLUXER_TEST_BUILDS_WEBHOOK }}
+        run: python3 tools/test_build_publish.py
