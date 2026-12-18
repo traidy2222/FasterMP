@@ -115,6 +115,8 @@ mod microphones;
 mod ride;
 #[cfg(windows)]
 mod voice;
+#[cfg(windows)]
+mod voice_fx;
 #[cfg(not(windows))]
 mod voice {
     #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -124,6 +126,7 @@ mod voice {
         pub noise_suppression: bool,
         pub mic: u16,
         pub output: u16,
+        pub effects: bool,
     }
     pub fn badge() -> bool { false }
     pub const MIC_LEVELS: std::ops::RangeInclusive<u16> = 50..=150;
@@ -190,6 +193,7 @@ mod nameplates;
 mod player_data;
 mod chat_ids;
 mod chat_filter;
+mod gesture_asks;
 mod playerblips;
 mod race;
 mod seat;
@@ -388,6 +392,7 @@ fn main(m: Mod, provider: *const ()) {
     hide_nudity::load(&m);
     chat_ids::load(&m);
     chat_filter::load(&m);
+    gesture_asks::load(&m);
     discord::start(&m);
     match game_input::install() {
         Ok(n) => m.log(&format!("input: the runner's input reads held back while sixm holds the input ({n} imports)")),

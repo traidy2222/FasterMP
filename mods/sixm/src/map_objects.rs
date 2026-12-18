@@ -389,6 +389,8 @@ fn v3(a: [f32; 3]) -> Vector3 {
 /// Slots as title+0x4C129C0 reads them (as `held` makes its objects); the
 /// last is the id box's type.
 fn ask(m: &Mod, s: &Spec) {
+    // A grown shape's boxes first: an object keeps the box it was made with.
+    crate::own_models::fit_model(m, s.model);
     let args = Args::new().u64(s.model).vector(v3(s.pos)).bool(false).bool(false).bool(false).bool(false).bool(false)
         .int(0).u64(0).u64(world::ID_BOX);
     m.call(n::CREATE_OBJECT, &args);
@@ -471,6 +473,18 @@ fn settle(m: &Mod, g: Guid, s: &Spec) {
     m.call(n::SET_ENTITY_COLLISION, &Args::new().guid(g).bool(s.solid).bool(false));
     m.call(n::SET_MODEL_AS_NO_LONGER_NEEDED, &Args::new().u64(s.model));
 }
+
+/// The models map files place, each once.
+pub(crate) fn models() -> Vec<u64> {
+    with(|p| {
+        let mut out: Vec<u64> = p.entries.iter().map(|e| e.spec.model).collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    })
+}
+
+
 
 /// Looks at the entries every [`LOOK_EVERY`]: makes, finds, keeps and removes.
 pub fn tick(m: &Mod, now: Instant) {
