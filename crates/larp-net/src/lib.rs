@@ -44,6 +44,8 @@ pub mod station;
 pub mod streams;
 pub mod update;
 pub mod tls;
+/// M15b51m: what this client is, sent in Hello as `client` when set (the PS5 bridge sets it; the game doesn't).
+pub static CLIENT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 /// The FasterMP build shipped with this server and its bot, not the wire version.
 /// Keep in step with the mod's update::BUILD (checked by the mod's tests).

@@ -4457,7 +4457,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
     };
     // A game's hello is a few hundred bytes: a longer one is not read, so an
     // unknown connection cannot make the server hold a megabyte for it.
-    let Some(ClientMsg::Hello { name, key, version, build, outfits, street, mod_v1, things, fluxer }) = waiting.until(crate::proto::read_msg_within::<ClientMsg>(&mut recv, crate::proto::MAX_HELLO)).await.ok_or_else(late)?? else {
+    let Some(ClientMsg::Hello { name, key, version, build, outfits, street, mod_v1, things, fluxer, client }) = waiting.until(crate::proto::read_msg_within::<ClientMsg>(&mut recv, crate::proto::MAX_HELLO)).await.ok_or_else(late)?? else {
         return Err(Error::Protocol("no hello".into()));
     };
     let key = key.to_ascii_lowercase();
@@ -4742,7 +4742,10 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
     let fluxer_id = account.as_ref().map(|a| a.id.clone()).filter(|id| crate::fluxer::valid_id(id));
     let me = PlayerInfo { id, name, key, fluxer: fluxer_id };
     let reported = build.map_or_else(|| "old".to_owned(), |n| n.to_string());
-    log(format!("{from}: #{id} {} ({}) in; {} players build={reported}", me.name, me.short_key(), count));
+    // M15b51m: the client program it reports (PS5 bridge players are marked, whatever name they end up with)
+    let client: String = client.unwrap_or_default().chars().filter(|c| c.is_ascii_graphic() || *c == ' ').take(48).collect();
+    let client = if client.is_empty() { String::new() } else if client.to_ascii_lowercase().contains("ps5") { format!(" PS5 client ({client})") } else { format!(" client={client}") };
+    log(format!("{from}: #{id} {} ({}) in; {} players build={reported}{client}", me.name, me.short_key(), count));
     if let Some(account) = &account {
         if crate::fluxer::valid_id(&account.id) {
             log(format!("Fluxer account accepted: {}", account.id));

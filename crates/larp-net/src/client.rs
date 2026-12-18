@@ -1470,6 +1470,7 @@ async fn run(
             things: offer.things.then_some(true),
             mod_v1: offered_mod_v1,
             fluxer: None,
+            client: crate::CLIENT.get().cloned(),
         },
     )
     .await?;
