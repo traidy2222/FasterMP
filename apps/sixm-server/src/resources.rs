@@ -1291,6 +1291,13 @@ impl Host {
                 }
             };
             let voice = manifest.voice_policy(name)?;
+            if !manifest.models.is_empty() {
+                let most = sixm_script::content::MAX_MODEL_RESOURCES;
+                let others = self.running.iter().filter(|(n, r)| n.as_str() != name && !r.manifest.models.is_empty()).count();
+                if others >= most {
+                    return Err(format!("at most {most} running resources may have models: stop one first"));
+                }
+            }
             let store = self.handle.streams();
             let files = store.scan(name, &dir, manifest.stream, manifest.stream_required)?;
             let publication = store.preflight(name, files)?;

@@ -11,6 +11,9 @@ pub const MAX_MAPS: usize = 16;
 pub const MAX_MAP_BYTES: usize = 512 * 1024;
 /// Model files: at most this many and this many bytes per resource.
 pub const MAX_MODELS: usize = 16;
+/// The most resources with models that run at once: the server starts no more, and a game takes
+/// no more (the same ones in every game: it goes by what started and stopped, not by timing).
+pub const MAX_MODEL_RESOURCES: usize = 64;
 pub const MAX_MODEL_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

@@ -187,15 +187,17 @@ type Served = (format::Part, Stock, Result<grow::Plan, &'static str>);
 /// number, the parts, what to log.
 type Ready = (String, u64, Vec<Served>, Vec<String>);
 static READY: Mutex<Vec<Ready>> = Mutex::new(Vec::new());
-/// The latest ask (a start or a stop) per resource: a worker's result for an older one is dropped.
-static ASKS: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
+/// The latest start per running resource, and whether its models were taken: a worker's result
+/// for an older one is dropped. A stop or leaving the server takes the entry out.
+static ASKS: Mutex<Vec<(String, u64, bool)>> = Mutex::new(Vec::new());
 static NEXT_ASK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 /// Resources' model files waiting for the worker: owner, the ask's number, (path, text). One per
 /// resource: a newer start replaces the one waiting.
 type Job = (String, u64, Vec<(String, String)>);
 static JOBS: Mutex<std::collections::VecDeque<Job>> = Mutex::new(std::collections::VecDeque::new());
-/// The most resources waiting at once; past it a newcomer is refused aloud, never one waiting.
-const MOST_JOBS: usize = 64;
+/// The most resources waiting at once. Never reached: one wait per resource whose models are
+/// taken ([`ask_in`]); kept as a guard.
+const MOST_JOBS: usize = sixm_script::content::MAX_MODEL_RESOURCES;
 
 /// Takes `job` in the queue: in place of the same resource's wait, else at the end while there
 /// is room. Back again when there is none.
@@ -220,22 +222,31 @@ static WORKER: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
 /// A worker takes jobs: set and cleared only with [`JOBS`] held, so no job waits without one.
 static RUNNING: AtomicBool = AtomicBool::new(false);
 
-fn ask(owner: Option<&str>) -> u64 {
+/// A start of `owner` (`models`: it has some): its number, and whether its models are taken.
+fn ask(owner: &str, models: bool) -> (u64, bool) {
     let n = NEXT_ASK.fetch_add(1, AcqRel);
-    let mut asks = ASKS.lock().unwrap_or_else(|e| e.into_inner());
-    match owner {
-        Some(o) => {
-            asks.retain(|(a, _)| a != o);
-            asks.push((o.to_owned(), n));
-        }
-        // Every resource: the player left.
-        None => asks.iter_mut().for_each(|(_, a)| *a = n),
-    }
-    n
+    let taken = ask_in(&mut ASKS.lock().unwrap_or_else(|e| e.into_inner()), owner, models, n);
+    (n, taken)
+}
+
+/// Models are taken while fewer than [`sixm_script::content::MAX_MODEL_RESOURCES`] other running
+/// resources have theirs: by what started and stopped, never by how fast they were read, so
+/// every game takes the same ones (and a server never starts more).
+fn ask_in(asks: &mut Vec<(String, u64, bool)>, owner: &str, models: bool, n: u64) -> bool {
+    asks.retain(|(o, _, _)| o != owner);
+    let others = asks.iter().filter(|(_, _, m)| *m).count();
+    let taken = models && others < sixm_script::content::MAX_MODEL_RESOURCES;
+    asks.push((owner.to_owned(), n, taken));
+    taken
+}
+
+/// A stop (`None`: the player left): its entries go, and whatever is still read for them with.
+fn retire(owner: Option<&str>) {
+    ASKS.lock().unwrap_or_else(|e| e.into_inner()).retain(|(o, _, _)| owner.is_some_and(|w| w != o));
 }
 
 fn current(owner: &str, n: u64) -> bool {
-    ASKS.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(o, a)| o == owner && *a == n)
+    ASKS.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(o, a, _)| o == owner && *a == n)
 }
 
 /// What a resource's model files come to: parts with their plans, and what to log. None once
@@ -711,7 +722,7 @@ pub(crate) fn serve(m: &larp_mod_api::Mod, owner: &str, files: &[(&String, &Stri
     if UNLOADING.load(Acquire) {
         return;
     }
-    let n = ask(Some(owner));
+    let (n, taken) = ask(owner, !files.is_empty());
     let owner = owner.to_owned();
     let mut jobs = JOBS.lock().unwrap_or_else(|e| e.into_inner());
     // Nothing to read (most resources): done here, no copy, no thread. A full queue: this one is
@@ -720,10 +731,11 @@ pub(crate) fn serve(m: &larp_mod_api::Mod, owner: &str, files: &[(&String, &Stri
         READY.lock().unwrap_or_else(|e| e.into_inner()).push((owner.clone(), n, Vec::new(), said));
         BUSY.store(true, Release);
     };
-    if files.is_empty() {
+    if files.is_empty() || !taken {
         unqueue(&mut jobs, Some(&owner));
         drop(jobs);
-        done(Vec::new());
+        let most = sixm_script::content::MAX_MODEL_RESOURCES;
+        done(if files.is_empty() { Vec::new() } else { vec![format!("models: [{owner}] not used: {most} running resources have models already")] });
         return;
     }
     let job = (owner.clone(), n, files.iter().map(|(p, t)| ((*p).clone(), (*t).clone())).collect());
@@ -754,7 +766,7 @@ pub(crate) fn serve(m: &larp_mod_api::Mod, owner: &str, files: &[(&String, &Stri
 /// A resource stopped (`None`: the player left the server): its models are no longer used.
 pub(crate) fn release(owner: Option<&str>) {
     // Anything still being read for it is dropped when it's ready, and its wait now.
-    ask(owner);
+    retire(owner);
     unqueue(&mut JOBS.lock().unwrap_or_else(|e| e.into_inner()), owner);
     let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let before = s.served.len();
@@ -822,10 +834,29 @@ mod sent_tests {
     }
 
     #[test]
+    fn which_resources_models_are_taken_goes_by_starts_and_stops_only() {
+        let most = sixm_script::content::MAX_MODEL_RESOURCES;
+        let mut asks = Vec::new();
+        for i in 0..most {
+            assert!(super::ask_in(&mut asks, &format!("r{i}"), true, i as u64));
+        }
+        // Resources without models never count, and are never refused.
+        assert!(!super::ask_in(&mut asks, "plain", false, 100));
+        // One more with models: refused, in every game alike.
+        assert!(!super::ask_in(&mut asks, "late", true, 101));
+        // A restart of one taken keeps its place.
+        assert!(super::ask_in(&mut asks, "r3", true, 102));
+        // One stops: the next start of the refused one is taken.
+        asks.retain(|(o, _, _)| o != "r7");
+        assert!(super::ask_in(&mut asks, "late", true, 103));
+        assert_eq!(asks.iter().filter(|(_, _, m)| *m).count(), most);
+    }
+
+    #[test]
     fn work_a_newer_ask_replaced_stops() {
-        let first = super::ask(Some("own-models-test"));
+        let (first, _) = super::ask("own-models-test", true);
         assert!(super::current("own-models-test", first));
-        let second = super::ask(Some("own-models-test"));
+        let (second, _) = super::ask("own-models-test", true);
         assert!(!super::current("own-models-test", first) && super::current("own-models-test", second));
         let files = vec![("a.model.json".to_owned(), data()), ("b.model.json".to_owned(), data())];
         // Replaced before it starts, or between files: nothing comes of it.
@@ -836,7 +867,10 @@ mod sent_tests {
         assert_eq!(asked.get(), 3);
         let (parts, said) = super::read_served("own-models-test", &files, &|| true).unwrap();
         assert_eq!((parts.len(), said.len()), (2, 0));
-        super::ask(None);
+        // A stop retires it: nothing read for it is taken up, and the table keeps nothing of it.
+        super::retire(Some("own-models-test"));
+        assert!(!super::current("own-models-test", second));
+        assert!(!super::ASKS.lock().unwrap().iter().any(|(o, _, _)| o == "own-models-test"));
     }
 
     #[test]
