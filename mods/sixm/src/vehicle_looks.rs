@@ -24,7 +24,7 @@
 //! `_REMOVE_MOD_ITEM_FROM_VEHICLE` is never called from remote looks: a part
 //! the owner took off stays on copies.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -89,6 +89,21 @@ static FRAME_BG_APPLIES: AtomicU8 = AtomicU8::new(0);
 static NEWCOMER_EPOCH: AtomicU64 = AtomicU64::new(0);
 static NEWCOMER_AT: Mutex<Option<Instant>> = Mutex::new(None);
 static PACER: Mutex<Pacer> = Mutex::new(Pacer::new());
+const MAX_LOGGED_UNLISTED_PRESETS: usize = 512;
+static LOGGED_UNLISTED_PRESETS: Mutex<Option<HashSet<(u64, u32)>>> = Mutex::new(None);
+
+/// Records `(model, preset)` the first time an unlisted peer preset is refused
+/// in this session, bounded so a spamming peer cannot grow memory.
+fn note_unlisted_preset(model: u64, preset: u32) -> bool {
+    let mut guard = LOGGED_UNLISTED_PRESETS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let set = guard.get_or_insert_with(HashSet::new);
+    if set.len() >= MAX_LOGGED_UNLISTED_PRESETS {
+        return false;
+    }
+    set.insert((model, preset))
+}
 
 /// Resets the per-frame apply cap at the start of each game tick.
 pub(crate) fn begin_frame() {
@@ -108,6 +123,10 @@ pub(crate) fn reset_session() {
     begin_frame();
     *NEWCOMER_AT.lock().unwrap_or_else(|e| e.into_inner()) = None;
     *PACER.lock().unwrap_or_else(|e| e.into_inner()) = Pacer::new();
+    *LOGGED_UNLISTED_PRESETS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+    crate::paint_factory::reset_preset_cache();
 }
 
 fn current_newcomer() -> (u64, Option<Instant>) {
@@ -283,52 +302,108 @@ pub fn names_version(looks: &VehicleLooks) -> bool {
     looks.kit == 0 && looks.parts.is_empty() && looks.preset != 0 && looks.preset != u32::MAX
 }
 
-/// Whether the copy needs the sender's preset: only a car a script spawned in
-/// a version ever gets one, as the server stored it (the version alone, or
-/// the owner's full look after it, which keeps `spawn_preset`). Looks read off
-/// a player's own car keep main's rule: a copy of another kit is skipped.
-fn wants_preset(want: &VehicleLooks, have: &VehicleLooks) -> bool {
-    want.preset != have.preset
-        && (names_version(want)
-            || want.spawn_preset == Some(want.preset) && !kit_matches(want.kit, have.kit))
-}
-
-// Live patrols can report a police kit and fitted parts with a zero preset.
-// Model, kit and one base preset per observed variant. ACDevkit/Kerosene
-// (MIT), data/vehicles.txt and data/vehicle_parts.txt. See docs/CREDITS.md.
-const POLICE_BASES: [(u64, u32, u32); 4] = [
-    (0xab8a_9425_d879_b1c4, 0x3eb9_5635, 0xb621_3fb3), // Montagne
-    (0xbf0a_70c5_2349_c98f, 0xe94c_8542, 0x8bde_041c), // Stanier G2
-    (0x006f_b871_5d52_8cae, 0xd5b0_c1fb, 0x845c_4327), // Buffalo
-    (0xe72c_8698_3fef_4c16, 0x5542_604e, 0x25a2_17e7), // Lowline
+/// Police and taxi `(model, optional_kit, preset)` versions that an untrusted
+/// peer may cause on other games (at creation or live once stopped and empty).
+///
+/// Keep this table small and explicit. Unlisted peer presets are refused and
+/// logged once per `(model, preset)` so missing police/taxi versions can be
+/// added from logs later. `optional_kit` is `Some(kit)` when a live vehicle can
+/// report that kit with a zero preset (observed on ambient police patrols).
+// ACDevkit/Kerosene (MIT), data/vehicles.txt and data/vehicle_parts.txt (see
+// docs/CREDITS.md) for the four patrol bases; crates/larp-mod-api/natives/ours.json
+// and docs/modding/reference.md for Coquette D10 and Bison 1800.
+const PEER_PRESETS: [(u64, Option<u32>, u32); 6] = [
+    (0xab8a_9425_d879_b1c4, Some(0x3eb9_5635), 0xb621_3fb3), // Montagne (police)
+    (0xbf0a_70c5_2349_c98f, Some(0xe94c_8542), 0x8bde_041c), // Stanier G2 (police)
+    (0x006f_b871_5d52_8cae, Some(0xd5b0_c1fb), 0x845c_4327), // Buffalo (police)
+    (0xe72c_8698_3fef_4c16, Some(0x5542_604e), 0x25a2_17e7), // Lowline (police)
+    (0x96f7_9e5e_3405_b7e9, Some(0x40aa_a8f5), 0xa508_8879), // Coquette D10 (police)
+    (0x0900_32e0_9079_f6fe, Some(0x7061_2be3), 0x2f56_bea2), // Bison 1800 (sheriff)
 ];
 
-fn police_base_for(model: u64, kit: u32) -> Option<u32> {
-    POLICE_BASES
+fn peer_preset_allowed(model: u64, preset: u32) -> bool {
+    model != 0
+        && preset != 0
+        && preset != u32::MAX
+        && PEER_PRESETS
+            .iter()
+            .any(|&(m, _, p)| m == model && p == preset)
+}
+
+fn peer_preset_for_kit(model: u64, kit: u32) -> Option<u32> {
+    if model == 0 || kit == 0 || kit == u32::MAX {
+        return None;
+    }
+    PEER_PRESETS
         .iter()
-        .find(|&&(m, k, _)| m == model && k == kit)
+        .find(|&&(m, k, _)| m == model && k == Some(kit))
         .map(|&(_, _, base)| base)
+}
+
+/// Whether the copy needs the sender's preset: only a server-stamped
+/// `spawn_preset` (`spawn_car` with `version`) or an allowlisted `(model,
+/// preset)` from [`PEER_PRESETS`] may switch a live copy's kit. Looks read off
+/// a player's own car keep main's rule: a copy of another kit is skipped unless
+/// it is in [`PEER_PRESETS`].
+fn wants_preset(want: &VehicleLooks, have: &VehicleLooks) -> bool {
+    if want.model == 0
+        || want.model != have.model
+        || want.preset == 0
+        || want.preset == u32::MAX
+        || want.preset == have.preset
+    {
+        return false;
+    }
+    if want.spawn_preset == Some(want.preset) {
+        return names_version(want) || !kit_matches(want.kit, have.kit);
+    }
+    if want.spawn_preset.is_some() {
+        // A script spawn whose preset was turned down keeps its provenance and
+        // never falls through to peer rules.
+        return false;
+    }
+    if names_version(want) {
+        return peer_preset_allowed(want.model, want.preset)
+            && !version_already_held(have.model, have.kit, have.preset, want);
+    }
+    false
 }
 
 fn base_preset(want: &VehicleLooks, have: &VehicleLooks) -> Option<u32> {
     if wants_preset(want, have) {
         return Some(want.preset);
     }
-    if kit_matches(want.kit, have.kit) || want.model != have.model {
+    if kit_matches(want.kit, have.kit) || want.model == 0 || want.model != have.model {
         return None;
     }
     // A live patrol can be reported without a spawn preset. Only a
-    // recognised police model and kit can supply its missing base, and only
-    // that base: a named or script-set preset that `wants_preset` turned down
-    // keeps its provenance and never reaches the setter this way.
+    // recognised police/taxi model and kit can supply its missing base, and
+    // only that base: a named or script-set preset that `wants_preset` turned
+    // down keeps its provenance and never reaches the setter this way.
     if names_version(want) || want.spawn_preset.is_some() {
         return None;
     }
-    let base = police_base_for(want.model, want.kit)?;
+    let base = peer_preset_for_kit(want.model, want.kit)?;
     if want.preset != 0 && want.preset != base {
         return None;
     }
     (base != have.preset).then_some(base)
+}
+
+/// Outcome of deciding whether a preset may be requested at creation or applied
+/// live on an existing copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PresetDecision {
+    /// No preset requested or already held.
+    None,
+    /// Trusted (server-stamped or allowlisted) and catalog-vetted preset.
+    Allow(u32),
+    /// Peer-supplied preset is neither server-stamped nor in [`PEER_PRESETS`].
+    Unlisted(u32),
+    /// Refused because the model is not a ground vehicle.
+    NonGround(u32),
+    /// Refused by this build's preset/kit catalog for the model.
+    CatalogRejected(u32),
 }
 
 /// Builds the small initial version-only [`VehicleLooks`] sent with `Share` or
@@ -345,7 +420,7 @@ pub fn initial_share_looks(model: u64, kit: u32, preset: u32) -> Option<VehicleL
     let chosen = if preset != 0 && preset != u32::MAX {
         Some(preset)
     } else {
-        police_base_for(model, kit)
+        peer_preset_for_kit(model, kit)
     }?;
     Some(VehicleLooks {
         version: 1,
@@ -360,54 +435,127 @@ pub fn initial_share_looks(model: u64, kit: u32, preset: u32) -> Option<VehicleL
     })
 }
 
-/// Picks the candidate preset hash to request when creating a vehicle copy of
-/// `model` from the server's stored `looks`. Pure selection only: callers must
-/// verify the returned hash against this title's preset catalog for `model`
-/// (via [`vet_creation_preset`] / [`resolve_creation_preset`]) before passing
-/// it to vehicle creation.
-pub fn creation_preset(model: u64, looks: Option<&VehicleLooks>) -> Option<u32> {
-    if model == 0 {
-        return None;
-    }
-    let want = looks?;
-    if want.version == 0 || (want.model != 0 && want.model != model) {
-        return None;
-    }
-    let valid = |p: u32| p != 0 && p != u32::MAX;
-    if valid(want.preset) {
-        return Some(want.preset);
-    }
-    if let Some(p) = want.spawn_preset.filter(|&p| valid(p)) {
-        return Some(p);
-    }
-    police_base_for(model, want.kit)
-}
-
-/// Selects and catalog-vets a creation-time preset for `model`.
-/// Returns `(vetted, rejected)`: an unknown or wrong-model preset yields
-/// `(None, Some(candidate))` so the caller creates the plain default car.
+/// Selects and vets a creation-time preset for `model`:
+/// - accepts only a server-stamped `spawn_preset`, an allowlisted `(model,
+///   preset)` in [`PEER_PRESETS`], or a zero-preset allowlisted `(model, kit)`;
+/// - requires `is_ground` (`flight::kind(m, model) == Kind::Ground`);
+/// - requires `catalog_allows(model, preset)` (`paint_factory::preset_for_model`).
 pub fn vet_creation_preset(
     model: u64,
+    is_ground: bool,
     looks: Option<&VehicleLooks>,
     catalog_allows: impl FnOnce(u64, u32) -> bool,
-) -> (Option<u32>, Option<u32>) {
-    let Some(candidate) = creation_preset(model, looks) else {
-        return (None, None);
+) -> PresetDecision {
+    if model == 0 {
+        return PresetDecision::None;
+    }
+    let Some(want) = looks else {
+        return PresetDecision::None;
     };
-    if catalog_allows(model, candidate) {
-        (Some(candidate), None)
+    if want.version == 0 || (want.model != 0 && want.model != model) {
+        return PresetDecision::None;
+    }
+    let valid = |p: u32| p != 0 && p != u32::MAX;
+    let candidate = if let Some(sp) = want.spawn_preset.filter(|&p| valid(p)) {
+        if want.preset == 0 || want.preset == sp {
+            sp
+        } else {
+            return PresetDecision::None;
+        }
+    } else if want.spawn_preset.is_some() {
+        return PresetDecision::None;
+    } else if valid(want.preset) {
+        if peer_preset_allowed(model, want.preset) {
+            want.preset
+        } else {
+            return PresetDecision::Unlisted(want.preset);
+        }
+    } else if let Some(base) = peer_preset_for_kit(model, want.kit) {
+        base
     } else {
-        (None, Some(candidate))
+        return PresetDecision::None;
+    };
+    if !is_ground {
+        return PresetDecision::NonGround(candidate);
+    }
+    if catalog_allows(model, candidate) {
+        PresetDecision::Allow(candidate)
+    } else {
+        PresetDecision::CatalogRejected(candidate)
     }
 }
 
-/// Live game wrapper around [`vet_creation_preset`] backed by the title's own
-/// preset and kit catalogs (`paint_factory::preset_for_model`).
+/// Selects and vets a live-path preset switch for `model` (`_APPLY_VEHICLE_PRESET_BY_HASH`):
+/// - only a server-stamped `want.spawn_preset == Some(want.preset)` or an
+///   allowlisted entry in [`PEER_PRESETS`] is ever allowed;
+/// - peer presets require `is_ground` (non-road vehicles only take a
+///   server-stamped version-only spawn);
+/// - always checked against `catalog_allows(model, preset)`.
+pub fn vet_live_preset(
+    model: u64,
+    is_ground: bool,
+    want: &VehicleLooks,
+    have: &VehicleLooks,
+    catalog_allows: impl FnOnce(u64, u32) -> bool,
+) -> PresetDecision {
+    if model == 0 || want.version == 0 || (want.model != 0 && want.model != model) {
+        return PresetDecision::None;
+    }
+    if !is_ground {
+        let valid = want.preset != 0 && want.preset != u32::MAX;
+        if names_version(want) && valid && want.spawn_preset == Some(want.preset) {
+            return if catalog_allows(model, want.preset) {
+                PresetDecision::Allow(want.preset)
+            } else {
+                PresetDecision::CatalogRejected(want.preset)
+            };
+        }
+        if valid && (names_version(want) || !kit_matches(want.kit, have.kit)) {
+            return PresetDecision::NonGround(want.preset);
+        }
+        return PresetDecision::None;
+    }
+    if let Some(preset) = base_preset(want, have) {
+        return if catalog_allows(model, preset) {
+            PresetDecision::Allow(preset)
+        } else {
+            PresetDecision::CatalogRejected(preset)
+        };
+    }
+    if names_version(want)
+        && want.spawn_preset.is_none()
+        && want.preset != have.preset
+        && !version_already_held(have.model, have.kit, have.preset, want)
+        && !peer_preset_allowed(model, want.preset)
+    {
+        return PresetDecision::Unlisted(want.preset);
+    }
+    PresetDecision::None
+}
+
+/// Live game wrapper around [`vet_creation_preset`]: checks ground class,
+/// server-stamp/allowlist trust, and the title's preset+kit catalogs, logging
+/// unlisted peer presets once per `(model, preset)`.
 pub(crate) fn resolve_creation_preset(
+    m: &Mod,
     model: u64,
     looks: Option<&VehicleLooks>,
-) -> (Option<u32>, Option<u32>) {
-    vet_creation_preset(model, looks, crate::paint_factory::preset_for_model)
+) -> PresetDecision {
+    let is_ground = crate::flight::kind(m, model) == crate::flight::Kind::Ground;
+    let decision = vet_creation_preset(
+        model,
+        is_ground,
+        looks,
+        crate::paint_factory::preset_for_model,
+    );
+    if let PresetDecision::Unlisted(bad) = decision
+        && note_unlisted_preset(model, bad)
+    {
+        m.log(&format!(
+            "vehicle_looks: preset {bad:#010x} for model={model:016x} refused (not in peer allowlist)"
+        ));
+    }
+    decision
 }
 
 /// Items are only fitted on a copy whose kit is the sender's.
@@ -421,7 +569,7 @@ pub fn kit_matches(want: u32, have: u32) -> bool {
 fn version_already_held(model: u64, cur_kit: u32, cur_preset: u32, want: &VehicleLooks) -> bool {
     names_version(want)
         && (want.preset == cur_preset
-            || (cur_preset == 0 && police_base_for(model, cur_kit) == Some(want.preset)))
+            || (cur_preset == 0 && peer_preset_for_kit(model, cur_kit) == Some(want.preset)))
 }
 
 /// `true` when `have` holds all of `want` and nothing else: the same kit, every
@@ -684,7 +832,7 @@ pub(crate) fn apply_detailed(
         return VehicleLooksApplyOutcome::Skipped("too many parts");
     }
     let road = crate::flight::kind(m, model) == crate::flight::Kind::Ground;
-    if !road && !names_version(want) {
+    if !road && !(names_version(want) && want.spawn_preset == Some(want.preset)) {
         return VehicleLooksApplyOutcome::Skipped("non-road vehicle class");
     }
     if !crate::paint_factory::looks_supported() {
@@ -734,18 +882,31 @@ pub(crate) fn apply_detailed(
     let snap = crate::paint_factory::inspect_mod_comp(car);
     if let Some(ref s) = snap
         && !s.road_or_bike
-        && !names_version(want)
+        && !(names_version(want) && want.spawn_preset == Some(want.preset))
     {
         return VehicleLooksApplyOutcome::Skipped("non-road vehicle class");
     }
-    // A boat's or aircraft's parts can't be read here: its preset is asked for
-    // once and not confirmed.
+    // A boat's or aircraft's parts can't be read here: only a server-stamped
+    // version (after catalog validation) is asked for once and not confirmed.
     if let Some(ref s) = snap
         && !s.road_or_bike
         && s.has_draw_handler
         && model_loaded
     {
-        let sent = LiveCopy { m, car, model }.apply_preset(want.preset);
+        let empty_have = VehicleLooks {
+            model,
+            ..Default::default()
+        };
+        let PresetDecision::Allow(preset) = vet_live_preset(
+            model,
+            false,
+            want,
+            &empty_have,
+            crate::paint_factory::preset_for_model,
+        ) else {
+            return VehicleLooksApplyOutcome::Skipped("preset not allowed for non-road vehicle");
+        };
+        let sent = LiveCopy { m, car, model }.apply_preset(preset);
         // A call that did not go out is tried again; one that did is not read.
         return VehicleLooksApplyOutcome::Applied(VehicleLooksApplyReport {
             converged: sent,
@@ -772,6 +933,14 @@ pub(crate) fn apply_detailed(
         siren_on,
         crate::paint_factory::catalog_slot,
         paint_ok,
+        crate::paint_factory::preset_for_model,
+        |bad_model, bad_preset| {
+            if note_unlisted_preset(bad_model, bad_preset) {
+                m.log(&format!(
+                    "vehicle_looks: preset {bad_preset:#010x} for model={bad_model:016x} refused (not in peer allowlist)"
+                ));
+            }
+        },
     )
 }
 
@@ -786,6 +955,7 @@ pub(crate) fn apply_detailed(
 /// until the siren has been turned back on after the last awaited item
 /// landed. An item that lands on a later frame shows in `have`, after the
 /// siren already went off, so the siren is never read again to decide this.
+#[allow(clippy::too_many_arguments)]
 fn fit_copy(
     copy: &mut impl CopyMods,
     want: &VehicleLooks,
@@ -794,48 +964,69 @@ fn fit_copy(
     siren_on: bool,
     slot_of: impl Fn(u32) -> Option<u32>,
     paint_ok: impl Fn(u32) -> bool,
+    preset_ok: impl FnOnce(u64, u32) -> bool,
+    on_unlisted: impl FnOnce(u64, u32),
 ) -> VehicleLooksApplyOutcome {
     let (mut have, mut siren_on) = (have, siren_on);
-    if let Some(preset) = base_preset(want, &have) {
-        siren_on |= copy.siren_on();
-        let sent = copy.apply_preset(preset);
-        match copy.read() {
-            // The kit is the proof for an unnamed police variant. If the
-            // title refused that base, never retry it or fit mismatched parts.
-            Some(now) if want.preset == 0 && sent && kit_matches(want.kit, now.kit) => have = now,
-            _ if want.preset == 0 => {
-                if siren_on {
-                    copy.reassert_siren();
+    match vet_live_preset(have.model, true, want, &have, preset_ok) {
+        PresetDecision::Allow(preset) => {
+            siren_on |= copy.siren_on();
+            let sent = copy.apply_preset(preset);
+            match copy.read() {
+                // The kit is the proof for an unnamed police variant. If the
+                // title refused that base, never retry it or fit mismatched parts.
+                Some(now) if want.preset == 0 && sent && kit_matches(want.kit, now.kit) => {
+                    have = now
                 }
-                return VehicleLooksApplyOutcome::Skipped(
-                    "police base did not yield the requested kit",
-                );
+                _ if want.preset == 0 => {
+                    if siren_on {
+                        copy.reassert_siren();
+                    }
+                    return VehicleLooksApplyOutcome::Skipped(
+                        "police base did not yield the requested kit",
+                    );
+                }
+                Some(now) if sent && now.preset == preset => have = now,
+                _ => {
+                    return VehicleLooksApplyOutcome::Applied(VehicleLooksApplyReport {
+                        kit: have.kit,
+                        dispatch_failed: usize::from(!sent),
+                        awaiting: awaiting.to_vec(),
+                        siren_on,
+                        remaining_missing: want.parts.len(),
+                        preset_waits: true,
+                        ..VehicleLooksApplyReport::default()
+                    });
+                }
             }
-            Some(now) if sent && now.preset == preset => have = now,
-            _ => {
-                return VehicleLooksApplyOutcome::Applied(VehicleLooksApplyReport {
-                    kit: have.kit,
-                    dispatch_failed: usize::from(!sent),
-                    awaiting: awaiting.to_vec(),
-                    siren_on,
-                    remaining_missing: want.parts.len(),
-                    preset_waits: true,
-                    ..VehicleLooksApplyReport::default()
-                });
+            if siren_on {
+                siren_on = !copy.reassert_siren();
             }
         }
-        if siren_on {
-            siren_on = !copy.reassert_siren();
+        PresetDecision::Unlisted(bad) => {
+            on_unlisted(have.model, bad);
+            if names_version(want) {
+                return VehicleLooksApplyOutcome::Skipped("preset not in peer allowlist");
+            }
         }
+        PresetDecision::CatalogRejected(_) | PresetDecision::NonGround(_) => {
+            if names_version(want) {
+                return VehicleLooksApplyOutcome::Skipped("preset not in catalog for model");
+            }
+        }
+        PresetDecision::None => {}
     }
     if names_version(want) {
-        return VehicleLooksApplyOutcome::Applied(VehicleLooksApplyReport {
-            kit: have.kit,
-            siren_on,
-            converged: true,
-            exact: true,
-            ..VehicleLooksApplyReport::default()
-        });
+        if version_already_held(have.model, have.kit, have.preset, want) {
+            return VehicleLooksApplyOutcome::Applied(VehicleLooksApplyReport {
+                kit: have.kit,
+                siren_on,
+                converged: true,
+                exact: true,
+                ..VehicleLooksApplyReport::default()
+            });
+        }
+        return VehicleLooksApplyOutcome::Skipped("preset not allowed for live apply");
     }
     if !kit_matches(want.kit, have.kit) {
         return VehicleLooksApplyOutcome::Skipped("kit differs and the preset did not bring it");
@@ -1791,6 +1982,37 @@ pub(crate) fn drive_local(
     }
 }
 
+/// Whether an observer's NPC traffic vehicle copy should spend a background
+/// apply pass now.
+///
+/// - Owed work (items still awaiting confirmation or a siren to re-assert)
+///   always runs.
+/// - While the car is known to be driven (`driver_seated` or moving at or above
+///   `0.15` m/s), skip polling full looks so moving NPC traffic does not poll
+///   speed/seats every second or contend for the single background apply slot.
+///   Allow one pass for a version-only snapshot (`names_version`) so the
+///   read-only `version_already_held` fast path can confirm a creation-time
+///   preset without mutating; once deferred, wait until no longer driven.
+/// - Re-check as soon as the car stops and the driver is not seated.
+pub(crate) fn should_poll_npc_copy(
+    state: &RemoteVehicleLooksState,
+    looks: &VehicleLooks,
+    driver_seated: bool,
+    speed: f32,
+) -> bool {
+    if state.is_done() {
+        return false;
+    }
+    if state.owes_work() {
+        return true;
+    }
+    let moving = !speed.is_finite() || speed >= 0.15;
+    if !driver_seated && !moving {
+        return true;
+    }
+    names_version(looks) && state.defer_tries == 0
+}
+
 /// Drives remote looks application on a live vehicle copy (manual, street, parked,
 /// or traffic) with readiness retries, stopped-and-empty deferral, readback
 /// convergence, and per-frame apply throttling.
@@ -1808,6 +2030,29 @@ pub(crate) fn drive_remote(
     state.sync_entity(car);
     state.accept(owner_id, looks);
     state.step(m, object_id, car, model, priority, Instant::now())
+}
+
+/// Drives remote looks on an observer's NPC traffic copy: always tracks the
+/// latest `looks` and handle, but skips polling speed/seats while the car is
+/// known to be driven.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn drive_remote_npc(
+    m: &Mod,
+    state: &mut RemoteVehicleLooksState,
+    object_id: u32,
+    owner_id: u32,
+    car: Guid,
+    model: u64,
+    looks: &VehicleLooks,
+    driver_seated: bool,
+    speed: f32,
+) -> RemoteLooksStepResult {
+    state.sync_entity(car);
+    state.accept(owner_id, looks);
+    if !should_poll_npc_copy(state, looks, driver_seated, speed) {
+        return RemoteLooksStepResult::default();
+    }
+    state.step(m, object_id, car, model, false, Instant::now())
 }
 
 /// A moving patrol uses the officer's object for its appearance. Give the
@@ -2970,9 +3215,24 @@ mod tests {
         }
     }
 
+    fn fake_preset_ok(copy: &FakeCopy, preset: u32) -> bool {
+        copy.presets.iter().any(|&(p, _)| p == preset)
+    }
+
     fn fit(copy: &mut FakeCopy, want: &VehicleLooks) -> VehicleLooksApplyOutcome {
         let have = copy.looks.clone();
-        fit_copy(copy, want, have, &[], false, catalog, paint)
+        let known: Vec<u32> = copy.presets.iter().map(|&(p, _)| p).collect();
+        fit_copy(
+            copy,
+            want,
+            have,
+            &[],
+            false,
+            catalog,
+            paint,
+            |_, p| known.contains(&p),
+            |_, _| {},
+        )
     }
 
     #[test]
@@ -2983,7 +3243,7 @@ mod tests {
         let mut patrol = PatrolLooks::default();
         // A live patrol has no script spawn record. Use an actual police
         // model and kit so the regular car's preset rules still apply.
-        let (model, kit, preset) = POLICE_BASES[1];
+        let (model, Some(kit), preset) = PEER_PRESETS[1] else { panic!("expected kit") };
         copy.looks.model = model;
         copy.presets.push((preset, kit));
         let want = VehicleLooks {
@@ -3073,7 +3333,8 @@ mod tests {
 
     #[test]
     fn police_base_never_crosses_models_or_kits_or_replaces_a_named_preset() {
-        for (model, kit, preset) in POLICE_BASES {
+        for (model, kit, preset) in PEER_PRESETS {
+            let Some(kit) = kit else { continue };
             let want = VehicleLooks {
                 version: 1,
                 model,
@@ -3121,8 +3382,14 @@ mod tests {
 
     #[test]
     fn a_police_version_goes_on_by_name_and_with_its_own_kit() {
-        // What the server stores for a car spawned in a version.
-        let named = VehicleLooks { version: 1, model: 0x1234, preset: 0x99, ..Default::default() };
+        // What the server stores for a car spawned in a version (server-stamped spawn_preset).
+        let named = VehicleLooks {
+            version: 1,
+            model: 0x1234,
+            preset: 0x99,
+            spawn_preset: Some(0x99),
+            ..Default::default()
+        };
         assert!(names_version(&named));
         assert!(!names_version(&make_looks(0x100, 0x99, Vec::new())));
         let mut copy = plain_copy();
@@ -3130,6 +3397,12 @@ mod tests {
         assert!(r.converged && r.exact);
         assert!(holds_exactly(&named, &copy.looks));
         assert_eq!(copy.looks.kit, 0x900);
+
+        // An unlisted peer version-only snapshot (no server spawn_preset) is refused live.
+        let unlisted = VehicleLooks { version: 1, model: 0x1234, preset: 0x99, ..Default::default() };
+        let mut copy = plain_copy();
+        assert!(matches!(fit(&mut copy, &unlisted), VehicleLooksApplyOutcome::Skipped(_)));
+        assert_eq!((copy.looks.kit, copy.looks.preset), (0x100, 0x10));
 
         // A player's own car read off the street, on a copy of another kit: no
         // preset from that, the copy is skipped as before.
@@ -3195,7 +3468,13 @@ mod tests {
     #[test]
     fn the_holder_sends_the_whole_car_after_its_version_is_on() {
         let t0 = Instant::now();
-        let named = VehicleLooks { version: 1, model: 0x1234, preset: 0x99, ..Default::default() };
+        let named = VehicleLooks {
+            version: 1,
+            model: 0x1234,
+            preset: 0x99,
+            spawn_preset: Some(0x99),
+            ..Default::default()
+        };
         let copy = std::cell::RefCell::new(plain_copy());
         let mut tracker = LocalVehicleLooksTracker::default();
         tracker.sync_baseline(5, 0x1234, Some(&named));
@@ -3220,7 +3499,18 @@ mod tests {
     ) -> RemoteLooksStepResult {
         remote.pass(7, at, |want, awaiting, siren_on| {
             let have = copy.read().expect("readable");
-            fit_copy(copy, want, have, awaiting, siren_on, catalog, paint)
+            let known: Vec<u32> = copy.presets.iter().map(|&(p, _)| p).collect();
+            fit_copy(
+                copy,
+                want,
+                have,
+                awaiting,
+                siren_on,
+                catalog,
+                paint,
+                |_, p| known.contains(&p),
+                |_, _| {},
+            )
         })
     }
 
@@ -3382,7 +3672,8 @@ mod tests {
                 || reading.clone(),
                 |want, awaiting, siren_on| {
                     let have = copy.read().expect("readable");
-                    fit_copy(copy, want, have, awaiting, siren_on, catalog, paint)
+                    let ok = fake_preset_ok(copy, want.preset);
+                    fit_copy(copy, want, have, awaiting, siren_on, catalog, paint, |_, _| ok, |_, _| {})
                 },
                 |_| {},
             )
@@ -3448,7 +3739,8 @@ mod tests {
             || reading.clone(),
             |want, awaiting, siren_on| {
                 let have = copy.read().expect("readable");
-                fit_copy(&mut copy, want, have, awaiting, siren_on, catalog, paint)
+                let ok = fake_preset_ok(&copy, want.preset);
+                fit_copy(&mut copy, want, have, awaiting, siren_on, catalog, paint, |_, _| ok, |_, _| {})
             },
             |_| {},
         );
@@ -3531,8 +3823,11 @@ mod tests {
         assert!(!pacer.take(t0 + SEND_EVERY + Duration::from_millis(2), true));
     }
 
+    static FRAME_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn frame_budget_caps_background_and_total_applies_per_frame() {
+        let _guard = FRAME_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         begin_frame();
         assert!(take_frame_budget(false));
         // Second background apply in the same frame is deferred, while a priority car still fits.
@@ -3547,6 +3842,30 @@ mod tests {
     }
 
     #[test]
+    fn shared_frame_budget_holds_across_npc_and_object_applies() {
+        let _guard = FRAME_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        begin_frame();
+        // Simulated tick: an NPC background apply runs first (puppets::tick_npcs),
+        // then objects::tick runs without resetting the budget mid-tick.
+        assert!(take_frame_budget(false), "NPC background apply takes the 1 bg slot");
+        assert!(
+            !take_frame_budget(false),
+            "shared object background apply in the same tick must defer"
+        );
+        assert!(
+            take_frame_budget(true),
+            "priority shared object still gets the remaining total slot"
+        );
+        assert!(
+            !take_frame_budget(true),
+            "total cap of 2 applies per frame holds across NPC + object ticks"
+        );
+        // Next frame resets at tick start.
+        begin_frame();
+        assert!(take_frame_budget(false));
+    }
+
+    #[test]
     fn initial_share_looks_sends_live_preset_or_police_base_and_nothing_else() {
         let live = initial_share_looks(0x1234, 0x100, 0xa508_8879).expect("live preset");
         assert!(names_version(&live));
@@ -3554,7 +3873,8 @@ mod tests {
         assert!(live.parts.is_empty() && live.spawn_preset.is_none());
 
         // Live patrol with zero preset recovers its allowlisted police base.
-        for (model, kit, base) in POLICE_BASES {
+        for (model, kit, base) in PEER_PRESETS {
+            let Some(kit) = kit else { continue };
             let patrol = initial_share_looks(model, kit, 0).expect("police base");
             assert!(names_version(&patrol));
             assert_eq!((patrol.version, patrol.model, patrol.kit, patrol.preset), (1, model, 0, base));
@@ -3572,62 +3892,336 @@ mod tests {
     }
 
     #[test]
-    fn creation_preset_selects_and_catalog_vets_versions_safely() {
-        let model = 0x1234u64;
-        // Old peer sending no looks -> plain car.
-        assert_eq!(vet_creation_preset(model, None, |_, _| true), (None, None));
+    fn creation_preset_table_enforces_allowlist_ground_class_catalog_and_server_stamp() {
+        let (listed_model, Some(listed_kit), listed_preset) = PEER_PRESETS[0] else { panic!() };
+        let (other_model, _, other_preset) = PEER_PRESETS[1];
+        let unlisted_preset = 0x33a3_6a69u32;
 
-        // Version-only share or script spawn with valid preset -> used at creation.
-        let v1 = VehicleLooks { version: 1, model, preset: 0xa508_8879, ..Default::default() };
-        assert_eq!(
-            vet_creation_preset(model, Some(&v1), |m, p| m == model && p == 0xa508_8879),
-            (Some(0xa508_8879), None)
-        );
+        struct Case {
+            name: &'static str,
+            model: u64,
+            is_ground: bool,
+            looks: Option<VehicleLooks>,
+            catalog: bool,
+            expect: PresetDecision,
+        }
 
-        // Unknown preset or preset belonging to another model -> rejected, plain car created.
-        let bogus = VehicleLooks { version: 1, model, preset: 0xDEAD_BEEF, ..Default::default() };
-        assert_eq!(
-            vet_creation_preset(model, Some(&bogus), |m, p| m == model && p == 0xa508_8879),
-            (None, Some(0xDEAD_BEEF))
-        );
-        // Valid preset hash in catalog, but for a different model -> catalog rejects it.
-        assert_eq!(
-            vet_creation_preset(0x9999, Some(&VehicleLooks { version: 1, model: 0x9999, preset: 0xa508_8879, ..Default::default() }), |m, p| m == model && p == 0xa508_8879),
-            (None, Some(0xa508_8879))
-        );
+        let cases = [
+            Case {
+                name: "old peer without looks -> plain",
+                model: listed_model,
+                is_ground: true,
+                looks: None,
+                catalog: true,
+                expect: PresetDecision::None,
+            },
+            Case {
+                name: "listed peer (model, preset) accepted",
+                model: listed_model,
+                is_ground: true,
+                looks: Some(VehicleLooks {
+                    version: 1,
+                    model: listed_model,
+                    preset: listed_preset,
+                    ..Default::default()
+                }),
+                catalog: true,
+                expect: PresetDecision::Allow(listed_preset),
+            },
+            Case {
+                name: "listed peer (model, preset) rejected by catalog -> refused",
+                model: listed_model,
+                is_ground: true,
+                looks: Some(VehicleLooks {
+                    version: 1,
+                    model: listed_model,
+                    preset: listed_preset,
+                    ..Default::default()
+                }),
+                catalog: false,
+                expect: PresetDecision::CatalogRejected(listed_preset),
+            },
+            Case {
+                name: "listed zero-preset police kit accepted",
+                model: listed_model,
+                is_ground: true,
+                looks: Some(VehicleLooks {
+                    version: 2,
+                    model: listed_model,
+                    kit: listed_kit,
+                    preset: 0,
+                    ..Default::default()
+                }),
+                catalog: true,
+                expect: PresetDecision::Allow(listed_preset),
+            },
+            Case {
+                name: "unlisted catalog preset refused",
+                model: listed_model,
+                is_ground: true,
+                looks: Some(VehicleLooks {
+                    version: 1,
+                    model: listed_model,
+                    preset: unlisted_preset,
+                    ..Default::default()
+                }),
+                catalog: true,
+                expect: PresetDecision::Unlisted(unlisted_preset),
+            },
+            Case {
+                name: "preset of another model refused",
+                model: listed_model,
+                is_ground: true,
+                looks: Some(VehicleLooks {
+                    version: 1,
+                    model: listed_model,
+                    preset: other_preset,
+                    ..Default::default()
+                }),
+                catalog: true,
+                expect: PresetDecision::Unlisted(other_preset),
+            },
+            Case {
+                name: "looks tagged for another model ignored",
+                model: listed_model,
+                is_ground: true,
+                looks: Some(VehicleLooks {
+                    version: 1,
+                    model: other_model,
+                    preset: other_preset,
+                    ..Default::default()
+                }),
+                catalog: true,
+                expect: PresetDecision::None,
+            },
+            Case {
+                name: "non-ground model refused (listed pair)",
+                model: listed_model,
+                is_ground: false,
+                looks: Some(VehicleLooks {
+                    version: 1,
+                    model: listed_model,
+                    preset: listed_preset,
+                    ..Default::default()
+                }),
+                catalog: true,
+                expect: PresetDecision::NonGround(listed_preset),
+            },
+            Case {
+                name: "non-ground model refused (server-stamped)",
+                model: 0x4444,
+                is_ground: false,
+                looks: Some(VehicleLooks {
+                    version: 1,
+                    model: 0x4444,
+                    preset: unlisted_preset,
+                    spawn_preset: Some(unlisted_preset),
+                    ..Default::default()
+                }),
+                catalog: true,
+                expect: PresetDecision::NonGround(unlisted_preset),
+            },
+            Case {
+                name: "server-stamped unlisted preset accepted when catalog allows",
+                model: 0x1234,
+                is_ground: true,
+                looks: Some(VehicleLooks {
+                    version: 2,
+                    model: 0x1234,
+                    kit: 0x900,
+                    preset: 0,
+                    spawn_preset: Some(unlisted_preset),
+                    ..Default::default()
+                }),
+                catalog: true,
+                expect: PresetDecision::Allow(unlisted_preset),
+            },
+            Case {
+                name: "server-stamped preset of another model refused by catalog",
+                model: 0x1234,
+                is_ground: true,
+                looks: Some(VehicleLooks {
+                    version: 1,
+                    model: 0x1234,
+                    preset: other_preset,
+                    spawn_preset: Some(other_preset),
+                    ..Default::default()
+                }),
+                catalog: false,
+                expect: PresetDecision::CatalogRejected(other_preset),
+            },
+        ];
 
-        // Looks tagged for a different model -> ignored before even asking catalog.
-        let wrong_model = VehicleLooks { version: 1, model: 0x5678, preset: 0xa508_8879, ..Default::default() };
-        assert_eq!(
-            vet_creation_preset(model, Some(&wrong_model), |_, _| panic!("must not query catalog")),
-            (None, None)
-        );
+        for c in cases {
+            assert_eq!(
+                vet_creation_preset(c.model, c.is_ground, c.looks.as_ref(), |_, _| c.catalog),
+                c.expect,
+                "case: {}",
+                c.name
+            );
+        }
+    }
 
-        // Full look with zero preset falls back to spawn_preset or allowlisted police base.
-        let with_spawn = VehicleLooks {
-            version: 2,
+    #[test]
+    fn live_preset_table_enforces_allowlist_ground_class_catalog_and_server_stamp() {
+        let (listed_model, Some(listed_kit), listed_preset) = PEER_PRESETS[0] else { panic!() };
+        let (_, _, other_preset) = PEER_PRESETS[1];
+        let unlisted_preset = 0x33a3_6a69u32;
+
+        let plain_have = |model| VehicleLooks {
             model,
-            kit: 0x900,
-            preset: 0,
-            spawn_preset: Some(0x2f56_bea2),
+            kit: 0x100,
+            preset: 0x10,
             ..Default::default()
         };
-        assert_eq!(
-            vet_creation_preset(model, Some(&with_spawn), |_, _| true),
-            (Some(0x2f56_bea2), None)
-        );
-        let (patrol_model, patrol_kit, patrol_base) = POLICE_BASES[0];
-        let patrol_full = VehicleLooks {
-            version: 2,
-            model: patrol_model,
-            kit: patrol_kit,
-            preset: 0,
-            ..Default::default()
-        };
-        assert_eq!(
-            vet_creation_preset(patrol_model, Some(&patrol_full), |m, p| m == patrol_model && p == patrol_base),
-            (Some(patrol_base), None)
-        );
+
+        struct Case {
+            name: &'static str,
+            model: u64,
+            is_ground: bool,
+            want: VehicleLooks,
+            catalog: bool,
+            expect: PresetDecision,
+        }
+
+        let cases = [
+            Case {
+                name: "listed version-only peer pair accepted",
+                model: listed_model,
+                is_ground: true,
+                want: VehicleLooks {
+                    version: 1,
+                    model: listed_model,
+                    preset: listed_preset,
+                    ..Default::default()
+                },
+                catalog: true,
+                expect: PresetDecision::Allow(listed_preset),
+            },
+            Case {
+                name: "listed zero-preset patrol full look accepted",
+                model: listed_model,
+                is_ground: true,
+                want: VehicleLooks {
+                    version: 2,
+                    model: listed_model,
+                    kit: listed_kit,
+                    preset: 0,
+                    ..Default::default()
+                },
+                catalog: true,
+                expect: PresetDecision::Allow(listed_preset),
+            },
+            Case {
+                name: "unlisted version-only catalog preset refused",
+                model: listed_model,
+                is_ground: true,
+                want: VehicleLooks {
+                    version: 1,
+                    model: listed_model,
+                    preset: unlisted_preset,
+                    ..Default::default()
+                },
+                catalog: true,
+                expect: PresetDecision::Unlisted(unlisted_preset),
+            },
+            Case {
+                name: "preset of another model refused",
+                model: listed_model,
+                is_ground: true,
+                want: VehicleLooks {
+                    version: 1,
+                    model: listed_model,
+                    preset: other_preset,
+                    ..Default::default()
+                },
+                catalog: true,
+                expect: PresetDecision::Unlisted(other_preset),
+            },
+            Case {
+                name: "non-ground model refused for peer preset",
+                model: listed_model,
+                is_ground: false,
+                want: VehicleLooks {
+                    version: 1,
+                    model: listed_model,
+                    preset: listed_preset,
+                    ..Default::default()
+                },
+                catalog: true,
+                expect: PresetDecision::NonGround(listed_preset),
+            },
+            Case {
+                name: "server-stamped preset accepted on ground model",
+                model: 0x1234,
+                is_ground: true,
+                want: VehicleLooks {
+                    version: 1,
+                    model: 0x1234,
+                    preset: unlisted_preset,
+                    spawn_preset: Some(unlisted_preset),
+                    ..Default::default()
+                },
+                catalog: true,
+                expect: PresetDecision::Allow(unlisted_preset),
+            },
+            Case {
+                name: "server-stamped preset on non-ground requires catalog",
+                model: 0x4444,
+                is_ground: false,
+                want: VehicleLooks {
+                    version: 1,
+                    model: 0x4444,
+                    preset: unlisted_preset,
+                    spawn_preset: Some(unlisted_preset),
+                    ..Default::default()
+                },
+                catalog: false,
+                expect: PresetDecision::CatalogRejected(unlisted_preset),
+            },
+            Case {
+                name: "server-stamped preset on non-ground accepted when catalog allows",
+                model: 0x4444,
+                is_ground: false,
+                want: VehicleLooks {
+                    version: 1,
+                    model: 0x4444,
+                    preset: unlisted_preset,
+                    spawn_preset: Some(unlisted_preset),
+                    ..Default::default()
+                },
+                catalog: true,
+                expect: PresetDecision::Allow(unlisted_preset),
+            },
+            Case {
+                name: "catalog rejection blocks even listed pair",
+                model: listed_model,
+                is_ground: true,
+                want: VehicleLooks {
+                    version: 1,
+                    model: listed_model,
+                    preset: listed_preset,
+                    ..Default::default()
+                },
+                catalog: false,
+                expect: PresetDecision::CatalogRejected(listed_preset),
+            },
+        ];
+
+        for c in cases {
+            let have = plain_have(c.model);
+            assert_eq!(
+                vet_live_preset(c.model, c.is_ground, &c.want, &have, |_, _| c.catalog),
+                c.expect,
+                "case: {}",
+                c.name
+            );
+        }
+
+        // Unlisted peer preset is logged once per (model, preset).
+        let unique = (0xDEAD_BEEF_1234_5678u64, 0xCAFE_BABEu32);
+        assert!(note_unlisted_preset(unique.0, unique.1));
+        assert!(!note_unlisted_preset(unique.0, unique.1));
     }
 
     #[test]
@@ -3655,6 +4249,58 @@ mod tests {
     }
 
     #[test]
+    fn seed_shared_followed_by_handover_and_reownership_reconciles_and_keeps_monotonic_version() {
+        let t0 = Instant::now();
+        let model = 0x1234;
+        let v1 = initial_share_looks(model, 0x900, 0x99).expect("v1");
+        let mut tracker = LocalVehicleLooksTracker::default();
+        tracker.seed_shared(9, model, &v1, true, t0);
+        tracker.sync_baseline(9, model, Some(&v1));
+        assert!(!tracker.reconciling());
+
+        // Original owner emits v2.
+        let full_v2 = make_looks(0x900, 0x99, vec![(LIGHTBAR_SLOT, 0xC1)]);
+        let t1 = t0 + VEHICLE_LOOKS_IDLE_POLL_INTERVAL;
+        assert!(tracker.observe(9, model, &full_v2, t1).is_none());
+        let v2 = tracker.observe(9, model, &full_v2, t1 + VEHICLE_LOOKS_DEBOUNCE).expect("v2");
+        assert_eq!(v2.version, 2);
+        tracker.sync_baseline(9, model, Some(&v2));
+
+        // Ownership leaves us to another player who modifies the car to v3.
+        tracker.on_leave_driver_seat();
+        let stored_v3 = VehicleLooks {
+            version: 3,
+            model,
+            ..make_looks(0x900, 0x99, vec![(VEHICLE_LOOKS_SLOT_LIVERY, 0xB1), (LIGHTBAR_SLOT, 0xC1)])
+        };
+
+        // Re-ownership: must reconcile stored_v3 before emitting anything.
+        tracker.sync_baseline(9, model, Some(&stored_v3));
+        assert!(tracker.reconciling());
+        assert!(!tracker.poll_due(Some(9), t1 + Duration::from_secs(10)));
+        assert!(tracker.observe(9, model, &full_v2, t1 + Duration::from_secs(10)).is_none());
+
+        // Copy already holds stored_v3 -> handover finishes cleanly and next edit emits v4.
+        let t2 = t1 + Duration::from_secs(11);
+        let held = reconcile_step(
+            &mut tracker,
+            9,
+            t2,
+            || Some(stored_v3.clone()),
+            |_, _, _| panic!("already exact, no writes needed"),
+            |_| {},
+        );
+        assert_eq!(held, None);
+        assert!(!tracker.reconciling() && !tracker.held());
+
+        let edited = make_looks(0x900, 0x99, vec![(VEHICLE_LOOKS_SLOT_LIVERY, 0xB2), (LIGHTBAR_SLOT, 0xC1)]);
+        let t3 = t2 + VEHICLE_LOOKS_IDLE_POLL_INTERVAL;
+        assert!(tracker.observe(9, model, &edited, t3).is_none());
+        let v4 = tracker.observe(9, model, &edited, t3 + VEHICLE_LOOKS_DEBOUNCE).expect("v4");
+        assert_eq!(v4.version, 4);
+    }
+
+    #[test]
     fn version_already_held_confirms_matching_creation_preset_without_writes() {
         let v1 = initial_share_looks(0x1234, 0x900, 0xa508_8879).expect("v1");
         assert!(version_already_held(0x1234, 0x900, 0xa508_8879, &v1));
@@ -3662,7 +4308,7 @@ mod tests {
         assert!(!version_already_held(0x1234, 0x900, 0x1111_2222, &v1));
 
         // Zero-preset police base still confirms when the live copy carries that police kit.
-        let (patrol_model, patrol_kit, patrol_base) = POLICE_BASES[0];
+        let (patrol_model, Some(patrol_kit), patrol_base) = PEER_PRESETS[0] else { panic!() };
         let patrol_v1 = initial_share_looks(patrol_model, patrol_kit, 0).expect("patrol v1");
         assert!(version_already_held(patrol_model, patrol_kit, patrol_base, &patrol_v1));
         assert!(version_already_held(patrol_model, patrol_kit, 0, &patrol_v1));
@@ -3671,5 +4317,93 @@ mod tests {
         // Full snapshots with parts never bypass copy_writable.
         let full = versioned(2, &make_looks(0x900, 0xa508_8879, vec![(LIGHTBAR_SLOT, 0xC1)]));
         assert!(!version_already_held(0x1234, 0x900, 0xa508_8879, &full));
+    }
+
+    #[test]
+    fn version_already_held_converges_through_remote_vehicle_looks_state() {
+        let t0 = Instant::now();
+        let (patrol_model, Some(patrol_kit), patrol_base) = PEER_PRESETS[0] else { panic!() };
+        let patrol_v1 = initial_share_looks(patrol_model, patrol_kit, 0).expect("patrol v1");
+
+        // Copy was created with the police preset; no writes or copy_writable wait needed.
+        let mut copy = FakeCopy {
+            looks: VehicleLooks {
+                model: patrol_model,
+                kit: patrol_kit,
+                preset: patrol_base,
+                ..Default::default()
+            },
+            presets: vec![(patrol_base, patrol_kit)],
+            ..Default::default()
+        };
+        let mut remote = RemoteVehicleLooksState::default();
+        remote.sync_entity(Guid { low: 1, high: 901 });
+        assert!(remote.accept(2, &patrol_v1));
+        assert!(remote.is_due(patrol_model, t0));
+        let step = fit_frame(&mut remote, &mut copy, t0);
+        assert!(step.counted_applied);
+        assert!(remote.is_done() && remote.exact());
+        assert_eq!(remote.applied_version(), Some(1));
+        assert!(copy.preset_calls.is_empty(), "must not re-apply preset when already held");
+        assert!(copy.queued.is_empty());
+
+        // Same fast path when a live patrol copy reports preset=0 with the police kit.
+        copy.looks.preset = 0;
+        let mut remote_zero = RemoteVehicleLooksState::default();
+        remote_zero.sync_entity(Guid { low: 1, high: 902 });
+        assert!(remote_zero.accept(2, &patrol_v1));
+        let step_zero = fit_frame(&mut remote_zero, &mut copy, t0);
+        assert!(step_zero.counted_applied && remote_zero.is_done() && remote_zero.exact());
+        assert!(copy.preset_calls.is_empty());
+
+        // When full v2 (with parts) arrives later, state re-arms and goes through normal apply.
+        let full_v2 = VehicleLooks {
+            version: 2,
+            model: patrol_model,
+            ..make_looks(patrol_kit, patrol_base, vec![(LIGHTBAR_SLOT, 0xC1)])
+        };
+        assert!(remote.accept(2, &full_v2));
+        assert!(!remote.is_done());
+        let deferred = remote.pass(7, t0 + Duration::from_secs(1), |_, _, _| {
+            VehicleLooksApplyOutcome::Deferred("moving")
+        });
+        assert!(!deferred.counted_applied && !remote.is_done());
+    }
+
+    #[test]
+    fn npc_copy_does_not_poll_full_looks_while_driven_and_resumes_when_stopped_and_empty() {
+        let t0 = Instant::now();
+        let (model, Some(kit), preset) = PEER_PRESETS[0] else { panic!() };
+        let v1 = initial_share_looks(model, kit, 0).expect("v1");
+        let v2 = VehicleLooks {
+            version: 2,
+            model,
+            ..make_looks(kit, preset, vec![(LIGHTBAR_SLOT, 0xC1)])
+        };
+
+        let mut remote = RemoteVehicleLooksState::default();
+        remote.sync_entity(Guid { low: 2, high: 500 });
+        remote.accept(3, &v1);
+        // Version-only v1 gets one check even while driven (for read-only version_already_held).
+        assert!(should_poll_npc_copy(&remote, &v1, true, 12.0));
+        // If that check deferred (late v1 on a plain moving car), stop polling while driven.
+        remote.record_outcome(10, VehicleLooksApplyOutcome::Deferred("moving"), t0);
+        assert!(!should_poll_npc_copy(&remote, &v1, true, 12.0));
+        assert!(!should_poll_npc_copy(&remote, &v1, true, 0.0));
+        assert!(!should_poll_npc_copy(&remote, &v1, false, 5.0));
+        // Re-checks once stopped and driver is not seated.
+        assert!(should_poll_npc_copy(&remote, &v1, false, 0.0));
+
+        // Full v2 arrives while the NPC is driving: do not poll while driven.
+        remote.accept(3, &v2);
+        assert!(!should_poll_npc_copy(&remote, &v2, true, 15.0));
+        assert!(!should_poll_npc_copy(&remote, &v2, true, 0.0));
+        assert!(!should_poll_npc_copy(&remote, &v2, false, 1.0));
+        // Stops and driver leaves: resumes immediately.
+        assert!(should_poll_npc_copy(&remote, &v2, false, 0.0));
+
+        // Owed work (siren re-assert / awaiting confirmation) still runs even if driven.
+        remote.siren_on = true;
+        assert!(should_poll_npc_copy(&remote, &v2, true, 15.0));
     }
 }

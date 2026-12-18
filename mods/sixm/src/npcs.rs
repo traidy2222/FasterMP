@@ -1029,7 +1029,7 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
             continue;
         }
         // Handed to us (its owner left): our clone is the real one now.
-        let (ped, made) = puppets::take_npc(m, *id);
+        let (ped, made, owed_looks) = puppets::take_npc(m, *id);
         let clone = ped.filter(|&guid| world::exists(m, guid));
         match (handed(clone.is_some(), HANDOVER.load(Ordering::Relaxed)), clone) {
             (Handed::Keep, Some(guid)) => {
@@ -1049,8 +1049,10 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
                     world::release(m, car);
                 }
                 world::release(m, guid);
+                let mut looks_sender = crate::vehicle_looks::LocalVehicleLooksTracker::default();
+                looks_sender.carry_owed(owed_looks);
                 with(|s| {
-                    s.mine.insert(*id, Mine { driving: false, guid, last_sent: None, dead_since: None, remove_requested: None, looks_sender: Default::default() });
+                    s.mine.insert(*id, Mine { driving: false, guid, last_sent: None, dead_since: None, remove_requested: None, looks_sender });
                     s.taken += 1;
                 });
                 m.log(&format!("npcs: object {id} handed to us; its clone runs on its own now"));

@@ -131,44 +131,32 @@ mod tests {
 }
 
 
-/// Searches one of the title's shop stores (`0x0AB83EB8` items, `0x0A922F18`
-/// presets, `0x0A922F20` kits) relative to `db` (`0x0AB83EC0`) for an entry
-/// matching `key` (`+0x20`) with valid flag `+0x19 == 1`. Read-only; call under
-/// the native lock.
+/// Searches one of the title's sorted shop stores (`0x0AB83EB8` items,
+/// `0x0A922F18` presets, `0x0A922F20` kits) relative to `db` (`0x0AB83EC0`) for
+/// an entry matching `key` (`+0x20`) with valid flag `+0x19 == 1`. Refuses
+/// unsorted stores (`+0x20 != [1, 0]`) so lookups under the native lock stay
+/// O(log N) and bounded. Read-only; call under the native lock.
 fn lookup_shop_store(store: usize, db: usize, key: u32) -> Option<usize> {
+    if bytes::<2>(store.checked_add(0x20)?)? != [1, 0] { return None; }
     let count = u32::from_le_bytes(bytes(store.checked_add(0x14)?)?) as usize;
     if count == 0 || count > 1_000_000 { return None; }
     let list = ptr(store.checked_add(0x18)?)?;
-    if bytes::<2>(store.checked_add(0x20)?)? == [1, 0] {
-        let (mut lo, mut hi) = (0, count);
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            let offset = u32::from_le_bytes(bytes(list.checked_add(mid.checked_mul(4)?)?)?) as usize;
-            if offset == 0 { return None; }
-            let entry = db.checked_add(offset)?;
-            let entry_key = u32::from_le_bytes(bytes(entry.checked_add(0x20)?)?);
-            match entry_key.cmp(&key) {
-                std::cmp::Ordering::Less => lo = mid + 1,
-                std::cmp::Ordering::Greater => hi = mid,
-                std::cmp::Ordering::Equal => {
-                    return (bytes::<1>(entry.checked_add(0x19)?)? == [1]).then_some(entry);
-                }
-            }
-        }
-        None
-    } else {
-        // Unsorted store fallback matching 0x04AB9228 / 0x03815C1F; bounded.
-        if count > 65_536 { return None; }
-        for i in 0..count {
-            let offset = u32::from_le_bytes(bytes(list.checked_add(i.checked_mul(4)?)?)?) as usize;
-            if offset == 0 { continue; }
-            let entry = db.checked_add(offset)?;
-            if u32::from_le_bytes(bytes(entry.checked_add(0x20)?)?) == key {
+    let (mut lo, mut hi) = (0, count);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let offset = u32::from_le_bytes(bytes(list.checked_add(mid.checked_mul(4)?)?)?) as usize;
+        if offset == 0 { return None; }
+        let entry = db.checked_add(offset)?;
+        let entry_key = u32::from_le_bytes(bytes(entry.checked_add(0x20)?)?);
+        match entry_key.cmp(&key) {
+            std::cmp::Ordering::Less => lo = mid + 1,
+            std::cmp::Ordering::Greater => hi = mid,
+            std::cmp::Ordering::Equal => {
                 return (bytes::<1>(entry.checked_add(0x19)?)? == [1]).then_some(entry);
             }
         }
-        None
     }
+    None
 }
 
 /// Resolve the receiver's own catalog item to the same metadata field the
@@ -284,23 +272,84 @@ pub(super) fn preset_create_supported() -> bool {
             == Some([0x49, 0x8b, 0x45, 0x28, 0x48, 0x8b, 0x4f, 0x20, 0x48, 0x85, 0xc9, 0x74, 0x06, 0x48, 0x8b, 0x49])
 }
 
+const MAX_PRESET_CACHE: usize = 512;
+
+/// Bounded positive + negative cache for `(model, preset)` catalog verdicts so
+/// repeated lookups and refusals avoid re-entering the native lock.
+#[derive(Default)]
+struct PresetCache {
+    verdicts: std::collections::HashMap<(u64, u32), bool>,
+}
+
+impl PresetCache {
+    fn get(&self, model: u64, preset: u32) -> Option<bool> {
+        self.verdicts.get(&(model, preset)).copied()
+    }
+
+    fn insert(&mut self, model: u64, preset: u32, ok: bool) {
+        if self.verdicts.len() >= MAX_PRESET_CACHE && !self.verdicts.contains_key(&(model, preset)) {
+            self.verdicts.clear();
+        }
+        self.verdicts.insert((model, preset), ok);
+    }
+
+    #[cfg(test)]
+    fn lookup_or(
+        &mut self,
+        model: u64,
+        preset: u32,
+        probe: impl FnOnce(u64, u32) -> Option<bool>,
+    ) -> bool {
+        if let Some(cached) = self.get(model, preset) {
+            return cached;
+        }
+        let Some(ok) = probe(model, preset) else {
+            return false;
+        };
+        self.insert(model, preset, ok);
+        ok
+    }
+
+    fn clear(&mut self) {
+        self.verdicts.clear();
+    }
+}
+
+static PRESET_CACHE: std::sync::Mutex<Option<PresetCache>> = std::sync::Mutex::new(None);
+
+/// Clears cached `(model, preset)` catalog verdicts on session reset.
+pub(super) fn reset_preset_cache() {
+    if let Some(cache) = PRESET_CACHE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        cache.clear();
+    }
+}
+
 /// Checks whether `preset` is a valid catalog preset for `model` in the title's
-/// own preset store (`0x0A922F18`) and kit store (`0x0A922F20`).
+/// own sorted preset store (`0x0A922F18`) and kit store (`0x0A922F20`).
 ///
 /// Both `entry+0x28 == model` (checked by `0x03815BE0` at construction time)
 /// and `kit_meta+0x18 == model` (resolved by `0x04AB91F0` when `req+0x46 == 1`)
 /// must match so an untrusted or wrong-model preset can never spawn another
-/// model or fail validation. Read-only under the native lock; call on the game
-/// thread without holding the native lock.
+/// model or fail validation. Both acceptances and refusals are cached per
+/// `(model, preset)`. Read-only under the native lock; call on the game thread
+/// without holding the native lock.
 pub(super) fn preset_for_model(model: u64, preset: u32) -> bool {
     if model == 0 || preset == 0 || preset == u32::MAX {
         return false;
+    }
+    if let Some(cached) = PRESET_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|c| c.get(model, preset))
+    {
+        return cached;
     }
     let Some(base) = crate::pool::title() else { return false };
     if !preset_create_supported() {
         return false;
     }
-    unsafe {
+    let verdict = unsafe {
         let Some(lock_at) = base.checked_add(LOCK) else { return false };
         let Some(unlock_at) = base.checked_add(UNLOCK) else { return false };
         let Some(token) = base.checked_add(NATIVE_LOCK) else { return false };
@@ -311,7 +360,9 @@ pub(super) fn preset_for_model(model: u64, preset: u32) -> bool {
             let db = ptr(base.checked_add(0x0ab8_3ec0)?)?;
             let preset_store = ptr(base.checked_add(0x0a92_2f18)?)?;
             let kit_store = ptr(base.checked_add(0x0a92_2f20)?)?;
-            let entry = lookup_shop_store(preset_store, db, preset)?;
+            let Some(entry) = lookup_shop_store(preset_store, db, preset) else {
+                return Some(false);
+            };
             let entry_model = u64::from_le_bytes(bytes(entry.checked_add(0x28)?)?);
             if entry_model != model {
                 return Some(false);
@@ -321,14 +372,25 @@ pub(super) fn preset_for_model(model: u64, preset: u32) -> bool {
             if kit_hash == 0 {
                 return Some(false);
             }
-            let kit_entry = lookup_shop_store(kit_store, db, kit_hash)?;
+            let Some(kit_entry) = lookup_shop_store(kit_store, db, kit_hash) else {
+                return Some(false);
+            };
             let kit_meta = ptr(kit_entry.checked_add(0x10)?)?;
             let kit_model = u64::from_le_bytes(bytes(kit_meta.checked_add(0x18)?)?);
             Some(kit_model == model)
-        })()
-        .unwrap_or(false);
+        })();
         unlock(token);
         ok
+    };
+    if let Some(ok) = verdict {
+        PRESET_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(PresetCache::default)
+            .insert(model, preset, ok);
+        ok
+    } else {
+        false
     }
 }
 
@@ -541,7 +603,7 @@ pub(super) fn inspect_mod_comp(car: Guid) -> Option<ModCompSnapshot> {
 
 #[cfg(test)]
 mod looks_class_tests {
-    use super::is_road_or_bike_raw;
+    use super::{MAX_PRESET_CACHE, PresetCache, is_road_or_bike_raw, lookup_shop_store};
 
     #[test]
     fn road_and_bike_gate_rejects_aircraft_boats_and_unknown_classes() {
@@ -560,5 +622,62 @@ mod looks_class_tests {
         }
         assert!(!is_road_or_bike_raw(None, Some(0)));
         assert!(!is_road_or_bike_raw(None, None));
+    }
+
+    #[test]
+    fn preset_cache_remembers_acceptances_and_refusals_and_bounds_growth() {
+        let mut cache = PresetCache::default();
+        let mut probes = 0usize;
+
+        // Positive result cached.
+        assert!(cache.lookup_or(0x1111, 0xAAAA, |_, _| { probes += 1; Some(true) }));
+        assert!(cache.lookup_or(0x1111, 0xAAAA, |_, _| { probes += 1; Some(false) }));
+        assert_eq!(probes, 1);
+
+        // Negative result (refusal) cached so repeated bogus hashes do not re-probe.
+        assert!(!cache.lookup_or(0x1111, 0xDEAD, |_, _| { probes += 1; Some(false) }));
+        assert!(!cache.lookup_or(0x1111, 0xDEAD, |_, _| { probes += 1; Some(true) }));
+        assert_eq!(probes, 2);
+
+        // Different model for the same preset hash is cached independently.
+        assert!(!cache.lookup_or(0x2222, 0xAAAA, |_, _| { probes += 1; Some(false) }));
+        assert_eq!(probes, 3);
+
+        // Unavailable title/store (None) does not poison the negative cache.
+        assert!(!cache.lookup_or(0x3333, 0xBBBB, |_, _| { probes += 1; None }));
+        assert!(cache.lookup_or(0x3333, 0xBBBB, |_, _| { probes += 1; Some(true) }));
+        assert_eq!(probes, 5);
+
+        // Bounded capacity under spam.
+        for i in 0..(MAX_PRESET_CACHE as u32 + 10) {
+            cache.insert(0x4444, i, false);
+        }
+        assert!(cache.verdicts.len() <= MAX_PRESET_CACHE);
+    }
+
+    #[test]
+    fn shop_store_lookup_refuses_unsorted_stores_and_binary_searches_sorted_stores() {
+        // Synthetic in-process db + entry + store layout matching 1.0.2.1.
+        let mut db = vec![0u8; 0x200];
+        let entry_off = 0x40usize;
+        db[entry_off + 0x19] = 1; // valid flag
+        db[entry_off + 0x20..entry_off + 0x24].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+
+        let offsets: [u32; 1] = [entry_off as u32];
+        let mut store = [0u8; 0x30];
+        store[0x14..0x18].copy_from_slice(&1u32.to_le_bytes());
+        store[0x18..0x20].copy_from_slice(&(offsets.as_ptr() as usize).to_le_bytes());
+
+        // Unsorted flag [0, 0] -> refused immediately without scanning.
+        store[0x20..0x22].copy_from_slice(&[0, 0]);
+        assert_eq!(lookup_shop_store(store.as_ptr() as usize, db.as_ptr() as usize, 0x1234_5678), None);
+
+        // Sorted flag [1, 0] -> binary search finds the valid entry and rejects misses.
+        store[0x20..0x22].copy_from_slice(&[1, 0]);
+        assert_eq!(
+            lookup_shop_store(store.as_ptr() as usize, db.as_ptr() as usize, 0x1234_5678),
+            Some(db.as_ptr() as usize + entry_off)
+        );
+        assert_eq!(lookup_shop_store(store.as_ptr() as usize, db.as_ptr() as usize, 0x9999_9999), None);
     }
 }

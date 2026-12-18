@@ -1240,6 +1240,7 @@ fn shared_objects_are_counted_not_logged_one_by_one() {
 /// (and records it, if recording) and steers the puppets.
 pub fn tick(m: &Mod) {
     combat::fall::begin_frame();
+    crate::vehicle_looks::begin_frame();
     if CLEAR_ON_TICK.swap(false, Ordering::AcqRel) { clear_replicas(m); }
     autojoin_tick(m);
     let mut n = net();

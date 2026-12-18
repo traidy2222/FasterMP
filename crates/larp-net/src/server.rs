@@ -3764,6 +3764,18 @@ fn console_refusal(shared: &Shared, roles: &Roles, id: u32, msg: &ClientMsg) -> 
     }
 }
 
+/// Accepts initial `looks` on `Share`/`EnrollStreet` only when version-only
+/// (no parts, kit, extras, or dirt) and within the peer's `vehicle_looks`
+/// token bucket. Otherwise drops the initial looks while letting the share or
+/// enrollment proceed.
+fn take_initial_looks(
+    looks: Option<crate::proto::VehicleLooks>,
+    bucket: &mut Allowance,
+) -> Option<crate::proto::VehicleLooks> {
+    let initial = looks.filter(|l| l.is_version_only())?;
+    bucket.take().then_some(initial)
+}
+
 /// Player `id` asks for something with a shared object: an answer to log,
 /// and what to tell everyone.
 fn object_msg(shared: &Shared, id: u32, msg: ClientMsg) -> (String, Option<ServerMsg>) {
@@ -3800,7 +3812,7 @@ fn object_msg(shared: &Shared, id: u32, msg: ClientMsg) -> (String, Option<Serve
             h.next_object += 1;
             let bits = h.peers.get(&id).map_or(0, |p| p.mod_bits);
             let mut object = NetObject { auto_place: false, id: oid, owner: id, kind, model, pos, heading, tag, parked_source:parked.then(||(id,h.peers[&id].street_session.unwrap_or(0))), street:None, paint_epoch: None, paint: None, owner_epoch: 0, looks: None };
-            if let Some(initial) = looks {
+            if let Some(initial) = looks.filter(|l| l.is_version_only()) {
                 let _ = object.cache_peer_looks(id, initial, bits);
             }
             h.objects.insert(oid, object.clone());
@@ -5085,7 +5097,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                         h.next_object+=1;
                         let mut object=NetObject { auto_place: false,id:oid,owner:id,kind:ObjectKind::Vehicle,model,pos,heading,tag:1,
                             parked_source:None,street:Some(receipt),paint_epoch:None,paint:None,owner_epoch:0,looks:None};
-                        if let Some(initial) = looks {
+                        if let Some(initial) = take_initial_looks(looks, &mut vehicle_looks) {
                             let _ = object.cache_peer_looks(id, initial, negotiated);
                         }
                         h.objects.insert(oid,object.clone());
@@ -5152,12 +5164,15 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                         drop(h);
                         if let Some(s) = heard { s.respawned(&me); }
                     }
-                    m @ (ClientMsg::Spawn { .. } | ClientMsg::Share { .. } | ClientMsg::Take { .. } | ClientMsg::Remove { .. }) => {
+                    mut m @ (ClientMsg::Spawn { .. } | ClientMsg::Share { .. } | ClientMsg::Take { .. } | ClientMsg::Remove { .. }) => {
                         // The console's `share` and `drop`, where `[console]` closes them.
                         if let Some((said, tell)) = console_refusal(&shared, &roles, id, &m) {
                             log(said);
                             send_to(&shared, id, ServerMsg::Notice { text: tell.into() });
                             continue;
+                        }
+                        if let ClientMsg::Share { looks, .. } = &mut m {
+                            *looks = take_initial_looks(looks.take(), &mut vehicle_looks);
                         }
                         let (said, _) = object_msg(&shared, id, m);
                         if !said.is_empty() {

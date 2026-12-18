@@ -633,6 +633,20 @@ impl VehicleLooks {
             && self.dirt_level.is_none()
     }
 
+    /// Returns `true` when this snapshot only names a car version (`preset`)
+    /// with no kit, parts, extras, or dirt — the small initial payload allowed
+    /// on `Share` and `EnrollStreet`.
+    pub fn is_version_only(&self) -> bool {
+        self.version != 0
+            && self.model != 0
+            && self.kit == 0
+            && self.preset != 0
+            && self.preset != u32::MAX
+            && self.parts.is_empty()
+            && self.extras_mask.is_none()
+            && self.dirt_level.is_none()
+    }
+
     /// Validates and canonicalizes a wire snapshot before caching or relaying.
     pub fn checked(self) -> Option<Self> {
         if self.version == 0 || self.model == 0 || self.parts.len() > MAX_VEHICLE_LOOKS_PARTS {
@@ -1974,12 +1988,18 @@ pub fn reader<T: for<'de> Deserialize<'de> + Send + 'static>(
     filtered_reader(recv, |_, _| true)
 }
 
+/// Maximum serialized byte size for a `Share` or `EnrollStreet` carrying
+/// initial version-only looks (no parts; an honest payload is ~200 bytes).
+const INITIAL_LOOK_BODY: usize = 1024;
+
 fn within_looks_budget(msg: &ClientMsg, bytes: usize, bits: u32) -> bool {
     match msg {
-        ClientMsg::VehicleLooks { looks, .. }
-        | ClientMsg::Share { looks: Some(looks), .. }
-        | ClientMsg::EnrollStreet { looks: Some(looks), .. } => {
+        ClientMsg::VehicleLooks { looks, .. } => {
             bytes <= LOOK_BODY && looks.parts.len() <= parts_limit(bits)
+        }
+        ClientMsg::Share { looks: Some(looks), .. }
+        | ClientMsg::EnrollStreet { looks: Some(looks), .. } => {
+            bytes <= INITIAL_LOOK_BODY && looks.parts.is_empty()
         }
         _ => true,
     }
@@ -3371,17 +3391,58 @@ mod vehicle_paint_tests {
         let with_looks = ClientMsg::Share {
             kind: ObjectKind::Ped,
             model: 0x1111,
-            pos: [0.0; 3],
-            heading: 0.0,
+            pos: [1.0, 2.0, 3.0],
+            heading: 45.0,
             tag: 2,
             looks: Some(v1.clone()),
         };
         let wire = serde_json::to_string(&with_looks).unwrap();
         assert_eq!(serde_json::from_str::<ClientMsg>(&wire).unwrap(), with_looks);
         assert!(within_looks_budget(&with_looks, wire.len(), 0));
-        assert!(!within_looks_budget(&with_looks, LOOK_BODY + 1, crate::world::LARGE_LOOKS));
+        assert!(!within_looks_budget(&with_looks, INITIAL_LOOK_BODY + 1, crate::world::LARGE_LOOKS));
 
-        let too_many_for_old = ClientMsg::Share {
+        let enroll_with_looks = ClientMsg::EnrollStreet {
+            session: 9,
+            request: 4,
+            model: 0x9999,
+            pos: [4.0, 5.0, 6.0],
+            heading: 90.0,
+            looks: Some(v1.clone()),
+        };
+        let enroll_wire = serde_json::to_string(&enroll_with_looks).unwrap();
+        assert_eq!(serde_json::from_str::<ClientMsg>(&enroll_wire).unwrap(), enroll_with_looks);
+        assert!(within_looks_budget(&enroll_with_looks, enroll_wire.len(), 0));
+
+        // Prove an older server struct lacking the `looks` field ignores it on both messages.
+        #[derive(Debug, PartialEq, Deserialize)]
+        #[serde(tag = "t", rename_all = "snake_case")]
+        enum LegacyClientMsg {
+            Share { kind: ObjectKind, model: u64, pos: [f32; 3], heading: f32, tag: u32 },
+            EnrollStreet { session: u64, request: u32, model: u64, pos: [f32; 3], heading: f32 },
+        }
+        assert_eq!(
+            serde_json::from_str::<LegacyClientMsg>(&wire).unwrap(),
+            LegacyClientMsg::Share {
+                kind: ObjectKind::Ped,
+                model: 0x1111,
+                pos: [1.0, 2.0, 3.0],
+                heading: 45.0,
+                tag: 2,
+            }
+        );
+        assert_eq!(
+            serde_json::from_str::<LegacyClientMsg>(&enroll_wire).unwrap(),
+            LegacyClientMsg::EnrollStreet {
+                session: 9,
+                request: 4,
+                model: 0x9999,
+                pos: [4.0, 5.0, 6.0],
+                heading: 90.0,
+            }
+        );
+
+        // Initial Share/EnrollStreet looks must never carry parts, regardless of LARGE_LOOKS.
+        let share_with_parts = ClientMsg::Share {
             kind: ObjectKind::Vehicle,
             model: 77,
             pos: [0.0; 3],
@@ -3391,12 +3452,27 @@ mod vehicle_paint_tests {
                 version: 1,
                 model: 77,
                 kit: 1,
-                parts: (1..=65).map(|i| (i, i + 100)).collect(),
+                parts: vec![(1, 101)],
                 ..Default::default()
             }),
         };
-        assert!(!within_looks_budget(&too_many_for_old, 1024, 0));
-        assert!(within_looks_budget(&too_many_for_old, 1024, crate::world::LARGE_LOOKS));
+        assert!(!within_looks_budget(&share_with_parts, 256, 0));
+        assert!(!within_looks_budget(&share_with_parts, 256, crate::world::LARGE_LOOKS));
+        let enroll_with_parts = ClientMsg::EnrollStreet {
+            session: 9,
+            request: 5,
+            model: 77,
+            pos: [0.0; 3],
+            heading: 0.0,
+            looks: Some(VehicleLooks {
+                version: 1,
+                model: 77,
+                kit: 1,
+                parts: vec![(1, 101)],
+                ..Default::default()
+            }),
+        };
+        assert!(!within_looks_budget(&enroll_with_parts, 256, crate::world::LARGE_LOOKS));
     }
 }
 #[cfg(test)]

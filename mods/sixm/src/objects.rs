@@ -925,7 +925,6 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
     if !world::screen_faded_in(m) {
         return;
     }
-    crate::vehicle_looks::begin_frame();
     let began = Instant::now();
     let laps = std::cell::RefCell::new(Vec::new());
     let mut phases = [Duration::ZERO; 3];

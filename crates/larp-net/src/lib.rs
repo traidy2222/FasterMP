@@ -2686,6 +2686,148 @@ mod tests {
     }
 
     #[test]
+    fn share_and_enroll_street_initial_looks_are_version_only_and_rate_limited() {
+        let (_rt, _server, addr) = serve();
+        let join = |name| Client::connect(&addr, name, Identity::generate().unwrap()).unwrap();
+        let a = join("Flooder");
+        let b = join("Watcher");
+        wait_for(&a, |v| v.players.len() == 1);
+        wait_for(&b, |v| v.players.len() == 1);
+
+        // 1. Share carrying parts is rejected by the reader; Share carrying
+        //    non-zero kit / dirt / extras is accepted with looks stripped.
+        let with_parts = VehicleLooks {
+            version: 1,
+            model: 0x7777,
+            kit: 0x10,
+            preset: 0xa508_8879,
+            parts: vec![(VEHICLE_LOOKS_SLOT_LIVERY, 0x99)],
+            ..Default::default()
+        };
+        a.share_with_looks(ObjectKind::Vehicle, 0x7777, [1.0, 0.0, 0.0], 0.0, PARKED_TAG | 1, Some(with_parts));
+        let with_kit = VehicleLooks {
+            version: 1,
+            model: 0x7777,
+            kit: 0x10,
+            preset: 0xa508_8879,
+            ..Default::default()
+        };
+        a.share_with_looks(ObjectKind::Vehicle, 0x7777, [2.0, 0.0, 0.0], 0.0, PARKED_TAG | 2, Some(with_kit));
+        let with_dirt = VehicleLooks {
+            version: 1,
+            model: 0x7777,
+            preset: 0xa508_8879,
+            dirt_level: Some(128),
+            ..Default::default()
+        };
+        a.share_with_looks(ObjectKind::Vehicle, 0x7777, [3.0, 0.0, 0.0], 0.0, PARKED_TAG | 3, Some(with_dirt));
+
+        let view = wait_for(&b, |v| v.objects.values().any(|o| o.tag == (PARKED_TAG | 3)));
+        assert!(!view.objects.values().any(|o| o.tag == (PARKED_TAG | 1)), "share with parts must be rejected");
+        let stripped_kit = view.objects.values().find(|o| o.tag == (PARKED_TAG | 2)).unwrap();
+        assert!(stripped_kit.looks.is_none(), "non-version-only kit must be stripped");
+        let stripped_dirt = view.objects.values().find(|o| o.tag == (PARKED_TAG | 3)).unwrap();
+        assert!(stripped_dirt.looks.is_none(), "non-version-only dirt_level must be stripped");
+
+        // 2. Burst of version-only Shares charges the vehicle_looks bucket (burst 24):
+        //    once empty, Share still succeeds and broadcasts with looks dropped.
+        let v1 = VehicleLooks { version: 1, model: 0x7777, preset: 0xa508_8879, ..Default::default() };
+        for i in 10u32..40u32 {
+            a.share_with_looks(ObjectKind::Vehicle, 0x7777, [i as f32, 0.0, 0.0], 0.0, PARKED_TAG | i, Some(v1.clone()));
+        }
+        let after = wait_for(&b, |v| v.objects.values().any(|o| o.tag == (PARKED_TAG | 39)));
+        let with_looks_count = (10u32..40u32)
+            .filter(|i| after.objects.values().any(|o| o.tag == (PARKED_TAG | *i) && o.looks.is_some()))
+            .count();
+        let total_shared = (10u32..40u32)
+            .filter(|i| after.objects.values().any(|o| o.tag == (PARKED_TAG | *i)))
+            .count();
+        assert_eq!(total_shared, 30, "all shares must be accepted even when looks bucket is empty");
+        assert!(
+            with_looks_count <= 25 && with_looks_count >= 20,
+            "expected ~24 initial looks from bucket, got {with_looks_count}"
+        );
+        let tail = after.objects.values().find(|o| o.tag == (PARKED_TAG | 39)).unwrap();
+        assert!(tail.looks.is_none(), "tail share after bucket exhaustion must drop looks");
+
+        // 3. EnrollStreet with the vehicle_looks bucket already empty still
+        //    enrolls the car cleanly with looks dropped.
+        let session = a.enrollment_session().unwrap();
+        let street_v1 = VehicleLooks { version: 1, model: 0x4444, preset: 0x8bde_041c, ..Default::default() };
+        a.enroll_street_with_looks(session, 1, 0x4444, [50.0, 0.0, 0.0], 0.0, Some(street_v1));
+        let street = wait_for(&a, |v| v.objects.values().any(|o| o.street.is_some()))
+            .objects.values().find(|o| o.street.is_some()).unwrap().clone();
+        assert!(street.looks.is_none(), "enroll_street must drop looks when bucket is empty");
+    }
+
+    #[test]
+    fn enroll_street_refusal_cases_and_initial_looks_validation() {
+        let (_rt, _server, addr) = serve();
+        let join = |name| Client::connect(&addr, name, Identity::generate().unwrap()).unwrap();
+        let a = join("Driver");
+        let b = join("Refusals");
+        wait_for(&a, |v| v.players.len() == 1);
+        wait_for(&b, |v| v.players.len() == 1);
+        let session_a = a.enrollment_session().unwrap();
+        let session_b = b.enrollment_session().unwrap();
+
+        // Client B tests StreetDenied refusal cases (stays within street_limit burst=4):
+        // 1. request == 0 -> StreetDenied(0).
+        b.enroll_street_with_looks(session_b, 0, 0x4444, [1.0, 0.0, 0.0], 0.0, None);
+        assert_eq!(wait_for(&b, |v| v.street_denied == Some(0)).street_denied, Some(0));
+
+        // 2. model == 0 -> StreetDenied(1).
+        b.enroll_street_with_looks(session_b, 1, 0, [1.0, 0.0, 0.0], 0.0, None);
+        assert_eq!(wait_for(&b, |v| v.street_denied == Some(1)).street_denied, Some(1));
+
+        // 3. Valid request 5 followed by stale request 2 (<= last_enroll) -> StreetDenied(2).
+        b.enroll_street_with_looks(session_b, 5, 0x4444, [5.0, 0.0, 0.0], 0.0, None);
+        wait_for(&b, |v| v.objects.values().any(|o| o.street.is_some_and(|(_, _, r)| r == 5)));
+        b.enroll_street_with_looks(session_b, 2, 0x4444, [6.0, 0.0, 0.0], 0.0, None);
+        assert_eq!(wait_for(&b, |v| v.street_denied == Some(2)).street_denied, Some(2));
+
+        // Client A tests EnrollStreet initial looks validation (3 server calls <= burst=4):
+        // 4. EnrollStreet with parts is rejected by reader (creates no object).
+        let with_parts = VehicleLooks {
+            version: 1,
+            model: 0x4444,
+            kit: 0x10,
+            preset: 0x8bde_041c,
+            parts: vec![(VEHICLE_LOOKS_SLOT_LIVERY, 0x99)],
+            ..Default::default()
+        };
+        a.enroll_street_with_looks(session_a, 2, 0x4444, [2.0, 0.0, 0.0], 0.0, Some(with_parts));
+
+        // 5. Wrong-model initial looks on EnrollStreet -> enrolls cleanly, looks dropped.
+        let wrong_model = VehicleLooks { version: 1, model: 0x9999, preset: 0x8bde_041c, ..Default::default() };
+        a.enroll_street_with_looks(session_a, 3, 0x4444, [3.0, 0.0, 0.0], 0.0, Some(wrong_model));
+        let v = wait_for(&a, |v| v.objects.values().any(|o| o.street.is_some_and(|(_, _, r)| r == 3)));
+        assert!(!v.objects.values().any(|o| o.street.is_some_and(|(_, _, r)| r == 2)), "parts enroll must be rejected");
+        let o3 = v.objects.values().find(|o| o.street.is_some_and(|(_, _, r)| r == 3)).unwrap();
+        assert!(o3.looks.is_none());
+
+        // 6. Non-version-only kit on EnrollStreet -> enrolls cleanly, looks stripped.
+        let with_kit = VehicleLooks { version: 1, model: 0x4444, kit: 0x55, preset: 0x8bde_041c, ..Default::default() };
+        a.enroll_street_with_looks(session_a, 4, 0x4444, [4.0, 0.0, 0.0], 0.0, Some(with_kit));
+        let o4 = wait_for(&a, |v| v.objects.values().any(|o| o.street.is_some_and(|(_, _, r)| r == 4)))
+            .objects.values().find(|o| o.street.is_some_and(|(_, _, r)| r == 4)).unwrap().clone();
+        assert!(o4.looks.is_none());
+
+        // 7. Client-supplied spawn_preset on EnrollStreet -> version kept, spawn_preset stripped.
+        let spoofed = VehicleLooks {
+            version: 1,
+            model: 0x4444,
+            preset: 0x8bde_041c,
+            spawn_preset: Some(0x8bde_041c),
+            ..Default::default()
+        };
+        a.enroll_street_with_looks(session_a, 5, 0x4444, [5.0, 0.0, 0.0], 0.0, Some(spoofed));
+        let o5 = wait_for(&a, |v| v.objects.values().any(|o| o.street.is_some_and(|(_, _, r)| r == 5)))
+            .objects.values().find(|o| o.street.is_some_and(|(_, _, r)| r == 5)).unwrap().clone();
+        assert_eq!(o5.looks.as_ref().map(|l| (l.preset, l.spawn_preset)), Some((0x8bde_041c, None)));
+    }
+
+    #[test]
     fn observer_follows_new_object_owner_even_when_its_sender_sequence_is_lower() {
         let (_rt, _server, addr) = serve();
         let join = |name| Client::connect(&addr, name, Identity::generate().unwrap()).unwrap();
