@@ -714,21 +714,27 @@ pub(crate) fn fit_model(m: &larp_mod_api::Mod, key: u64) -> bool {
 /// read (at most 64 models of 256 parts): nothing is sampled or built on the game's thread. Tried
 /// once per model a run; the outcome is logged once.
 pub(crate) fn solid_stock(m: &larp_mod_api::Mod, key: u64) {
-    static TRIED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+    // Each model's drawable once: a model streamed back in has a new one, looked at again.
+    static TRIED: Mutex<Vec<(u64, usize)>> = Mutex::new(Vec::new());
     if !collision::ON.load(Relaxed) {
         return;
     }
     let Some(base) = crate::pool::title_at_hand() else { return };
-    let (info, drawable, pieces) = bounds::stock_pieces(base, key);
-    if drawable == 0 || pieces.is_empty() {
+    let (info, drawable) = bounds::stock_drawable(base, key);
+    if drawable == 0 {
         return;
     }
     {
         let mut tried = TRIED.lock().unwrap_or_else(|e| e.into_inner());
-        if tried.contains(&key) {
+        if tried.contains(&(key, drawable)) {
             return;
         }
-        tried.push(key);
+        tried.retain(|t| t.0 != key);
+        tried.push((key, drawable));
+    }
+    let pieces = bounds::stock_pieces(drawable);
+    if pieces.is_empty() {
+        return;
     }
     match collision::install(base, key, info, drawable, &pieces) {
         Ok(what) => m.log(&format!("models: {key:016x} collision from its stock boxes: {what}")),

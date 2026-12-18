@@ -157,45 +157,55 @@ fn shape_at(v: usize, shapes: &[Shape]) -> Option<&Shape> {
     })
 }
 
-/// A stock model placed solid by a map file: its info, drawable, and collision pieces from its own
-/// boxes. Its drawable carries no bound (see [`super::collision`]) and its triangles are gone once
-/// it has loaded, but each finest-level part's corner buffer keeps its box (+50/+60, in the
-/// model's own space): one piece per part, the same box once. The drawable's box (+30/+40) when no
-/// part has one. Empty when the model isn't found or loaded.
-pub(super) fn stock_pieces(base: usize, key: u64) -> (usize, usize, Vec<super::collision::Piece>) {
-    use super::collision::{thick, Piece, MOST_PIECES};
-    let Some(info) = index_of(base, key).and_then(|i| info(base, i)) else { return (0, 0, Vec::new()) };
-    let Some(d) = drawable(base, info) else { return (info, 0, Vec::new()) };
-    let read = |at: usize| -> Option<Piece> {
-        if !holds_box(at) {
-            return None;
-        }
-        let lane = |o: usize| get::<f32>(at + o).filter(|v| v.is_finite() && v.abs() <= super::format::MOST_REACH);
-        let low = [lane(0)?, lane(4)?, lane(8)?];
-        let high = [lane(0x10)?, lane(0x14)?, lane(0x18)?];
-        Some(thick(Piece { low, high }))
-    };
-    let mut out: Vec<Piece> = Vec::new();
+/// A stock model's info and loaded drawable (0, 0 when it isn't found or loaded): a few reads.
+pub(super) fn stock_drawable(base: usize, key: u64) -> (usize, usize) {
+    let Some(info) = index_of(base, key).and_then(|i| info(base, i)) else { return (0, 0) };
+    (info, drawable(base, info).unwrap_or(0))
+}
+
+/// The box at `at` (min at +0, max at +0x10) as a collision piece, thickened where flat: only a
+/// title's box with some size, every corner finite and within reach. No allocation.
+fn piece_at(at: usize) -> Option<super::collision::Piece> {
+    let lane = |o: usize| get::<f32>(at + o).filter(|v| v.is_finite() && v.abs() <= super::format::MOST_REACH);
+    let low = [lane(0)?, lane(4)?, lane(8)?];
+    let high = [lane(0x10)?, lane(0x14)?, lane(0x18)?];
+    ((0..3).all(|a| low[a] <= high[a]) && (0..3).any(|a| low[a] < high[a]))
+        .then(|| super::collision::thick(super::collision::Piece { low, high }))
+}
+
+/// A stock model placed solid by a map file: collision pieces from drawable `d`'s own boxes. Its
+/// drawable carries no bound (see [`super::collision`]) and its triangles are gone once it has
+/// loaded, but each finest-level part's corner buffer keeps its box (+50/+60, in the model's own
+/// space): one piece per part, the same box once, the walk ending at [`MOST_PIECES`] pieces. The
+/// drawable's box (+30/+40) when no part has one. At most 64 models of 256 parts are looked at.
+///
+/// [`MOST_PIECES`]: super::collision::MOST_PIECES
+pub(super) fn stock_pieces(d: usize) -> Vec<super::collision::Piece> {
+    use super::collision::MOST_PIECES;
+    let mut out = Vec::new();
     if let Some(list) = ptr(d + 0x50)
         && let (Some(models), Some(count)) = (ptr(list), get::<u16>(list + 8))
     {
-        for i in 0..usize::from(count).min(64) {
+        'walk: for i in 0..usize::from(count).min(64) {
             let Some(model) = ptr(models + 8 * i) else { continue };
             let (Some(n), Some(parts)) = (get::<u16>(model + 0x36), ptr(model + 8)) else { continue };
             for j in 0..usize::from(n).min(256) {
-                let Some(p) = ptr(parts + 8 * j).and_then(|p| ptr(p + 8)).and_then(|v| read(v + 0x50)) else { continue };
-                if !out.contains(&p) && out.len() < MOST_PIECES {
+                let Some(p) = ptr(parts + 8 * j).and_then(|p| ptr(p + 8)).and_then(|v| piece_at(v + 0x50)) else { continue };
+                if !out.contains(&p) {
                     out.push(p);
+                    if out.len() == MOST_PIECES {
+                        break 'walk;
+                    }
                 }
             }
         }
     }
     if out.is_empty()
-        && let Some(p) = read(d + 0x30)
+        && let Some(p) = piece_at(d + 0x30)
     {
         out.push(p);
     }
-    (info, d, out)
+    out
 }
 
 /// What [`fit`] did for one model.
@@ -273,6 +283,82 @@ pub(super) fn fit(base: usize, key: u64, shapes: &[Shape]) -> Fitted {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Memory laid out as a loaded drawable: +30 its box, +50 its finest level's model list;
+    /// each model's parts, each part's corner buffer with its box at +50.
+    struct Fake(Vec<Vec<u8>>);
+    impl Fake {
+        fn block(&mut self, n: usize) -> usize {
+            self.0.push(vec![0u8; n]);
+            self.0.last().unwrap().as_ptr() as usize
+        }
+        fn put<T: Copy>(at: usize, v: T) {
+            // SAFETY: inside a block this test made.
+            unsafe { (at as *mut T).write_unaligned(v) }
+        }
+        fn boxed(at: usize, low: [f32; 3], high: [f32; 3]) {
+            for a in 0..3 {
+                Self::put(at + 4 * a, low[a]);
+                Self::put(at + 0x10 + 4 * a, high[a]);
+            }
+        }
+        /// A drawable with these models, each a list of part boxes.
+        fn drawable(&mut self, own: Option<([f32; 3], [f32; 3])>, models: &[Vec<([f32; 3], [f32; 3])>]) -> usize {
+            let d = self.block(0x60);
+            if let Some((lo, hi)) = own {
+                Self::boxed(d + 0x30, lo, hi);
+            }
+            let list = self.block(0x10);
+            let array = self.block(8 * models.len().max(1));
+            Self::put(d + 0x50, list);
+            Self::put(list, array);
+            Self::put(list + 8, models.len() as u16);
+            for (i, parts) in models.iter().enumerate() {
+                let model = self.block(0x40);
+                let slots = self.block(8 * parts.len().max(1));
+                Self::put(array + 8 * i, model);
+                Self::put(model + 8, slots);
+                Self::put(model + 0x36, parts.len() as u16);
+                for (j, (lo, hi)) in parts.iter().enumerate() {
+                    let (part, buffer) = (self.block(0x10), self.block(0x70));
+                    Self::put(slots + 8 * j, part);
+                    Self::put(part + 8, buffer);
+                    Self::boxed(buffer + 0x50, *lo, *hi);
+                }
+            }
+            d
+        }
+    }
+
+    #[test]
+    fn stock_pieces_from_part_boxes() {
+        let mut f = Fake(Vec::new());
+        let a = ([-0.5, -0.5, 0.], [0.5, 0.5, 2.]);
+        let b = ([-1., -0.2, 0.], [1., 0.2, 0.]);
+        // The same box in two models counts once; a flat one is thickened; nothing finite is skipped.
+        let d = f.drawable(Some(([-9.; 3], [9.; 3])), &[vec![a, b], vec![a, ([f32::NAN; 3], [1.; 3])]]);
+        let p = stock_pieces(d);
+        assert_eq!(p.len(), 2);
+        assert_eq!((p[0].low, p[0].high), a);
+        assert!(p[1].high[2] > p[1].low[2]);
+        // No part box: the drawable's own.
+        let d = f.drawable(Some(([-1., -2., 0.], [1., 2., 3.])), &[vec![([0.; 3], [0.; 3])]]);
+        assert_eq!(stock_pieces(d).iter().map(|p| (p.low, p.high)).collect::<Vec<_>>(), [([-1., -2., 0.], [1., 2., 3.])]);
+        // Nothing at all: no pieces.
+        assert!(stock_pieces(f.drawable(None, &[])).is_empty());
+    }
+
+    #[test]
+    fn stock_pieces_end_at_the_cap() {
+        use super::super::collision::MOST_PIECES;
+        let mut f = Fake(Vec::new());
+        let parts = |m: usize| (0..256).map(|j| ([m as f32, j as f32, 0.], [m as f32 + 0.5, j as f32 + 0.5, 1.])).collect::<Vec<_>>();
+        // Three models of 256 distinct boxes: the walk stops when the cap is full.
+        let d = f.drawable(None, &[parts(0), parts(1), parts(2)]);
+        let p = stock_pieces(d);
+        assert_eq!(p.len(), MOST_PIECES);
+        assert_eq!(p[MOST_PIECES - 1].low, [1., (MOST_PIECES - 257) as f32, 0.]);
+    }
 
     #[test]
     fn boxes_only_grow_and_spheres_follow() {
