@@ -1565,6 +1565,8 @@ __fivem.game = {
     PlayerPedId = function() return 11 end,
     VehToNet = function(v) return if v == 22 then 900 else 0 end,
     GetVehiclePedIsIn = function(p) return if p == 11 and in_car then in_car else 0 end,
+    IsPedInAnyVehicle = function(p) return p == 11 and in_car ~= nil end,
+    DoesEntityExist = function(e) return e == 11 or e == 22 end,
     GetPedInVehicleSeat = function(v, s) return if v == in_car and s == -1 and driver then 11 else 0 end,
     DoesBlipExist = function(b) return b == 5 end,
     RemoveBlip = log("RemoveBlip"),
@@ -1587,6 +1589,26 @@ fn game_vm() -> (Vm, Said) {
 /// Only the calls the mocks wrote down, in order.
 fn logged(said: &Said) -> Vec<(String, Vec<Json>)> {
     said.borrow().iter().filter(|(name, _)| !name.contains(' ') && name != "notice").cloned().collect()
+}
+
+/// FiveM's other ways to ask whether a ped sits in a car read the game's
+/// own vehicle of that ped.
+#[test]
+fn sitting_in_a_car_is_asked_as_fivem_scripts_do() {
+    let (vm, _) = game_vm();
+    vm.load_fivem(
+        "c.lua",
+        r#"
+        local me = PlayerPedId()
+        local function ask() return { IsPedOnFoot(me), IsPedSittingInAnyVehicle(me), IsPedSittingInVehicle(me, 22), IsPedInVehicle(me, 22, false), IsPedSittingInVehicle(me, 33), IsPedOnFoot(99) } end
+        on_foot = ask()
+        in_car = 22
+        seated = ask()
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return on_foot").unwrap(), json!([true, false, false, false, false, false]));
+    assert_eq!(vm.eval("return seated").unwrap(), json!([false, true, true, true, false, false]));
 }
 
 /// FiveM's engine, repair and body health go through sixm's car functions,
@@ -2389,7 +2411,6 @@ fn promise_all_catch_and_json_encode_options() {
         json!(["a", "b", "c", "boom", true, "bad", true, true, true, true, false, false])
     );
 }
-
 #[test]
 fn register_client_event_and_ped_player_dead_aliases() {
     let (vm, _) = vm_with("radar", false, &Info::default(), None, |vm, _| {
@@ -2431,6 +2452,49 @@ fn the_games_dead_or_dying_wins_over_the_alias() {
     });
     vm.load_fivem("d.lua", "GOT = { IsPedDeadOrDying(PlayerPedId(), true), IsPlayerDead(PlayerId()) }").unwrap();
     assert_eq!(vm.eval("return GOT").unwrap(), json!([true, false]));
+}
+
+#[test]
+fn quat_type_rotation_inverse_and_slerp() {
+    let (vm, _) = vm(true, &Info::default());
+    assert_eq!(
+        vm.eval(
+            r#"
+            local id = quat()
+            local half = math.pi / 4
+            local rz = quat(math.cos(half), 0, 0, math.sin(half))
+            local rotated = rz * vector3(1, 0, 0)
+            local back = inv(rz) * rotated
+            local mid = slerp(id, rz, 0.5)
+            local q25_unit = slerp(id, rz, 0.25)
+            local q25_scaled = slerp(3 * id, 5 * rz, 0.25)
+            local q25_neg_scaled = slerp(3 * id, -5 * rz, 0.25)
+            local slerp_zero_ok = pcall(slerp, quat(0, 0, 0, 0), rz, 0.25)
+            local from_vecs = quat(vector3(1, 0, 0), vector3(0, 1, 0))
+            local rot2 = from_vecs * vector3(1, 0, 0)
+            local scaled_rot = (2 * rz) * vector3(1, 0, 0)
+            local raw_nonunit = quat(2, 0, 0, 2) * vector3(1, 0, 0)
+            local zero_ok = pcall(function() return quat(0, 0, 0, 0) * vector3(1, 0, 0) end)
+            return {
+                type(rz),
+                tostring(id),
+                math.abs(rotated.x) < 1e-6 and math.abs(rotated.y - 1) < 1e-6 and math.abs(rotated.z) < 1e-6,
+                math.abs(back.x - 1) < 1e-6 and math.abs(back.y) < 1e-6,
+                math.abs(#mid - 1) < 1e-6,
+                math.abs(rot2.x) < 1e-6 and math.abs(rot2.y - 1) < 1e-6,
+                rz * inv(rz) == id or math.abs((rz * inv(rz)).w - 1) < 1e-6,
+                math.abs(scaled_rot.x) < 1e-6 and math.abs(scaled_rot.y - 1) < 1e-6 and math.abs(#scaled_rot - 1) < 1e-6,
+                math.abs(raw_nonunit.x) < 1e-6 and math.abs(raw_nonunit.y - 1) < 1e-6 and math.abs(#raw_nonunit - 1) < 1e-6,
+                zero_ok,
+                #(q25_scaled - q25_unit) < 1e-6 and math.abs(#q25_scaled - 1) < 1e-6,
+                #(q25_neg_scaled - q25_unit) < 1e-6 and math.abs(#q25_neg_scaled - 1) < 1e-6,
+                slerp_zero_ok,
+            }
+            "#
+        )
+        .unwrap(),
+        json!(["quat", "quat(1, 0, 0, 0)", true, true, true, true, true, true, true, false, true, true, false])
+    );
 }
 
 #[test]
