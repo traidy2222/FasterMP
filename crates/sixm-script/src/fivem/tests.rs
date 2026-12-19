@@ -2636,3 +2636,22 @@ fn point_in_angled_area_checks_width_length_and_optional_z() {
     .unwrap();
     assert_eq!(vm.eval("return GOT").unwrap(), json!([true, true, false, true, false, false]));
 }
+
+#[test]
+fn ped_relationship_group_hash_round_trip() {
+    let (vm, _) = vm_with("prel", false, &Info::default(), None, |vm, _| {
+        vm.load("mocks", "__fivem.game = { PlayerPedId = function() return 7 end }").unwrap();
+    });
+    vm.load_fivem(
+        "prel.lua",
+        r#"
+        local g0 = GetPedRelationshipGroupHash(7)
+        local h = GetHashKey("COP")
+        SetPedRelationshipGroupHash(7, h)
+        local g1 = GetPedRelationshipGroupHash(7)
+        GOT = { g0, g1 == h }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([0, true]));
+}
