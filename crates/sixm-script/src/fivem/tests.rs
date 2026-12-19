@@ -2636,3 +2636,23 @@ fn point_in_angled_area_checks_width_length_and_optional_z() {
     .unwrap();
     assert_eq!(vm.eval("return GOT").unwrap(), json!([true, true, false, true, false, false]));
 }
+
+#[test]
+fn entity_collision_set_and_get_disabled_round_trip() {
+    let (vm, _) = vm_with("ecol", false, &Info::default(), None, |vm, _| {
+        vm.load("mocks", "__fivem.game = { PlayerPedId = function() return 1 end }").unwrap();
+    });
+    vm.load_fivem(
+        "ecol.lua",
+        r#"
+        local a = GetEntityCollisionDisabled(15)
+        SetEntityCollision(15, false, true)
+        local b = GetEntityCollisionDisabled(15)
+        SetEntityCollision(15, true, true)
+        local c = GetEntityCollisionDisabled(15)
+        GOT = { a, b, c }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([false, true, false]));
+}
