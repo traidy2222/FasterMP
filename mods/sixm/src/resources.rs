@@ -403,6 +403,7 @@ impl Shared {
     /// load fails, and with no running VM stop() never releases them.
     fn release_failed_start(&mut self, owner: &str) {
         self.release_input(owner);
+        end_route(owner);
         self.map_marks.remove(owner);
         self.map_numbers.release(owner);
         crate::map_icons::release(owner);
@@ -1936,6 +1937,7 @@ fn end_scripts(vm: &Vm, name: &str) -> Vec<String> {
     crate::game_text::release(name);
     crate::script_cam::release(name);
     crate::ped_hide::release(name);
+    end_route(name);
     errors
 }
 
@@ -2384,6 +2386,7 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<std::sync::Arc<View>>
         #[cfg(windows)]
         crate::own_models::release(None);
         }
+        take_off_ended_routes(m);
         let local_wanted = drain_local_wanted();
         if client.is_some() {
             for ev in local_wanted {
@@ -4879,9 +4882,23 @@ fn map_api(vm: &Vm, m: &Mod) -> Result<(), String> {
         }
         let mut set = waypoint_set();
         let token = next_waypoint_token();
-        *set = place.map(|(x, y, _)| Waypoint { owner: owner.clone(), at: [x, y], token });
+        *set = place.map(|(x, y, _)| Waypoint { owner: owner.clone(), at: [x, y], token, route: false });
         (true, place.map(|_| token))
     }))?;
+    // `map.waypoint(x, y, z)` that lasts as long as the resource: when it
+    // stops, the waypoint goes too, if it is still the one it set.
+    let (mm, owner) = (m.clone(), vm.name().to_owned());
+    vm.function("map", "route", move |_, (x, y, z): (f64, f64, f64)| {
+        let Some((x, y, z)) = waypoint_place(&[Value::Number(x), Value::Number(y), Value::Number(z)]).map_err(mlua::Error::runtime)? else {
+            return Ok((false, None));
+        };
+        if larp_mod_api::script::map::set_new_waypoint_at_coord(&mm, x, y, z, 0).is_none() {
+            return Ok((false, None));
+        }
+        let token = next_waypoint_token();
+        *waypoint_set() = Some(Waypoint { owner: owner.clone(), at: [x, y], token, route: true });
+        Ok((true, Some(token)))
+    })?;
     // Takes off the waypoint this resource set, only while it is still the
     // one the player has: not one the player or another resource set since.
     let (mm, owner) = (m.clone(), vm.name().to_owned());
@@ -4905,6 +4922,38 @@ struct Waypoint {
     owner: String,
     at: [f32; 2],
     token: u64,
+    /// Set by `map.route`: it goes when its resource stops.
+    route: bool,
+}
+
+/// The routes of stopped resources, by number, to take off at the next
+/// tick (stopping has no game to call).
+static ROUTES_ENDED: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+
+/// Resource `owner` stops: the route it set with `map.route`, if it is
+/// still the waypoint it set, goes at the next tick. A waypoint it set
+/// with `map.waypoint` stays, as the player's.
+fn end_route(owner: &str) {
+    if let Some(w) = waypoint_set().as_ref().filter(|w| w.owner == owner && w.route) {
+        ROUTES_ENDED.lock().unwrap_or_else(|e| e.into_inner()).push(w.token);
+    }
+}
+
+/// Takes off the routes of resources that stopped, each only while it is
+/// still the waypoint that resource set.
+fn take_off_ended_routes(m: &Mod) {
+    let ended = std::mem::take(&mut *ROUTES_ENDED.lock().unwrap_or_else(|e| e.into_inner()));
+    for token in ended {
+        let now = current_waypoint(m).map(|p| [p.x, p.y]);
+        let mut set = waypoint_set();
+        let Some(owner) = set.as_ref().filter(|w| w.token == token).map(|w| w.owner.clone()) else { continue };
+        let still = waypoint_still_mine(set.as_ref(), &owner, Some(token), now);
+        *set = None;
+        drop(set);
+        if still {
+            larp_mod_api::script::map::set_waypoint_off(m);
+        }
+    }
 }
 
 /// The number of the next waypoint set: it only goes up, whatever is
@@ -4912,6 +4961,23 @@ struct Waypoint {
 fn next_waypoint_token() -> u64 {
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     LAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+}
+
+/// A route goes with its resource, only while it is still that route's
+/// waypoint; a waypoint set with `map.waypoint` stays.
+#[test]
+fn a_stopped_resources_route_is_marked_to_go_only_while_it_is_its_own() {
+    let ended = || std::mem::take(&mut *ROUTES_ENDED.lock().unwrap_or_else(|e| e.into_inner()));
+    ended();
+    *waypoint_set() = Some(Waypoint { owner: "routes-a".into(), at: [1.0, 2.0], token: 900, route: true });
+    end_route("routes-b");
+    assert!(ended().is_empty(), "another resource's");
+    end_route("routes-a");
+    assert_eq!(ended(), vec![900]);
+    *waypoint_set() = Some(Waypoint { owner: "routes-a".into(), at: [1.0, 2.0], token: 901, route: false });
+    end_route("routes-a");
+    assert!(ended().is_empty(), "map.waypoint's stays");
+    *waypoint_set() = None;
 }
 
 #[test]
@@ -4950,7 +5016,7 @@ fn waypoint_still_mine(set: Option<&Waypoint>, owner: &str, token: Option<u64>, 
 
 #[test]
 fn a_resource_takes_off_only_the_waypoint_it_still_has() {
-    let mine = Some(Waypoint { owner: "police".to_string(), at: [100.0, -50.0], token: 7 });
+    let mine = Some(Waypoint { owner: "police".to_string(), at: [100.0, -50.0], token: 7, route: false });
     assert!(waypoint_still_mine(mine.as_ref(), "police", None, Some([100.4, -50.2])));
     assert!(waypoint_still_mine(mine.as_ref(), "police", Some(7), Some([100.0, -50.0])));
     // An older call's number: the resource set this one since (a blip's

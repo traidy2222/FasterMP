@@ -2587,7 +2587,7 @@ do
     -- Where this resource put its blips: their place reads back, and a
     -- route to one is the waypoint there.
     local add_blip = game.AddBlipForCoord
-    local sixm_wp = if map and map.waypoint_release then map.waypoint else nil
+    local sixm_wp = if map and map.waypoint_release and map.route then map.route else nil
     local wp_release = if sixm_wp then map.waypoint_release else nil
     if add_blip then
         -- The routed blip, and the number `map.waypoint` gave its waypoint.

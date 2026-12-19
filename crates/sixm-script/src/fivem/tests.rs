@@ -1536,7 +1536,8 @@ marker = {
     clear = log("marker.clear"),
 }
 map = { load = log("map.load"), unload = log("map.unload"), loaded = function(n) return n == "shown" end, waypoint = function(...) __log("map.waypoint", ...) if wp_ok == false then return false end wp_token = (wp_token or 0) + 1 return true, wp_token end,
-    waypoint_release = function(...) __log("map.waypoint_release", ...) return true end }
+    waypoint_release = function(...) __log("map.waypoint_release", ...) return true end,
+    route = function(...) __log("map.route", ...) if wp_ok == false then return false end wp_token = (wp_token or 0) + 1 return true, wp_token end }
 waypoint = function() if wp then return 10, 20, 30 end return nil end
 weapon = { current = function() return "362c337e" end, remove = log("weapon.remove") }
 ammo = { count = function() return 12, 250 end, fill = log("ammo.fill") }
@@ -1968,9 +1969,9 @@ fn blips_set_up_as_fivem_scripts_do() {
     assert_eq!(
         logged(&said),
         vec![
-            ("map.waypoint".into(), vec![json!(100), json!(200), json!(30)]),
+            ("map.route".into(), vec![json!(100), json!(200), json!(30)]),
             ("map.waypoint_release".into(), vec![json!(1)]),
-            ("map.waypoint".into(), vec![json!(1), json!(2), json!(3)]),
+            ("map.route".into(), vec![json!(1), json!(2), json!(3)]),
             ("map.waypoint_release".into(), vec![json!(2)]),
             ("RemoveBlip".into(), vec![json!(42)]),
         ]
@@ -1981,7 +1982,7 @@ fn blips_set_up_as_fivem_scripts_do() {
     vm.load("t", "local b = AddBlipForCoord(5, 6, 7) wp_ok = false SetBlipRoute(b, true) wp_ok = true SetBlipRoute(b, false) RemoveBlip(b)").unwrap();
     assert_eq!(
         logged(&said),
-        vec![("map.waypoint".into(), vec![json!(5), json!(6), json!(7)]), ("RemoveBlip".into(), vec![json!(43)])]
+        vec![("map.route".into(), vec![json!(5), json!(6), json!(7)]), ("RemoveBlip".into(), vec![json!(43)])]
     );
     // A route, then the script's own waypoint: removing the old blip lets
     // go of the route's number only, which the host no longer has.
@@ -1990,7 +1991,7 @@ fn blips_set_up_as_fivem_scripts_do() {
     assert_eq!(
         logged(&said),
         vec![
-            ("map.waypoint".into(), vec![json!(8), json!(9), json!(10)]),
+            ("map.route".into(), vec![json!(8), json!(9), json!(10)]),
             ("map.waypoint".into(), vec![json!(50), json!(60), json!(0)]),
             ("map.waypoint_release".into(), vec![json!(3)]),
             ("RemoveBlip".into(), vec![json!(44)]),
