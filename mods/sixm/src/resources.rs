@@ -8258,6 +8258,35 @@ mod input_tests {
         assert_eq!(super::blocked_actions(&shared.borrow()).len(), 64);
     }
 
+    /// FiveM's `SetPlayerControl` against the real block limit: all its
+    /// blocks or none. Refused partway, it gives back what it took, keeps
+    /// the resource's other blocks, says control is on, and a later call
+    /// tries again.
+    #[test]
+    fn fivem_player_control_takes_all_its_blocks_or_none() {
+        let (vm, shared) = editor();
+        vm.function("", "me", |lua, ()| sixm_script::to_lua(lua, &serde_json::json!({"id": 3}))).unwrap();
+        for f in ["has_key", "pressed", "down"] {
+            vm.function("input", f, |_, _: mlua::Value| Ok(false)).unwrap();
+        }
+        vm.function("input", "overlay_busy", |_, ()| Ok(false)).unwrap();
+        vm.set("CLIENT", true).unwrap();
+        vm.enable_fivem(&sixm_script::fivem::Info::default()).unwrap();
+        let held = |vm: &Vm| shared.borrow().blocked.get(vm.name()).map_or(0, |b| b.len());
+        // Ten of the sixteen taken: the eight of SetPlayerControl don't fit.
+        vm.load("fill", "for i = 1, 10 do input.block(i, true) end").unwrap();
+        vm.load_fivem("off", "SetPlayerControl(PlayerId(), false) on_after = IsPlayerControlOn(PlayerId())").unwrap();
+        assert_eq!(held(&vm), 10, "nothing of the refused set is left");
+        assert_eq!(vm.eval("return on_after").unwrap(), Json::Bool(true));
+        // Room made: the same call takes all eight.
+        vm.load("free", "for i = 1, 4 do input.block(i, false) end").unwrap();
+        vm.load_fivem("again", "SetPlayerControl(PlayerId(), false) on_after = IsPlayerControlOn(PlayerId())").unwrap();
+        assert_eq!(held(&vm), 14);
+        assert_eq!(vm.eval("return on_after").unwrap(), Json::Bool(false));
+        vm.load_fivem("on", "SetPlayerControl(PlayerId(), true)").unwrap();
+        assert_eq!(held(&vm), 6, "the resource's own blocks stay");
+    }
+
     /// Two resources block apart: one stopping keeps the other's.
     #[test]
     fn one_resource_stopping_keeps_anothers_blocks() {

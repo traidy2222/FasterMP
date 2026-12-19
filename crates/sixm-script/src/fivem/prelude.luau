@@ -1899,25 +1899,47 @@ do
             -- aiming, jumping and getting into cars stay blocked until it is
             -- given back with true, whatever the per-frame blocks do.
             local LOCKED = { "INPUT_MOVE_UD", "INPUT_MOVE_LR", "INPUT_MOVE_UP_ONLY", "attack", "aim", "punch", "jump", "enter" }
-            local locked = false
+            local locked, said_full = false, false
+            -- All the blocks or none: one the host refuses (its limit of
+            -- blocks) gives back those this call took, and control stays on,
+            -- so a later call tries again.
+            local function lock()
+                local took = {}
+                for _, name in LOCKED do
+                    if not blocked[name] then
+                        local ok, why = pcall(sixm_input.block, name, true)
+                        if not ok then
+                            for _, back in took do
+                                blocked[back] = nil
+                                pcall(sixm_input.block, back, false)
+                            end
+                            if not said_full then
+                                said_full = true
+                                sixm_print(`SetPlayerControl: control stays on, {why}`)
+                            end
+                            return false
+                        end
+                        blocked[name] = true
+                        table.insert(took, name)
+                    end
+                end
+                for _, name in LOCKED do kept[name] = true end
+                return true
+            end
             function SetPlayerControl(player, on)
                 if tonumber(player) ~= PlayerId() then return end
                 local off = not (on == true or on == 1)
                 if off == locked then return end
-                locked = off
+                if off then
+                    locked = lock()
+                    return
+                end
+                locked = false
                 for _, name in LOCKED do
-                    if off then
-                        kept[name] = true
-                        if not blocked[name] then
-                            blocked[name] = true
-                            sixm_input.block(name, true)
-                        end
-                    else
-                        kept[name] = nil
-                        if blocked[name] and not asked[name] then
-                            blocked[name] = nil
-                            sixm_input.block(name, false)
-                        end
+                    kept[name] = nil
+                    if blocked[name] and not asked[name] then
+                        blocked[name] = nil
+                        sixm_input.block(name, false)
                     end
                 end
             end
