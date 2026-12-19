@@ -638,6 +638,10 @@ fn input_claims(vm: &Vm, shared: &Rc<RefCell<Shared>>) -> Result<(), String> {
             // This claim already holds it, or never did: nothing changes.
             return Ok(false);
         }
+        let claims_held = s.block_claims.get(&owner).map_or(0, |a| a.values().map(|c| c.len()).sum::<usize>());
+        if on && claims_held >= control::CLAIMS_PER_RESOURCE {
+            return Err(mlua::Error::runtime("too many block claims for this resource"));
+        }
         if on && !s.blocked.get(&owner).is_some_and(|held| held.contains(&action)) {
             if s.blocked.get(&owner).is_some_and(|held| held.len() >= control::PER_RESOURCE) {
                 return Err(mlua::Error::runtime("too many blocked controls for this resource"));
@@ -8336,6 +8340,62 @@ mod input_tests {
         assert_eq!(held(&vm), 7);
         vm.load("menu", "input.block('jump', false)").unwrap();
         assert!(!has_jump());
+    }
+
+    /// A per-frame block refused for room is asked again once there is
+    /// room; and two resources blocking the same action each keep theirs.
+    #[test]
+    fn a_refused_frame_block_is_asked_again_and_resources_keep_their_own() {
+        let (vm, shared) = editor();
+        vm.function("", "me", |lua, ()| sixm_script::to_lua(lua, &serde_json::json!({"id": 3}))).unwrap();
+        for f in ["has_key", "pressed", "down"] {
+            vm.function("input", f, |_, _: mlua::Value| Ok(false)).unwrap();
+        }
+        vm.function("input", "overlay_busy", |_, ()| Ok(false)).unwrap();
+        vm.set("CLIENT", true).unwrap();
+        vm.enable_fivem(&sixm_script::fivem::Info::default()).unwrap();
+        let jump = crate::control_actions::action("jump").unwrap();
+        let holds_jump = |who: &str| shared.borrow().blocked.get(who).is_some_and(|b| b.contains(&jump));
+        vm.load("fill", "for i = 1, 16 do input.block(i, true) end").unwrap();
+        vm.load_fivem("frame", "ok = pcall(DisableControlAction, 0, 22, true)").unwrap();
+        assert_eq!(vm.eval("return ok").unwrap(), Json::Bool(false));
+        assert!(!holds_jump("editor"));
+        vm.load("free", "input.block(1, false)").unwrap();
+        vm.load_fivem("frame", "DisableControlAction(0, 22, true)").unwrap();
+        assert!(holds_jump("editor"), "taken once there is room");
+        // Another resource's own block of jump outlives this one's frame block.
+        shared.borrow_mut().blocked.entry("other".into()).or_default().insert(jump);
+        assert!(vm.fire("tick", &[]).is_empty());
+        assert!(vm.fire("tick", &[]).is_empty());
+        assert!(!holds_jump("editor") && holds_jump("other"));
+        assert!(super::blocked_actions(&shared.borrow()).contains(&jump));
+    }
+
+    /// Claim names are bounded: a resource holds at most 64 claims, a 65th
+    /// on an action it already blocks is refused before anything is kept,
+    /// and giving claims back makes room again without touching the others.
+    #[test]
+    fn a_resource_holds_a_bounded_number_of_block_claims() {
+        let (vm, shared) = editor();
+        let claims = |vm: &Vm| shared.borrow().block_claims.get(vm.name()).map_or(0, |a| a.values().map(|c| c.len()).sum::<usize>());
+        let jump = crate::control_actions::action("jump").unwrap();
+        vm.load("many", "for i = 1, 64 do input.block('jump', true, 'c' .. i) end").unwrap();
+        assert_eq!(claims(&vm), 64);
+        let err = vm.load("one more", "input.block('jump', true, 'c65')").unwrap_err().to_string();
+        assert!(err.contains("too many block claims"), "{err}");
+        assert_eq!(claims(&vm), 64, "nothing kept of the refused claim");
+        // Giving back is never refused, and frees room for one more.
+        assert_eq!(vm.eval("return input.block('jump', false, 'c1')").unwrap(), Json::Bool(true));
+        vm.load("again", "input.block('jump', true, 'c65')").unwrap();
+        assert_eq!(claims(&vm), 64);
+        // Over and over: taking and giving back the same claim keeps one record.
+        vm.load("churn", "for _ = 1, 100 do input.block('jump', false, 'c65') input.block('jump', true, 'c65') end").unwrap();
+        assert_eq!(claims(&vm), 64);
+        // Every claim given back: the action is free and nothing is kept.
+        vm.load("all", "for i = 2, 65 do input.block('jump', false, 'c' .. i) end").unwrap();
+        assert_eq!(claims(&vm), 0);
+        assert!(shared.borrow().block_claims.get(vm.name()).is_none());
+        assert!(!shared.borrow().blocked.get(vm.name()).is_some_and(|b| b.contains(&jump)));
     }
 
     /// Two resources block apart: one stopping keeps the other's.

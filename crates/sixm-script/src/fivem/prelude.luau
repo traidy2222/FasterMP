@@ -1887,9 +1887,11 @@ do
                 local name = BLOCKS[tonumber(control) or -1]
                 if not name then return end
                 asked[name] = true
+                -- Kept only once the host took it: a block refused for room
+                -- is asked again on the next call.
                 if not blocked[name] then
-                    blocked[name] = true
                     sixm_input.block(name, true, FRAME)
+                    blocked[name] = true
                 end
             end
             function EnableControlAction(_, control)
