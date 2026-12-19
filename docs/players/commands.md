@@ -175,7 +175,7 @@ commands you don't understand.
 | `blips` | none | Report player and race marker state, not toggle it. |
 | `doorprobe` | `[metres]` | Lists nearby registered doors on the supported title build. Defaults to 50 metres and accepts 1?250. |
 | `copprobe` | `[metres]` | Lists the people near you (80 metres unless given, 1-300), nearest first, with model, relationship group, population type and the car they sit in, then how many there are of each group. Also written to the log. Reads only. |
-| `copybudget` | `status` | Show how many more car copies the game has room for right now, from the free slots in the game's vehicle pools, and which pool is tightest. Also written to the log. Reads only; it changes nothing. |
+| `copybudget` | `on`, `off`, or `status` | Live vehicle copy budget (default `off`). `status` shows how many more car copies the game has room for right now, from the free slots in the game's vehicle pools, which pool is tightest, and conversion counters. `on` converts new background copies to uncounted permanent type 6 (keeping the fixed 80 counted-script-car backstop and promoting back to type 7 when you take a car). `off` stops converting new copies immediately; existing type-6 copies delete normally. |
 | `dooropen` | `[ratio]` | Tests the nearest unlocked registered door in empty-world Free Roam. Ratio defaults to 1 and accepts -1 to 1. |
 | `iplnear` | `[metres]` | Lists IPL hashes near the player by cached chunk bounds. Defaults to 100 metres and accepts 1?500. |
 | `blipstyle` | `<style>[:<sprite>] ...`, `clear`, `remove <handle> ...`, `list [n]`, `dump <handle>` | For testing: make blips of a style (a name or `0x` hash, with a sprite after a colon) ahead of you, or list the game's blips nearest you with their style and sprite. |

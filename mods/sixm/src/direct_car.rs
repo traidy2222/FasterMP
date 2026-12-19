@@ -141,12 +141,20 @@ fn leaves_room(script_cars: Option<u32>) -> bool {
 /// Whether a copy of a street or parked car may still be made. Read a few
 /// times a second: every waiting copy asks every tick.
 pub(crate) fn room_for_street_cars() -> bool {
+    if crate::copy_budget::active() {
+        return crate::copy_budget::room_for_background();
+    }
     static LAST: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     match *last {
         Some((at, room)) if at.elapsed() < Duration::from_millis(100) => room,
         _ => { let room = leaves_room(script_cars()); *last = Some((Instant::now(), room)); room }
     }
+}
+
+/// Requests currently submitted to the direct queue and not yet taken or abandoned.
+pub(crate) fn in_flight_count() -> u32 {
+    answers(|a| a.asked.len() as u32)
 }
 
 #[test]
@@ -484,7 +492,12 @@ pub(crate) fn submit(key: Option<crate::puppets::VehicleKey>, model: u64, at: [f
     count(0); if queued { count(1); } else { STATUS[(status as usize).min(6)].fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
     let full = if status == REFUSED { script_cars().map_or(String::new(), |n| format!(" script_cars={n}")) } else { String::new() };
     crate::stats::event(format!("ev=direct_car phase=submit model={model:016x} status={status} queued={}{full}", u8::from(queued)));
-    if !queued { trace(seq,&format!("refused status={status}")); }
+    if !queued {
+        trace(seq,&format!("refused status={status}"));
+        if status == REFUSED && crate::copy_budget::active() {
+            crate::copy_budget::note_creation_failure("refused");
+        }
+    }
     queued.then(|| { answers(|a| {
         let now = Instant::now();
         a.book.ask(id,seq,model,a.got.contains_key(&id),now);
@@ -517,7 +530,19 @@ fn drain() {
 
 /// What request `id` got: `None` still on its way, `Some(None)` no car,
 /// `Some(Some(guid))` the car, live in the pool. Taken once.
-pub(crate) fn take(id: u32, story: bool, accept: impl FnOnce(Guid) -> bool) -> Option<Option<Guid>> {
+///
+/// When `convert_bg` is true (and `!story` and `copy_budget::active()`),
+/// verifies both `register(car) == true` and
+/// `DOES_ENTITY_BELONG_TO_THIS_SCRIPT(g, false) == Some(true)` before
+/// converting the new car to `raw_pop = 6`. If registration fails, leaves the
+/// car at `raw_pop = 7` and trips the circuit breaker.
+pub(crate) fn take(
+    id: u32,
+    story: bool,
+    convert_bg: bool,
+    m: &larp_mod_api::Mod,
+    accept: impl FnOnce(Guid) -> bool,
+) -> Option<Option<Guid>> {
     drain();
     let (car, _, stamp) = answers(|a| { let got = a.got.remove(&id); if got.is_some() { a.asked.remove(&id); } got })?;
     if story && !answers(|a| a.book.rows.get(&id).is_some_and(|row|
@@ -528,6 +553,9 @@ pub(crate) fn take(id: u32, story: bool, accept: impl FnOnce(Guid) -> bool) -> O
         trace(stamp.0,"refused reason=no_car");
         count(3);
         crate::stats::event("ev=direct_car phase=failed".to_string());
+        if crate::copy_budget::active() {
+            crate::copy_budget::note_creation_failure("no_car");
+        }
         return Some(None);
     }
     // SAFETY: the game thread, outside the native lock; the car was just
@@ -539,7 +567,39 @@ pub(crate) fn take(id: u32, story: bool, accept: impl FnOnce(Guid) -> bool) -> O
     if let Some(g) = guid {
         count(2);
         if story && !accept(g) { return Some(None); }
-        if register(car) { count(6); }
+        let registered = register(car);
+        if registered { count(6); }
+        if convert_bg && !story && crate::copy_budget::active() {
+            let belongs = if registered {
+                m.call(
+                    larp_mod_api::natives::DOES_ENTITY_BELONG_TO_THIS_SCRIPT,
+                    &larp_mod_api::Args::new().guid(g).bool(false),
+                )
+                .map(|r| r.bool())
+            } else {
+                None
+            };
+            match crate::copy_budget::registration_allows_convert(registered, belongs) {
+                Ok(()) => {
+                    if crate::copy_budget::convert_to_pop6(m, g) {
+                        crate::copy_budget::note_creation_success();
+                    }
+                }
+                Err(reason) => {
+                    crate::copy_budget::note_convert_refused(reason);
+                    let tag = match reason {
+                        crate::copy_budget::ConvertRefusal::NotRegistered => "unregistered",
+                        crate::copy_budget::ConvertRefusal::NotOurs => "not_ours",
+                        crate::copy_budget::ConvertRefusal::Signature => "sig",
+                        crate::copy_budget::ConvertRefusal::Other => "other",
+                    };
+                    m.log(&format!("copybudget: leaving {g} at raw_pop=7 ({tag}); pausing background creation"));
+                    crate::copy_budget::note_creation_failure(tag);
+                }
+            }
+        } else if crate::copy_budget::active() {
+            crate::copy_budget::note_creation_success();
+        }
     } else { count(4); crate::stats::event("ev=direct_car phase=unresolved".to_string()); }
     Some(guid)
 }
@@ -548,6 +608,9 @@ pub(crate) fn take(id: u32, story: bool, accept: impl FnOnce(Guid) -> bool) -> O
 pub(crate) fn abandon(id: u32) {
     dropped(id,"bind_timeout");
     answers(|a| { a.asked.remove(&id); });
+    if crate::copy_budget::active() {
+        crate::copy_budget::note_creation_failure("timeout");
+    }
 }
 
 fn stale_answers(a:&mut Answers, now:Instant) -> Vec<(u32,usize,(u64,u64))> {
@@ -629,7 +692,7 @@ fn test_tick(m: &larp_mod_api::Mod) {
     let Some((id, since, car)) = t.as_mut() else { return };
     if !crate::story::free(m) { *t = None; return; }
     match car {
-        None => match take(*id, !crate::story::free(m), |_| false) {
+        None => match take(*id, !crate::story::free(m), false, m, |_| false) {
             Some(Some(g)) => {
                 let ours = m.call(larp_mod_api::natives::DOES_ENTITY_BELONG_TO_THIS_SCRIPT, &larp_mod_api::Args::new().guid(g).bool(false)).is_some_and(|r| r.bool());
                 m.log(&format!("direct car test: request {id} made {g}; belongs to our script: {ours}"));

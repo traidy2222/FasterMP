@@ -33,6 +33,9 @@ use crate::puppets::VehicleKey;
 /// cars, moving traffic copies, NPC-driven cars, and parked copies
 /// combined), not a count of parked copies alone.
 pub(crate) const MOVING_RESERVE: u32 = 20;
+/// Moving reserve when `copybudget on` is active (design 4: raised from 20 to 24
+/// to cover busy arterial spikes). Switch OFF keeps [`MOVING_RESERVE`] (20).
+pub(crate) const MOVING_RESERVE_BUDGET: u32 = 24;
 /// Parked copies farther than this (m) give way first: what a player sees
 /// of a street is mostly nearer.
 pub(crate) const CORE: f32 = 100.0;
@@ -76,6 +79,14 @@ pub(crate) struct Counters {
     pub script_cars: Option<u32>,
     /// Last pass: retired copies still waiting for deletion / settle.
     pub in_flight: u64,
+    /// Last pass: live `copy_budget` aggregate headroom (additional cars).
+    pub budget_free: Option<u32>,
+    /// Last pass: tightest enforced `PerCar` pool name.
+    pub tightest: Option<&'static str>,
+    /// Last pass: `pop_counts[6]` (converted background copies).
+    pub pop6: Option<u32>,
+    /// Last pass: `pop_counts[7]` (counted script cars).
+    pub pop7: Option<u32>,
 }
 
 /// Which eviction caller is asking for scan/budget allowance.
@@ -399,11 +410,38 @@ pub(crate) fn parked_may_ask(script_cars: Option<u32>, moving_waiting: bool, dir
     }
 }
 
-/// [`parked_may_ask`] for now; a refusal is counted.
+/// Whether a new parked copy may be asked for when `copybudget on` is active:
+/// requires `budget_free > MOVING_RESERVE_BUDGET` (24), no moving copy waiting,
+/// every enforced pool admitting, backstop admitting, and circuit breaker open.
+pub(crate) fn parked_may_ask_budget(
+    budget_free: u32,
+    admitting: bool,
+    moving_waiting: bool,
+    breaker_paused: bool,
+    backstop_admitting: bool,
+) -> bool {
+    !moving_waiting
+        && !breaker_paused
+        && admitting
+        && backstop_admitting
+        && budget_free > MOVING_RESERVE_BUDGET
+}
+
+/// [`parked_may_ask`] (or [`parked_may_ask_budget`] when `copybudget on`) for
+/// now; a refusal is counted.
 pub(crate) fn parked_room_open() -> bool {
     let now = Instant::now();
     let waiting = with(|s| s.waiting.iter().any(|(.., at)| now.saturating_duration_since(*at) < WAIT_FRESH));
-    let open = parked_may_ask(script_cars_now(), waiting, crate::direct_car::available());
+    let open = if crate::copy_budget::active() {
+        match crate::copy_budget::parked_budget_inputs() {
+            Some((budget_free, admitting, breaker_paused, backstop_admitting)) => {
+                parked_may_ask_budget(budget_free, admitting, waiting, breaker_paused, backstop_admitting)
+            }
+            None => false,
+        }
+    } else {
+        parked_may_ask(script_cars_now(), waiting, crate::direct_car::available())
+    };
     if !open {
         with(|s| s.counters.parked_held += 1);
     }
@@ -499,17 +537,23 @@ pub(crate) fn evictions(waiting: &[f32], candidates: &[Candidate], margin: f32, 
 
 /// Last pass's gauges.
 pub(crate) fn note_pass(waiting_now: usize, script_cars: Option<u32>, in_flight: usize) {
+    let bf = crate::copy_budget::last_summary_fields();
     with(|s| {
         s.counters.waiting_now = waiting_now as u64;
         s.counters.script_cars = script_cars;
         s.counters.reserve_used = u64::from(reserve_used(script_cars));
         s.counters.in_flight = in_flight as u64;
+        s.counters.budget_free = bf.budget_free;
+        s.counters.tightest = bf.tightest;
+        s.counters.pop6 = bf.pop6;
+        s.counters.pop7 = bf.pop7;
     });
 }
 
 pub(crate) fn summary(c: &Counters) -> String {
+    let opt = |v: Option<u32>| v.map_or_else(|| "na".to_owned(), |n| n.to_string());
     format!(
-        "ev=background_room script_cars={} reserve_used={} moving_waiting={} moving_waited={} parked_held={} evicted_parked={} evicted_traffic={} in_flight={}",
+        "ev=background_room script_cars={} reserve_used={} moving_waiting={} moving_waited={} parked_held={} evicted_parked={} evicted_traffic={} budget_free={} tightest={} pop6={} pop7={} in_flight={}",
         c.script_cars.map_or_else(|| "unread".to_owned(), |n| n.to_string()),
         c.reserve_used,
         c.waiting_now,
@@ -517,6 +561,10 @@ pub(crate) fn summary(c: &Counters) -> String {
         c.parked_held,
         c.evicted_parked,
         c.evicted_traffic,
+        opt(c.budget_free),
+        c.tightest.unwrap_or("none"),
+        opt(c.pop6),
+        opt(c.pop7),
         c.in_flight,
     )
 }
@@ -606,6 +654,45 @@ mod tests {
     }
 
     #[test]
+    fn switch_off_matches_legacy_fixed_80_table_exactly() {
+        // Table of (script_cars, moving_waiting, direct_cars_available, expected)
+        // matching main's fixed 80 / MOVING_RESERVE=20 / parked<60 rule.
+        let cases: [(Option<u32>, bool, bool, bool); 9] = [
+            (Some(0), false, true, true),
+            (Some(59), false, true, true),
+            (Some(60), false, true, false),
+            (Some(79), false, true, false),
+            (Some(80), false, true, false),
+            (Some(100), false, true, false),
+            (Some(10), true, true, false),
+            (None, false, true, false),
+            (None, false, false, true),
+        ];
+        assert_eq!(BACKGROUND_ROOM, 80);
+        assert_eq!(MOVING_RESERVE, 20);
+        for (sc, waiting, direct_ok, expected) in cases {
+            assert_eq!(
+                parked_may_ask(sc, waiting, direct_ok),
+                expected,
+                "case ({sc:?}, {waiting}, {direct_ok})"
+            );
+        }
+    }
+
+    #[test]
+    fn parked_may_ask_budget_respects_reserve_24_boundary_and_guards() {
+        assert_eq!(MOVING_RESERVE_BUDGET, 24);
+        // Boundary: 24 is held, 25 is allowed.
+        assert!(!parked_may_ask_budget(24, true, false, false, true));
+        assert!(parked_may_ask_budget(25, true, false, false, true));
+        // Any guard false holds parked copies even with high budget_free.
+        assert!(!parked_may_ask_budget(100, false, false, false, true));
+        assert!(!parked_may_ask_budget(100, true, true, false, true));
+        assert!(!parked_may_ask_budget(100, true, false, true, true));
+        assert!(!parked_may_ask_budget(100, true, false, false, false));
+    }
+
+    #[test]
     fn only_copies_of_ambient_cars_are_classed_and_only_while_active() {
         let p: HashSet<u32> = [1].into();
         let t: HashSet<u32> = [2].into();
@@ -664,10 +751,18 @@ mod tests {
             reserve_used: u64::MAX,
             script_cars: Some(u32::MAX),
             in_flight: u64::MAX,
+            budget_free: Some(u32::MAX),
+            tightest: Some("aadb8"),
+            pop6: Some(u32::MAX),
+            pop7: Some(u32::MAX),
         };
         let line = summary(&c);
-        assert!(line.len() < 400, "{line}");
+        assert!(line.len() < 400, "len={} {line}", line.len());
         assert!(line.chars().all(|ch| ch.is_ascii_alphanumeric() || "_=. -".contains(ch)), "{line}");
+        assert!(line.contains("budget_free="));
+        assert!(line.contains("tightest="));
+        assert!(line.contains("pop6="));
+        assert!(line.contains("pop7="));
         assert!(line.contains("in_flight="));
         assert!(summary(&Counters::default()).contains("script_cars=unread"));
 

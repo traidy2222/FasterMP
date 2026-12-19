@@ -585,7 +585,24 @@ const BACKGROUND_MAX_REQUESTS: usize = 3;
 /// background, and its parked cars took every 0.4 s slot first in the frame
 /// (13,171 refusals in 10 s): a friend saw none of the cars spawned beside
 /// him, his own included.
+/// Background submit spacing when `copybudget on` is active (design 3.2:
+/// 150-200 ms, 5-6 cars/s). Switch OFF keeps the legacy 400 ms / 600 ms / 1 s.
+const BUDGET_SUBMIT_SPACING: Duration = Duration::from_millis(175);
+
+#[cfg(test)]
 fn vehicle_spawn_ready(key: VehicleKey, background: bool, pending: usize, since_any: Option<Duration>, since_background: Option<Duration>, priority_waiting: bool) -> bool {
+    vehicle_spawn_ready_with(key, background, pending, since_any, since_background, priority_waiting, false)
+}
+
+fn vehicle_spawn_ready_with(
+    key: VehicleKey,
+    background: bool,
+    pending: usize,
+    since_any: Option<Duration>,
+    since_background: Option<Duration>,
+    priority_waiting: bool,
+    budget_active: bool,
+) -> bool {
     // One request in flight at a time, for every kind: the game makes one
     // asked-for car at a time. Of the spawned cars asked for while one or two
     // other copies were still pending, none was ever found (2026-12-11); the
@@ -605,12 +622,17 @@ fn vehicle_spawn_ready(key: VehicleKey, background: bool, pending: usize, since_
         (true, VehicleKey::Shared(_)) => BACKGROUND_MAX_REQUESTS - 1,
         (true, _) => BACKGROUND_MAX_REQUESTS,
     };
-    // Drive-by traffic has a shorter useful window than a parked car.
-    // Keep the global cooldown and all in-flight limits intact.
-    let room = if matches!(key, VehicleKey::Npc(_)) { Duration::from_millis(600) } else { Duration::from_secs(1) };
+    let (global_spacing, room) = if budget_active {
+        (BUDGET_SUBMIT_SPACING, BUDGET_SUBMIT_SPACING)
+    } else {
+        // Drive-by traffic has a shorter useful window than a parked car.
+        // Keep the global cooldown and all in-flight limits intact.
+        let room = if matches!(key, VehicleKey::Npc(_)) { Duration::from_millis(600) } else { Duration::from_secs(1) };
+        (Duration::from_millis(400), room)
+    };
     !priority_waiting
         && pending < cap
-        && since_any.is_none_or(|age| age >= Duration::from_millis(400))
+        && since_any.is_none_or(|age| age >= global_spacing)
         && (!background || since_background.is_none_or(|age| age >= room))
 }
 
@@ -698,6 +720,18 @@ fn background_vehicle_spawn_backpressure_keeps_room_for_player_cars() {
     assert!(vehicle_spawn_ready(player, false, 0, None, None, true));
     assert!(!vehicle_spawn_ready(parked, true, 0, ready, ready, true));
     assert!(!vehicle_spawn_ready(moving, true, 0, ready, ready, true));
+    // With copybudget on: background spacing is 175 ms (150-200 ms), still yields to priority.
+    assert!(!vehicle_spawn_ready_with(parked, true, 0, ready, Some(D::from_millis(174)), false, true));
+    assert!(vehicle_spawn_ready_with(parked, true, 0, ready, Some(D::from_millis(175)), false, true));
+    assert!(!vehicle_spawn_ready_with(parked, true, 0, Some(D::from_millis(174)), ready, false, true));
+    assert!(vehicle_spawn_ready_with(moving, true, 0, Some(D::from_millis(175)), Some(D::from_millis(175)), false, true));
+    assert!(!vehicle_spawn_ready_with(parked, true, 0, ready, ready, true, true));
+    assert!(!vehicle_spawn_ready_with(parked, true, 1, ready, ready, false, true));
+    // Direct path keeps 2 in flight for background and 3 for priority.
+    assert_eq!(direct_budget(1, false, true, false), 0);
+    assert_eq!(direct_budget(2, false, true, false), 1);
+    assert_eq!(direct_budget(2, false, true, true), 0);
+    assert_eq!(direct_budget(3, false, true, true), 1);
 }
 
 #[test]
@@ -824,7 +858,7 @@ pub(crate) fn vehicle_turn_open(key: VehicleKey, background: bool) -> bool {
     let pending = blocking_pending(&awaited(), crate::direct_car::available(), priority(key));
     let mut last = LAST_CAR.lock().unwrap_or_else(|e| e.into_inner());
     let waiting = last.2.is_some_and(|at| at.elapsed() < Duration::from_secs(1));
-    let open = vehicle_spawn_ready(key, background, pending, last.0.map(|at| at.elapsed()), last.1.map(|at| at.elapsed()), waiting);
+    let open = vehicle_spawn_ready_with(key, background, pending, last.0.map(|at| at.elapsed()), last.1.map(|at| at.elapsed()), waiting, crate::copy_budget::active());
     if !open && priority(key) { last.2 = Some(Instant::now()); }
     open
 }
@@ -836,7 +870,7 @@ pub(crate) fn vehicle_turn_why(key: VehicleKey, background: bool) -> &'static st
     if !crate::crashfix::admits_drawable(player_drawable(Some(key), background)) { return "drawable"; }
     if blocking_pending(&awaited(), crate::direct_car::available(), priority(key)) > 0 { return "in_flight"; }
     let last = LAST_CAR.lock().unwrap_or_else(|e| e.into_inner());
-    if vehicle_spawn_ready(key, background, 0, last.0.map(|at| at.elapsed()), last.1.map(|at| at.elapsed()), false) { "open" } else { "spacing" }
+    if vehicle_spawn_ready_with(key, background, 0, last.0.map(|at| at.elapsed()), last.1.map(|at| at.elapsed()), false, crate::copy_budget::active()) { "open" } else { "spacing" }
 }
 /// The gates counted since the last call, `gate_name=count` for each that
 /// held (the server's stats resource takes only `[A-Za-z0-9_=. -]`).
@@ -904,14 +938,25 @@ fn consumed_direct_answer_has_one_model_decision() {
     assert_eq!(direct_handoff(car, true, 77, |_| panic!("already managed")), DirectHandoff::Protected);
 }
 
-fn direct_answer(m: &Mod, key: VehicleKey, id: u32, model: u64, before: Option<Guid>, player: Option<Guid>) -> Option<Guid> {
+fn direct_answer(m: &Mod, key: VehicleKey, id: u32, model: u64, before: Option<Guid>, player: Option<Guid>, background: bool) -> Option<Guid> {
     let strict = !crate::story::free(m);
+    // PR #715 (ambient AI police dispatch copies) is not on this base branch.
+    // Keep police copies unconverted at raw_pop = 7 once merged.
+    let is_police = false;
+    let convert_bg = crate::copy_budget::should_convert_bg(
+        crate::copy_budget::active(),
+        crate::copy_budget::conversion_ok(),
+        true,
+        key,
+        background,
+        is_police,
+    );
     let handoff = |g| {
         let protected = Some(g) == before || Some(g) == player || is_puppet(g)
             || crate::objects::is_object(g) || crate::is_ours(g);
         direct_handoff(g, protected, model, |car| world::model_of(m, car))
     };
-    let answer = crate::direct_car::take(id, strict, |g| {
+    let answer = crate::direct_car::take(id, strict, convert_bg, m, |g| {
         crate::story::active(m) && !retired(g)
             && { let waits = awaited(); waits.iter().any(|w| w.key == key && w.model == model && w.direct == Some(id)) }
             && world::existence(m,g) == Some(true)
@@ -1413,6 +1458,8 @@ struct Puppet {
     look_preset: Option<u32>,
     dressed: crate::outfit::Dressed,
     vehicle: Slot,
+    /// Vanished-copy check cadence and cooldown for background NPC copies.
+    vehicle_vanish: crate::copy_budget::VanishState,
     /// On-foot movement smoothing state (`crate::walk`).
     walk: crate::walk::WalkState,
     health: i16,
@@ -1611,7 +1658,7 @@ impl Puppet {
     }
 
     fn new() -> Self {
-        Puppet { bullet_block: None, moves: Default::default(), move_refused_at: None, caught_since: None, fought_at: None, left_since: None, blow_at: None, felled: None, aim_kept: None, seat_deferred: false, player_spawn: Default::default(), npc_spawn: Default::default(), model_swap: model_swap::ModelSwapTracker::new(), pending_swap: None, ped: Slot::None, ped_missing_since: None, look: None, look_epoch: Default::default(), look_variants: Vec::new(), look_preset:None, dressed: Default::default(), vehicle: Slot::None, lights: Default::default(), walk: Default::default(), health: 0, weapon: 0, armed_at: None, phone: None, phone_at: None, phone_checked: None, phone_remade: 0, seated_check: None, copy_renewed: None, held_since: None, boat_freed: None, seat_fails: (None, 0), boat_born: None, road_born: None, road_woken: None, rotor_at: None, doors: 0, engine: None, doing: "new", wanted: None, asked: None, error: 0.0, ticks: 0, error_sum: 0.0, error_max: 0.0, snaps: 0, vehicle_tick: None, cabin_bias: (0.0, 0.0), cabin_track: None, cabin_probe: None, cabin_write_probe: None, cabin_travel: Default::default(), last_at: None, fresh_time: None, seat_miss: None, seat_said: None, prev_target_z: None, sunk_since: None, player_floor_attempt: None, player_hard_floor_since: None, last_rtt_ms: 0.0, still_since: None, freed_at: None, ambient_wake_at: None, ambient_burst: None, yields: 0, air: crate::takeoff::PuppetAirState::new(), jumps: 0, shot_at: None, shot_seen: None, shots: Vec::new(), died_at: None, ducked_at: None, riding: None, last_ride_seat: None, ride_status:"seat unverified", base: None, dead: false, hurt: 0, ped_since: None, held: 0, fights_stopped: 0, swung_at: None, swing_queued: None, local_frame: None, aim: None, fall: Default::default(), distant:true, action: None, firing: None, owner: None, swing_retried: 0, swing_dropped: 0, fight_cleared_at: None, swings: 0, hurt_by_vehicle: false, reaction_level: None, hit_visual: None, struck_at: None, melee_reaction: false, observed: false, eligible_fall: false, stale_knockdown: None, knockdown_repair_at: None, owner_walking_now: false, owner_grounded_now: false, handback: Handback::Idle, impact: None, impacts: 0, events_open: false, aiming: None, boarding: None, occupant_relation: None, friend_check: None, shake: (None, 0.0, 0.0, 0), clock: None, motion_lead: None, steering: None, yaw_track: None, far_since: None, glide: Glide::default(), held_on: None, window: Default::default(), carried_want: None, carried_done: None, carried_tries: 0, carried_at: None }
+        Puppet { bullet_block: None, moves: Default::default(), move_refused_at: None, caught_since: None, fought_at: None, left_since: None, blow_at: None, felled: None, aim_kept: None, seat_deferred: false, player_spawn: Default::default(), npc_spawn: Default::default(), model_swap: model_swap::ModelSwapTracker::new(), pending_swap: None, ped: Slot::None, ped_missing_since: None, look: None, look_epoch: Default::default(), look_variants: Vec::new(), look_preset:None, dressed: Default::default(), vehicle: Slot::None, vehicle_vanish: Default::default(), lights: Default::default(), walk: Default::default(), health: 0, weapon: 0, armed_at: None, phone: None, phone_at: None, phone_checked: None, phone_remade: 0, seated_check: None, copy_renewed: None, held_since: None, boat_freed: None, seat_fails: (None, 0), boat_born: None, road_born: None, road_woken: None, rotor_at: None, doors: 0, engine: None, doing: "new", wanted: None, asked: None, error: 0.0, ticks: 0, error_sum: 0.0, error_max: 0.0, snaps: 0, vehicle_tick: None, cabin_bias: (0.0, 0.0), cabin_track: None, cabin_probe: None, cabin_write_probe: None, cabin_travel: Default::default(), last_at: None, fresh_time: None, seat_miss: None, seat_said: None, prev_target_z: None, sunk_since: None, player_floor_attempt: None, player_hard_floor_since: None, last_rtt_ms: 0.0, still_since: None, freed_at: None, ambient_wake_at: None, ambient_burst: None, yields: 0, air: crate::takeoff::PuppetAirState::new(), jumps: 0, shot_at: None, shot_seen: None, shots: Vec::new(), died_at: None, ducked_at: None, riding: None, last_ride_seat: None, ride_status:"seat unverified", base: None, dead: false, hurt: 0, ped_since: None, held: 0, fights_stopped: 0, swung_at: None, swing_queued: None, local_frame: None, aim: None, fall: Default::default(), distant:true, action: None, firing: None, owner: None, swing_retried: 0, swing_dropped: 0, fight_cleared_at: None, swings: 0, hurt_by_vehicle: false, reaction_level: None, hit_visual: None, struck_at: None, melee_reaction: false, observed: false, eligible_fall: false, stale_knockdown: None, knockdown_repair_at: None, owner_walking_now: false, owner_grounded_now: false, handback: Handback::Idle, impact: None, impacts: 0, events_open: false, aiming: None, boarding: None, occupant_relation: None, friend_check: None, shake: (None, 0.0, 0.0, 0), clock: None, motion_lead: None, steering: None, yaw_track: None, far_since: None, glide: Glide::default(), held_on: None, window: Default::default(), carried_want: None, carried_done: None, carried_tries: 0, carried_at: None }
     }
 }
 
@@ -2407,6 +2454,7 @@ fn car_event(m: &Mod, car: Guid, phase: &str) {
 pub(crate) fn retire_car(m: &Mod, car: Guid) {
     if !crate::story::free(m) && !story_car(m,car) { return; }
     crate::far_cars::forget(m, car);
+    crate::copy_budget::forget_converted(car);
     crate::drive::release(m, car, false);
     crate::vehicle_lights::forget_vehicle(car);
     if retired(car) { return; }
@@ -4312,7 +4360,7 @@ fn drive_slot_with_player(m:&Mod,slot:&mut Slot,key:Option<VehicleKey>,model:u64
                     let mut last = LAST_CAR.lock().unwrap_or_else(|e| e.into_inner());
                     let now = Instant::now();
                     let waiting = last.2.is_some_and(|at| at.elapsed() < Duration::from_secs(1));
-                    if !vehicle_spawn_ready(key, background, pending, last.0.map(|at| at.elapsed()), last.1.map(|at| at.elapsed()), waiting) {
+                    if !vehicle_spawn_ready_with(key, background, pending, last.0.map(|at| at.elapsed()), last.1.map(|at| at.elapsed()), waiting, crate::copy_budget::active()) {
                         if priority(key) { last.2 = Some(now); }
                         gate(5);
                         return;
@@ -4406,7 +4454,7 @@ fn drive_slot_with_player(m:&Mod,slot:&mut Slot,key:Option<VehicleKey>,model:u64
                 if asked_model!=model {hold_vehicle(key,asked_model);*slot=Slot::None;key.diag(m,5);return}
                 let direct=awaited().iter().find(|w|w.key==key && w.model==asked_model).and_then(|w|w.direct);
                 if let Some(id) = direct {
-                    direct_answer(m, key, id, asked_model, before, player)
+                    direct_answer(m, key, id, asked_model, before, player, background)
                 } else if story_vehicle {
                     awaited().retain(|w| w.key != key || w.model != asked_model);
                     None
@@ -5143,7 +5191,67 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
             p.engine = None;
             p.lights.reset();
         }
-        drive_slot(m, &mut p.vehicle, Some(key), s.vehicle, target, s.heading, Some(ped), matches!(entity, EntityRef::Object(_)));
+        let is_npc_bg = matches!(entity, EntityRef::Object(_));
+        let now_npc = Instant::now();
+        if is_npc_bg && let Some(old) = p.vehicle.guid()
+            && (crate::copy_budget::active() || crate::copy_budget::is_converted(old))
+        {
+            let pos = game::coords(m, old);
+            p.vehicle_vanish.note_coords(pos);
+            let seed = match entity { EntityRef::Object(id) => id, _ => 0 };
+            if p.vehicle_vanish.check_due(seed, now_npc) && world::existence(m, old) == Some(false) {
+                let raw_pop = if crate::copy_budget::is_converted(old) {
+                    Some(6)
+                } else {
+                    crate::copy_budget::read_raw_pop(m, old)
+                };
+                let dist = game::player_ped(m)
+                    .and_then(|mp| game::coords(m, mp))
+                    .zip(p.vehicle_vanish.last_pos)
+                    .map(|(a, b)| a.distance(b));
+                crate::copy_budget::forget_converted(old);
+                crate::far_cars::forget(m, old);
+                crate::vehicle_lights::forget_vehicle(old);
+                p.lights.stop_horn_and_reset(m, old);
+                p.vehicle = Slot::None;
+                p.doors = 0;
+                p.engine = None;
+                p.lights.reset();
+                p.vehicle_vanish.record_vanish(now_npc);
+                crate::copy_budget::note_vanished(m, "npc", dist, raw_pop);
+                p.doing = "vehicle vanished (cooldown)";
+                return;
+            }
+        }
+        if is_npc_bg && matches!(p.vehicle, Slot::None) && p.vehicle_vanish.on_cooldown(now_npc) {
+            p.doing = "vehicle vanish cooldown";
+            return;
+        }
+        let prior_npc_veh = p.vehicle.guid();
+        let prior_npc_pop = prior_npc_veh.and_then(|g| crate::copy_budget::is_converted(g).then_some(6));
+        drive_slot(m, &mut p.vehicle, Some(key), s.vehicle, target, s.heading, Some(ped), is_npc_bg);
+        if is_npc_bg && let Some(old) = prior_npc_veh && matches!(p.vehicle, Slot::None)
+            && (crate::copy_budget::active() || prior_npc_pop.is_some())
+        {
+            let dist = game::player_ped(m)
+                .and_then(|mp| game::coords(m, mp))
+                .zip(p.vehicle_vanish.last_pos)
+                .map(|(a, b)| a.distance(b));
+            crate::copy_budget::forget_converted(old);
+            crate::far_cars::forget(m, old);
+            crate::vehicle_lights::forget_vehicle(old);
+            p.lights.stop_horn_and_reset(m, old);
+            p.doors = 0;
+            p.engine = None;
+            p.lights.reset();
+            p.vehicle_vanish.record_vanish(now_npc);
+            crate::copy_budget::note_vanished(m, "npc", dist, prior_npc_pop);
+            p.doing = "vehicle vanished (cooldown)";
+            return;
+        }
+        if prior_npc_veh.is_none() && p.vehicle.guid().is_some() {
+            p.vehicle_vanish.clear_after_recreate();
+        }
         let Some(veh) = p.vehicle.guid() else {
             p.doing = "vehicle spawning";
             return;

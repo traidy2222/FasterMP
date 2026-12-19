@@ -19,12 +19,15 @@
 //! Component/gate pool signatures intentionally omit the `mov r8d, hash` lookup
 //! site so startup pool-raise patches remain compatible.
 
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use larp_mod_api::Mod;
+use larp_mod_api::{Guid, Mod, Vector3};
 
 use crate::pool;
+use crate::puppets::VehicleKey;
 
 // Exact build identity (matches paint_factory.rs / car_count.rs for 1.0.2.1).
 const PE_TIMESTAMP: u32 = 0x6AF7_83D4;
@@ -47,6 +50,44 @@ const MAX_STATS_LEN: usize = 399;
 /// Circuit-breaker backoff schedule (10 s doubling up to 60 s).
 const BREAKER_INITIAL: Duration = Duration::from_secs(10);
 const BREAKER_MAX: Duration = Duration::from_secs(60);
+
+/// Stage 3 live switch thresholds (design 1.4, 2.3, 3.1, 3.2, 3.4).
+pub(crate) const BACKSTOP_HOLD: u32 = 80;
+pub(crate) const BACKSTOP_RESUME: u32 = 76;
+pub(crate) const UNREADABLE_LIVE_CAP: u32 = 80;
+pub(crate) const PROMOTE_POP7_LIMIT: u32 = 95;
+pub(crate) const VANISH_COOLDOWN_INITIAL: Duration = Duration::from_secs(5);
+pub(crate) const VANISH_COOLDOWN_MAX: Duration = Duration::from_secs(30);
+pub(crate) const VANISH_CHECK_ROUND: Duration = Duration::from_secs(1);
+pub(crate) const PROT_LOW_FREE_WARN: u32 = 32;
+const PROT_WARN_EVERY: Duration = Duration::from_secs(30);
+
+// Lifted from origin/probe/script-car-live:mods/sixm/src/car_count.rs (build 1.0.2.1).
+const SET_POP_TYPE: usize = 0x00CB_6F80;
+const VTABLE_SET_POP_TYPE_OFFSET: usize = 0x310;
+const SET_POP_TYPE_BYTES: [u8; 16] = [
+    0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x8B, 0x81, 0xE8, 0x00, 0x00, 0x00, 0x41, 0xB8, 0x12,
+];
+const SET_POP_TYPE_DEC_SIG: Sig = Sig::new(
+    0x00CB_6FB9,
+    &[0xF0, 0x43, 0xFF, 0x8C, 0x82, 0x64, 0x47, 0x00, 0x00],
+);
+const SET_POP_TYPE_INC_SIG: Sig = Sig::new(
+    0x00CB_6FFB,
+    &[0xF0, 0x41, 0xFF, 0x84, 0xB2, 0x64, 0x47, 0x00, 0x00],
+);
+const RESOLVE_SIG: Sig = Sig::new(
+    0x00D3_5050,
+    &[0x56, 0x48, 0x83, 0xEC, 0x20, 0xE8, 0x76, 0x22],
+);
+const ENTITY_TYPE_OFFSET: usize = 0x30;
+const ENTITY_TYPE_VEHICLE: u8 = 2;
+const ENTITY_POP_FLAGS_OFFSET: usize = 0xE8;
+const EXPECTED_RAW_POP: u32 = 7;
+const TARGET_RAW_POP: u32 = 6;
+
+#[repr(C, align(16))]
+struct GuidWords([u64; 2]);
 
 // Script-car counter and protected-list globals (verified build 1.0.2.1).
 const POP_COUNT_6: usize = 0x0A4A_CA4C;
@@ -763,8 +804,252 @@ fn prot_text(c: ScriptCarCounters) -> String {
     }
 }
 
-fn format_status(snap: &BudgetSnapshot, breaker_rem: Duration) -> String {
-    let mut lines = Vec::with_capacity(POOL_COUNT + 1);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Cmd {
+    On,
+    Off,
+    Status,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConvertRefusal {
+    NotRegistered,
+    NotOurs,
+    Signature,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct OpsCounters {
+    pub(crate) converted: u64,
+    pub(crate) refused_not_registered: u64,
+    pub(crate) refused_not_ours: u64,
+    pub(crate) refused_sig: u64,
+    pub(crate) refused_other: u64,
+    pub(crate) promoted: u64,
+    pub(crate) promote_refused: u64,
+    pub(crate) vanished: u64,
+    pub(crate) breaker_trips: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SummaryFields {
+    pub(crate) budget_free: Option<u32>,
+    pub(crate) tightest: Option<&'static str>,
+    pub(crate) pop6: Option<u32>,
+    pub(crate) pop7: Option<u32>,
+}
+
+/// Per-object vanished-copy tracking and respawn cooldown (design 2.3).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct VanishState {
+    pub(crate) vanish_count: u32,
+    pub(crate) vanish_until: Option<Instant>,
+    pub(crate) next_check: Option<Instant>,
+    pub(crate) coords_fails: u8,
+    pub(crate) last_pos: Option<Vector3>,
+}
+
+impl VanishState {
+    pub(crate) fn on_cooldown(&self, now: Instant) -> bool {
+        self.vanish_until.is_some_and(|u| now < u)
+    }
+
+    pub(crate) fn note_coords(&mut self, pos: Option<Vector3>) {
+        match pos {
+            Some(p) if p.x.is_finite() && p.y.is_finite() && p.z.is_finite() => {
+                self.last_pos = Some(p);
+                self.coords_fails = 0;
+            }
+            _ => {
+                self.coords_fails = self.coords_fails.saturating_add(1);
+            }
+        }
+    }
+
+    pub(crate) fn check_due(&mut self, key_seed: u32, now: Instant) -> bool {
+        if self.coords_fails >= 2 {
+            self.next_check = Some(now + VANISH_CHECK_ROUND);
+            return true;
+        }
+        match self.next_check {
+            None => {
+                // Stagger initial check across the first 1 s round so copies
+                // do not all call DOES_ENTITY_EXIST on the same frame.
+                self.next_check = Some(now + stagger_delay(key_seed));
+                false
+            }
+            Some(due) if now >= due => {
+                self.next_check = Some(now + VANISH_CHECK_ROUND);
+                true
+            }
+            Some(_) => false,
+        }
+    }
+
+    pub(crate) fn record_vanish(&mut self, now: Instant) -> Duration {
+        self.vanish_count = self.vanish_count.saturating_add(1);
+        let cd = vanish_cooldown(self.vanish_count);
+        self.vanish_until = Some(now + cd);
+        self.next_check = None;
+        self.coords_fails = 0;
+        cd
+    }
+
+    pub(crate) fn clear_after_recreate(&mut self) {
+        self.next_check = None;
+        self.coords_fails = 0;
+    }
+}
+
+/// Pure decision: which vehicle copies convert from `raw_pop = 7` to `6`.
+///
+/// - Converts only when the switch is on, conversion signatures/vtable are ok,
+///   the car came through `direct_car` (never fallback `world::request_vehicle`),
+///   `background` is true, and it is not a police dispatch copy (PR #715 hook).
+/// - Converts `VehicleKey::Shared(_)` (remote parked & driverless moving traffic)
+///   and `VehicleKey::Npc(_)` (remote NPC-driven traffic).
+/// - Never converts `VehicleKey::Player(_)` or `VehicleKey::Manual(_)`.
+pub(crate) fn should_convert_bg(
+    enabled: bool,
+    sig_ok: bool,
+    is_direct: bool,
+    key: VehicleKey,
+    background: bool,
+    is_police: bool,
+) -> bool {
+    if !enabled || !sig_ok || !is_direct || !background || is_police {
+        return false;
+    }
+    matches!(key, VehicleKey::Shared(_) | VehicleKey::Npc(_))
+}
+
+/// Pure registration guard (pr735-carcount-review.md Finding #1).
+pub(crate) fn registration_allows_convert(registered: bool, belongs_to_script: Option<bool>) -> Result<(), ConvertRefusal> {
+    if !registered {
+        return Err(ConvertRefusal::NotRegistered);
+    }
+    if belongs_to_script != Some(true) {
+        return Err(ConvertRefusal::NotOurs);
+    }
+    Ok(())
+}
+
+fn check_vtable_slot(slot_value: usize, base: usize) -> bool {
+    base.checked_add(SET_POP_TYPE) == Some(slot_value)
+}
+
+fn is_vtable_aligned(vtable: usize) -> bool {
+    vtable >= 0x10000 && vtable.is_multiple_of(size_of::<usize>())
+}
+
+fn extract_raw_pop(flags: u32) -> u32 {
+    (flags >> 18) & 0xF
+}
+
+fn can_set_raw_pop(entity_type: u8, flags: u32, expected: u32, target: u32) -> Result<(), &'static str> {
+    if !matches!(target, TARGET_RAW_POP | EXPECTED_RAW_POP) {
+        return Err("target raw_pop must be 6 or 7");
+    }
+    if expected == target {
+        return Err("expected and target raw_pop must differ");
+    }
+    if entity_type != ENTITY_TYPE_VEHICLE {
+        return Err("entity is not a vehicle (type != 2)");
+    }
+    let raw_pop = extract_raw_pop(flags);
+    if raw_pop != expected {
+        return Err(if raw_pop == target {
+            if target == TARGET_RAW_POP {
+                "already raw_pop 6"
+            } else {
+                "already raw_pop 7"
+            }
+        } else if expected == EXPECTED_RAW_POP {
+            "unexpected raw_pop (expected 7)"
+        } else {
+            "unexpected raw_pop (expected 6)"
+        });
+    }
+    Ok(())
+}
+
+/// Pure gate for promoting `6 -> 7`: requires `pop_counts[7]` readable and
+/// `pop7 + mgr_pending < 95` (keeping 5 slots for engine scripts).
+pub(crate) fn can_promote_pop7(pop7: Option<u32>, mgr_pending: Option<u32>) -> Result<(), &'static str> {
+    let pop7 = pop7.ok_or("pop_counts[7] unreadable")?;
+    let total = pop7.saturating_add(mgr_pending.unwrap_or(0));
+    if total >= PROMOTE_POP7_LIMIT {
+        return Err("pop_counts[7] too high to promote safely (>= 95)");
+    }
+    Ok(())
+}
+
+/// Pure `pop_counts[7]` backstop hysteresis (active even with switch ON):
+/// hold at `>= 80`, resume at `< 76`. Unreadable fails closed.
+pub(crate) fn next_backstop_state(prev_admitting: bool, script_cars: Option<u32>) -> bool {
+    match script_cars {
+        Some(n) if n >= BACKSTOP_HOLD => false,
+        Some(n) if n < BACKSTOP_RESUME => true,
+        Some(_) => prev_admitting,
+        None => false,
+    }
+}
+
+/// Pure admission decision for background copies while switch is ON.
+pub(crate) fn background_may_admit(
+    snap: Option<&BudgetSnapshot>,
+    backstop_admitting: bool,
+    breaker_paused: bool,
+    live_bg_copies: u32,
+) -> bool {
+    if breaker_paused || !backstop_admitting {
+        return false;
+    }
+    let Some(s) = snap else {
+        return false;
+    };
+    if s.degraded && live_bg_copies >= UNREADABLE_LIVE_CAP {
+        return false;
+    }
+    s.admitting && s.budget_free > 0
+}
+
+/// Pure trigger for `objects::make_room` (player-car eviction).
+/// Always returns `false` when the switch is off (preserving exact `main` behaviour).
+pub(crate) fn players_short_with(active: bool, snap: Option<&BudgetSnapshot>) -> bool {
+    if !active {
+        return false;
+    }
+    match snap {
+        Some(s) => !s.admitting || s.degraded || s.budget_free == 0,
+        None => false,
+    }
+}
+
+/// Per-object respawn cooldown after a background copy vanishes:
+/// 5 s on first vanish, doubling (10 s, 20 s) up to 30 s cap.
+pub(crate) fn vanish_cooldown(repeat_count: u32) -> Duration {
+    let shift = repeat_count.saturating_sub(1).min(3);
+    VANISH_COOLDOWN_INITIAL
+        .saturating_mul(1u32 << shift)
+        .min(VANISH_COOLDOWN_MAX)
+}
+
+/// Deterministic stagger phase across `[0, 1000)` ms for existence checks.
+pub(crate) fn stagger_delay(seed: u32) -> Duration {
+    Duration::from_millis((u64::from(seed).wrapping_mul(73)) % 1000)
+}
+
+/// Positive drift when protected list count exceeds tracked `pop6 + pop7`.
+pub(crate) fn prot_drift(c: ScriptCarCounters) -> Option<i64> {
+    let prot = i64::from(c.prot_used?);
+    let tracked = i64::from(c.pop6?) + i64::from(c.pop7?);
+    (prot > tracked).then_some(prot - tracked)
+}
+
+fn format_status(snap: &BudgetSnapshot, breaker_rem: Duration, enabled: bool, conv_err: Option<&str>, ops: &OpsCounters) -> String {
+    let mut lines = Vec::with_capacity(POOL_COUNT + 2);
     let tight = snap.tightest.unwrap_or("none");
     let breaker = if breaker_rem.is_zero() {
         "open".to_owned()
@@ -772,8 +1057,13 @@ fn format_status(snap: &BudgetSnapshot, breaker_rem: Duration) -> String {
         format!("paused({:.1}s)", breaker_rem.as_secs_f32())
     };
     let held = snap.holding.unwrap_or("none");
+    let switch = if enabled { "on" } else { "off" };
+    let conv = match conv_err {
+        Some(reason) => format!("disabled({reason})"),
+        None => "ok".to_owned(),
+    };
     lines.push(format!(
-        "copybudget: budget_free={} tightest={tight} admit={} held={held} degraded={} pop7={} pop6={} mgr_pending={} in_flight={} prot={} breaker={breaker}",
+        "copybudget: switch={switch} conv={conv} budget_free={} tightest={tight} admit={} held={held} degraded={} pop7={} pop6={} mgr_pending={} in_flight={} prot={} breaker={breaker}",
         snap.budget_free,
         u8::from(snap.admitting),
         u8::from(snap.degraded),
@@ -782,6 +1072,18 @@ fn format_status(snap: &BudgetSnapshot, breaker_rem: Duration) -> String {
         opt_u32(snap.counters.mgr_pending),
         snap.in_flight,
         prot_text(snap.counters),
+    ));
+    lines.push(format!(
+        "  ops: conv={} ref_reg={} ref_ours={} ref_sig={} ref_other={} promo={} promo_ref={} vanish={} breaker_trips={}",
+        ops.converted,
+        ops.refused_not_registered,
+        ops.refused_not_ours,
+        ops.refused_sig,
+        ops.refused_other,
+        ops.promoted,
+        ops.promote_refused,
+        ops.vanished,
+        ops.breaker_trips,
     ));
     for (def, ev) in BUDGET_POOLS.iter().zip(snap.pools.iter()) {
         let floor_text = if def.enforced {
@@ -863,10 +1165,43 @@ fn format_stats_lines(snap: &BudgetSnapshot) -> Vec<String> {
     vec![line1, line2]
 }
 
-fn parse_command<'a>(args: &[&'a str]) -> Result<&'a str, &'static str> {
+fn format_ops_stats(ops: &OpsCounters) -> String {
+    format!(
+        "ev=copy_budget_ops conv={} ref_reg={} ref_ours={} ref_sig={} ref_other={} promo={} promo_ref={} vanish={} breaker={}",
+        ops.converted,
+        ops.refused_not_registered,
+        ops.refused_not_ours,
+        ops.refused_sig,
+        ops.refused_other,
+        ops.promoted,
+        ops.promote_refused,
+        ops.vanished,
+        ops.breaker_trips,
+    )
+}
+
+fn format_vanished(kind: &str, dist: Option<f32>, raw_pop: Option<u32>) -> String {
+    let dist_s = dist
+        .filter(|d| d.is_finite())
+        .map_or_else(|| "na".to_owned(), |d| format!("{d:.1}"));
+    let pop_s = raw_pop.map_or_else(|| "na".to_owned(), |p| p.to_string());
+    format!("ev=copy_vanished kind={kind} dist={dist_s} raw_pop={pop_s}")
+}
+
+fn format_breaker_trip(reason: &str, pause: Duration, trips: u64, tightest: Option<&str>) -> String {
+    format!(
+        "ev=copy_budget_breaker reason={reason} pause_s={} trips={trips} tightest={}",
+        pause.as_secs(),
+        tightest.unwrap_or("none"),
+    )
+}
+
+fn parse_command(args: &[&str]) -> Result<Cmd, &'static str> {
     match args {
-        ["status"] => Ok("status"),
-        _ => Err("usage: copybudget status"),
+        ["on"] => Ok(Cmd::On),
+        ["off"] => Ok(Cmd::Off),
+        ["status"] => Ok(Cmd::Status),
+        _ => Err("usage: copybudget on|off|status"),
     }
 }
 
@@ -879,6 +1214,7 @@ struct Verified {
     mgr_ok: bool,
     pop6_ok: bool,
     prot_ok: bool,
+    convert_ok: bool,
 }
 
 fn supported_build(base: usize) -> bool {
@@ -927,6 +1263,11 @@ fn verified() -> Option<&'static Verified> {
                 mgr_ok: sig_ok(base, LIMIT_CHECK_MGR_SIG),
                 pop6_ok: sig_ok(base, SET_POP_TYPE_LEA_SIG),
                 prot_ok: sig_ok(base, PROT_LIST_INIT_SIG) && sig_ok(base, PROT_LIST_LEA_SIG),
+                convert_ok: pool::matches_code(SET_POP_TYPE, &SET_POP_TYPE_BYTES)
+                    && sig_ok(base, SET_POP_TYPE_LEA_SIG)
+                    && sig_ok(base, SET_POP_TYPE_DEC_SIG)
+                    && sig_ok(base, SET_POP_TYPE_INC_SIG)
+                    && sig_ok(base, RESOLVE_SIG),
             })
         })
         .as_ref()
@@ -1006,9 +1347,29 @@ fn read_counters_live(v: &Verified) -> ScriptCarCounters {
 struct RuntimeState {
     caches: [SampleCache; POOL_COUNT],
     states: [PoolState; POOL_COUNT],
+    backstop_admitting: bool,
     last_sample: Option<Instant>,
     last_stats: Option<Instant>,
+    last_ops_logged: OpsCounters,
+    last_prot_warn: Option<Instant>,
+    last_promote_warn: Option<Instant>,
     last_snapshot: Option<BudgetSnapshot>,
+    ops: OpsCounters,
+    converted: Option<HashSet<Guid>>,
+}
+
+impl OpsCounters {
+    const ZERO: Self = Self {
+        converted: 0,
+        refused_not_registered: 0,
+        refused_not_ours: 0,
+        refused_sig: 0,
+        refused_other: 0,
+        promoted: 0,
+        promote_refused: 0,
+        vanished: 0,
+        breaker_trips: 0,
+    };
 }
 
 impl RuntimeState {
@@ -1024,46 +1385,399 @@ impl RuntimeState {
         Self {
             caches: [SampleCache::new(); POOL_COUNT],
             states,
+            backstop_admitting: true,
             last_sample: None,
             last_stats: None,
+            last_ops_logged: OpsCounters::ZERO,
+            last_prot_warn: None,
+            last_promote_warn: None,
             last_snapshot: None,
+            ops: OpsCounters::ZERO,
+            converted: None,
         }
     }
 }
 
+/// Live switch (`copybudget on|off`), DEFAULT OFF.
+/// Independent of `raise-car-pools.txt`.
+static ENABLED: AtomicBool = AtomicBool::new(false);
+/// Permanently disables conversion for this session if a signature or vtable check fails.
+static CONVERSION_DISABLED: AtomicBool = AtomicBool::new(false);
+static DISABLE_REASON: OnceLock<String> = OnceLock::new();
+
 static STATE: Mutex<RuntimeState> = Mutex::new(RuntimeState::new());
 static BREAKER: Mutex<CircuitBreaker> = Mutex::new(CircuitBreaker::new());
 
-/// Feeds a creation timeout or refusal into the circuit breaker.
-/// Exposed for future stages; not wired to block anything in Stage 2.
-#[allow(dead_code)]
-pub(crate) fn note_creation_failure() -> Duration {
-    let mut b = BREAKER.lock().unwrap_or_else(|e| e.into_inner());
-    b.record_failure(Instant::now())
+/// True iff the live switch is ON and conversion has not been disabled by a
+/// signature/vtable failure. Always `false` by default.
+pub(crate) fn active() -> bool {
+    ENABLED.load(Ordering::Relaxed) && !CONVERSION_DISABLED.load(Ordering::Relaxed)
+}
+
+pub(crate) fn conversion_ok() -> bool {
+    !CONVERSION_DISABLED.load(Ordering::Relaxed) && verified().is_some_and(|v| v.convert_ok)
+}
+
+fn disable_conversion(m: &Mod, reason: String) {
+    if !CONVERSION_DISABLED.swap(true, Ordering::Relaxed) {
+        let _ = DISABLE_REASON.set(reason.clone());
+        m.log(&format!(
+            "copybudget: conversion disabled ({reason}); falling back to fixed 80 rule"
+        ));
+    }
+}
+
+pub(crate) fn forget_session() {
+    let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    st.converted = None;
+    st.backstop_admitting = true;
+}
+
+pub(crate) fn is_converted(g: Guid) -> bool {
+    let st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    st.converted.as_ref().is_some_and(|s| s.contains(&g))
+}
+
+pub(crate) fn forget_converted(g: Guid) {
+    let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(s) = st.converted.as_mut() {
+        s.remove(&g);
+    }
+}
+
+pub(crate) fn note_convert_refused(reason: ConvertRefusal) {
+    let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    match reason {
+        ConvertRefusal::NotRegistered => st.ops.refused_not_registered += 1,
+        ConvertRefusal::NotOurs => st.ops.refused_not_ours += 1,
+        ConvertRefusal::Signature => st.ops.refused_sig += 1,
+        ConvertRefusal::Other => st.ops.refused_other += 1,
+    }
+}
+
+/// Logs and counts a vanished background copy (`ev=copy_vanished`).
+pub(crate) fn note_vanished(m: &Mod, kind: &str, dist: Option<f32>, raw_pop: Option<u32>) {
+    {
+        let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        st.ops.vanished += 1;
+    }
+    let line = format_vanished(kind, dist, raw_pop);
+    m.log(&line);
+    crate::stats::event(line);
+}
+
+/// Feeds a creation timeout, refusal, or registration failure into the circuit
+/// breaker and records the trip when `copybudget` is active.
+pub(crate) fn note_creation_failure(reason: &str) -> Duration {
+    let now = Instant::now();
+    let pause = {
+        let mut b = BREAKER.lock().unwrap_or_else(|e| e.into_inner());
+        b.record_failure(now)
+    };
+    let (trips, tightest) = {
+        let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        st.ops.breaker_trips += 1;
+        (
+            st.ops.breaker_trips,
+            st.last_snapshot.as_ref().and_then(|s| s.tightest),
+        )
+    };
+    crate::stats::event(format_breaker_trip(reason, pause, trips, tightest));
+    pause
 }
 
 /// Feeds a successful creation into the circuit breaker.
-/// Exposed for future stages; not wired to block anything in Stage 2.
-#[allow(dead_code)]
 pub(crate) fn note_creation_success() {
     let mut b = BREAKER.lock().unwrap_or_else(|e| e.into_inner());
     b.record_success(Instant::now());
 }
 
-/// Returns how long the circuit breaker remains paused (zero when open).
-/// Exposed for future stages; not wired to block anything in Stage 2.
-#[allow(dead_code)]
-pub(crate) fn breaker_remaining() -> Duration {
+/// Returns whether the circuit breaker is currently pausing background creation.
+pub(crate) fn breaker_paused() -> bool {
     let b = BREAKER.lock().unwrap_or_else(|e| e.into_inner());
-    b.remaining(Instant::now())
+    b.is_paused(Instant::now())
+}
+
+/// Returns whether background copies may be admitted right now under the live
+/// pool budget, `pop_counts[7]` backstop (80/76), and circuit breaker.
+pub(crate) fn room_for_background() -> bool {
+    let breaker = breaker_paused();
+    let st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let live_bg = st
+        .last_snapshot
+        .as_ref()
+        .and_then(|s| Some(s.counters.pop6?.saturating_add(s.counters.pop7?)))
+        .unwrap_or_else(|| st.converted.as_ref().map_or(0, |s| s.len() as u32));
+    background_may_admit(
+        st.last_snapshot.as_ref(),
+        st.backstop_admitting,
+        breaker,
+        live_bg,
+    )
+}
+
+/// Current snapshot for `background_room::parked_room_open()`.
+/// `(budget_free, admitting, breaker_paused, backstop_admitting)`.
+pub(crate) fn parked_budget_inputs() -> Option<(u32, bool, bool, bool)> {
+    let breaker = breaker_paused();
+    let st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let snap = st.last_snapshot.as_ref()?;
+    Some((
+        snap.budget_free,
+        snap.admitting,
+        breaker,
+        st.backstop_admitting,
+    ))
+}
+
+/// True when the switch is on and a pool floor blocks even a player's car.
+pub(crate) fn players_short() -> bool {
+    if !active() {
+        return false;
+    }
+    let st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    players_short_with(true, st.last_snapshot.as_ref())
+}
+
+/// Cached fields for `ev=background_room` (zero extra memory reads).
+pub(crate) fn last_summary_fields() -> SummaryFields {
+    let st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    match st.last_snapshot.as_ref() {
+        Some(s) => SummaryFields {
+            budget_free: Some(s.budget_free),
+            tightest: s.tightest,
+            pop6: s.counters.pop6,
+            pop7: s.counters.pop7,
+        },
+        None => SummaryFields::default(),
+    }
+}
+
+/// Reads an entity's raw population type (`(entity+0xE8 >> 18) & 0xF`).
+/// Game thread only, guarded by build + `RESOLVE` signature.
+pub(crate) fn read_raw_pop(m: &Mod, guid: Guid) -> Option<u32> {
+    if !guid.is_some() {
+        return None;
+    }
+    let v = verified()?;
+    if !v.convert_ok {
+        return None;
+    }
+    if crate::world::existence(m, guid) != Some(true) {
+        return None;
+    }
+    let words = GuidWords([guid.low, guid.high]);
+    pool::with_native_lock(|base| {
+        if base != v.base {
+            return None;
+        }
+        // SAFETY: build PE header and RESOLVE bytes verified above; game thread
+        // under native lock; readability checked before dereferencing.
+        unsafe {
+            let resolve: extern "system" fn(*const GuidWords) -> usize =
+                std::mem::transmute(base + RESOLVE_SIG.rva);
+            let veh = resolve(&words);
+            if veh < 0x10000
+                || !veh.is_multiple_of(4)
+                || !pool::readable(veh + ENTITY_POP_FLAGS_OFFSET, 4)
+            {
+                return None;
+            }
+            Some(extract_raw_pop(
+                ((veh + ENTITY_POP_FLAGS_OFFSET) as *const u32).read(),
+            ))
+        }
+    })
+    .flatten()
+}
+
+/// Changes a verified live vehicle's `raw_pop` between `expected` and `target`
+/// (`6` or `7` only). Returns `Err((reason, is_sig_or_vtable_mismatch))`.
+fn set_raw_pop(
+    m: &Mod,
+    guid: Guid,
+    expected: u32,
+    target: u32,
+) -> Result<(u32, u32), (String, bool)> {
+    if !matches!(target, TARGET_RAW_POP | EXPECTED_RAW_POP) || expected == target {
+        return Err(("only 7->6 and 6->7 transitions are allowed".into(), false));
+    }
+    if !guid.is_some() {
+        return Err(("invalid guid".into(), false));
+    }
+    let Some(v) = verified() else {
+        return Err(("game build or title image not matched".into(), true));
+    };
+    if !v.convert_ok {
+        return Err(("SetPopType/RESOLVE signature mismatch".into(), true));
+    }
+    if !pool::matches_code(SET_POP_TYPE, &SET_POP_TYPE_BYTES) {
+        return Err(("SetPopType bytes changed".into(), true));
+    }
+    match crate::world::existence(m, guid) {
+        Some(true) => {}
+        Some(false) => return Err(("vehicle does not exist".into(), false)),
+        None => return Err(("vehicle existence unreadable".into(), false)),
+    }
+    let words = GuidWords([guid.low, guid.high]);
+    let out = pool::with_native_lock(|locked_base| -> Result<(u32, u32), (String, bool)> {
+        if locked_base != v.base {
+            return Err(("title base mismatch".into(), true));
+        }
+        // SAFETY: build PE header, RESOLVE bytes, and SET_POP_TYPE bytes were
+        // verified above; runs on the game thread under the native lock; every
+        // field and vtable slot is checked readable and aligned before reading.
+        unsafe {
+            let resolve: extern "system" fn(*const GuidWords) -> usize =
+                std::mem::transmute(locked_base + RESOLVE_SIG.rva);
+            let veh = resolve(&words);
+            if veh < 0x10000
+                || !veh.is_multiple_of(size_of::<usize>())
+                || !pool::readable(veh, ENTITY_POP_FLAGS_OFFSET + 4)
+            {
+                return Err(("resolved vehicle pointer invalid or unreadable".into(), false));
+            }
+            let entity_type = ((veh + ENTITY_TYPE_OFFSET) as *const u8).read();
+            let flags = ((veh + ENTITY_POP_FLAGS_OFFSET) as *const u32).read();
+            can_set_raw_pop(entity_type, flags, expected, target)
+                .map_err(|e| (e.to_string(), false))?;
+            let vtable = (veh as *const usize).read();
+            let slot_addr = vtable
+                .checked_add(VTABLE_SET_POP_TYPE_OFFSET)
+                .ok_or_else(|| ("vtable offset overflow".to_string(), true))?;
+            if !is_vtable_aligned(vtable) || !pool::readable(slot_addr, size_of::<usize>()) {
+                return Err(("vtable slot invalid, unaligned, or unreadable".into(), true));
+            }
+            let slot = (slot_addr as *const usize).read();
+            if !check_vtable_slot(slot, locked_base) {
+                return Err((
+                    format!(
+                        "vtable+0x310 mismatch (got 0x{slot:x}, expected 0x{:x})",
+                        locked_base + SET_POP_TYPE
+                    ),
+                    true,
+                ));
+            }
+            let before = extract_raw_pop(flags);
+            let set_pop: extern "system" fn(usize, u32) = std::mem::transmute(slot);
+            set_pop(veh, target);
+            let after = extract_raw_pop(((veh + ENTITY_POP_FLAGS_OFFSET) as *const u32).read());
+            Ok((before, after))
+        }
+    });
+    out.ok_or_else(|| ("could not acquire native lock".to_string(), false))?
+}
+
+/// Converts a newly registered background vehicle from `raw_pop = 7` to `6`.
+/// Caller MUST have already verified `register(car) == true` and
+/// `DOES_ENTITY_BELONG_TO_THIS_SCRIPT(guid, false) == Some(true)`.
+/// If a signature or vtable check fails, disables conversion for this session
+/// and falls back to the fixed 80 rule.
+pub(crate) fn convert_to_pop6(m: &Mod, guid: Guid) -> bool {
+    if !active() {
+        return false;
+    }
+    match set_raw_pop(m, guid, EXPECTED_RAW_POP, TARGET_RAW_POP) {
+        Ok((_, TARGET_RAW_POP)) => {
+            let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            st.ops.converted += 1;
+            st.converted.get_or_insert_with(HashSet::new).insert(guid);
+            true
+        }
+        Ok((before, after)) => {
+            note_convert_refused(ConvertRefusal::Other);
+            m.log(&format!(
+                "copybudget: convert {guid} unexpected transition {before}->{after}"
+            ));
+            false
+        }
+        Err((reason, is_sig)) => {
+            if is_sig {
+                note_convert_refused(ConvertRefusal::Signature);
+                disable_conversion(m, reason);
+            } else {
+                note_convert_refused(ConvertRefusal::Other);
+                m.log(&format!("copybudget: convert {guid} refused: {reason}"));
+            }
+            false
+        }
+    }
+}
+
+/// Promotes a previously converted copy back from `raw_pop = 6` to `7` when
+/// the local player takes it (`ClientMsg::Take`). Gated on counted script
+/// cars being strictly below [`PROMOTE_POP7_LIMIT`] (95).
+/// Never auto-demotes back to 6 when the player leaves it.
+pub(crate) fn promote_to_pop7(m: &Mod, guid: Guid) -> bool {
+    if !is_converted(guid) {
+        return false;
+    }
+    let Some(v) = verified() else {
+        return false;
+    };
+    let counters = read_counters_live(v);
+    if let Err(reason) = can_promote_pop7(counters.pop7, counters.mgr_pending) {
+        let now = Instant::now();
+        let should_log = {
+            let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            st.ops.promote_refused += 1;
+            let due = st
+                .last_promote_warn
+                .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(5));
+            if due {
+                st.last_promote_warn = Some(now);
+            }
+            due
+        };
+        if should_log {
+            m.log(&format!("copybudget: promote {guid} refused: {reason}"));
+        }
+        return false;
+    }
+    match set_raw_pop(m, guid, TARGET_RAW_POP, EXPECTED_RAW_POP) {
+        Ok((_, EXPECTED_RAW_POP)) => {
+            let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            st.ops.promoted += 1;
+            if let Some(s) = st.converted.as_mut() {
+                s.remove(&guid);
+            }
+            drop(st);
+            m.log(&format!("copybudget: promoted {guid} raw_pop 6->7"));
+            true
+        }
+        Ok((before, after)) => {
+            let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            st.ops.promote_refused += 1;
+            drop(st);
+            m.log(&format!(
+                "copybudget: promote {guid} unexpected transition {before}->{after}"
+            ));
+            false
+        }
+        Err((reason, is_sig)) if reason == "already raw_pop 7" => {
+            forget_converted(guid);
+            let _ = is_sig;
+            true
+        }
+        Err((reason, is_sig)) => {
+            if is_sig {
+                disable_conversion(m, reason.clone());
+            }
+            let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            st.ops.promote_refused += 1;
+            drop(st);
+            m.log(&format!("copybudget: promote {guid} failed: {reason}"));
+            false
+        }
+    }
 }
 
 /// Samples all pools if at least `SAMPLE_INTERVAL` has elapsed and returns the
 /// latest snapshot, or `None` on an unknown/unmapped game build.
 ///
-/// `in_flight` is supplied by the caller so the pure evaluator never reaches
-/// into `direct_car.rs`.
-pub(crate) fn sample(in_flight: u32, force: bool) -> Option<BudgetSnapshot> {
+/// `direct_in_flight` is supplied by the caller (`direct_car::in_flight_count()`)
+/// so the pure evaluator never reaches into `direct_car.rs`.
+pub(crate) fn sample(direct_in_flight: u32, force: bool) -> Option<BudgetSnapshot> {
     let v = verified()?;
     let now = Instant::now();
     {
@@ -1084,60 +1798,142 @@ pub(crate) fn sample(in_flight: u32, force: bool) -> Option<BudgetSnapshot> {
         }
     }
     let counters = read_counters_live(v);
+    let total_in_flight = direct_in_flight.saturating_add(counters.mgr_pending.unwrap_or(0));
+    let script_cars = counters
+        .pop7
+        .map(|p| p.saturating_add(counters.mgr_pending.unwrap_or(0)));
 
     let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let mut readings = [PoolReading::Unreadable; POOL_COUNT];
     for (i, r) in raw.into_iter().enumerate() {
         readings[i] = st.caches[i].update(r, now);
     }
-    let snap = evaluate_budget(&readings, &st.states, in_flight, counters);
+    let snap = evaluate_budget(&readings, &st.states, total_in_flight, counters);
     for (i, ev) in snap.pools.iter().enumerate() {
         st.states[i] = ev.state;
     }
+    st.backstop_admitting = next_backstop_state(st.backstop_admitting, script_cars);
     st.last_sample = Some(now);
     st.last_snapshot = Some(snap.clone());
     Some(snap)
 }
 
-/// Passive tick: samples at most every 100 ms and logs `ev=copy_budget` every 15 s.
+/// Passive tick: samples at most every 100 ms, checks protected-list drift,
+/// and logs `ev=copy_budget` (and `ev=copy_budget_ops` when active/nonzero) every 15 s.
 pub(crate) fn tick(m: &Mod) {
-    let Some(snap) = sample(0, false) else {
+    let direct_in_flight = crate::direct_car::in_flight_count();
+    let Some(snap) = sample(direct_in_flight, false) else {
         return;
     };
     let now = Instant::now();
-    let due = {
+    let (due_stats, ops_line, prot_warn) = {
         let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
         let due = st
             .last_stats
             .is_none_or(|t| now.saturating_duration_since(t) >= STATS_EVERY);
+        let mut ops_line = None;
         if due {
             st.last_stats = Some(now);
+            if active() || (st.ops != OpsCounters::ZERO && st.ops != st.last_ops_logged) {
+                st.last_ops_logged = st.ops;
+                ops_line = Some(format_ops_stats(&st.ops));
+            }
         }
-        due
+        let mut prot_warn = None;
+        let warn_due = st
+            .last_prot_warn
+            .is_none_or(|t| now.saturating_duration_since(t) >= PROT_WARN_EVERY);
+        if warn_due && (active() || has_converted_in(&st)) {
+            if let Some(drift) = prot_drift(snap.counters) {
+                st.last_prot_warn = Some(now);
+                prot_warn = Some(format!(
+                    "copybudget: warning prot list drift +{drift} (prot={} pop6={} pop7={})",
+                    prot_text(snap.counters),
+                    opt_u32(snap.counters.pop6),
+                    opt_u32(snap.counters.pop7),
+                ));
+            } else if let (Some(used), Some(cap)) = (snap.counters.prot_used, snap.counters.prot_cap)
+                && cap.saturating_sub(used) < PROT_LOW_FREE_WARN
+            {
+                st.last_prot_warn = Some(now);
+                prot_warn = Some(format!(
+                    "copybudget: warning prot list low ({used}/{cap}, free {})",
+                    cap.saturating_sub(used)
+                ));
+            }
+        }
+        (due, ops_line, prot_warn)
     };
-    if due {
+    if let Some(w) = prot_warn {
+        m.log(&w);
+    }
+    if due_stats {
         for line in format_stats_lines(&snap) {
+            m.log(&line);
+            crate::stats::event(line);
+        }
+        if let Some(line) = ops_line {
             m.log(&line);
             crate::stats::event(line);
         }
     }
 }
 
-/// Console command handler for `copybudget status`.
+fn has_converted_in(st: &RuntimeState) -> bool {
+    st.converted.as_ref().is_some_and(|s| !s.is_empty())
+}
+
+/// Console command handler for `copybudget on|off|status`.
 pub(crate) fn command(m: &Mod, args: &[&str]) -> Result<String, String> {
-    let _sub = parse_command(args).map_err(str::to_owned)?;
-    let Some(snap) = sample(0, true) else {
-        return Ok("copybudget: unavailable (game build or title image not matched)".to_owned());
-    };
-    let rem = BREAKER
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remaining(Instant::now());
-    let text = format_status(&snap, rem);
-    for line in text.lines() {
-        m.log(line);
+    let sub = parse_command(args).map_err(str::to_owned)?;
+    match sub {
+        Cmd::On => {
+            let Some(v) = verified() else {
+                return Err("copybudget: cannot enable (game build or title image not matched)".to_owned());
+            };
+            if CONVERSION_DISABLED.load(Ordering::Relaxed) {
+                let reason = DISABLE_REASON.get().map_or("signature/vtable failure", String::as_str);
+                return Err(format!("copybudget: conversion disabled for this session ({reason}); staying on fixed 80 rule"));
+            }
+            if !v.convert_ok {
+                return Err("copybudget: cannot enable (SetPopType/RESOLVE signature mismatch)".to_owned());
+            }
+            ENABLED.store(true, Ordering::Relaxed);
+            let _ = sample(crate::direct_car::in_flight_count(), true);
+            let msg = "copybudget: on (converting background direct_car copies to raw_pop=6; fixed 80 backstop remains active)".to_owned();
+            m.log(&msg);
+            Ok(msg)
+        }
+        Cmd::Off => {
+            ENABLED.store(false, Ordering::Relaxed);
+            let msg = "copybudget: off (new copies stay raw_pop=7 under fixed 80 rule; existing type-6 copies delete normally)".to_owned();
+            m.log(&msg);
+            Ok(msg)
+        }
+        Cmd::Status => {
+            let direct_in_flight = crate::direct_car::in_flight_count();
+            let Some(snap) = sample(direct_in_flight, true) else {
+                return Ok("copybudget: unavailable (game build or title image not matched)".to_owned());
+            };
+            let rem = BREAKER
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remaining(Instant::now());
+            let ops = STATE.lock().unwrap_or_else(|e| e.into_inner()).ops;
+            let conv_err = if CONVERSION_DISABLED.load(Ordering::Relaxed) {
+                Some(DISABLE_REASON.get().map_or("signature/vtable failure", String::as_str))
+            } else if verified().is_some_and(|v| !v.convert_ok) {
+                Some("SetPopType/RESOLVE signature mismatch")
+            } else {
+                None
+            };
+            let text = format_status(&snap, rem, ENABLED.load(Ordering::Relaxed), conv_err, &ops);
+            for line in text.lines() {
+                m.log(line);
+            }
+            Ok(text)
+        }
     }
-    Ok(text)
 }
 
 #[cfg(test)]
@@ -1482,17 +2278,204 @@ mod tests {
             prot_cap: Some(500),
         };
         let snap = evaluate_budget(&readings, &all_admitting_states(), 0, counters);
-        let out = format_status(&snap, Duration::from_secs(10));
+        let out = format_status(&snap, Duration::from_secs(10), false, None, &OpsCounters::ZERO);
         let lines: Vec<&str> = out.lines().collect();
-        assert_eq!(lines.len(), POOL_COUNT + 1);
+        assert_eq!(lines.len(), POOL_COUNT + 2);
+        assert!(lines[0].contains("switch=off"));
         assert!(lines[0].contains("budget_free="));
         assert!(lines[0].contains("admit=1 held=none"));
         assert!(lines[0].contains("breaker=paused(10.0s)"));
+        assert!(lines[1].contains("ops: conv=0"));
         for def in &BUDGET_POOLS {
             assert!(out.contains(def.name), "missing pool {}", def.name);
         }
-        assert_eq!(parse_command(&["status"]), Ok("status"));
+        assert_eq!(parse_command(&["on"]), Ok(Cmd::On));
+        assert_eq!(parse_command(&["off"]), Ok(Cmd::Off));
+        assert_eq!(parse_command(&["status"]), Ok(Cmd::Status));
         assert!(parse_command(&[]).is_err());
-        assert!(parse_command(&["on"]).is_err());
+        assert!(parse_command(&["bogus"]).is_err());
+    }
+
+    #[test]
+    fn default_switch_is_off_and_conversion_targets_only_direct_background_copies() {
+        assert!(!ENABLED.load(Ordering::Relaxed));
+        assert!(!active());
+
+        // Eligible: remote parked/moving Shared and Npc with background=true on direct path.
+        assert!(should_convert_bg(true, true, true, VehicleKey::Shared(1), true, false));
+        assert!(should_convert_bg(true, true, true, VehicleKey::Npc(2), true, false));
+
+        // Excluded: switch off, signature mismatch, fallback path, non-background, police hook, player/manual.
+        assert!(!should_convert_bg(false, true, true, VehicleKey::Shared(1), true, false));
+        assert!(!should_convert_bg(true, false, true, VehicleKey::Shared(1), true, false));
+        assert!(!should_convert_bg(true, true, false, VehicleKey::Shared(1), true, false));
+        assert!(!should_convert_bg(true, true, true, VehicleKey::Shared(1), false, false));
+        assert!(!should_convert_bg(true, true, true, VehicleKey::Npc(2), false, false));
+        assert!(!should_convert_bg(true, true, true, VehicleKey::Shared(1), true, true));
+        assert!(!should_convert_bg(true, true, true, VehicleKey::Npc(2), true, true));
+        assert!(!should_convert_bg(true, true, true, VehicleKey::Player(3), true, false));
+        assert!(!should_convert_bg(true, true, true, VehicleKey::Manual(4), true, false));
+    }
+
+    #[test]
+    fn registration_guard_requires_both_register_true_and_script_ownership() {
+        assert_eq!(registration_allows_convert(true, Some(true)), Ok(()));
+        assert_eq!(
+            registration_allows_convert(false, Some(true)),
+            Err(ConvertRefusal::NotRegistered)
+        );
+        assert_eq!(
+            registration_allows_convert(true, Some(false)),
+            Err(ConvertRefusal::NotOurs)
+        );
+        assert_eq!(
+            registration_allows_convert(true, None),
+            Err(ConvertRefusal::NotOurs)
+        );
+    }
+
+    #[test]
+    fn set_raw_pop_and_vtable_guards_validate_transitions() {
+        let flags_pop7 = 7u32 << 18;
+        let flags_pop6 = 6u32 << 18;
+        let flags_pop5 = 5u32 << 18;
+        assert_eq!(can_set_raw_pop(ENTITY_TYPE_VEHICLE, flags_pop7, 7, 6), Ok(()));
+        assert_eq!(can_set_raw_pop(ENTITY_TYPE_VEHICLE, flags_pop6, 6, 7), Ok(()));
+        assert!(can_set_raw_pop(ENTITY_TYPE_VEHICLE, flags_pop6, 7, 6).is_err());
+        assert!(can_set_raw_pop(ENTITY_TYPE_VEHICLE, flags_pop7, 6, 7).is_err());
+        assert!(can_set_raw_pop(ENTITY_TYPE_VEHICLE, flags_pop5, 7, 6).is_err());
+        assert!(can_set_raw_pop(1, flags_pop7, 7, 6).is_err());
+        assert!(can_set_raw_pop(ENTITY_TYPE_VEHICLE, flags_pop6, 6, 5).is_err());
+        assert!(can_set_raw_pop(ENTITY_TYPE_VEHICLE, flags_pop6, 6, 6).is_err());
+        assert!(is_vtable_aligned(0x1_4000_0000));
+        assert!(!is_vtable_aligned(0x1_4000_0004));
+        assert!(!is_vtable_aligned(0x8000));
+        assert!(check_vtable_slot(0x1_4000_0000 + SET_POP_TYPE, 0x1_4000_0000));
+        assert!(!check_vtable_slot(0x1_4000_0001 + SET_POP_TYPE, 0x1_4000_0000));
+    }
+
+    #[test]
+    fn promote_gates_strictly_below_95_counted_script_cars() {
+        assert_eq!(can_promote_pop7(Some(94), Some(0)), Ok(()));
+        assert!(can_promote_pop7(Some(95), Some(0)).is_err());
+        assert!(can_promote_pop7(Some(93), Some(2)).is_err());
+        assert_eq!(can_promote_pop7(Some(92), Some(2)), Ok(()));
+        assert!(can_promote_pop7(None, Some(0)).is_err());
+    }
+
+    #[test]
+    fn backstop_holds_at_80_and_resumes_below_76() {
+        assert!(next_backstop_state(true, Some(79)));
+        assert!(!next_backstop_state(true, Some(80)));
+        assert!(!next_backstop_state(true, Some(100)));
+        assert!(!next_backstop_state(false, Some(79)));
+        assert!(!next_backstop_state(false, Some(76)));
+        assert!(next_backstop_state(false, Some(75)));
+        assert!(next_backstop_state(false, Some(0)));
+        assert!(!next_backstop_state(true, None));
+        assert!(!next_backstop_state(false, None));
+    }
+
+    #[test]
+    fn background_admission_and_players_short_enforce_degraded_cap_and_off_noop() {
+        let healthy = evaluate_budget(
+            &healthy_readings(163),
+            &all_admitting_states(),
+            0,
+            ScriptCarCounters::default(),
+        );
+        assert!(background_may_admit(Some(&healthy), true, false, 10));
+        assert!(!background_may_admit(Some(&healthy), false, false, 10));
+        assert!(!background_may_admit(Some(&healthy), true, true, 10));
+        assert!(!background_may_admit(None, true, false, 0));
+
+        // Degraded snapshot blocks admission and caps live background copies at 80.
+        let mut deg_r = healthy_readings(163);
+        deg_r[0] = PoolReading::Unreadable;
+        let deg = evaluate_budget(&deg_r, &all_admitting_states(), 0, ScriptCarCounters::default());
+        assert!(deg.degraded);
+        assert!(!background_may_admit(Some(&deg), true, false, 79));
+        assert!(!background_may_admit(Some(&deg), true, false, 80));
+
+        // players_short is always false when switch is OFF.
+        assert!(!players_short_with(false, Some(&deg)));
+        assert!(!players_short_with(false, None));
+        assert!(players_short_with(true, Some(&deg)));
+        assert!(!players_short_with(true, Some(&healthy)));
+    }
+
+    #[test]
+    fn vanish_cooldown_grows_5s_to_30s_and_checks_stagger_or_trigger_on_two_coord_fails() {
+        assert_eq!(vanish_cooldown(1), Duration::from_secs(5));
+        assert_eq!(vanish_cooldown(2), Duration::from_secs(10));
+        assert_eq!(vanish_cooldown(3), Duration::from_secs(20));
+        assert_eq!(vanish_cooldown(4), Duration::from_secs(30));
+        assert_eq!(vanish_cooldown(9), Duration::from_secs(30));
+
+        let t0 = Instant::now();
+        let mut vs = VanishState::default();
+        // First call schedules staggered check inside [0, 1000) ms.
+        assert!(!vs.check_due(3, t0));
+        assert!(stagger_delay(3) < VANISH_CHECK_ROUND);
+        // Not due yet before stagger delay.
+        let d = stagger_delay(3);
+        if d > Duration::from_millis(1) {
+            assert!(!vs.check_due(3, t0 + d - Duration::from_millis(1)));
+        }
+        // Due at stagger delay, then schedules +1 s.
+        assert!(vs.check_due(3, t0 + d));
+        assert!(!vs.check_due(3, t0 + d + Duration::from_millis(500)));
+        // Two consecutive coords failures trigger an immediate check even before due.
+        vs.note_coords(None);
+        assert_eq!(vs.coords_fails, 1);
+        assert!(!vs.check_due(3, t0 + d + Duration::from_millis(500)));
+        vs.note_coords(None);
+        assert_eq!(vs.coords_fails, 2);
+        assert!(vs.check_due(3, t0 + d + Duration::from_millis(500)));
+        // Valid coords resets the failure streak.
+        vs.note_coords(Some(Vector3::new(1.0, 2.0, 3.0)));
+        assert_eq!(vs.coords_fails, 0);
+        // Record vanish sets 5 s cooldown, rising to 10 s on repeat.
+        assert_eq!(vs.record_vanish(t0), Duration::from_secs(5));
+        assert!(vs.on_cooldown(t0 + Duration::from_secs(4)));
+        assert!(!vs.on_cooldown(t0 + Duration::from_secs(5)));
+        assert_eq!(vs.record_vanish(t0 + Duration::from_secs(6)), Duration::from_secs(10));
+    }
+
+    #[test]
+    fn prot_drift_detects_only_positive_excess() {
+        let ok = ScriptCarCounters { pop7: Some(3), pop6: Some(10), prot_used: Some(13), prot_cap: Some(500), mgr_pending: Some(0) };
+        assert_eq!(prot_drift(ok), None);
+        let drifted = ScriptCarCounters { prot_used: Some(15), ..ok };
+        assert_eq!(prot_drift(drifted), Some(2));
+        let under = ScriptCarCounters { prot_used: Some(12), ..ok };
+        assert_eq!(prot_drift(under), None);
+        let missing = ScriptCarCounters { pop6: None, ..drifted };
+        assert_eq!(prot_drift(missing), None);
+    }
+
+    #[test]
+    fn new_stats_lines_stay_under_400_chars_and_match_server_filter() {
+        let max_ops = OpsCounters {
+            converted: u64::MAX,
+            refused_not_registered: u64::MAX,
+            refused_not_ours: u64::MAX,
+            refused_sig: u64::MAX,
+            refused_other: u64::MAX,
+            promoted: u64::MAX,
+            promote_refused: u64::MAX,
+            vanished: u64::MAX,
+            breaker_trips: u64::MAX,
+        };
+        let ops = format_ops_stats(&max_ops);
+        let van = format_vanished("traffic", Some(99999.9), Some(7));
+        let brk = format_breaker_trip("unregistered", Duration::from_secs(60), u64::MAX, Some("aadb8"));
+        for line in [&ops, &van, &brk] {
+            assert!(line.len() < 400, "too long ({}): {line}", line.len());
+            assert!(
+                line.chars().all(|ch| ch.is_ascii_alphanumeric() || "_=. -".contains(ch)),
+                "bad chars in {line}"
+            );
+        }
     }
 }
