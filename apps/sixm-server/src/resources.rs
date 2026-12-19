@@ -836,7 +836,7 @@ fn client_bundle(
     fx: Option<&fivem::Fx>,
     convars: &BTreeMap<String, String>,
 ) -> Result<Bundle, String> {
-    client_bundle_picked(name, dir, manifest, fx, convars).map(|(bundle, _)| bundle)
+    client_bundle_picked(name, dir, manifest, fx, convars, &mut Vec::new()).map(|(bundle, _)| bundle)
 }
 
 /// [`client_bundle`], with the donors it picked for named models (name -> key): nothing is
@@ -847,9 +847,10 @@ fn client_bundle_picked(
     manifest: &Manifest,
     fx: Option<&fivem::Fx>,
     convars: &BTreeMap<String, String>,
+    warnings: &mut Vec<String>,
 ) -> Result<(Bundle, BTreeMap<String, u64>), String> {
     use sixm_script::nui;
-    let (models, names) = models::load(name, dir, manifest)?;
+    let (models, names) = models::load(name, dir, manifest, warnings)?;
     let mut files = maps::load(dir, manifest, &names)?;
     files.extend(models);
     if manifest.files.iter().chain(&manifest.client_scripts).chain(&manifest.ui_page)
@@ -1793,7 +1794,11 @@ impl Host {
             let files = store.scan(name, &dir, manifest.stream, manifest.stream_required)?;
             let publication = store.preflight(name, files)?;
             // The client's files, checked before anything runs.
-            let (bundle, picks) = client_bundle_picked(name, &dir, &manifest, fx.as_ref(), &self.convars.public())?;
+            let mut model_warnings = Vec::new();
+            let (bundle, picks) = client_bundle_picked(name, &dir, &manifest, fx.as_ref(), &self.convars.public(), &mut model_warnings)?;
+            for warning in model_warnings {
+                self.say(format!("[{name}] warning: {warning}"));
+            }
             let log = self.log.clone();
             let vm = Vm::new(name, Limits::SERVER, move |l| log(l))?;
             vm.join(&self.calls);
