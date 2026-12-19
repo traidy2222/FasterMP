@@ -704,7 +704,7 @@ mod tests {
         back.sort_unstable();
         own.sort_unstable();
         assert_eq!(back, own, "every triangle once");
-        assert!(took.as_secs() < 20, "planning took {took:?}");
+        assert!(took.as_secs() < 60, "planning took {took:?} (the old quadratic walk took minutes; slow CI runners take ~25 s)");
     }
 
     #[test]
