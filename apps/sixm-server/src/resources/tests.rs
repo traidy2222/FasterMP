@@ -3959,6 +3959,75 @@ fn server_scripts_read_heading_and_velocity() {
     drop((a, r, own));
 }
 
+/// FiveM's server scripts see shared cars as entities: found from their
+/// network ID, the one a player sits in, its owner and place, all of them,
+/// and deleted.
+#[test]
+fn fivem_server_scripts_see_shared_cars() {
+    /// A folder this test made, new, and so may remove.
+    struct Own(std::path::PathBuf);
+    impl Drop for Own {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let own = {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let path = std::env::temp_dir().join(format!("sixm-fxcars-{}-{nanos}", std::process::id()));
+        // `create_dir` fails on a folder that is there: that one isn't ours.
+        std::fs::create_dir(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        Own(path)
+    };
+    let dir = own.0.join("fxcars");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("fxmanifest.lua"), "fx_version 'cerulean'\ngame 'gta5'\nserver_script 'server.lua'").unwrap();
+    std::fs::write(dir.join("server.lua"), r#"
+        RegisterCommand('cars', function(_, args)
+            local id = tonumber(args[1])
+            local ped = GetPlayerPed(id)
+            local veh = GetVehiclePedIsIn(ped, false)
+            local net = NetworkGetNetworkIdFromEntity(veh)
+            local at = GetEntityCoords(veh)
+            print(('cars %d %s %s %s %s %s %s %s %s'):format(#GetAllVehicles(), tostring(veh ~= 0), tostring(NetworkGetEntityFromNetworkId(net) == veh),
+                tostring(DoesEntityExist(veh)), tostring(GetEntityType(veh)), tostring(NetworkGetEntityOwner(veh) == id),
+                tostring(GetPedInVehicleSeat(veh, -1) == ped), tostring(at.x), tostring(#GetAllPeds())))
+            if args[2] == 'delete' then DeleteEntity(veh) end
+        end, true)
+    "#).unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let options = ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), max_players: 8, ..Default::default() };
+    let server = rt.block_on(start(options, |_| {})).unwrap();
+    let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let l = lines.clone();
+    let r = Resources::start(&server, own.0.clone(), Admins::default(), move |line| l.lock().unwrap().push(line));
+    let addr = server.addr.to_string();
+    let a = Client::connect(&addr, "alice", Identity::generate().unwrap()).unwrap();
+    wait(&a, 400);
+    let ia = a.view().id.unwrap();
+    a.send_state(PlayerState { seq: 1, pos: [1., 0., 0.], ..Default::default() });
+    a.spawn_object(larp_net::ObjectKind::Vehicle, 0x3d45, [7., 0., 0.], 0.);
+    let until = Instant::now() + Duration::from_secs(5);
+    let car = loop {
+        if let Some(id) = a.view().objects.keys().next().copied() {
+            break id;
+        }
+        assert!(Instant::now() < until, "no car");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let flags = larp_net::flags::IN_VEHICLE | larp_net::flags::DRIVER;
+    a.send_state(PlayerState { seq: 2, seat: -1, seat_parent: car, vehicle: 0x3d45, pos: [7., 0., 0.], flags, ..Default::default() });
+    let until = Instant::now() + Duration::from_secs(5);
+    while server.handle().seat(ia).flatten().is_none() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    r.console(&format!("cars {ia} delete"));
+    std::thread::sleep(Duration::from_millis(200));
+    let said = lines.lock().unwrap().join("\n");
+    assert!(said.contains("cars 1 true true true 2 true true 7 1"), "{said}");
+    assert!(server.handle().object(car).is_none(), "deleted");
+    drop((a, r, own));
+}
+
 /// Resources decide who comes in: a native one with `player_connecting`
 /// (refusing, or holding until `connecting.done`), and a FiveM one with
 /// `playerConnecting` (CancelEvent and deferrals), together on one server.

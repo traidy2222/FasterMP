@@ -1813,6 +1813,29 @@ fn owner_driving(h: &Hub, o: &NetObject) -> bool {
         p.driver_hold.is_some_and(|(id,at)| id == o.id && at.elapsed() < Duration::from_secs(2)))
 }
 
+/// A shared object as server resources see it.
+fn object_view(h: &Hub, o: &NetObject) -> ObjectView {
+    let relay = h.object_relays.get(&o.id);
+    let fresh = |t: Option<Instant>| t.is_some_and(|t| t.elapsed() < Duration::from_secs(2));
+    let seated = h.peers.values().filter(|p| p.seat_parent == Some(o.id)
+        && (fresh(p.driver_at) || fresh(p.passenger_at))).count() as u32;
+    let at_wheel = owner_at_wheel(h, o)
+        && !h.peers.get(&o.owner).is_some_and(|p| p.seat_parent == Some(o.id));
+    ObjectView {
+        id: o.id,
+        owner: o.owner,
+        zone: h.zone_of(o.owner),
+        kind: o.kind,
+        model: o.model,
+        pos: o.pos,
+        ambient: ambient(o),
+        parked: o.kind == ObjectKind::Vehicle && o.tag & PARKED_TAG != 0,
+        driving: o.kind == ObjectKind::Ped && relay.and_then(|r| r.said).is_some_and(said_driving),
+        riders: seated + u32::from(at_wheel),
+        quiet: relay.and_then(|r| r.updated).map(|t| t.elapsed().as_secs_f32()),
+    }
+}
+
 /// Whether a car's owner sits at its wheel by their last state (2 s or
 /// newer), driving or not yet: seated there, engine off, or the driving flag
 /// not come yet. The near tie of #391: a pilot sat down, and a second player
@@ -2743,28 +2766,15 @@ impl Handle {
     /// person) and whether players sit in it. For tidying, not identity.
     pub fn objects(&self) -> Vec<ObjectView> {
         let h = hub(&self.hub);
-        h.objects.values().map(|o| {
-            let relay = h.object_relays.get(&o.id);
-            let fresh = |t: Option<Instant>| t.is_some_and(|t| t.elapsed() < Duration::from_secs(2));
-            let seated = h.peers.values().filter(|p| p.seat_parent == Some(o.id)
-                && (fresh(p.driver_at) || fresh(p.passenger_at))).count() as u32;
-            let at_wheel = owner_at_wheel(&h, o)
-                && !h.peers.get(&o.owner).is_some_and(|p| p.seat_parent == Some(o.id));
-            ObjectView {
-                id: o.id,
-                owner: o.owner,
-                zone: h.zone_of(o.owner),
-                kind: o.kind,
-                model: o.model,
-                pos: o.pos,
-                ambient: ambient(o),
-                parked: o.kind == ObjectKind::Vehicle && o.tag & PARKED_TAG != 0,
-                driving: o.kind == ObjectKind::Ped && relay.and_then(|r| r.said).is_some_and(said_driving),
-                riders: seated + u32::from(at_wheel),
-                quiet: relay.and_then(|r| r.updated).map(|t| t.elapsed().as_secs_f32()),
-            }
-        }).collect()
+        h.objects.values().map(|o| object_view(&h, o)).collect()
     }
+
+    /// One shared object as [`ServerHandle::objects`] gives it, or None.
+    pub fn object(&self, id: u32) -> Option<ObjectView> {
+        let h = hub(&self.hub);
+        h.objects.get(&id).map(|o| object_view(&h, o))
+    }
+
 
     /// Removes a shared object, whoever's it is.
     pub fn remove_object(&self, object: u32) -> bool {
