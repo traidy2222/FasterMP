@@ -455,10 +455,13 @@ pub const AWAY_HOLD: Duration = Duration::from_secs(15);
 
 #[path = "admin_moves.rs"]
 mod admin_moves;
+mod ambient_shadow;
 mod population;
 mod wanted;
 mod gestures;
 pub use admin_moves::Moves;
+#[cfg(test)]
+pub(crate) use ambient_shadow::AmbientShadowSnapshot;
 
 struct Peer {
     mobility: admin_moves::Status,
@@ -927,6 +930,7 @@ struct Hub {
     bans: bans::Bans,
     whitelist: bans::Whitelist,
     object_window: ObjectWindow,
+    ambient_shadow: ambient_shadow::AmbientShadow,
     /// Every player runs their own people: no one is told to show another's.
     own_peds: bool,
     /// Server-side god mode detection mode (shared atomic so hot paths
@@ -1155,6 +1159,59 @@ impl Hub {
         (!self.wanted_events.is_empty()).then(|| self.wanted_drain.clone())
     }
 
+    /// Players currently eligible to be population sources, ordered longest-
+    /// connected first then lowest player ID (matching [`population::sources`]).
+    fn shadow_eligible_peers(&self, except: Option<u32>, now: Instant) -> Vec<(u32, u32, [f32; 3])> {
+        if !self.world.ambient || self.own_peds {
+            return Vec::new();
+        }
+        let fresh = Duration::from_secs(2);
+        let mut eligible: Vec<(Duration, u32, u32, [f32; 3])> = self
+            .peers
+            .iter()
+            .filter_map(|(&id, p)| {
+                if Some(id) == except
+                    || !p.announced
+                    || p.tx.is_closed()
+                    || p.conn.close_reason().is_some()
+                    || !p.alive
+                    || p.car.is_some_and(|(_, driving, seat, _)| !driving && seat >= 0)
+                    || self.quiet_zones.contains(&p.zone)
+                    || now.saturating_duration_since(p.raw_pose?.1) > fresh
+                {
+                    return None;
+                }
+                let pos = p.pos?;
+                (pos[0].is_finite() && pos[1].is_finite()).then(|| {
+                    (
+                        now.saturating_duration_since(p.admitted_at),
+                        id,
+                        p.zone,
+                        pos,
+                    )
+                })
+            })
+            .collect();
+        eligible.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        eligible
+            .into_iter()
+            .map(|(_, id, zone, pos)| (id, zone, pos))
+            .collect()
+    }
+
+    fn shadow_leave(&mut self, leaving: u32, now: Instant) {
+        let holds = self.ambient_shadow.holds_any(leaving, now);
+        if !holds && !self.ambient_shadow.has_pending(leaving) {
+            return;
+        }
+        let candidates = if holds {
+            self.shadow_eligible_peers(Some(leaving), now)
+        } else {
+            Vec::new()
+        };
+        self.ambient_shadow.on_leave(leaving, &candidates, now);
+    }
+
     /// Whether the games in `zone` share their own people, traffic and
     /// parked cars (they do unless told otherwise). Turned off, what was
     /// shared there goes (a parked car someone sits in stays): its ids.
@@ -1184,6 +1241,7 @@ impl Hub {
                 }
                 self.tell_zone(zone, 0, &ServerMsg::Removed { object: *object });
             }
+            self.ambient_shadow.release_zone(zone, Instant::now());
             gone
         };
         if self.zone_wanted.get(&zone) != Some(&true) {
@@ -1281,7 +1339,11 @@ impl Hub {
         self.object_relays.remove(&id);
         self.script_looks.retain(|queued| *queued != id);
         self.cull_blocks.remove(&id);
-        self.objects.remove(&id)
+        let removed = self.objects.remove(&id);
+        if removed.is_some() {
+            self.ambient_shadow.on_death(id);
+        }
+        removed
     }
     fn world_now(&self) -> World {
         self.world_then(Instant::now()).0
@@ -1425,6 +1487,7 @@ impl Hub {
         let seen: Vec<u32> = self.objects.values().filter(|o| self.zone_of(o.owner) == old).map(|o| o.id).collect();
         self.release_cars((id, self.peers[&id].conn.stable_id()), old);
         let (handed, removed) = self.give_up(id, old);
+        self.shadow_leave(id, Instant::now());
         for object in seen {
             let _ = tx.send(ServerMsg::Removed { object });
         }
@@ -2765,6 +2828,24 @@ impl Handle {
         }).collect()
     }
 
+    /// Current shadow-mode ambient cell lease and birth/death counters (non-destructive).
+    #[cfg(test)]
+    pub(crate) fn ambient_shadow_snapshot(&self) -> AmbientShadowSnapshot {
+        hub(&self.hub).ambient_shadow.snapshot(Instant::now())
+    }
+
+    /// Current shadow lease holder for the cell at `(zone, pos)`, if any.
+    #[cfg(test)]
+    pub(crate) fn ambient_shadow_holder(&self, zone: u32, pos: [f32; 3]) -> Option<u32> {
+        hub(&self.hub).ambient_shadow.holder_at(zone, pos, Instant::now())
+    }
+
+    /// Whether `player` has dwelled past `CLAIM_HOLDOFF` for the cell at `(zone, pos)`.
+    #[cfg(test)]
+    pub(crate) fn ambient_shadow_ready(&self, player: u32, zone: u32, pos: [f32; 3]) -> bool {
+        hub(&self.hub).ambient_shadow.is_ready_at(player, zone, pos, Instant::now())
+    }
+
     /// Removes a shared object, whoever's it is.
     pub fn remove_object(&self, object: u32) -> bool {
         let mut h = hub(&self.hub);
@@ -2939,6 +3020,7 @@ pub async fn start_with_rules(options: ServerOptions, file: Option<std::path::Pa
     let shared: Shared = Arc::new(Mutex::new(Hub {
         rules, bans, whitelist,
         object_window: ObjectWindow::default(),
+        ambient_shadow: ambient_shadow::AmbientShadow::new(1, Instant::now(), options.max_players),
         own_peds: false,
         anticheat: Arc::new(AtomicU8::new(options.anticheat as u8)),
         next_id: 1,
@@ -3130,6 +3212,8 @@ async fn keep(shared: Shared, log: Log) {
                     }
                 }
             }
+            let eligible = h.shadow_eligible_peers(None, now);
+            h.ambient_shadow.tick(&eligible, now);
             (told, h.wanted_drain_if_pending())
         };
         if let Some(gate) = drain {
@@ -3145,6 +3229,7 @@ async fn keep(shared: Shared, log: Log) {
         let due = object_since.elapsed() >= Duration::from_secs(30);
         let mut registry = [0usize; 3]; // peds, parked vehicles, other vehicles
         let mut report = None;
+        let mut shadow_report = None;
         let mut gone_peds = Vec::new();
         let mut moved_cars = Vec::new();
         {
@@ -3207,12 +3292,18 @@ async fn keep(shared: Shared, log: Log) {
             if due {
                 let events = std::mem::take(&mut h.object_window);
                 let elapsed = object_since.elapsed().as_secs();
-                object_since = Instant::now();
+                let now = Instant::now();
+                object_since = now;
                 if events != ObjectWindow::default() { report = Some((elapsed, events)); }
+                let shadow = h.ambient_shadow.take_window(now);
+                if shadow.should_log() { shadow_report = Some((elapsed, shadow)); }
             }
         }
         if let Some((seconds, events)) = report {
             log(format!("object registry: seconds={seconds} peds={} parked_vehicles={} other_vehicles={} event_pairs=[ped,vehicle] {events:?}", registry[0], registry[1], registry[2]));
+        }
+        if let Some((seconds, shadow)) = shadow_report {
+            log(shadow.format_line(seconds));
         }
         for (id, owner) in moved_cars {
             log(format!("object {id} handed to #{owner} (its owner went far)"));
@@ -3962,6 +4053,14 @@ fn object_msg(shared: &Shared, id: u32, msg: ClientMsg) -> (String, Option<Serve
             h.objects.insert(oid, object.clone());
             if let Some(peer) = h.peers.get_mut(&id) { peer.last_share[class] = Some(tag); }
             bump(&mut h.object_window.share_ok, kind);
+            if ambient(&object) {
+                let reg_kind = match kind {
+                    ObjectKind::Ped => crate::ambient_registry::Kind::Ped,
+                    ObjectKind::Vehicle => crate::ambient_registry::Kind::Car,
+                };
+                let zone = h.zone_of(id);
+                h.ambient_shadow.on_birth(oid, id, zone, pos, reg_kind, model, Instant::now());
+            }
             // Shared NPCs come and go by the dozen: not logged.
             (String::new(), Some(ServerMsg::Object { object }))
         }
@@ -4810,6 +4909,7 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
         if let Some(previous) = h.peers.get(&id) {
             let session = (id, previous.conn.stable_id());
             h.release_cars(session, zone);
+            h.shadow_leave(id, Instant::now());
             let old:Vec<u32>=h.objects.values().filter(|o|o.owner==id && o.street.is_some()).map(|o|o.id).collect();
             for oid in old {
                 let next=h.object_relays.contains_key(&oid).then(||h.nearest_for(h.objects[&oid].pos,id,zone,true)).flatten();
@@ -5283,12 +5383,14 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                            h.objects.values().filter(|o|o.owner==id && !ambient(o)).count()>=MAX_OBJECTS_EACH {
                             let _=p.tx.send(ServerMsg::StreetDenied{request}); continue
                         }
+                        let zone = p.zone;
                         h.peers.get_mut(&id).unwrap().last_enroll=request;
                         let oid=h.next_object;
                         h.next_object+=1;
                         let object=NetObject { auto_place: false,id:oid,owner:id,kind:ObjectKind::Vehicle,model,pos,heading,tag:1,
                             parked_source:None,street:Some(receipt),paint_epoch:None,paint:None,owner_epoch:0,looks:None};
                         h.objects.insert(oid,object.clone());
+                        h.ambient_shadow.on_birth(oid, id, zone, pos, crate::ambient_registry::Kind::Car, model, Instant::now());
                         // Nothing is visible to observers until the original handle has produced a real baseline.
                         let _=origin.send(ServerMsg::Object{object});
                     }
@@ -5983,6 +6085,7 @@ fn depart(shared: &Shared, me: &PlayerInfo, connection: usize, reason: &'static 
         }
         h.release_cars((id, connection), zone);
         let (handed, removed) = h.give_up(id, zone);
+        h.shadow_leave(id, Instant::now());
         if peer.announced { h.tell_zone(zone, id, &ServerMsg::Left { id }); }
         for o in &handed { h.tell_zone(zone, 0, &ServerMsg::Object { object: o.clone() }); }
         for &object in &removed { h.tell_zone(zone, 0, &ServerMsg::Removed { object }); }
