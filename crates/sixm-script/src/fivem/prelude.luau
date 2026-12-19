@@ -2488,15 +2488,19 @@ do
         end
     end
     do
-        local locks = {}
-        if not game.SetVehicleDoorsLocked then
+        local locks, noted = {}, false
+        if not game.SetVehicleDoorsLocked and not game.GetVehicleDoorLockStatus then
             function SetVehicleDoorsLocked(veh, status)
+                if not noted then
+                    noted = true
+                    sixm_print("SetVehicleDoorsLocked: sixm remembers this per resource only; it does not lock the car in the game")
+                end
                 if veh ~= nil and veh ~= 0 then
-                    locks[veh] = math.clamp(math.floor(tonumber(status) or 1), 0, 10)
+                    local n = tonumber(status)
+                    n = if n and n == n then n else 1
+                    locks[veh] = math.clamp(math.floor(n), 0, 10)
                 end
             end
-        end
-        if not game.GetVehicleDoorLockStatus then
             function GetVehicleDoorLockStatus(veh)
                 return locks[veh] or 1
             end
