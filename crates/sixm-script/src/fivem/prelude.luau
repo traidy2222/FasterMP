@@ -1149,6 +1149,11 @@ if SIDE_SERVER then
         local p = who(id)
         return if p and p.ping then p.ping else 0
     end
+    -- Whole seconds since they came in, as FiveM gives it.
+    function GetPlayerTimeOnline(id)
+        local p = who(id)
+        return if p and p.online then p.online else 0
+    end
     function DropPlayer(id, why) return sixm_kick(tonumber(id) or 0, why) end
     function IsPlayerAceAllowed(id) return sixm_admin(tonumber(id) or -1) end
     function IsPrincipalAceAllowed() return false end
