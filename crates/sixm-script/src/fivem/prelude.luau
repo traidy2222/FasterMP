@@ -2487,6 +2487,21 @@ do
             return if h then h.body * 1000 else 1000.0
         end
     end
+    do
+        local wheel_types = {}
+        if not game.SetVehicleWheelType then
+            function SetVehicleWheelType(veh, wheel_type)
+                if veh ~= nil and veh ~= 0 then
+                    wheel_types[veh] = math.clamp(math.floor(tonumber(wheel_type) or 0), 0, 12)
+                end
+            end
+        end
+        if not game.GetVehicleWheelType then
+            function GetVehicleWheelType(veh)
+                return wheel_types[veh] or 0
+            end
+        end
+    end
 
     -- Doors: FiveM numbers them front left, front right, rear left, rear
     -- right, hood, boot; sixm names them. The car you are in, or a shared

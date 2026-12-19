@@ -2636,3 +2636,23 @@ fn point_in_angled_area_checks_width_length_and_optional_z() {
     .unwrap();
     assert_eq!(vm.eval("return GOT").unwrap(), json!([true, true, false, true, false, false]));
 }
+
+#[test]
+fn vehicle_wheel_type_set_and_get_clamps_range() {
+    let (vm, _) = vm_with("vwht", false, &Info::default(), None, |vm, _| {
+        vm.load("mocks", "__fivem.game = { PlayerPedId = function() return 1 end }").unwrap();
+    });
+    vm.load_fivem(
+        "vwht.lua",
+        r#"
+        local a = GetVehicleWheelType(44)
+        SetVehicleWheelType(44, 7)
+        local b = GetVehicleWheelType(44)
+        SetVehicleWheelType(44, 99)
+        local c = GetVehicleWheelType(44)
+        GOT = { a, b, c }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([0, 7, 12]));
+}
