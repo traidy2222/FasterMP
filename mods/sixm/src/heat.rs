@@ -13,12 +13,19 @@
 //! was at tier + 0x30 (x, y, z) and the search's radius at tier + 0x40
 //! (180.0 there; Kerosene saw 400.0 elsewhere). Each record was there twice.
 //! Records are found by walking the title's private read-write memory,
-//! which takes seconds, so it runs on a thread of its own. Every read and
-//! write goes through ReadProcessMemory and WriteProcessMemory on ourselves,
-//! so memory freed under the walk fails a call rather than the game.
+//! which takes seconds, so the search runs on a thread of its own. It only
+//! reads, and hands what it found to the game thread: there, right after the
+//! title's scripts ran, each record is read again whole and checked, and its
+//! tier set to 0 only if it is still a record with heat and the same tier.
+//! The check and the write are in the same tick, with nothing of ours in
+//! between. Every read and write goes through ReadProcessMemory and
+//! WriteProcessMemory on ourselves, so an address no longer there fails a
+//! call rather than the game. A clear belongs to the session that asked:
+//! `cancel` (the god resource stopped, the connection ended) drops a search
+//! under way and anything it found.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -45,6 +52,9 @@ const CHUNK: usize = 1 << 20;
 /// The stars are held at 0 this long first, so a chase still running
 /// doesn't start a new search after the clear.
 const AFTER: Duration = Duration::from_millis(1500);
+/// Found records older than this are not written: the game thread takes
+/// them on its next tick, so older means the game was held up meanwhile.
+const FRESH: Duration = Duration::from_secs(1);
 
 const MEM_COMMIT: u32 = 0x1000;
 const MEM_PRIVATE: u32 = 0x2_0000;
@@ -75,63 +85,108 @@ unsafe extern "system" {
 }
 
 static STOP: AtomicBool = AtomicBool::new(false);
-static WORKER: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
-/// What the last clear did, for the game thread's log.
-static SAID: Mutex<Option<String>> = Mutex::new(None);
+/// Which ask a search belongs to: `cancel` moves it on, and a search or its
+/// finds from before are dropped.
+static ASKED: AtomicU64 = AtomicU64::new(0);
+/// The search under way, and the ask it belongs to.
+static WORKER: Mutex<Option<(u64, JoinHandle<()>)>> = Mutex::new(None);
+/// What a search found, for the game thread to check and write.
+static FOUND: Mutex<Option<Found>> = Mutex::new(None);
 
-/// Starts a clear, unless one is still running.
-/// Off until the writes can prove the record's lifetime and end with their session.
-const ENABLED: bool = false;
+struct Found {
+    asked: u64,
+    at: Instant,
+    /// Where each record starts.
+    records: Vec<usize>,
+    took: Duration,
+}
 
+/// Starts a clear, unless one for the same ask is still running.
 pub(crate) fn clear() {
-    // Unavailable for now: the walk writes the title's memory from another
-    // thread, which can't yet prove a record wasn't freed and reused meanwhile,
-    // nor end with the resource or connection that asked.
-    if !ENABLED {
-        return;
-    }
+    let asked = ASKED.load(Ordering::Acquire);
     let mut worker = WORKER.lock().unwrap_or_else(|e| e.into_inner());
-    if worker.as_ref().is_some_and(|w| !w.is_finished()) {
+    if worker
+        .as_ref()
+        .is_some_and(|(of, w)| *of == asked && !w.is_finished())
+    {
         return;
     }
-    if let Some(done) = worker.take() {
+    // One of an ask cancelled sees that within a chunk's read and ends.
+    if let Some((_, done)) = worker.take() {
         let _ = done.join();
     }
     STOP.store(false, Ordering::Release);
     *worker = std::thread::Builder::new()
         .name("sixm-heat".into())
-        .spawn(|| {
+        .spawn(move || {
             let from = Instant::now();
             while from.elapsed() < AFTER {
-                if STOP.load(Ordering::Acquire) {
+                if !wanted(asked) {
                     return;
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
             let walk = Instant::now();
-            let (found, cleared) = clear_records();
-            let said = format!(
-                "heat: {found} police record(s) with heat, {cleared} set to 0, in {} ms",
-                walk.elapsed().as_millis()
-            );
-            *SAID.lock().unwrap_or_else(|e| e.into_inner()) = Some(said);
+            let records = find_records(|| wanted(asked));
+            if !wanted(asked) {
+                return;
+            }
+            *FOUND.lock().unwrap_or_else(|e| e.into_inner()) = Some(Found {
+                asked,
+                at: Instant::now(),
+                records,
+                took: walk.elapsed(),
+            });
         })
-        .ok();
+        .ok()
+        .map(|w| (asked, w));
 }
 
-/// Logs what the last clear did, once; on the game thread.
-pub(crate) fn report(m: &larp_mod_api::Mod) {
-    if let Some(said) = SAID.lock().unwrap_or_else(|e| e.into_inner()).take() {
-        m.log(&said);
+/// Whether a search for `asked` is still wanted.
+fn wanted(asked: u64) -> bool {
+    !STOP.load(Ordering::Acquire) && ASKED.load(Ordering::Acquire) == asked
+}
+
+/// The resource or connection that asked is gone: a search under way ends,
+/// and nothing it found is written.
+pub(crate) fn cancel() {
+    ASKED.fetch_add(1, Ordering::AcqRel);
+    FOUND.lock().unwrap_or_else(|e| e.into_inner()).take();
+}
+
+/// On the game thread, each tick: sets to 0 the tier of what the last search
+/// found, after checking each record again, and logs it.
+pub(crate) fn tick(m: &larp_mod_api::Mod) {
+    let Some(found) = FOUND.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+        return;
+    };
+    if found.asked != ASKED.load(Ordering::Acquire) {
+        m.log("heat: clear cancelled, nothing written");
+        return;
     }
+    if found.at.elapsed() > FRESH {
+        m.log(&format!(
+            "heat: {} record(s) found {} ms ago, too old: nothing written",
+            found.records.len(),
+            found.at.elapsed().as_millis()
+        ));
+        return;
+    }
+    let (still, cleared) = clear_found(&found.records);
+    m.log(&format!(
+        "heat: {} police record(s) with heat found in {} ms, {still} still there, {cleared} set to 0",
+        found.records.len(),
+        found.took.as_millis()
+    ));
 }
 
 /// Ends a clear under way, before the DLL goes.
 pub fn stop() {
     STOP.store(true, Ordering::Release);
-    if let Some(w) = WORKER.lock().unwrap_or_else(|e| e.into_inner()).take() {
+    if let Some((_, w)) = WORKER.lock().unwrap_or_else(|e| e.into_inner()).take() {
         let _ = w.join();
     }
+    FOUND.lock().unwrap_or_else(|e| e.into_inner()).take();
 }
 
 fn query(at: usize) -> Option<Region> {
@@ -185,14 +240,15 @@ fn tiers_in(chunk: &[u8]) -> impl Iterator<Item = usize> + '_ {
         .filter(|&o| u32_at(chunk, o + 4) == TAG && TIERS.contains(&u32_at(chunk, o)))
 }
 
-/// Sets the tier of every record with heat to 0: (found, cleared).
-fn clear_records() -> (usize, usize) {
-    let (mut found, mut cleared) = (0, 0);
+/// Where every police record with heat starts; reads only. Ends early when
+/// `go` turns false.
+fn find_records(go: impl Fn() -> bool) -> Vec<usize> {
+    let mut found = Vec::new();
     let mut chunk = vec![0u8; CHUNK + 4];
     let mut record = [0u8; RECORD];
     let mut at = 0x1_0000;
-    while at < LIMIT && found < MOST {
-        if STOP.load(Ordering::Acquire) {
+    while at < LIMIT && found.len() < MOST {
+        if !go() {
             break;
         }
         let Some(r) = query(at) else { break };
@@ -201,7 +257,7 @@ fn clear_records() -> (usize, usize) {
         };
         if r.state == MEM_COMMIT && r.kind == MEM_PRIVATE && r.protect == PAGE_READWRITE {
             let mut from = r.base;
-            while from < next && found < MOST {
+            while from < next && found.len() < MOST && go() {
                 // 4 bytes back, so a tier just before the chunk is seen with its tag.
                 let start = from.saturating_sub(4).max(r.base);
                 let len = (next - start).min(chunk.len());
@@ -213,11 +269,8 @@ fn clear_records() -> (usize, usize) {
                         if !crate::pool::copy(base, &mut record) || !is_record(&record) {
                             continue;
                         }
-                        found += 1;
-                        if set_tier(base + TIER_AT, u32_at(&record, TIER_AT)) {
-                            cleared += 1;
-                        }
-                        if found >= MOST {
+                        found.push(base);
+                        if found.len() >= MOST {
                             break;
                         }
                     }
@@ -230,7 +283,24 @@ fn clear_records() -> (usize, usize) {
         }
         at = next;
     }
-    (found, cleared)
+    found
+}
+
+/// Sets to 0 the tier of each record found that is still a record with heat:
+/// (still there, cleared).
+fn clear_found(records: &[usize]) -> (usize, usize) {
+    let (mut still, mut cleared) = (0, 0);
+    let mut record = [0u8; RECORD];
+    for &base in records {
+        if !crate::pool::copy(base, &mut record) || !is_record(&record) {
+            continue;
+        }
+        still += 1;
+        if set_tier(base + TIER_AT, u32_at(&record, TIER_AT)) {
+            cleared += 1;
+        }
+    }
+    (still, cleared)
 }
 
 /// Writes 0 over `was` at `at`, if it is still there.
@@ -319,6 +389,27 @@ mod tests {
         let mut odd = vec![0u8; 2];
         odd.extend_from_slice(&chunk);
         assert_eq!(tiers_in(&odd).count(), 0);
+    }
+
+    #[test]
+    fn found_records_are_checked_again_before_the_write() {
+        let mut r = seen();
+        let mut gone = seen();
+        put(&mut gone, RADIUS_AT, 0);
+        let mut moved = seen();
+        put(&mut moved, TIER_AT + 4, 0);
+        let at = |b: &mut Vec<u8>| b.as_mut_ptr() as usize;
+        let found = [at(&mut r), at(&mut gone), at(&mut moved)];
+        assert_eq!(clear_found(&found), (1, 1));
+        let (r, gone, moved) = std::hint::black_box((r, gone, moved));
+        assert_eq!(u32_at(&r, TIER_AT), 0, "still a record: cleared");
+        assert_eq!(
+            u32_at(&gone, TIER_AT),
+            TIERS[1],
+            "not a record now: left alone"
+        );
+        assert_eq!(u32_at(&moved, TIER_AT), TIERS[1], "tag gone: left alone");
+        assert_eq!(clear_found(&found[..1]), (0, 0), "no heat left");
     }
 
     #[test]
