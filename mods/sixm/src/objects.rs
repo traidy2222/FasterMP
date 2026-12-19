@@ -99,9 +99,21 @@ fn remote_occupant_in(s: &PlayerState, age: Duration, id: u32) -> bool {
 }
 
 /// How long a far, parked, non-police, unoccupied copy must read as
-/// continuously unreadable (with no successful/occupied/attached read in
-/// between) before eviction may treat it as clear.
+/// continuously unreadable (with no successful/occupied/attached read and no
+/// observation gap larger than [`UNREADABLE_MAX_GAP`]) before eviction may
+/// treat it as clear.
 const UNREADABLE_EVICT_AFTER: Duration = Duration::from_secs(30);
+/// Maximum allowed gap between consecutive unreadable scans (3 x `ROOM_EVERY`).
+/// Any longer pause restarts the streak so a stale timestamp cannot evict on
+/// one fresh unreadable read.
+const UNREADABLE_MAX_GAP: Duration = Duration::from_secs(3);
+
+/// Tracks a continuous unreadable-read streak (start and most recent observation).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct UnreadableStreak {
+    since: Instant,
+    last: Instant,
+}
 
 /// Result of checking a copy's eviction safety guards.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -124,44 +136,51 @@ enum EvictCheck {
 
 /// Pure eviction safety decision:
 /// - Definite local occupant, occupied seat, attached entity, or towed trailer
-///   ALWAYS blocks eviction and clears `unreadable_since`.
-/// - Clean empty + unattached allows eviction and clears `unreadable_since`.
-/// - Truly unreadable reads (`None`) block unless `unreadable_fallback_ok` is
-///   true (parked copy, not traffic, not player's/manual/street/owned, not
-///   police, no owner driver, no remote occupant / protection window, not being
-///   entered, farther than [`background_room::CORE`]) AND `unreadable_since`
-///   has stayed continuously set for at least [`UNREADABLE_EVICT_AFTER`].
-#[allow(clippy::too_many_arguments)]
+///   ALWAYS blocks eviction and clears `unreadable_streak`.
+/// - Clean empty + unattached allows eviction and clears `unreadable_streak`.
+/// - Truly unreadable reads (`None`) block unless `unreadable_fallback_ok()` is
+///   true (evaluated lazily; parked copy, not traffic, not
+///   player's/manual/street/owned, not in `POLICE_BASES`, siren confirmed off,
+///   no owner driver, no remote occupant / protection window, not being entered,
+///   farther than [`background_room::CORE`]) AND `unreadable_streak` has stayed
+///   continuously observed (gaps `<= UNREADABLE_MAX_GAP`) for at least
+///   [`UNREADABLE_EVICT_AFTER`].
 fn eviction_guard_decision(
     local_clear: bool,
     seats_empty: Option<bool>,
     attached: Option<bool>,
     has_trailer: Option<bool>,
-    unreadable_fallback_ok: bool,
-    unreadable_since: &mut Option<Instant>,
+    unreadable_fallback_ok: impl FnOnce() -> bool,
+    unreadable_streak: &mut Option<UnreadableStreak>,
     now: Instant,
 ) -> EvictCheck {
     if !local_clear {
-        *unreadable_since = None;
+        *unreadable_streak = None;
         return EvictCheck::RefusedLocal;
     }
     if seats_empty == Some(false) {
-        *unreadable_since = None;
+        *unreadable_streak = None;
         return EvictCheck::RefusedSeatsOccupied;
     }
     if attached == Some(true) || has_trailer == Some(true) {
-        *unreadable_since = None;
+        *unreadable_streak = None;
         return EvictCheck::RefusedAttached;
     }
     if seats_empty == Some(true) && attached == Some(false) {
-        *unreadable_since = None;
+        *unreadable_streak = None;
         return EvictCheck::Clear;
     }
     let seats_unreadable = seats_empty.is_none();
     let attach_unreadable = attached.is_none();
-    if unreadable_fallback_ok {
-        let since = *unreadable_since.get_or_insert(now);
-        let unreadable_for = now.saturating_duration_since(since);
+    if unreadable_fallback_ok() {
+        let streak = match *unreadable_streak {
+            Some(st) if now.saturating_duration_since(st.last) <= UNREADABLE_MAX_GAP => {
+                UnreadableStreak { since: st.since, last: now }
+            }
+            _ => UnreadableStreak { since: now, last: now },
+        };
+        *unreadable_streak = Some(streak);
+        let unreadable_for = now.saturating_duration_since(streak.since);
         if unreadable_for >= UNREADABLE_EVICT_AFTER {
             return EvictCheck::ClearUnreadable {
                 seats_unreadable,
@@ -170,7 +189,7 @@ fn eviction_guard_decision(
             };
         }
     } else {
-        *unreadable_since = None;
+        *unreadable_streak = None;
     }
     if seats_unreadable {
         EvictCheck::RefusedSeatsUnreadable
@@ -190,9 +209,9 @@ fn eviction_guard_allows(
     attached: Option<bool>,
     has_trailer: Option<bool>,
 ) -> bool {
-    let mut since = None;
+    let mut streak = None;
     matches!(
-        eviction_guard_decision(local_clear, seats_empty, attached, has_trailer, false, &mut since, Instant::now()),
+        eviction_guard_decision(local_clear, seats_empty, attached, has_trailer, || false, &mut streak, Instant::now()),
         EvictCheck::Clear
     )
 }
@@ -211,24 +230,24 @@ fn note_evict_refusal(check: EvictCheck) {
 fn car_clear_for_eviction(
     m: &Mod,
     g: Guid,
-    unreadable_fallback_ok: bool,
-    unreadable_since: &mut Option<Instant>,
+    unreadable_fallback_ok: impl FnOnce() -> bool,
+    unreadable_streak: &mut Option<UnreadableStreak>,
     now: Instant,
 ) -> EvictCheck {
     if !puppets::car_is_clear(m, g) {
-        *unreadable_since = None;
+        *unreadable_streak = None;
         return EvictCheck::RefusedLocal;
     }
     let seats_empty = world::all_seats_empty(m, g);
     if seats_empty == Some(false) {
-        *unreadable_since = None;
+        *unreadable_streak = None;
         return EvictCheck::RefusedSeatsOccupied;
     }
     // Always read attachment even when seats are unreadable so a definite
     // attached answer blocks eviction instead of entering the fallback clock.
     let attached = crate::traffic_vehicles::is_attached(m, g);
     if attached == Some(true) {
-        *unreadable_since = None;
+        *unreadable_streak = None;
         return EvictCheck::RefusedAttached;
     }
     let has_trailer = crate::traffic_vehicles::has_trailer(m, g);
@@ -238,20 +257,21 @@ fn car_clear_for_eviction(
         attached,
         has_trailer,
         unreadable_fallback_ok,
-        unreadable_since,
+        unreadable_streak,
         now,
     )
 }
 
 /// Whether a copy may enter the timed unreadable-read eviction fallback:
-/// parked ambient copy only (never traffic, never police/siren, never driven
-/// by owner, never remote-occupied/protected, never being entered), and both
-/// local and network distances strictly beyond [`background_room::CORE`] (100 m).
+/// parked ambient copy only (never traffic, never in `POLICE_BASES`, siren
+/// confirmed off — `None` fails closed — never driven by owner, never
+/// remote-occupied/protected, never being entered), and both local and network
+/// distances strictly beyond [`background_room::CORE`] (100 m).
 #[allow(clippy::too_many_arguments)]
 fn unreadable_fallback_eligible(
     is_parked: bool,
     is_police: bool,
-    siren_on: bool,
+    siren_on: Option<bool>,
     owner_driving: bool,
     remote_occupied: bool,
     entering_this: bool,
@@ -260,7 +280,7 @@ fn unreadable_fallback_eligible(
 ) -> bool {
     is_parked
         && !is_police
-        && !siren_on
+        && siren_on == Some(false)
         && !owner_driving
         && !remote_occupied
         && !entering_this
@@ -268,10 +288,14 @@ fn unreadable_fallback_eligible(
         && net_d.is_some_and(|d| d.is_finite() && d > crate::background_room::CORE)
 }
 
-fn is_siren_on(m: &Mod, g: Guid) -> bool {
-    m.native_exists(larp_mod_api::natives::IS_VEHICLE_SIREN_ON)
-        && m.call(larp_mod_api::natives::IS_VEHICLE_SIREN_ON, &larp_mod_api::Args::new().guid(g))
-            .is_some_and(|r| r.bool())
+/// Returns `Some(true)` if the siren is on, `Some(false)` if confirmed off, and
+/// `None` if the native is missing or the call failed (fail closed for fallback).
+fn is_siren_on(m: &Mod, g: Guid) -> Option<bool> {
+    if !m.native_exists(larp_mod_api::natives::IS_VEHICLE_SIREN_ON) {
+        return None;
+    }
+    m.call(larp_mod_api::natives::IS_VEHICLE_SIREN_ON, &larp_mod_api::Args::new().guid(g))
+        .map(|r| r.bool())
 }
 
 /// Whether the 30 s `room_until` hold still blocks recreating a copy.
@@ -652,8 +676,8 @@ struct Local {
     /// Our copy was taken away to make room for a player's car
     /// ([`make_room`]): not made again until then.
     room_until: Option<Instant>,
-    /// Start of the continuous unreadable streak for an eligible far parked copy.
-    unreadable_since: Option<Instant>,
+    /// Continuous unreadable-read streak for an eligible far parked copy.
+    unreadable_streak: Option<UnreadableStreak>,
     owner_epoch: u32,
     // Samples before a handover belong to a different clock and pose.
     granted_at: Option<Instant>,
@@ -764,7 +788,7 @@ fn objects() -> std::sync::MutexGuard<'static, Objects> {
 #[cfg(test)]
 pub(crate) fn bind_for_test(net: &larp_net::NetObject, car: Guid) {
     let slot = Slot::Have { guid: car, model: net.model };
-    objects().by_id.insert(net.id, Local { settle: None, slot, last_sent: None, asked_take: None, owner: net.owner, doing: "test", parked: false, parked_native: false, street_native: false, away: false, room_until: None, unreadable_since: None, owner_epoch: net.owner_epoch, granted_at: None, steered: None, copied: Default::default(),
+    objects().by_id.insert(net.id, Local { settle: None, slot, last_sent: None, asked_take: None, owner: net.owner, doing: "test", parked: false, parked_native: false, street_native: false, away: false, room_until: None, unreadable_streak: None, owner_epoch: net.owner_epoch, granted_at: None, steered: None, copied: Default::default(),
         received: Instant::now(), waited: false, unconfirmed: false, queue_notice: false, spot_notice: false, bound: true, blocked_until: None, next_paint_read: Instant::now(), paint_playback: Default::default(),
         looks_sender: Default::default(), looks_receiver: Default::default(), local_sync: Default::default() });
 }
@@ -1226,7 +1250,7 @@ fn make_room(m: &Mod, view: &View, me: u32, here: Option<Vector3>, now: Instant)
         l.looks_receiver = Default::default();
         l.paint_playback = Default::default();
         l.room_until = Some(now + ROOM_HOLD);
-        l.unreadable_since = None;
+        l.unreadable_streak = None;
         taken.push(g);
     }
     // Taken away outside the list's lock, as a car gone from the server is.
@@ -1312,7 +1336,7 @@ fn make_traffic_room(
         crate::background_room::Allowance::Count(n) => n,
         crate::background_room::Allowance::Cooldown => return (0, 0),
         crate::background_room::Allowance::BudgetExhausted => {
-            crate::background_room::note_refusal(crate::background_room::Refusal::Budget);
+            crate::background_room::note_budget_once(crate::background_room::EvictCaller::Traffic, now, ROOM_EVERY);
             return (0, 0);
         }
     };
@@ -1340,12 +1364,12 @@ fn make_traffic_room(
         let remote_occupied = remote_occupant_alive(view, *id);
         let entering_this = entering_car == Some(g);
         if remote_occupied {
-            l.unreadable_since = None;
+            l.unreadable_streak = None;
             crate::background_room::note_refusal(crate::background_room::Refusal::RemoteOcc);
             return None;
         }
         if owner_driving || entering_this {
-            l.unreadable_since = None;
+            l.unreadable_streak = None;
             return None;
         }
         let Some(local_pos) = game::coords(m, g).filter(|c| c.x.is_finite() && c.y.is_finite() && c.z.is_finite()) else {
@@ -1357,7 +1381,7 @@ fn make_traffic_room(
         // Check distance before native seat/attachment queries.
         let _ = evictable_traffic_copy(false, false, true, false, local_d, net_d)?;
         // Traffic copies are never eligible for the unreadable parked-copy fallback.
-        let check = car_clear_for_eviction(m, g, false, &mut l.unreadable_since, now);
+        let check = car_clear_for_eviction(m, g, || false, &mut l.unreadable_streak, now);
         let clear = matches!(check, EvictCheck::Clear);
         if !clear {
             note_evict_refusal(check);
@@ -1431,7 +1455,7 @@ fn take_for_room(m: &Mod, o: &mut Objects, id: u32, now: Instant) -> Option<Guid
     l.looks_receiver = Default::default();
     l.paint_playback = Default::default();
     l.room_until = Some(now + ROOM_HOLD);
-    l.unreadable_since = None;
+    l.unreadable_streak = None;
     Some(g)
 }
 
@@ -1462,7 +1486,7 @@ fn make_moving_room(m: &Mod, view: &View, me: u32, player: Option<Guid>, here: O
     let in_flight = crate::background_room::in_flight_count(now);
     let need = crate::background_room::waiting_after_in_flight(&waiting, in_flight);
     if need.is_empty() {
-        crate::background_room::note_refusal(crate::background_room::Refusal::InFlight);
+        crate::background_room::note_inflight_once(now, ROOM_EVERY);
         return (0, 0);
     }
     let allowance = match crate::background_room::evict_allowance_detail(
@@ -1474,7 +1498,7 @@ fn make_moving_room(m: &Mod, view: &View, me: u32, player: Option<Guid>, here: O
         crate::background_room::Allowance::Count(n) => n,
         crate::background_room::Allowance::Cooldown => return (0, 0),
         crate::background_room::Allowance::BudgetExhausted => {
-            crate::background_room::note_refusal(crate::background_room::Refusal::Budget);
+            crate::background_room::note_budget_once(crate::background_room::EvictCaller::Moving, now, ROOM_EVERY);
             return (0, 0);
         }
     };
@@ -1488,6 +1512,7 @@ fn make_moving_room(m: &Mod, view: &View, me: u32, player: Option<Guid>, here: O
     let candidates: Vec<crate::background_room::Candidate> = o.by_id.iter_mut().filter_map(|(id, l)| {
         let net = view.objects.get(id)?;
         if !net.is_ambient_vehicle() || net.owner == me || net.street.is_some() || l.street_native || l.parked_native {
+            l.unreadable_streak = None;
             return None;
         }
         let g = l.slot.guid()?;
@@ -1495,34 +1520,55 @@ fn make_moving_room(m: &Mod, view: &View, me: u32, player: Option<Guid>, here: O
         let remote_occupied = remote_occupant_alive(view, *id);
         let entering_this = entering_car == Some(g);
         if remote_occupied {
-            l.unreadable_since = None;
+            l.unreadable_streak = None;
             crate::background_room::note_refusal(crate::background_room::Refusal::RemoteOcc);
             return None;
         }
         if owner_driving || entering_this {
-            l.unreadable_since = None;
+            l.unreadable_streak = None;
             return None;
         }
         let Some(local_pos) = game::coords(m, g).filter(|c| c.x.is_finite() && c.y.is_finite() && c.z.is_finite()) else {
-            l.unreadable_since = None;
+            l.unreadable_streak = None;
             return None;
         };
         let local_d = Some(here_pos.distance(local_pos));
         let net_d = network_distance(view, *id, net, Some(here_pos));
         // Check distance before native seat/attachment queries.
-        let _ = evictable_traffic_copy(false, false, true, false, local_d, net_d)?;
+        if evictable_traffic_copy(false, false, true, false, local_d, net_d).is_none() {
+            l.unreadable_streak = None;
+            return None;
+        }
         let is_parked = !net.is_traffic_vehicle();
-        let fallback_ok = unreadable_fallback_eligible(
-            is_parked,
-            crate::vehicle_looks::is_police_model(net.model),
-            is_siren_on(m, g),
-            owner_driving,
-            remote_occupied,
-            entering_this,
-            local_d,
-            net_d,
+        let base_fallback_ok = is_parked
+            && local_d.is_some_and(|d| d.is_finite() && d > crate::background_room::CORE)
+            && net_d.is_some_and(|d| d.is_finite() && d > crate::background_room::CORE);
+        let check = car_clear_for_eviction(
+            m,
+            g,
+            || {
+                if !base_fallback_ok {
+                    return false;
+                }
+                // Only the 4 observed models in vehicle_looks::POLICE_BASES are
+                // excluded here; IS_VEHICLE_SIREN_ON is checked lazily and fails
+                // closed on None.
+                let is_police = crate::vehicle_looks::is_police_model(net.model);
+                let siren_on = if is_police { None } else { is_siren_on(m, g) };
+                unreadable_fallback_eligible(
+                    is_parked,
+                    is_police,
+                    siren_on,
+                    owner_driving,
+                    remote_occupied,
+                    entering_this,
+                    local_d,
+                    net_d,
+                )
+            },
+            &mut l.unreadable_streak,
+            now,
         );
-        let check = car_clear_for_eviction(m, g, fallback_ok, &mut l.unreadable_since, now);
         let clear = matches!(check, EvictCheck::Clear | EvictCheck::ClearUnreadable { .. });
         if !clear {
             note_evict_refusal(check);
@@ -1795,7 +1841,7 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
             let own = original.or(parked_original);
             let slot = promoted.unwrap_or_else(||own.map_or(Slot::None, |guid| Slot::Have { guid, model: net.model }));
             if manual(net) { spawn_event(m, *id, net.owner == me, 0, net.model); }
-            Local { settle: None, slot, last_sent: None, asked_take: None, owner: net.owner, doing: "new", parked: false, parked_native:parked_original.is_some(), street_native:original.is_some(), away: false, room_until: None, unreadable_since: None, owner_epoch: net.owner_epoch, granted_at: None, steered: None, copied: Default::default(),
+            Local { settle: None, slot, last_sent: None, asked_take: None, owner: net.owner, doing: "new", parked: false, parked_native:parked_original.is_some(), street_native:original.is_some(), away: false, room_until: None, unreadable_streak: None, owner_epoch: net.owner_epoch, granted_at: None, steered: None, copied: Default::default(),
                 received: Instant::now(), waited: false, unconfirmed: false, queue_notice: false, spot_notice: false, bound: false, blocked_until: None, next_paint_read: Instant::now(), paint_playback: Default::default(),
                 looks_sender: Default::default(), looks_receiver: Default::default(), local_sync: Default::default() }
         });
@@ -1807,6 +1853,7 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
             l.last_sent = None;
             l.steered = None;
             l.settle = None;
+            l.unreadable_streak = None;
             m.log(&format!("objects: {id} now #{}'s{}", net.owner, if net.owner == me { " (ours)" } else { "" }));
             if let Some(g) = l.slot.guid() {
                 l.copied.stop_horn_and_reset_lights(m, g);
@@ -2562,27 +2609,27 @@ mod spawn_tests {
     #[test]
     fn unreadable_eviction_fallback_requires_continuous_timeout_and_never_overrides_definite_blocks() {
         let t0 = Instant::now();
+        let mut streak = None;
+
+        // First unreadable check starts the streak and refuses.
+        assert_eq!(
+            eviction_guard_decision(true, None, Some(false), Some(false), || true, &mut streak, t0),
+            EvictCheck::RefusedSeatsUnreadable
+        );
+        assert_eq!(streak, Some(UnreadableStreak { since: t0, last: t0 }));
+
+        // Continuous unreadable observations every 1 s reach eviction at 30 s.
+        for sec in 1..30 {
+            let t = t0 + Duration::from_secs(sec);
+            assert_eq!(
+                eviction_guard_decision(true, None, Some(false), Some(false), || true, &mut streak, t),
+                EvictCheck::RefusedSeatsUnreadable
+            );
+            assert_eq!(streak, Some(UnreadableStreak { since: t0, last: t }));
+        }
         let after = t0 + UNREADABLE_EVICT_AFTER;
-        let just_before = t0 + UNREADABLE_EVICT_AFTER - Duration::from_millis(1);
-        let mut since = None;
-
-        // First unreadable check starts the clock and refuses.
         assert_eq!(
-            eviction_guard_decision(true, None, Some(false), Some(false), true, &mut since, t0),
-            EvictCheck::RefusedSeatsUnreadable
-        );
-        assert_eq!(since, Some(t0));
-
-        // Still before 30 s: refuses and keeps original start timestamp.
-        assert_eq!(
-            eviction_guard_decision(true, None, Some(false), Some(false), true, &mut since, just_before),
-            EvictCheck::RefusedSeatsUnreadable
-        );
-        assert_eq!(since, Some(t0));
-
-        // At 30 s with no successful read in between: allowed through fallback.
-        assert_eq!(
-            eviction_guard_decision(true, None, Some(false), Some(false), true, &mut since, after),
+            eviction_guard_decision(true, None, Some(false), Some(false), || true, &mut streak, after),
             EvictCheck::ClearUnreadable {
                 seats_unreadable: true,
                 attach_unreadable: false,
@@ -2590,14 +2637,33 @@ mod spawn_tests {
             }
         );
 
-        // Attachment unreadable also works after 30 s when eligible.
-        let mut a_since = None;
+        // A gap larger than UNREADABLE_MAX_GAP (3 s) restarts the streak instead
+        // of evicting on two isolated reads 31 s apart.
+        let mut gapped = Some(UnreadableStreak { since: t0, last: t0 });
+        let t_gap = t0 + UNREADABLE_MAX_GAP + Duration::from_millis(1);
         assert_eq!(
-            eviction_guard_decision(true, Some(true), None, None, true, &mut a_since, t0),
-            EvictCheck::RefusedAttachUnreadable
+            eviction_guard_decision(true, None, Some(false), Some(false), || true, &mut gapped, t_gap),
+            EvictCheck::RefusedSeatsUnreadable
         );
+        assert_eq!(gapped, Some(UnreadableStreak { since: t_gap, last: t_gap }));
+        let mut big_gap = Some(UnreadableStreak { since: t0, last: t0 });
         assert_eq!(
-            eviction_guard_decision(true, Some(true), None, None, true, &mut a_since, after),
+            eviction_guard_decision(true, None, Some(false), Some(false), || true, &mut big_gap, after),
+            EvictCheck::RefusedSeatsUnreadable
+        );
+        assert_eq!(big_gap, Some(UnreadableStreak { since: after, last: after }));
+
+        // Attachment unreadable also works after a continuous 30 s streak.
+        let mut a_streak = None;
+        for sec in 0..30 {
+            let t = t0 + Duration::from_secs(sec);
+            assert_eq!(
+                eviction_guard_decision(true, Some(true), None, None, || true, &mut a_streak, t),
+                EvictCheck::RefusedAttachUnreadable
+            );
+        }
+        assert_eq!(
+            eviction_guard_decision(true, Some(true), None, None, || true, &mut a_streak, after),
             EvictCheck::ClearUnreadable {
                 seats_unreadable: false,
                 attach_unreadable: true,
@@ -2605,14 +2671,17 @@ mod spawn_tests {
             }
         );
 
-        // Both unreadable also reports both flags.
-        let mut b_since = None;
+        // Both unreadable reports both flags.
+        let mut b_streak = None;
+        for sec in 0..30 {
+            let t = t0 + Duration::from_secs(sec);
+            assert_eq!(
+                eviction_guard_decision(true, None, None, None, || true, &mut b_streak, t),
+                EvictCheck::RefusedSeatsUnreadable
+            );
+        }
         assert_eq!(
-            eviction_guard_decision(true, None, None, None, true, &mut b_since, t0),
-            EvictCheck::RefusedSeatsUnreadable
-        );
-        assert_eq!(
-            eviction_guard_decision(true, None, None, None, true, &mut b_since, after),
+            eviction_guard_decision(true, None, None, None, || true, &mut b_streak, after),
             EvictCheck::ClearUnreadable {
                 seats_unreadable: true,
                 attach_unreadable: true,
@@ -2620,59 +2689,96 @@ mod spawn_tests {
             }
         );
 
-        // Definite occupied / attached / towing / local occupant ALWAYS block and reset the clock.
+        // Definite occupied / attached / towing / local occupant ALWAYS block and reset the streak.
         for (local_clear, seats, attached, trailer, expected) in [
             (false, None, None, None, EvictCheck::RefusedLocal),
             (true, Some(false), None, None, EvictCheck::RefusedSeatsOccupied),
             (true, None, Some(true), None, EvictCheck::RefusedAttached),
             (true, None, None, Some(true), EvictCheck::RefusedAttached),
+            (true, Some(true), None, Some(true), EvictCheck::RefusedAttached),
         ] {
-            let mut s = Some(t0);
+            let mut s = Some(UnreadableStreak { since: t0, last: after - Duration::from_secs(1) });
             assert_eq!(
-                eviction_guard_decision(local_clear, seats, attached, trailer, true, &mut s, after),
+                eviction_guard_decision(local_clear, seats, attached, trailer, || true, &mut s, after),
                 expected
             );
-            assert_eq!(s, None, "definite block must reset unreadable clock");
+            assert_eq!(s, None, "definite block must reset unreadable streak");
         }
 
-        // Any successful clear read resets the clock.
-        let mut s = Some(t0);
+        // Any successful clear read resets the streak and skips the lazy fallback closure.
+        let mut s = Some(UnreadableStreak { since: t0, last: t0 + Duration::from_secs(28) });
         assert_eq!(
-            eviction_guard_decision(true, Some(true), Some(false), Some(false), true, &mut s, just_before),
+            eviction_guard_decision(
+                true,
+                Some(true),
+                Some(false),
+                Some(false),
+                || panic!("fallback predicate must not run on clear read"),
+                &mut s,
+                t0 + Duration::from_secs(29),
+            ),
             EvictCheck::Clear
         );
         assert_eq!(s, None);
-        // Next unreadable read restarts from the new timestamp.
-        assert_eq!(
-            eviction_guard_decision(true, None, Some(false), Some(false), true, &mut s, after),
-            EvictCheck::RefusedSeatsUnreadable
-        );
-        assert_eq!(s, Some(after));
 
-        // Ineligible copy (traffic, police, <= 100 m, etc.) stays fail closed and clears clock.
-        let mut s = Some(t0);
+        // fallback_ok flipping true -> false -> true resets the streak and needs a fresh 30 s.
+        let mut flip = None;
+        for sec in 0..20 {
+            let t = t0 + Duration::from_secs(sec);
+            assert_eq!(
+                eviction_guard_decision(true, None, Some(false), Some(false), || true, &mut flip, t),
+                EvictCheck::RefusedSeatsUnreadable
+            );
+        }
+        let t_off = t0 + Duration::from_secs(20);
         assert_eq!(
-            eviction_guard_decision(true, None, Some(false), Some(false), false, &mut s, after),
+            eviction_guard_decision(true, None, Some(false), Some(false), || false, &mut flip, t_off),
             EvictCheck::RefusedSeatsUnreadable
         );
-        assert_eq!(s, None);
+        assert_eq!(flip, None);
+        let t_on = t0 + Duration::from_secs(21);
+        assert_eq!(
+            eviction_guard_decision(true, None, Some(false), Some(false), || true, &mut flip, t_on),
+            EvictCheck::RefusedSeatsUnreadable
+        );
+        assert_eq!(flip, Some(UnreadableStreak { since: t_on, last: t_on }));
+        for sec in 22..51 {
+            let t = t0 + Duration::from_secs(sec);
+            assert_eq!(
+                eviction_guard_decision(true, None, Some(false), Some(false), || true, &mut flip, t),
+                EvictCheck::RefusedSeatsUnreadable
+            );
+        }
+        assert_eq!(
+            eviction_guard_decision(true, None, Some(false), Some(false), || true, &mut flip, t_on + UNREADABLE_EVICT_AFTER),
+            EvictCheck::ClearUnreadable {
+                seats_unreadable: true,
+                attach_unreadable: false,
+                unreadable_for: UNREADABLE_EVICT_AFTER,
+            }
+        );
     }
 
     #[test]
     fn unreadable_fallback_eligibility_rejects_traffic_police_and_near_copies() {
         let far = Some(crate::background_room::CORE + 0.1);
         let at_core = Some(crate::background_room::CORE);
-        assert!(unreadable_fallback_eligible(true, false, false, false, false, false, far, far));
-        assert!(!unreadable_fallback_eligible(false, false, false, false, false, false, far, far), "traffic");
-        assert!(!unreadable_fallback_eligible(true, true, false, false, false, false, far, far), "police");
-        assert!(!unreadable_fallback_eligible(true, false, true, false, false, false, far, far), "siren");
-        assert!(!unreadable_fallback_eligible(true, false, false, true, false, false, far, far), "owner driving");
-        assert!(!unreadable_fallback_eligible(true, false, false, false, true, false, far, far), "remote occ");
-        assert!(!unreadable_fallback_eligible(true, false, false, false, false, true, far, far), "entering");
-        assert!(!unreadable_fallback_eligible(true, false, false, false, false, false, at_core, far), "local<=100m");
-        assert!(!unreadable_fallback_eligible(true, false, false, false, false, false, far, at_core), "net<=100m");
-        assert!(!unreadable_fallback_eligible(true, false, false, false, false, false, None, far), "no local d");
-        assert!(!unreadable_fallback_eligible(true, false, false, false, false, false, far, Some(f32::NAN)), "nan net d");
+        assert!(unreadable_fallback_eligible(true, false, Some(false), false, false, false, far, far));
+        assert!(!unreadable_fallback_eligible(false, false, Some(false), false, false, false, far, far), "traffic");
+        assert!(!unreadable_fallback_eligible(true, true, Some(false), false, false, false, far, far), "police");
+        assert!(!unreadable_fallback_eligible(true, false, Some(true), false, false, false, far, far), "siren on");
+        assert!(!unreadable_fallback_eligible(true, false, None, false, false, false, far, far), "siren unreadable");
+        assert!(!unreadable_fallback_eligible(true, false, Some(false), true, false, false, far, far), "owner driving");
+        assert!(!unreadable_fallback_eligible(true, false, Some(false), false, true, false, far, far), "remote occ");
+        assert!(!unreadable_fallback_eligible(true, false, Some(false), false, false, true, far, far), "entering");
+        assert!(!unreadable_fallback_eligible(true, false, Some(false), false, false, false, at_core, far), "local<=100m");
+        assert!(!unreadable_fallback_eligible(true, false, Some(false), false, false, false, far, at_core), "net<=100m");
+        assert!(!unreadable_fallback_eligible(true, false, Some(false), false, false, false, None, far), "no local d");
+        assert!(!unreadable_fallback_eligible(true, false, Some(false), false, false, false, far, None), "no net d");
+        assert!(!unreadable_fallback_eligible(true, false, Some(false), false, false, false, Some(f32::INFINITY), far), "inf local d");
+        assert!(!unreadable_fallback_eligible(true, false, Some(false), false, false, false, far, Some(f32::NAN)), "nan net d");
+        assert!(!unreadable_fallback_eligible(true, false, Some(false), false, false, false, Some(-10.0), far), "neg local d");
+        assert!(!unreadable_fallback_eligible(true, false, Some(false), false, false, false, far, Some(-10.0)), "neg net d");
         assert!(!crate::vehicle_looks::is_police_model(0x4b07_db89_65f3_9ab4));
         assert!(crate::vehicle_looks::is_police_model(0xab8a_9425_d879_b1c4));
         assert!(crate::vehicle_looks::is_police_model(0xbf0a_70c5_2349_c98f));

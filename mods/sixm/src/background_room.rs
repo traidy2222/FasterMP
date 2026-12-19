@@ -125,8 +125,6 @@ pub(crate) enum Refusal {
     Attach,
     AttachUnread,
     RemoteOcc,
-    Budget,
-    InFlight,
     UnreadOk,
 }
 
@@ -191,6 +189,9 @@ struct State {
     evict_budget: EvictBudget,
     traffic_last_scan: Option<Instant>,
     moving_last_scan: Option<Instant>,
+    moving_inflight_noted: Option<Instant>,
+    moving_budget_noted: Option<Instant>,
+    traffic_budget_noted: Option<Instant>,
     script_cars_cache: Option<(Instant, Option<u32>)>,
     counters: Counters,
     last_logged: Counters,
@@ -246,6 +247,36 @@ fn take_log_lines(s: &mut State, now: Instant) -> Option<(String, String)> {
     Some((main, refusals))
 }
 
+fn note_inflight_once_in(s: &mut State, now: Instant, window: Duration) {
+    if s.moving_inflight_noted.is_some_and(|t| now.saturating_duration_since(t) < window) {
+        return;
+    }
+    s.moving_inflight_noted = Some(now);
+    s.refusals.inflight += 1;
+}
+
+fn note_budget_once_in(s: &mut State, caller: EvictCaller, now: Instant, window: Duration) {
+    let slot = match caller {
+        EvictCaller::Traffic => &mut s.traffic_budget_noted,
+        EvictCaller::Moving => &mut s.moving_budget_noted,
+    };
+    if slot.is_some_and(|t| now.saturating_duration_since(t) < window) {
+        return;
+    }
+    *slot = Some(now);
+    s.refusals.budget += 1;
+}
+
+/// Records an `in_flight` skip at most once per `window` for `make_moving_room`.
+pub(crate) fn note_inflight_once(now: Instant, window: Duration) {
+    with(|s| note_inflight_once_in(s, now, window));
+}
+
+/// Records an exhausted shared-budget refusal at most once per `window` per caller.
+pub(crate) fn note_budget_once(caller: EvictCaller, now: Instant, window: Duration) {
+    with(|s| note_budget_once_in(s, caller, now, window));
+}
+
 /// Counts one eviction refusal or fallback-allowed event for the current log interval.
 pub(crate) fn note_refusal(kind: Refusal) {
     with(|s| match kind {
@@ -254,10 +285,16 @@ pub(crate) fn note_refusal(kind: Refusal) {
         Refusal::Attach => s.refusals.attach += 1,
         Refusal::AttachUnread => s.refusals.attach_unread += 1,
         Refusal::RemoteOcc => s.refusals.remote_occ += 1,
-        Refusal::Budget => s.refusals.budget += 1,
-        Refusal::InFlight => s.refusals.inflight += 1,
         Refusal::UnreadOk => s.refusals.unread_ok += 1,
     });
+}
+
+fn note_traffic_room_evictions_in(s: &mut State, count: u64) {
+    if count == 0 {
+        return;
+    }
+    s.traffic_room_evicted += count;
+    s.refusals.traf_evict += count;
 }
 
 /// Records evictions performed by `make_traffic_room`, counted separately from
@@ -266,10 +303,7 @@ pub(crate) fn note_traffic_room_evictions(count: u64) {
     if count == 0 {
         return;
     }
-    with(|s| {
-        s.traffic_room_evicted += count;
-        s.refusals.traf_evict += count;
-    });
+    with(|s| note_traffic_room_evictions_in(s, count));
 }
 
 /// Marks that `caller` completed its entering-vehicle guard and scanned at `now`.
@@ -487,6 +521,18 @@ pub(crate) fn summary(c: &Counters) -> String {
     )
 }
 
+/// Delta counts since the last logged `ev=background_room_refusals` line.
+///
+/// Field units:
+/// - `seats_occ`, `seats_unread`, `attach`, `attach_unread`, `remote_occ`:
+///   per candidate per `ROOM_EVERY` (1 s) scan.
+/// - `budget`: per `ROOM_EVERY` (1 s) window per caller (`make_traffic_room` /
+///   `make_moving_room`) when the shared eviction budget is exhausted (excludes
+///   scan cooldown).
+/// - `inflight`: per `ROOM_EVERY` (1 s) window in `make_moving_room` when
+///   `in_flight` covers all waiting moving cars.
+/// - `unread_ok`: per eviction allowed through the unreadable parked-copy fallback.
+/// - `traf_evict`: per eviction performed by `make_traffic_room`.
 pub(crate) fn refusals_summary(r: &RefusalCounters) -> String {
     format!(
         "ev=background_room_refusals seats_occ={} seats_unread={} attach={} attach_unread={} remote_occ={} budget={} inflight={} unread_ok={} traf_evict={}",
@@ -695,6 +741,33 @@ mod tests {
     }
 
     #[test]
+    fn inflight_and_budget_notes_rate_limit_once_per_window_and_zero_traffic_is_noop() {
+        let t0 = Instant::now();
+        let w = Duration::from_secs(1);
+        let mut s = State::default();
+        note_inflight_once_in(&mut s, t0, w);
+        note_inflight_once_in(&mut s, t0 + Duration::from_millis(500), w);
+        assert_eq!(s.refusals.inflight, 1);
+        note_inflight_once_in(&mut s, t0 + w, w);
+        assert_eq!(s.refusals.inflight, 2);
+
+        note_budget_once_in(&mut s, EvictCaller::Moving, t0, w);
+        note_budget_once_in(&mut s, EvictCaller::Moving, t0 + Duration::from_millis(200), w);
+        note_budget_once_in(&mut s, EvictCaller::Traffic, t0 + Duration::from_millis(200), w);
+        assert_eq!(s.refusals.budget, 2, "once per caller per window");
+        note_budget_once_in(&mut s, EvictCaller::Moving, t0 + w, w);
+        assert_eq!(s.refusals.budget, 3);
+
+        note_traffic_room_evictions_in(&mut s, 0);
+        assert_eq!(s.refusals.traf_evict, 0);
+        assert_eq!(s.traffic_room_evicted, 0);
+        note_traffic_room_evictions(0);
+        let rep = report();
+        assert!(rep.contains("traf_evict=0"), "{rep}");
+        assert!(rep.contains("traffic_room_evicted=0"), "{rep}");
+    }
+
+    #[test]
     fn shared_eviction_budget_caps_combined_rate_and_expires_after_window() {
         let t0 = Instant::now();
         let window = Duration::from_secs(1);
@@ -759,6 +832,9 @@ mod tests {
         s.evict_budget.spend(3, t0);
         s.traffic_last_scan = Some(t0);
         s.moving_last_scan = Some(t0);
+        s.moving_inflight_noted = Some(t0);
+        s.moving_budget_noted = Some(t0);
+        s.traffic_budget_noted = Some(t0);
         s.script_cars_cache = Some((t0, Some(80)));
         s.counters.evicted_parked = 5;
         s.refusals.seats_unread = 3;
@@ -769,6 +845,7 @@ mod tests {
         assert!(s.in_flight.is_empty());
         assert_eq!(s.evict_budget.remaining(t0, 4, Duration::from_secs(1)), 4);
         assert!(s.traffic_last_scan.is_none() && s.moving_last_scan.is_none());
+        assert!(s.moving_inflight_noted.is_none() && s.moving_budget_noted.is_none() && s.traffic_budget_noted.is_none());
         assert!(s.script_cars_cache.is_none());
         assert_eq!(s.counters, Counters::default());
         assert_eq!(s.refusals, RefusalCounters::default());

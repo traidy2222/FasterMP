@@ -303,6 +303,8 @@ const POLICE_BASES: [(u64, u32, u32); 4] = [
     (0xe72c_8698_3fef_4c16, 0x5542_604e, 0x25a2_17e7), // Lowline
 ];
 
+/// Returns `true` only for the 4 observed police models in [`POLICE_BASES`]
+/// (not an engine emergency-class query).
 pub(crate) fn is_police_model(model: u64) -> bool {
     POLICE_BASES.iter().any(|&(m, _, _)| m == model)
 }
