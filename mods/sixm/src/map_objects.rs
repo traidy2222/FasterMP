@@ -62,7 +62,9 @@ const FIND_WITHIN: f32 = 2.0;
 const MAX_MATCH_HEIGHT: f32 = 512.0;
 const EARLY_FOR: Duration = Duration::from_millis(800);
 const EARLY_EVERY: Duration = Duration::from_millis(35);
-const STALLED_FOR: Duration = Duration::from_secs(30);
+const LOST_AFTER: Duration = Duration::from_secs(30);
+/// Only after a closest hit was rejected; rotate through two offsets per probe.
+const OFFSET_PROBES: u8 = 2;
 const EARLY_A_FRAME: usize = 8;
 const LATE_A_LOOK: usize = 8;
 const ACTIVE_A_LOOK: usize = 16;
@@ -139,6 +141,8 @@ enum State {
     Asked(Pending),
     Shown(Guid),
     Leaving(Guid),
+    /// No handle after the deadline. Do not dispatch a duplicate for this entry.
+    Lost,
     /// The game has no such model: never asked for.
     Refused,
 }
@@ -148,6 +152,13 @@ struct Pending {
     since: Instant,
     model_held: bool,
     height: f32,
+    offset: u8,
+}
+
+impl Pending {
+    fn expired(self, now: Instant) -> bool {
+        now.saturating_duration_since(self.since) >= LOST_AFTER
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -165,6 +176,8 @@ struct Lifecycle {
     late_found: u64,
     gone: u64,
     disappeared: u64,
+    lost: u64,
+    late_expired: u64,
 }
 
 struct Entry {
@@ -254,7 +267,7 @@ struct Placer {
     /// Entry indices by cell ([`CELL`]), and the farthest any entry is wanted from (m).
     grid: std::collections::HashMap<(i32, i32), Vec<u32>>,
     reach: f32,
-    /// Entries in play: asked for, loading, shown or waiting. Every other one is away or refused.
+    /// Entries in play: asked for, loading, shown, leaving or waiting.
     live: Vec<usize>,
     /// The entries changed (added or removed): the grid and the live list are made again.
     dirty: bool,
@@ -280,7 +293,7 @@ fn index(p: &mut Placer) {
 }
 
 fn in_play(s: State) -> bool {
-    !matches!(s, State::Away | State::Refused)
+    !matches!(s, State::Away | State::Lost | State::Refused)
 }
 
 /// The entries a look goes through: those in play and those in the cells within reach of `me`,
@@ -566,24 +579,12 @@ pub(crate) fn headroom_status() -> String {
         |t| format!("{}/{} (reserve {})", t.used, t.size, t.size.div_ceil(4).max(64)),
     );
     let census = crate::own_models::script_tracker::census_status();
-    let now = Instant::now();
     with(|p| {
         let l = &p.lifecycle;
-        let stalled = |r: Pending| now.saturating_duration_since(r.since) >= STALLED_FOR;
-        let mut asked = 0;
-        let mut old = p.late.iter().filter(|r| stalled(r.pending)).count();
-        for &i in &p.live {
-            if let Some(Entry { state: State::Asked(r), .. }) = p.entries.get(i) {
-                asked += 1;
-                old += usize::from(stalled(*r));
-            }
-        }
-        // A deadline miss is visible even though we retain the reservation.
-        // This is the current unresolved count, not a count optimistically
-        // reset when the nearest-object lookup fails.
-        format!("; script-entity tracker {tracker}; map objects shown={} waiting for rows={} leaving={} asked={asked} late={} stalled={old}{census}; map lifecycle sent={} uncertain={} found={} height_found={} late_found={} late_expired={old} gone={} disappeared={} lost={old}",
+        let asked = p.live.iter().filter(|&&i| matches!(p.entries[i].state, State::Asked(_))).count();
+        format!("; script-entity tracker {tracker}; map objects shown={} waiting for rows={} leaving={} asked={asked} late={}{census}; map lifecycle sent={} uncertain={} found={} height_found={} late_found={} late_expired={} gone={} disappeared={} lost={}",
             p.shown, p.waiting_rows, p.deletions.len(), p.late.len(), l.sent, l.uncertain,
-            l.found, l.height_found, l.late_found, l.gone, l.disappeared)
+            l.found, l.height_found, l.late_found, l.late_expired, l.gone, l.disappeared, l.lost)
     })
 }
 
@@ -672,11 +673,12 @@ fn site_empty(m: &Mod, s: &Spec, taken: &[Guid], deletions: &VecDeque<Deletion>,
 
 /// Reconcile only requests already dispatched by this placer. Height changes
 /// the Z acceptance/search radius, not model, ownership or XY checks.
-fn made(m: &Mod, s: &Spec, taken: &[Guid], pending: Pending) -> Option<(Guid, bool)> {
+fn made(m: &Mod, s: &Spec, taken: &[Guid], pending: &mut Pending) -> Option<(Guid, bool)> {
+    let height = pending.height;
     let accepts = |g| {
         if g == Guid::NONE || taken.contains(&g) { return None; }
         let pos = game::coords(m, g)?;
-        if !in_column(s, pos, pending.height) { return None; }
+        if !in_column(s, pos, height) { return None; }
         let a = Args::new().guid(g);
         (world::model_of(m, g)? == s.model
             && m.call(n::GET_ENTITY_TYPE, &a)?.int() == 3
@@ -684,11 +686,47 @@ fn made(m: &Mod, s: &Spec, taken: &[Guid], pending: Pending) -> Option<(Guid, bo
             && m.call(n::GET_ENTITY_ATTACHED_TO, &a)?.guid() == Guid::NONE)
             .then_some((g, dist(s.pos, pos) > FIND_WITHIN))
     };
-    if let Some(found) = closest(m, s.model, v3(s.pos), FIND_WITHIN).and_then(accepts) {
-        return Some(found);
+    probe_column(s, pending, |at, radius| closest(m, s.model, at, radius), accepts)
+}
+
+/// Do not keep asking the same two centres after the nearest object was
+/// rejected. Sample above/below the blocker and across the column on later
+/// looks. The original model, ownership and cylinder checks still decide.
+fn probe_column(
+    s: &Spec, pending: &mut Pending,
+    mut query: impl FnMut(Vector3, f32) -> Option<Guid>,
+    mut accept: impl FnMut(Guid) -> Option<(Guid, bool)>,
+) -> Option<(Guid, bool)> {
+    let origin = v3(s.pos);
+    if let Some(hit) = query(origin, FIND_WITHIN).and_then(&mut accept) {
+        return Some(hit);
     }
     let (center, radius) = column_query(s, pending.height);
-    accepts(closest(m, s.model, center, radius)?)
+    let hit = query(center, radius)?;
+    if hit == Guid::NONE {
+        // This sphere encloses the whole accepted column.
+        return None;
+    }
+    if let Some(found) = accept(hit) { return Some(found); }
+
+    // Alternate low/high anchors and cardinal XY offsets. The probe radius
+    // is unchanged; the shifted centre changes which candidate ranks first.
+    // This is a bounded best effort, not a pool scan or proof of absence.
+    const LEVELS: [f32; 5] = [1.0, 0.5, 0.75, 0.25, 0.0];
+    const OFFSETS: [(f32, f32); 5] = [(0.0, 0.0), (1.5, 0.0), (0.0, 1.5), (-1.5, 0.0), (0.0, -1.5)];
+    for _ in 0..OFFSET_PROBES {
+        let i = usize::from(pending.offset);
+        pending.offset = (pending.offset + 1) % ((LEVELS.len() * OFFSETS.len()) as u8);
+        let fraction = LEVELS[i % LEVELS.len()];
+        let (dx, dy) = OFFSETS[i / LEVELS.len()];
+        let z = origin.z - FIND_WITHIN + (pending.height + FIND_WITHIN) * fraction;
+        if let Some(found) = query(Vector3::new(origin.x + dx, origin.y + dy, z), radius)
+            .filter(|&g| g != hit).and_then(&mut accept)
+        {
+            return Some(found);
+        }
+    }
+    None
 }
 
 /// An object model, not a person's or a car's. `None`: the game didn't say.
@@ -772,12 +810,14 @@ fn catch_early(m: &Mod, p: &mut Placer, now: Instant) {
         let at = (p.early_from + k) % len;
         let i = p.live[at];
         let e = &p.entries[i];
-        let State::Asked(r) = e.state else { continue };
+        let State::Asked(mut r) = e.state else { continue };
         if !is_recent(r) || leaves(&p.leaving, &e.owner, e.generation) { continue; }
         checked += 1;
-        if let Some((g, used_height)) = made(m, &e.spec, &occupied, r) {
+        if let Some((g, used_height)) = made(m, &e.spec, &occupied, &mut r) {
             take_found(m, p, i, r, g, used_height);
             occupied.push(g);
+        } else {
+            p.entries[i].state = State::Asked(r);
         }
         if checked == EARLY_A_FRAME {
             p.early_from = (at + 1) % len;
@@ -786,13 +826,17 @@ fn catch_early(m: &Mod, p: &mut Placer, now: Instant) {
     }
 }
 
-/// Failures and timeouts retain the record; only a positively matched
-/// handle moves into the delete queue. Round-robin work stays bounded.
-fn reconcile_late(late: &mut VecDeque<Late>, mut matched: impl FnMut(Late) -> bool) {
+/// Round-robin cleanup: give each request a final lookup before expiring it.
+/// A miss consumes no more admission after its deadline; it is not a delete.
+fn reconcile_late(late: &mut VecDeque<Late>, now: Instant, mut matched: impl FnMut(&mut Late) -> bool) -> u64 {
+    let mut expired = 0;
     for _ in 0..late.len().min(LATE_A_LOOK) {
-        let r = late.pop_front().unwrap();
-        if !matched(r) { late.push_back(r); }
+        let Some(mut r) = late.pop_front() else { break };
+        if matched(&mut r) { continue; }
+        if r.pending.expired(now) { expired += 1; }
+        else { late.push_back(r); }
     }
+    expired
 }
 
 /// Looks at the entries every [`LOOK_EVERY`]: makes, finds, keeps and removes.
@@ -887,8 +931,8 @@ fn look(m: &Mod, p: &mut Placer, now: Instant) {
         index(p);
     }
     let mut taken = taken(p);
-    reconcile_late(&mut p.late, |late| {
-        if let Some((g, used_height)) = made(m, &late.spec, &taken, late.pending) {
+    let expired = reconcile_late(&mut p.late, now, |late| {
+        if let Some((g, used_height)) = made(m, &late.spec, &taken, &mut late.pending) {
             taken.push(g);
             begin_delete(&mut p.deletions, g, now);
             p.lifecycle.late_found = p.lifecycle.late_found.saturating_add(1);
@@ -898,6 +942,8 @@ fn look(m: &Mod, p: &mut Placer, now: Instant) {
             false
         }
     });
+    p.lifecycle.lost = p.lifecycle.lost.saturating_add(expired);
+    p.lifecycle.late_expired = p.lifecycle.late_expired.saturating_add(expired);
     let gone = drain_deletes(&mut p.deletions, now, |g| world::existence(m, g), |g| world::delete_object(m, g));
     if !gone.is_empty() {
         p.lifecycle.gone = p.lifecycle.gone.saturating_add(gone.len() as u64);
@@ -943,10 +989,11 @@ fn look(m: &Mod, p: &mut Placer, now: Instant) {
         match e.state {
             State::Asked(mut r) => {
                 let wanted = in_reach(dist(e.spec.pos, me), e.spec.distance, true);
-                if probes < ACTIVE_A_LOOK {
+                let probed = probes < ACTIVE_A_LOOK;
+                if probed {
                     probes += 1;
                     p.active_from = (at + 1) % len;
-                    if let Some((g, used_height)) = made(m, &e.spec, &taken, r) {
+                    if let Some((g, used_height)) = made(m, &e.spec, &taken, &mut r) {
                         taken.push(g);
                         if wanted {
                             // If the player returned before we got a handle,
@@ -962,10 +1009,16 @@ fn look(m: &Mod, p: &mut Placer, now: Instant) {
                         continue;
                     }
                 }
-                pending += 1;
-                if r.model_held && (!wanted || now.saturating_duration_since(r.since) >= MAKE_FOR) {
-                    unload(m, e.spec.model);
-                    r.model_held = false;
+                if probed && r.expired(now) {
+                    if r.model_held { unload(m, e.spec.model); }
+                    e.state = State::Lost;
+                    p.lifecycle.lost = p.lifecycle.lost.saturating_add(1);
+                } else {
+                    pending += 1;
+                    if r.model_held && (!wanted || now.saturating_duration_since(r.since) >= MAKE_FOR) {
+                        unload(m, e.spec.model);
+                        r.model_held = false;
+                    }
                     e.state = State::Asked(r);
                 }
             }
@@ -1060,12 +1113,12 @@ fn look(m: &Mod, p: &mut Placer, now: Instant) {
             CreateResult::Dispatched => {
                 p.lifecycle.sent = p.lifecycle.sent.saturating_add(1);
                 pending += 1;
-                p.entries[i].state = State::Asked(Pending { since: now, model_held: true, height });
+                p.entries[i].state = State::Asked(Pending { since: now, model_held: true, height, offset: 0 });
             }
             CreateResult::Uncertain => {
                 p.lifecycle.uncertain = p.lifecycle.uncertain.saturating_add(1);
                 pending += 1;
-                p.entries[i].state = State::Asked(Pending { since: now, model_held: true, height });
+                p.entries[i].state = State::Asked(Pending { since: now, model_held: true, height, offset: 0 });
             }
         }
         candidates -= 1;
@@ -1080,8 +1133,8 @@ fn look(m: &Mod, p: &mut Placer, now: Instant) {
 /// What `mod sixm maps` shows: entries and objects in the game, by resource.
 pub fn status() -> String {
     with(|p| {
-        // entries, shown, loading, asked, waiting, refused, hides, leaving
-        let mut by: std::collections::BTreeMap<&str, [usize; 8]> = Default::default();
+        // entries, shown, loading, asked, waiting, refused, hides, leaving, lost
+        let mut by: std::collections::BTreeMap<&str, [usize; 9]> = Default::default();
         for h in &p.hides {
             by.entry(h.owner.as_str()).or_default()[6] += usize::from(h.made.is_some());
         }
@@ -1095,6 +1148,7 @@ pub fn status() -> String {
                 State::Asked(_) => 3,
                 State::Wait(_) => 4,
                 State::Refused => 5,
+                State::Lost => 8,
                 State::Away => continue,
             }] += 1;
         }
@@ -1103,7 +1157,7 @@ pub fn status() -> String {
         }
         by.iter()
             .map(|(o, c)| {
-                format!("map objects: [{o}] {} entries, {} in the game, {} loading, {} asked for, {} waiting, {} refused, {} leaving; {} hides in the game", c[0], c[1], c[2], c[3], c[4], c[5], c[7], c[6])
+                format!("map objects: [{o}] {} entries, {} in the game, {} loading, {} asked for, {} waiting, {} refused, {} leaving, {} lost; {} hides in the game", c[0], c[1], c[2], c[3], c[4], c[5], c[7], c[8], c[6])
             })
             .collect::<Vec<_>>()
             .join("\n")
@@ -1206,7 +1260,7 @@ mod tests {
         let spec = Spec { model: 1, pos: [0.0; 3], rotation: [0.0; 3], solid: true, frozen: true, distance: 10.0 };
         let entry = |state| Entry { owner: "map".into(), generation: 1, spec, state };
         let mut entries: Vec<_> = (1..=21).map(|i| entry(State::Shown(g(i)))).collect();
-        entries.extend([entry(State::Leaving(g(22))), entry(State::Asked(Pending { since: now, model_held: true, height: 2.0 }))]);
+        entries.extend([entry(State::Leaving(g(22))), entry(State::Asked(Pending { since: now, model_held: true, height: 2.0, offset: 0 }))]);
         let mut pending = VecDeque::new();
         for guid in [g(22), g(23), g(1), Guid::NONE] { begin_delete(&mut pending, guid, now); }
         let mut requested = Vec::new();
@@ -1262,18 +1316,46 @@ mod tests {
     }
 
     #[test]
-    fn unconfirmed_creates_remain_reserved_after_the_old_expiry() {
+    fn stopped_pending_create_gets_one_final_probe_then_releases_admission() {
         let now = Instant::now();
         let spec = Spec { model: 4, pos: [0.0;3], rotation: [0.0;3], solid: true, frozen: true, distance: 150.0 };
-        let pending = Pending { since: now - STALLED_FOR * 2, model_held: false, height: 5.0 };
+        let pending = Pending { since: now, model_held: false, height: 5.0, offset: 0 };
         let entry = Entry { owner: "map".into(), generation: 1, spec, state: State::Away };
         let mut late = VecDeque::from([Late { spec, pending }]);
-        for _ in 0..200 { reconcile_late(&mut late, |_| false); }
-        assert_eq!(late.len(), 1);
+        assert_eq!(reconcile_late(&mut late, now + MAKE_FOR, |_| false), 0);
         assert!(crowded_in(std::slice::from_ref(&entry), &[0], &late, 0, 2.0));
-        reconcile_late(&mut late, |record| record.pending == pending);
+        let mut deleted = 0;
+        assert_eq!(reconcile_late(&mut late, now + LOST_AFTER, |_| { deleted += 1; true }), 0);
+        assert_eq!(deleted, 1);
+        late.push_back(Late { spec, pending });
+        assert_eq!(reconcile_late(&mut late, now + LOST_AFTER, |_| false), 1);
         assert!(late.is_empty());
         assert!(!crowded_in(&[entry], &[0], &late, 0, 2.0));
+        assert_eq!(row_room(None, FALLBACK_MAX - 1, late.len()), 1);
+        assert!(!in_play(State::Lost));
+    }
+
+    #[test]
+    fn rotating_probes_find_a_lifted_object_behind_a_shown_neighbour() {
+        let spec = Spec { model: 4, pos: [0., 0., 40.], rotation: [0.;3], solid: true, frozen: true, distance: 150. };
+        let mut pending = Pending { since: Instant::now(), model_held: false, height: 4.4, offset: 0 };
+        let taken = Guid { low: 1, high: 0 };
+        let raised = Guid { low: 2, high: 0 };
+        let mut probes = Vec::new();
+        let objects = [(taken, Vector3::new(0.5, 0., 41.0)), (raised, Vector3::new(0., 0., 42.2))];
+        let pick = |at: Vector3, radius: f32| {
+            objects.iter().map(|&(g, v)| (g, dist([at.x, at.y, at.z], v)))
+                .filter(|&(_, d)| d <= radius).min_by(|a,b| a.1.total_cmp(&b.1))
+                .map_or(Guid::NONE, |(g, _)| g)
+        };
+        assert_eq!(pick(v3(spec.pos), FIND_WITHIN), taken);
+        let (center, radius) = column_query(&spec, pending.height);
+        assert_eq!(pick(center, radius), taken);
+        let found = probe_column(&spec, &mut pending,
+            |at,r| { probes.push(at); Some(pick(at,r)) },
+            |g| (g == raised).then_some((g,true)));
+        assert_eq!(found, Some((raised,true)));
+        assert!(probes.len() <= 2 + usize::from(OFFSET_PROBES));
     }
 
     #[test]
@@ -1293,6 +1375,27 @@ mod tests {
         assert_eq!(hide_step(Some(t), true, t + Duration::from_millis(500)), HideStep::Nothing);
         assert_eq!(hide_step(Some(t), true, later), HideStep::Refresh);
         assert_eq!(hide_step(Some(t), false, t), HideStep::Withdraw);
+    }
+
+    #[test]
+    fn stacked_probes_advance_past_both_taken_layers() {
+        let spec = Spec { model: 4, pos: [0., 0., 40.], rotation: [0.;3], solid: true, frozen: true, distance: 150. };
+        let mut pending = Pending { since: Instant::now(), model_held: false, height: 12.0, offset: 0 };
+        let objects: [(u64, f32); 4] = [(1, 41.0), (2, 45.0), (3, 50.0), (4, 49.0)];
+        let query = |at: Vector3, radius: f32| {
+            objects.iter().filter(|&&(_, z)| (z - at.z).abs() <= radius)
+                .min_by(|a,b| (a.1 - at.z).abs().total_cmp(&(b.1 - at.z).abs()))
+                .map(|&(low, _)| Guid { low, high: 0 }).or(Some(Guid::NONE))
+        };
+        let accept = |g: Guid| (g.low == 4).then_some((g, true));
+        let mut found = None;
+        let mut looks = 0;
+        while found.is_none() && looks < 13 {
+            found = probe_column(&spec, &mut pending, query, accept);
+            looks += 1;
+        }
+        assert_eq!(found, Some((Guid { low: 4, high: 0 }, true)));
+        assert!(looks > 1, "resume the bounded probe sequence across looks");
     }
 
     #[test]
@@ -1321,14 +1424,14 @@ mod tests {
         assert!(!crowded_in(&e, &(0..e.len()).collect::<Vec<_>>(), &VecDeque::new(), 0, 2.0));
         assert!(!crowded_in(&e, &(0..e.len()).collect::<Vec<_>>(), &VecDeque::new(), 1, 2.0));
         // An asked one holds back every neighbour; another model or a far one doesn't.
-        let e = vec![entry(0.0, 7, State::Away), entry(1.0, 7, State::Asked(Pending { since: now, model_held: true, height: 2.0 })), entry(1.0, 8, State::Away), entry(9.0, 7, State::Away)];
+        let e = vec![entry(0.0, 7, State::Away), entry(1.0, 7, State::Asked(Pending { since: now, model_held: true, height: 2.0, offset: 0 })), entry(1.0, 8, State::Away), entry(9.0, 7, State::Away)];
         assert!(crowded_in(&e, &(0..e.len()).collect::<Vec<_>>(), &VecDeque::new(), 0, 2.0));
         assert!(!crowded_in(&e, &(0..e.len()).collect::<Vec<_>>(), &VecDeque::new(), 2, 2.0));
         assert!(!crowded_in(&e, &(0..e.len()).collect::<Vec<_>>(), &VecDeque::new(), 3, 2.0));
         // A given-up request may still bring its object: it holds back too.
         let e = vec![entry(0.0, 7, State::Away)];
-        assert!(crowded_in(&e, &(0..e.len()).collect::<Vec<_>>(), &VecDeque::from([Late { spec: spec(0.5, 7), pending: Pending { since: now, model_held: false, height: 2.0 } }]), 0, 2.0));
-        assert!(!crowded_in(&e, &(0..e.len()).collect::<Vec<_>>(), &VecDeque::from([Late { spec: spec(0.5, 8), pending: Pending { since: now, model_held: false, height: 2.0 } }]), 0, 2.0));
+        assert!(crowded_in(&e, &(0..e.len()).collect::<Vec<_>>(), &VecDeque::from([Late { spec: spec(0.5, 7), pending: Pending { since: now, model_held: false, height: 2.0, offset: 0 } }]), 0, 2.0));
+        assert!(!crowded_in(&e, &(0..e.len()).collect::<Vec<_>>(), &VecDeque::from([Late { spec: spec(0.5, 8), pending: Pending { since: now, model_held: false, height: 2.0, offset: 0 } }]), 0, 2.0));
     }
 
     #[test]
