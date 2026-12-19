@@ -28,13 +28,15 @@ pub enum Kind {
 
 static KINDS: Mutex<Option<HashMap<u64, Kind>>> = Mutex::new(None);
 
-/// A vehicle model's kind, asked of the game once per model.
-pub fn kind(m: &Mod, model: u64) -> Kind {
+/// Fail-closed vehicle model kind: returns `None` when the model is zero or
+/// any native read fails without a confirmed air/water match, caching only
+/// confirmed results.
+pub fn try_kind(m: &Mod, model: u64) -> Option<Kind> {
     if model == 0 {
-        return Kind::Ground;
+        return None;
     }
     if let Some(k) = KINDS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|k| k.get(&model).copied()) {
-        return k;
+        return Some(k);
     }
     let ask = |native| m.call(native, &Args::new().u64(model)).map(|r| r.bool());
     let (heli, plane, boat) = (ask(n::IS_THIS_MODEL_A_HELI), ask(n::IS_THIS_MODEL_A_PLANE), ask(n::IS_THIS_MODEL_A_BOAT));
@@ -44,14 +46,27 @@ pub fn kind(m: &Mod, model: u64) -> Kind {
         (_, _, Some(true)) => Kind::Boat,
         (Some(false), Some(false), Some(false)) => Kind::Ground,
         // Not answered (refused): asked again next time.
-        _ => return Kind::Ground,
+        _ => return None,
     };
     KINDS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(model, k);
-    k
+    Some(k)
+}
+
+/// A vehicle model's kind, asked of the game once per model.
+pub fn kind(m: &Mod, model: u64) -> Kind {
+    try_kind(m, model).unwrap_or(Kind::Ground)
+}
+
+pub fn try_flies(m: &Mod, model: u64) -> Option<bool> {
+    try_kind(m, model).map(|k| matches!(k, Kind::Heli | Kind::Plane))
 }
 
 pub fn flies(m: &Mod, model: u64) -> bool {
     matches!(kind(m, model), Kind::Heli | Kind::Plane)
+}
+
+pub fn try_floats(m: &Mod, model: u64) -> Option<bool> {
+    try_kind(m, model).map(|k| k == Kind::Boat)
 }
 
 pub fn floats(m: &Mod, model: u64) -> bool {

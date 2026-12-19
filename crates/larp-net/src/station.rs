@@ -67,6 +67,8 @@ pub(crate) struct Playing {
     pub(crate) pos: [f32; 3],
     /// The shared car's object id; `None` for a player's own car.
     pub(crate) object: Option<u32>,
+    /// Whether this object is a `TRAFFIC_TAG` vehicle hidden from older peers.
+    pub(crate) traffic: bool,
 }
 
 /// A player who might hear the station.
@@ -80,6 +82,8 @@ pub(crate) struct Ear {
     /// Whether their game takes the station ([`crate::world::STATION_AUDIO`])
     /// and was welcomed.
     pub(crate) takes: bool,
+    /// Whether their game negotiated [`crate::world::SHARED_TRAFFIC_VEHICLES`].
+    pub(crate) sees_traffic: bool,
 }
 
 /// Where a player's own car is while it plays the station: where they are, if
@@ -103,6 +107,7 @@ pub(crate) fn audience(cars: &[Playing], ears: &[Ear]) -> Vec<u32> {
         .filter(|e| {
             cars.iter().any(|c| {
                 c.zone == e.zone
+                    && (!c.traffic || e.sees_traffic)
                     && ((c.object.is_some() && e.riding == c.object)
                         || e.pos.is_some_and(|p| near(p, c.pos)))
             })
@@ -162,12 +167,12 @@ mod tests {
     }
 
     fn ear(id: u32, pos: [f32; 3]) -> Ear {
-        Ear { id, zone: 0, pos: Some(pos), riding: None, takes: true }
+        Ear { id, zone: 0, pos: Some(pos), riding: None, takes: true, sees_traffic: true }
     }
 
     #[test]
     fn those_in_and_near_a_playing_car_hear_it() {
-        let car = Playing { zone: 0, pos: [100.0, 0.0, 0.0], object: Some(9) };
+        let car = Playing { zone: 0, pos: [100.0, 0.0, 0.0], object: Some(9), traffic: false };
         let ears = [
             ear(1, [100.0, 0.0, 0.0]),                  // the driver
             ear(2, [100.0 + STATION_RANGE, 0.0, 0.0]),  // at the edge
@@ -179,6 +184,13 @@ mod tests {
             ear(8, [100.0, 0.0, STATION_RANGE * 2.0]),          // far above
         ];
         assert_eq!(audience(&[car], &ears), vec![1, 2, 4]);
+        // A hidden traffic car's station only reaches peers with SHARED_TRAFFIC_VEHICLES.
+        let hidden_traffic = Playing { traffic: true, ..car };
+        let mixed = [
+            ear(10, [100.0, 0.0, 0.0]),
+            Ear { sees_traffic: false, ..ear(11, [100.0, 0.0, 0.0]) },
+        ];
+        assert_eq!(audience(&[hidden_traffic], &mixed), vec![10]);
         // Nobody hears a station no car plays.
         assert!(audience(&[], &ears).is_empty());
         // A player's own car has no object: riding nothing matches it, only distance.

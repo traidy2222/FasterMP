@@ -60,7 +60,7 @@ const EXTRAPOLATE: f64 = 0.4;
 /// Without a fresh state, stop updating an existing nearby replica before
 /// retiring it. A brief packet gap should not force another engine ped spawn.
 const STALE: Duration = Duration::from_secs(3);
-const PLAYER_STALE_RETIRE: Duration = Duration::from_secs(10);
+pub(crate) const PLAYER_STALE_RETIRE: Duration = Duration::from_secs(10);
 const PED_ABSENCE_GRACE: Duration = Duration::from_millis(300);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -777,8 +777,10 @@ fn workload(index:usize){WORK[index].fetch_add(1,std::sync::atomic::Ordering::Re
 /// `site` is a car read on the spot; `site_noread` no answer to the search,
 /// `site_nocoords` a car found whose place could not be read.
 /// `full`: the places left are kept for players' cars.
-const GATES:[&str;11]=["model","someone","site","own_car","one_at_a_time","budget","pool","refused","site_noread","site_nocoords","full"];
-static GATE:[std::sync::atomic::AtomicU32;11]=[const {std::sync::atomic::AtomicU32::new(0)};11];
+/// `reserve`: a parked copy held back from the places kept for moving ones
+/// (`background_room`).
+const GATES:[&str;12]=["model","someone","site","own_car","one_at_a_time","budget","pool","refused","site_noread","site_nocoords","full","reserve"];
+static GATE:[std::sync::atomic::AtomicU32;12]=[const {std::sync::atomic::AtomicU32::new(0)};12];
 fn gate(i:usize){GATE[i].fetch_add(1,std::sync::atomic::Ordering::Relaxed);}
 
 /// The shared car-request budget: (last request, last background one, a
@@ -816,6 +818,9 @@ pub(crate) fn vehicle_turn_open(key: VehicleKey, background: bool) -> bool {
     // The title makes at most 100 cars for scripts. Copies of the street's
     // once took them all, and no player's car could appear any more.
     if (background || matches!(key, VehicleKey::Npc(_))) && !crate::direct_car::room_for_street_cars() { gate(10); return false; }
+    // Parked copies leave the last places to moving ones (background_room).
+    if background && crate::background_room::class_of(key) == Some(crate::background_room::Class::Parked)
+        && !crate::background_room::parked_room_open() { gate(11); return false; }
     let pending = blocking_pending(&awaited(), crate::direct_car::available(), priority(key));
     let mut last = LAST_CAR.lock().unwrap_or_else(|e| e.into_inner());
     let waiting = last.2.is_some_and(|at| at.elapsed() < Duration::from_secs(1));
@@ -4232,7 +4237,15 @@ fn drive_slot_with_player(m:&Mod,slot:&mut Slot,key:Option<VehicleKey>,model:u64
             // there gives way. A friend's game held back every spawned car
             // for a car or a person on its spot (2026-12-11).
             // The budget first: it costs nothing, the searches below do.
-            if vehicle && let Some(key) = key && !vehicle_turn_open(key, background) { gate(5); return; }
+            if vehicle && let Some(key) = key && !vehicle_turn_open(key, background) {
+                // A moving copy turned away for want of room asks a farther
+                // ambient copy to give way (objects::make_moving_room).
+                if (background || matches!(key, VehicleKey::Npc(_))) && !crate::direct_car::room_for_street_cars() {
+                    crate::background_room::note_room_wait(key, at);
+                }
+                gate(5);
+                return;
+            }
             let overdue = vehicle && !story_vehicle && manual_overdue(key);
             if vehicle && !overdue && someone_at(m, at, 3.0, driver) { gate(1); return; }
             let site = if vehicle { world::closest_vehicle_read(m, at, 2.5, 0) } else { Some(None) };
@@ -7430,6 +7443,14 @@ fn steer_vehicle(m: &Mod, place: Option<&mut bool>, p: &mut Puppet, veh: Guid, s
     // Real control-component inputs on Road/Bike copies when sent; else steer bias + handbrake.
     let guessed = wheel_angle(&mut p.steering, s, Instant::now());
     crate::drive::apply_controls(m, veh, s, guessed, HEADING_DEAD_BAND, fresh_owner, local_driver);
+    // An empty moving ambient copy carries no driver inputs; explicitly release
+    // the handbrake once (edge-tracked) so the engine's unoccupied parking brake
+    // does not hold it back.
+    if source == "ambient_shared" && driver.is_none() && !protect && fresh_owner && s.speed > 1.0
+        && crate::drive::braking(s).is_none_or(|braking| !braking)
+    {
+        crate::drive::apply_brake(m, veh, Some(false));
+    }
     // A parked car that is where it should be is left alone.
     let parked = s.speed < 0.3 && grounded && (target.x - at.x).hypot(target.y - at.y) < 0.35;
     let mut cabin_report = None;
@@ -7487,6 +7508,10 @@ fn steer_vehicle(m: &Mod, place: Option<&mut bool>, p: &mut Puppet, veh: Guid, s
             if active & 2 != 0 && m.call(n::SET_ENTITY_DYNAMIC, &Args::new().guid(veh).bool(true)).is_some() { released |= 2; }
             if active & 4 != 0 && crate::drive::braking(s).is_none_or(|braking| !braking)
                 && m.call(n::STOP_BRINGING_VEHICLE_TO_HALT, &args).is_some() { released |= 4; }
+            if driver.is_none() && crate::drive::braking(s).is_none_or(|braking| !braking) {
+                crate::drive::forget_brake(veh);
+                if m.call(n::SET_VEHICLE_HANDBRAKE, &Args::new().guid(veh).bool(false)).is_some() { released |= 8; }
+            }
             let woke = m.call(n::ACTIVATE_PHYSICS, &args).is_some();
             ambient_latches = Some((known, active, released, woke));
         }
