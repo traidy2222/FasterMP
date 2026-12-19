@@ -1730,3 +1730,33 @@ fn controls_are_their_keyboard_keys() {
     vm.fire("tick", &[]);
     assert_eq!(logged(&said), both, "no second release");
 }
+
+#[test]
+fn quat_type_rotation_inverse_and_slerp() {
+    let (vm, _) = vm(true, &Info::default());
+    assert_eq!(
+        vm.eval(
+            r#"
+            local id = quat()
+            local half = math.pi / 4
+            local rz = quat(math.cos(half), 0, 0, math.sin(half))
+            local rotated = rz * vector3(1, 0, 0)
+            local back = inv(rz) * rotated
+            local mid = slerp(id, rz, 0.5)
+            local from_vecs = quat(vector3(1, 0, 0), vector3(0, 1, 0))
+            local rot2 = from_vecs * vector3(1, 0, 0)
+            return {
+                type(rz),
+                tostring(id),
+                math.abs(rotated.x) < 1e-6 and math.abs(rotated.y - 1) < 1e-6 and math.abs(rotated.z) < 1e-6,
+                math.abs(back.x - 1) < 1e-6 and math.abs(back.y) < 1e-6,
+                math.abs(#mid - 1) < 1e-6,
+                math.abs(rot2.x) < 1e-6 and math.abs(rot2.y - 1) < 1e-6,
+                rz * inv(rz) == id or math.abs((rz * inv(rz)).w - 1) < 1e-6,
+            }
+            "#
+        )
+        .unwrap(),
+        json!(["quat", "quat(1, 0, 0, 0)", true, true, true, true, true])
+    );
+}

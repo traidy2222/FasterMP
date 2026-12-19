@@ -657,6 +657,9 @@ KVP is separate from `store`. Keep the serialized map within 1 MiB. NoSync names
 | `dot` | `a, b` | Scalar dot product (missing z,w treated as zero). | `dot(a,b)` |
 | `norm` | `v` | Unit vector or unchanged zero vector. | `norm(v)` |
 | `cross` | `a, b` | 3-vector cross product; needs x,y,z. | `cross(a,b)` |
+| `quat` | `w?, x?, y?, z?` | Quaternion (`(1,0,0,0)` with no args, `(w, vec3)`, `(v1, v2)` shortest-arc rotation, or `(w,x,y,z)`). Supports `*` (quat or `vector3` rotation), `#q` and `type(q) == "quat"`. | `quat(1,0,0,0)` |
+| `inv` | `q` | Multiplicative inverse of a quaternion. | `inv(q)` |
+| `slerp` | `a, b, t` | Spherical linear interpolation between two quaternions. | `slerp(a,b,0.5)` |
 
 ### State bags
 

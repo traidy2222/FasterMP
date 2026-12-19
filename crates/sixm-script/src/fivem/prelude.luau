@@ -177,7 +177,110 @@ function norm(v)
     return if l > 0 then v / l else v
 end
 function cross(a, b) return vector3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x) end
+
+local is_quat
+do
+    local quat_mt
+    local function make_quat(w, x, y, z)
+        return setmetatable({ w = w, x = x, y = y, z = z }, quat_mt)
+    end
+    is_quat = function(v) return raw_type(v) == "table" and getmetatable(v) == quat_mt end
+    quat_mt = {
+        __add = function(a, b)
+            if not (is_quat(a) and is_quat(b)) then error("quat: expected quat", 2) end
+            return make_quat(a.w + b.w, a.x + b.x, a.y + b.y, a.z + b.z)
+        end,
+        __sub = function(a, b)
+            if not (is_quat(a) and is_quat(b)) then error("quat: expected quat", 2) end
+            return make_quat(a.w - b.w, a.x - b.x, a.y - b.y, a.z - b.z)
+        end,
+        __unm = function(q) return make_quat(-q.w, -q.x, -q.y, -q.z) end,
+        __len = function(q) return math.sqrt(q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z) end,
+        __eq = function(a, b) return is_quat(a) and is_quat(b) and a.w == b.w and a.x == b.x and a.y == b.y and a.z == b.z end,
+        __tostring = function(q) return `quat({q.w}, {q.x}, {q.y}, {q.z})` end,
+        __div = function(q, s)
+            if not is_quat(q) or raw_type(s) ~= "number" then error("quat: expected quat / number", 2) end
+            return make_quat(q.w / s, q.x / s, q.y / s, q.z / s)
+        end,
+        __mul = function(a, b)
+            if raw_type(a) == "number" and is_quat(b) then
+                return make_quat(a * b.w, a * b.x, a * b.y, a * b.z)
+            elseif is_quat(a) and raw_type(b) == "number" then
+                return make_quat(a.w * b, a.x * b, a.y * b, a.z * b)
+            elseif is_quat(a) and is_quat(b) then
+                return make_quat(
+                    a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+                    a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+                    a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+                    a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w
+                )
+            elseif is_quat(a) and raw_type(b) == "table" and size_of(b) == 3 then
+                local qv = vector3(a.x, a.y, a.z)
+                local t = 2 * cross(qv, b)
+                return b + a.w * t + cross(qv, t)
+            end
+            error("quat: unsupported multiplication", 2)
+        end,
+    }
+    function quat(a, b, c, d)
+        if a == nil then return make_quat(1, 0, 0, 0) end
+        if is_quat(a) then return make_quat(a.w, a.x, a.y, a.z) end
+        if raw_type(a) == "number" and raw_type(b) == "table" and size_of(b) == 3 then
+            return make_quat(a, b.x, b.y, b.z)
+        end
+        if raw_type(a) == "table" and size_of(a) == 3 and raw_type(b) == "table" and size_of(b) == 3 then
+            local u, v = norm(a), norm(b)
+            local d_uv = dot(u, v)
+            if d_uv < -0.999999 then
+                local axis = cross(vector3(1, 0, 0), u)
+                if #axis < 1e-6 then axis = cross(vector3(0, 1, 0), u) end
+                axis = norm(axis)
+                return make_quat(0, axis.x, axis.y, axis.z)
+            end
+            local w = 1 + d_uv
+            local cv = cross(u, v)
+            return norm(make_quat(w, cv.x, cv.y, cv.z))
+        end
+        return make_quat(tonumber(a) or 0, tonumber(b) or 0, tonumber(c) or 0, tonumber(d) or 0)
+    end
+    function inv(q)
+        if not is_quat(q) then error("inv: quat expected", 2) end
+        local n2 = q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z
+        if n2 == 0 then return q end
+        return make_quat(q.w / n2, -q.x / n2, -q.y / n2, -q.z / n2)
+    end
+    function slerp(a, b, t)
+        if not (is_quat(a) and is_quat(b) and raw_type(t) == "number") then
+            error("slerp: expected (quat, quat, number)", 2)
+        end
+        local cos_theta = a.w * b.w + a.x * b.x + a.y * b.y + a.z * b.z
+        local target = b
+        if cos_theta < 0 then
+            target = -b
+            cos_theta = -cos_theta
+        end
+        if cos_theta > 0.9995 then
+            return norm(make_quat(
+                a.w + t * (target.w - a.w),
+                a.x + t * (target.x - a.x),
+                a.y + t * (target.y - a.y),
+                a.z + t * (target.z - a.z)
+            ))
+        end
+        local angle = math.acos(math.clamp(cos_theta, -1, 1))
+        local sin_angle = math.sin(angle)
+        local wa = math.sin((1 - t) * angle) / sin_angle
+        local wb = math.sin(t * angle) / sin_angle
+        return make_quat(
+            wa * a.w + wb * target.w,
+            wa * a.x + wb * target.x,
+            wa * a.y + wb * target.y,
+            wa * a.z + wb * target.z
+        )
+    end
+end
 function type(v)
+    if is_quat(v) then return "quat" end
     local n = raw_type(v) == "table" and size_of(v)
     return if n then "vector" .. n else raw_type(v)
 end
