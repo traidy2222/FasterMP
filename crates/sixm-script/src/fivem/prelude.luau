@@ -2166,6 +2166,21 @@ if game.GetModelDimensions then
         return vector3(a, b, c), vector3(x, y, z)
     end
 end
+do
+    local max_speeds = {}
+    if not game.SetEntityMaxSpeed then
+        function SetEntityMaxSpeed(e, speed)
+            if e ~= nil and e ~= 0 then
+                max_speeds[e] = math.max(0.0, tonumber(speed) or 0.0)
+            end
+        end
+    end
+    if not game.GetEntityMaxSpeed then
+        function GetEntityMaxSpeed(e)
+            return max_speeds[e] or 0.0
+        end
+    end
+end
 if game.StartShapeTestRay and not game.StartShapeTestLosProbe then
     function StartShapeTestLosProbe(x1, y1, z1, x2, y2, z2, radius, mask, e)
         return game.StartShapeTestRay(x1, y1, z1, x2, y2, z2, radius, mask, e)
