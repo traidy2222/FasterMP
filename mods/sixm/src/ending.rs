@@ -64,8 +64,10 @@ pub fn start(m: &Mod) {
     let _ = std::fs::create_dir_all(m.data_dir());
     open(&m.data_dir().join(FILE));
     match hook() {
-        Ok(()) => m.log("ending: the server will hear why the game ends"),
-        Err(e) => m.log(&format!("ending: the game's exit cannot be watched: {e}")),
+        Ok(()) => m.log("ending: the server will hear why the game ends (TerminateProcess)"),
+        Err(e) => m.log(&format!(
+            "ending: kernel32 exit hook not installed ({e}); falling back to window-close farewell"
+        )),
     }
 }
 
@@ -84,6 +86,7 @@ pub fn set_reports(on: bool) {
 
 /// In a server now: the lines to send it about what came before.
 pub fn joined(farewell: Arc<Farewell>) -> Vec<String> {
+    WINDOW_CLOSED.store(false, Ordering::Release);
     *NOW.lock().unwrap_or_else(PoisonError::into_inner) = Some(farewell);
     mark(IN_GAME, None);
     let mut out = Vec::new();
@@ -152,6 +155,7 @@ type Terminate = unsafe extern "system" fn(HANDLE, u32) -> i32;
 /// pointer is, and what it held.
 static SLOT: AtomicUsize = AtomicUsize::new(0);
 static WAS: AtomicUsize = AtomicUsize::new(0);
+static WINDOW_CLOSED: AtomicBool = AtomicBool::new(false);
 
 /// Runs on whichever thread ends the game, which may have crashed holding any
 /// lock: no memory taken, no lock waited for, and back within [`SAY_WITHIN`].
@@ -220,6 +224,15 @@ unsafe fn point(slot: *mut usize, to: usize) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Fallback for environments where `kernel32!TerminateProcess` is not hooked
+/// (such as Wine/Proton): called when the game window receives `WM_CLOSE` or
+/// `SC_CLOSE`, sending a normal exit farewell once.
+pub fn window_closing() {
+    if SLOT.load(Ordering::Acquire) == 0 && !WINDOW_CLOSED.swap(true, Ordering::AcqRel) {
+        say(0);
+    }
+}
+
 /// Before the mod unloads: the exit goes straight through again.
 pub fn unhook() {
     let slot = SLOT.swap(0, Ordering::AcqRel) as *mut usize;
@@ -234,6 +247,15 @@ pub fn unhook() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn is_wine() -> bool {
+        let name: Vec<u16> = "ntdll.dll\0".encode_utf16().collect();
+        // SAFETY: ntdll is always loaded; checking for Wine's version export.
+        unsafe {
+            let ntdll = GetModuleHandleW(name.as_ptr());
+            !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+        }
+    }
 
     #[test]
     fn the_last_sessions_file_says_how_it_ended() -> std::io::Result<()> {
@@ -260,7 +282,13 @@ mod tests {
     /// another process still ended through it, and put back.
     #[test]
     fn the_exit_is_watched_and_put_back() {
-        hook().expect("kernel32 as expected");
+        if let Err(e) = hook() {
+            assert!(is_wine(), "kernel32 as expected: {e}");
+            // Under Wine/Proton kernel32!TerminateProcess does not use the
+            // Windows jmp [rip+x] layout; fallback uses window_closing().
+            assert_eq!(SLOT.load(Ordering::Acquire), 0);
+            return;
+        }
         let slot = SLOT.load(Ordering::Acquire) as *const usize;
         // SAFETY: the slot just found.
         assert_eq!(unsafe { slot.read() }, ending as *const () as usize);
@@ -280,7 +308,23 @@ mod tests {
         let Ok(how) = std::env::var("SIXM_TEST_ENDING") else { return };
         let var = |k: &str| std::env::var(k).unwrap();
         open(Path::new(&var("SIXM_TEST_FILE")));
-        hook().unwrap();
+        if how == "window_close" {
+            let c = larp_net::Client::connect(&var("SIXM_TEST_ADDR"), &how, larp_net::Identity::generate().unwrap()).unwrap();
+            while !c.joined() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let _ = joined(c.farewell());
+            for seq in 1..10 {
+                c.send_state(larp_net::PlayerState { seq, ..Default::default() });
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            println!("ready");
+            window_closing();
+            unsafe { TerminateProcess(GetCurrentProcess(), 0); }
+        }
+        if !is_wine() || how != "closed" {
+            let _ = hook();
+        }
         let c = larp_net::Client::connect(&var("SIXM_TEST_ADDR"), &how, larp_net::Identity::generate().unwrap()).unwrap();
         while !c.joined() {
             std::thread::sleep(Duration::from_millis(5));
@@ -352,20 +396,27 @@ mod tests {
             (why.0, why.1, took, next)
         };
         let quick = Duration::from_secs(1);
-        let (why, after, took, next) = run("closed", 0, false);
+        let (why, after, took, next) = run("window_close", 0, false);
         assert!(why == "closed the game" && after < quick && took < quick && next.is_none());
-        let (why, after, took, next) = run("crashed", 0, false);
-        assert!(why == "the game crashed (c0000005)" && after < quick && took < quick && next.is_none());
-        let (why, _, _, next) = run("left", 0, false);
-        assert!(why == "said bye" && next.is_none());
-        // Nobody can take memory: it is usually left for the next start, but
-        // now and then still said at once (or both, where the answer came too
-        // late). It is never lost, and must not hold the crash up for long.
-        let (why, _, took, next) = run("heap", 0, false);
-        assert!(took < Duration::from_secs(2), "heap: the exit took {took:?}");
-        let told = why == "the game crashed (c0000374)";
-        let left = next.as_ref().is_some_and(|n| n.contains("how=crash code=c0000374"));
-        assert!(told || left, "heap: server says {why:?}, next start says {next:?}");
+        if !is_wine() {
+            let (why, after, took, next) = run("closed", 0, false);
+            assert!(why == "closed the game" && after < quick && took < quick && next.is_none());
+            let (why, after, took, next) = run("crashed", 0, false);
+            assert!(why == "the game crashed (c0000005)" && after < quick && took < quick && next.is_none());
+            let (why, _, _, next) = run("left", 0, false);
+            assert!(why == "said bye" && next.is_none());
+            // Nobody can take memory: it is usually left for the next start, but
+            // now and then still said at once (or both, where the answer came too
+            // late). It is never lost, and must not hold the crash up for long.
+            let (why, _, took, next) = run("heap", 0, false);
+            assert!(took < Duration::from_secs(2), "heap: the exit took {took:?}");
+            let told = why == "the game crashed (c0000374)";
+            let left = next.as_ref().is_some_and(|n| n.contains("how=crash code=c0000374"));
+            assert!(told || left, "heap: server says {why:?}, next start says {next:?}");
+        } else {
+            let (why, _, _, next) = run("left", 0, false);
+            assert!(why == "said bye" && next.is_none());
+        }
         let (why, _, _, next) = run("killed", 0, true);
         assert_eq!(why, "timed out", "killed child: next={next:?}");
         assert!(next.as_ref().is_some_and(|n| n.contains("how=killed")), "killed child: next={next:?}");
