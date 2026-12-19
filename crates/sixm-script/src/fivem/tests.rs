@@ -1535,7 +1535,9 @@ marker = {
     end,
     clear = log("marker.clear"),
 }
-map = { load = log("map.load"), unload = log("map.unload"), loaded = function(n) return n == "shown" end, waypoint = log("map.waypoint") }
+map = { load = log("map.load"), unload = log("map.unload"), loaded = function(n) return n == "shown" end, waypoint = function(...) __log("map.waypoint", ...) if wp_ok == false then return false end wp_token = (wp_token or 0) + 1 return true, wp_token end,
+    waypoint_release = function(...) __log("map.waypoint_release", ...) return true end,
+    route = function(...) __log("map.route", ...) if wp_ok == false then return false end wp_token = (wp_token or 0) + 1 return true, wp_token end }
 waypoint = function() if wp then return 10, 20, 30 end return nil end
 weapon = { current = function() return "362c337e" end, remove = log("weapon.remove") }
 ammo = { count = function() return 12, 250 end, fill = log("ammo.fill") }
@@ -1570,6 +1572,8 @@ __fivem.game = {
     GetPedInVehicleSeat = function(v, s) return if v == in_car and s == -1 and driver then 11 else 0 end,
     DoesBlipExist = function(b) return b == 5 end,
     RemoveBlip = log("RemoveBlip"),
+    AddBlipForCoord = function() blips = (blips or 40) + 1 return blips end,
+    SetBlipSprite = function() end, SetBlipScale = function() end, SetBlipColour = function() end,
 }
 "#;
 
@@ -1953,6 +1957,77 @@ fn said_after_last_play(said: &Said, name: &str) -> bool {
     let last_play = log.iter().rposition(|(f, a)| f == "screen.effect" && a.first() == Some(&json!(name)));
     let last_stop = log.iter().rposition(|(f, a)| f == "screen.effect_stop" && a.first() == Some(&json!(name)));
     matches!((last_play, last_stop), (Some(p), Some(s)) if s > p)
+}
+
+/// A blip set up the usual FiveM way gets through its name, display and
+/// range calls; its place reads back, and a route to it is the waypoint.
+#[test]
+fn blips_set_up_as_fivem_scripts_do() {
+    let (vm, said) = game_vm();
+    vm.load_fivem(
+        "c.lua",
+        r#"
+        local blip = AddBlipForCoord(100.0, 200.0, 30.0)
+        SetBlipSprite(blip, 52)
+        SetBlipDisplay(blip, 4)
+        SetBlipScale(blip, 0.8)
+        SetBlipColour(blip, 2)
+        SetBlipAsShortRange(blip, true)
+        BeginTextCommandSetBlipName("STRING")
+        AddTextComponentString("Shop")
+        EndTextCommandSetBlipName(blip)
+        local other = AddBlipForCoord(1, 2, 3)
+        SetBlipRoute(blip, true)
+        SetBlipRoute(other, false)
+        SetBlipRoute(blip, false)
+        SetBlipRoute(other, true)
+        RemoveBlip(other)
+        local at = GetBlipInfoIdCoord(blip)
+        got = { blip, at.x, at.y, at.z }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return got").unwrap(), json!([41, 100, 200, 30]));
+    assert_eq!(
+        logged(&said),
+        vec![
+            ("map.route".into(), vec![json!(100), json!(200), json!(30)]),
+            ("map.waypoint_release".into(), vec![json!(1)]),
+            ("map.route".into(), vec![json!(1), json!(2), json!(3)]),
+            ("map.waypoint_release".into(), vec![json!(2)]),
+            ("RemoveBlip".into(), vec![json!(42)]),
+        ]
+    );
+    // A route the game refused is not this resource's: turning it off or
+    // removing the blip leaves the waypoint alone.
+    said.borrow_mut().clear();
+    vm.load("t", "local b = AddBlipForCoord(5, 6, 7) wp_ok = false SetBlipRoute(b, true) wp_ok = true SetBlipRoute(b, false) RemoveBlip(b)").unwrap();
+    assert_eq!(
+        logged(&said),
+        vec![("map.route".into(), vec![json!(5), json!(6), json!(7)]), ("RemoveBlip".into(), vec![json!(43)])]
+    );
+    // A route, then the script's own waypoint: removing the old blip lets
+    // go of the route's number only, which the host no longer has.
+    said.borrow_mut().clear();
+    vm.load("t", "local b = AddBlipForCoord(8, 9, 10) SetBlipRoute(b, true) map.waypoint(50, 60, 0) RemoveBlip(b)").unwrap();
+    assert_eq!(
+        logged(&said),
+        vec![
+            ("map.route".into(), vec![json!(8), json!(9), json!(10)]),
+            ("map.waypoint".into(), vec![json!(50), json!(60), json!(0)]),
+            ("map.waypoint_release".into(), vec![json!(3)]),
+            ("RemoveBlip".into(), vec![json!(44)]),
+        ]
+    );
+    // A route, the waypoint cleared, then one of the script's own: the
+    // route's number is older than the new one's, so removing the blip
+    // names only its own.
+    said.borrow_mut().clear();
+    vm.load("t", "local b = AddBlipForCoord(1, 1, 1) SetBlipRoute(b, true) map.waypoint() map.waypoint(70, 80, 0) mine = wp_token RemoveBlip(b)").unwrap();
+    let log = logged(&said);
+    let released = log.iter().find(|(f, _)| f == "map.waypoint_release").map(|(_, a)| a[0].clone());
+    assert_eq!(released, Some(json!(5)), "{log:?}");
+    assert_eq!(vm.eval("return mine").unwrap(), json!(7));
 }
 
 /// Animations, fades and the wanted level go through sixm's anim, screen and
@@ -2495,6 +2570,27 @@ fn quat_type_rotation_inverse_and_slerp() {
         .unwrap(),
         json!(["quat", "quat(1, 0, 0, 0)", true, true, true, true, true, true, true, false, true, true, false])
     );
+}
+
+#[test]
+fn point_in_angled_area_checks_width_length_and_optional_z() {
+    let (vm, _) = vm_with("area", true, &Info::default(), None, |_, _| {});
+    vm.load_fivem(
+        "area.lua",
+        r#"
+        -- Diagonal segment (0,0,0) -> (10,10,10), width 4 (half-width 2)
+        GOT = {
+            IsPointInAngledArea(5, 5, 5, 0, 0, 0, 10, 10, 10, 4, false, true),
+            IsPointInAngledArea(4, 6, 5, 0, 0, 0, 10, 10, 10, 4, false, true),
+            IsPointInAngledArea(2, 8, 5, 0, 0, 0, 10, 10, 10, 4, false, true),
+            IsPointInAngledArea(5, 5, 50, 0, 0, 0, 10, 10, 10, 4, false, false),
+            IsPointInAngledArea(5, 5, 50, 0, 0, 0, 10, 10, 10, 4, false, true),
+            IsPointInAngledArea(-1, -1, 5, 0, 0, 0, 10, 10, 10, 4, false, true),
+        }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([true, true, false, true, false, false]));
 }
 
 #[test]

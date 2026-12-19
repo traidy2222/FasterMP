@@ -1070,6 +1070,19 @@ function GetAngleBetween_2dVectors(x1, y1, x2, y2)
     if m1 == 0 or m2 == 0 then return 0 end
     return math.deg(math.acos(math.clamp((x1 * x2 + y1 * y2) / (m1 * m2), -1, 1)))
 end
+function IsPointInAngledArea(x, y, z, x1, y1, z1, x2, y2, z2, width, _, include_z)
+    numbers("IsPointInAngledArea", x, y, z, x1, y1, z1, x2, y2, z2, width)
+    if include_z and (z < math.min(z1, z2) or z > math.max(z1, z2)) then return false end
+    local dx, dy = x2 - x1, y2 - y1
+    local len = math.sqrt(dx * dx + dy * dy)
+    if len == 0 then return false end
+    local ux, uy = dx / len, dy / len
+    local px, py = x - x1, y - y1
+    local along = px * ux + py * uy
+    if along < 0 or along > len then return false end
+    local perp = math.abs(px * (-uy) + py * ux)
+    return perp <= math.abs(width) * 0.5
+end
 -- An empty range (`b <= a`) gives `a`, not an error.
 function GetRandomIntInRange(a, b)
     numbers("GetRandomIntInRange", a, b)
@@ -2772,6 +2785,68 @@ do
                     return
                 end
                 return remove_blip(blip)
+            end
+        end
+    end
+    -- The set-up scripts give a blip after AddBlipForCoord. sixm's blips have
+    -- no name, display mode, category, flashing or short range: these change
+    -- nothing, so the script goes on.
+    function BeginTextCommandSetBlipName() begin_note() end
+    function EndTextCommandSetBlipName() begin_note() end
+    function SetBlipDisplay() end
+    function SetBlipAsShortRange() end
+    function SetBlipCategory() end
+    function SetBlipHighDetail() end
+    function SetBlipFlashes() end
+    function SetBlipRouteColour() end
+    -- Where this resource put its blips: their place reads back, and a
+    -- route to one is the waypoint there.
+    local add_blip = game.AddBlipForCoord
+    local sixm_wp = if map and map.waypoint_release and map.route then map.route else nil
+    local wp_release = if sixm_wp then map.waypoint_release else nil
+    if add_blip then
+        -- The routed blip, and the number `map.waypoint` gave its waypoint.
+        local places, routed, route_token = {}, nil, nil
+        function AddBlipForCoord(x, y, z)
+            local b = add_blip(x, y, z)
+            if b and b ~= 0 then places[b] = { tonumber(x) or 0, tonumber(y) or 0, tonumber(z) or 0 } end
+            return b
+        end
+        local coord = GetBlipInfoIdCoord
+        function GetBlipInfoIdCoord(blip)
+            local at = places[blip]
+            if at then return vector3(at[1], at[2], at[3]) end
+            if coord then return coord(blip) end
+            return vector3(0, 0, 0)
+        end
+        -- A route's waypoint is taken off again only while it is still the
+        -- one this route set (`map.waypoint_release` with the number its
+        -- `map.waypoint` gave): never one the player, another resource or
+        -- this resource's own `map.waypoint` set since.
+        if sixm_wp then
+            function SetBlipRoute(blip, on)
+                local at = places[blip]
+                if not at then return end
+                if on == true or on == 1 then
+                    local ok, token = sixm_wp(at[1], at[2], at[3])
+                    if ok then routed, route_token = blip, token end
+                elseif routed == blip then
+                    routed = nil
+                    wp_release(route_token)
+                end
+            end
+        end
+        local remove = RemoveBlip
+        if remove then
+            function RemoveBlip(blip)
+                if places[blip] then
+                    places[blip] = nil
+                    if routed == blip then
+                        routed = nil
+                        wp_release(route_token)
+                    end
+                end
+                return remove(blip)
             end
         end
     end
