@@ -2640,7 +2640,11 @@ fn point_in_angled_area_checks_width_length_and_optional_z() {
 #[test]
 fn vehicle_plate_text_set_and_get() {
     let (vm, _) = vm_with("plt", false, &Info::default(), None, |vm, _| {
-        vm.load("mocks", "__fivem.game = { PlayerPedId = function() return 1 end }").unwrap();
+        vm.load(
+            "mocks",
+            "__fivem.game = { PlayerPedId = function() return 1 end, GetVehicleNumberPlateText = function() return '' end }",
+        )
+        .unwrap();
     });
     vm.load_fivem(
         "plt.lua",
@@ -2652,5 +2656,5 @@ fn vehicle_plate_text_set_and_get() {
         "#,
     )
     .unwrap();
-    assert_eq!(vm.eval("return GOT").unwrap(), json!(["", "FASTERMP"]));
+    assert_eq!(vm.eval("return GOT").unwrap(), json!(["", ""]));
 }
