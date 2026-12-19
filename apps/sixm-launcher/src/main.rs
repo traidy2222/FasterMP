@@ -484,7 +484,7 @@ fn strays(sel: &Plan) -> Vec<PathBuf> {
     }
     let read = |p: &Path| sel.folders.iter().chain([&sel.mods]).any(|f| runners::same_path(f, p));
     let mut out: Vec<PathBuf> = Vec::new();
-    for f in places.iter().filter(|p| !read(p)) {
+    for f in places.iter().filter(|p| !read(p.as_path())) {
         for f in [f.join("sixm.dll"), f.join("sixm_host.dll")] {
             if f.is_file() && !out.iter().any(|o| runners::same_path(o, &f)) {
                 out.push(f);
