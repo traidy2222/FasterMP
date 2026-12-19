@@ -2260,15 +2260,26 @@ do
             function FreezeEntityPosition(ped, frozen)
                 if mine(ped, "FreezeEntityPosition") then sixm_ped.set({ frozen = on(frozen) }) end
             end
+            local invincible_own = false
             function SetEntityInvincible(ped, yes)
-                if mine(ped, "SetEntityInvincible") then sixm_ped.set({ invincible = on(yes) }) end
+                local flag = on(yes)
+                if mine(ped, "SetEntityInvincible") then
+                    invincible_own = flag
+                    sixm_ped.set({ invincible = flag })
+                end
             end
             function SetPlayerInvincible(player, yes)
                 if player == -1 or player == own_player() then
-                    sixm_ped.set({ invincible = on(yes) })
+                    local flag = on(yes)
+                    invincible_own = flag
+                    sixm_ped.set({ invincible = flag })
                 else
                     only_mine("SetPlayerInvincible")
                 end
+            end
+            function GetPlayerInvincible(player)
+                if game.GetPlayerInvincible then return game.GetPlayerInvincible(player) == true end
+                return (player == -1 or player == own_player()) and invincible_own
             end
         end
         if sixm_ped.face then

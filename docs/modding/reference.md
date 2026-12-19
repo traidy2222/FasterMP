@@ -906,6 +906,7 @@ Only with the [client game bindings](../../mods/sixm/src/fivem.rs). Use returned
 | `FreezeEntityPosition` | `ped, frozen` | Client. Your own character only: `ped.set({frozen})`, held until set again or the resource stops. Another entity is left, said once in the console. | `FreezeEntityPosition(PlayerPedId(), true)` |
 | `SetEntityInvincible` | `ped, on` | Client. Your own character only: `ped.set({invincible})`. | `SetEntityInvincible(PlayerPedId(), true)` |
 | `SetPlayerInvincible` | `player, on` | Client. Your own player (`PlayerId()` or -1) only: `ped.set({invincible})`. | `SetPlayerInvincible(PlayerId(), true)` |
+| `GetPlayerInvincible` | `player` | Client. True if your own player is marked invincible by this resource (or via host `GetPlayerInvincible`). | `GetPlayerInvincible(PlayerId())` |
 | `SetEntityHeading` | `ped, heading` | Client. Your own character, on foot: `ped.face(heading)`, degrees as on FiveM. | `SetEntityHeading(PlayerPedId(), 90.0)` |
 | `GetVehiclePedIsUsing` | `p` | Vehicle in use or 0. | `GetVehiclePedIsUsing(p)` |
 | `GetVehiclePedIsEntering` | `p` | Vehicle being entered or 0. | `GetVehiclePedIsEntering(p)` |

@@ -2432,3 +2432,24 @@ fn the_games_dead_or_dying_wins_over_the_alias() {
     vm.load_fivem("d.lua", "GOT = { IsPedDeadOrDying(PlayerPedId(), true), IsPlayerDead(PlayerId()) }").unwrap();
     assert_eq!(vm.eval("return GOT").unwrap(), json!([true, false]));
 }
+
+#[test]
+fn get_player_invincible_tracks_setters() {
+    let (vm, _) = vm_with("inv", false, &Info::default(), None, |vm, _| {
+        vm.load("mocks", "__fivem.game = { PlayerPedId = function() return 7 end, PlayerId = function() return 0 end }").unwrap();
+        vm.load("ped", "ped = { set = function() end }").unwrap();
+    });
+    vm.load_fivem(
+        "inv.lua",
+        r#"
+        local a = GetPlayerInvincible(PlayerId())
+        SetPlayerInvincible(PlayerId(), true)
+        local b = GetPlayerInvincible(PlayerId())
+        SetEntityInvincible(PlayerPedId(), false)
+        local c = GetPlayerInvincible(PlayerId())
+        GOT = { a, b, c }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([false, true, false]));
+}
