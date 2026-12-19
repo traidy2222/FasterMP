@@ -2696,6 +2696,21 @@ fn point_in_angled_area_checks_width_length_and_optional_z() {
 }
 
 #[test]
+fn set_vehicle_body_health_is_a_noop_leaving_car_health_unchanged() {
+    let (vm, _) = vm_with("vbh", false, &Info::default(), None, |vm, _| {
+        vm.load("mocks", "__fivem.game = { PlayerPedId = function() return 1 end, GetVehiclePedIsIn = function() return 44 end }").unwrap();
+        vm.load("car", "car = { health = function() return { body = 0.5 } end }").unwrap();
+    });
+    vm.load_fivem(
+        "vbh.lua",
+        r#"
+        SetVehicleBodyHealth(44, 1000.0)
+        GOT = GetVehicleBodyHealth(44)
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!(500));
+
 fn flush_resource_kvp_is_callable_after_nosync_writes() {
     let store: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, String>>> = Default::default();
     let s1 = store.clone();
