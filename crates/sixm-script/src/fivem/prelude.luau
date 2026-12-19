@@ -735,6 +735,8 @@ do
     local players = {}
     function Player(id)
         local n = player_id(id)
+        -- 0 is the server's own data (`GlobalState`), never a player's.
+        if n == 0 then n = nil end
         local p = n and players[n]
         if not p then
             p = { state = bag(n) }
@@ -748,8 +750,8 @@ do
     end
     function GetStateBagValue(name, key)
         if name == "global" then return read(0, key) end
-        local n = raw_type(name) == "string" and name:match("^player:(%d+)$")
-        return if n then read(tonumber(n), key) else nil
+        local n = raw_type(name) == "string" and tonumber(name:match("^player:(%d+)$"))
+        return if n and n ~= 0 then read(n, key) else nil
     end
     -- The server's own data: every game reads it, the server's scripts set it.
     GlobalState = bag(0)

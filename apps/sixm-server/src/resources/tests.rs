@@ -3512,8 +3512,21 @@ fn player_data_in(events: &[Event]) -> (Vec<(u64, String, Json)>, Vec<u64>) {
 /// joins later too, and it can't be made private.
 #[test]
 fn the_servers_own_data_reaches_every_game() {
-    let root = std::env::temp_dir().join(format!("sixm-gdata-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
+    /// A folder this test made, new, and so may remove.
+    struct Own(std::path::PathBuf);
+    impl Drop for Own {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let own = (0u32..)
+        .find_map(|n| {
+            let path = std::env::temp_dir().join(format!("sixm-gdata-{}-{n}", std::process::id()));
+            // `create_dir` fails on a folder that is there: that one isn't ours.
+            std::fs::create_dir(&path).ok().map(|()| Own(path))
+        })
+        .unwrap();
+    let root = own.0.clone();
     let dir = root.join("world");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("resource.toml"), "server_scripts = [\"server.luau\"]\n").unwrap();
@@ -3534,8 +3547,7 @@ fn the_servers_own_data_reaches_every_game() {
     assert_eq!(player_data_in(&wait(&b, 400)).0, [(0, "weather".into(), json!("rain"))], "a later game gets it too");
     let said = lines.lock().unwrap().join("\n");
     assert!(said.contains("set true") && said.contains("private false"), "{said}");
-    drop((a, b));
-    let _ = std::fs::remove_dir_all(root);
+    drop((a, b, own));
 }
 
 #[test]

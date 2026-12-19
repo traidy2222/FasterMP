@@ -313,12 +313,16 @@ fn global_state_is_the_servers_own_data() {
             end)
             GlobalState.weather = "rain"
             GlobalState:set("open", { shops = 3 }, true)
-            got = { GlobalState.weather, GlobalState.open.shops, GetStateBagValue("global", "weather") }
+            -- Player 0 is no player: its bag is not the global one.
+            Player(0).state.weather = "snow"
+            Player("0").state:set("open", false, true)
+            got = { GlobalState.weather, GlobalState.open.shops, GetStateBagValue("global", "weather"),
+                Player(0).state.weather == nil, GetStateBagValue("player:0", "weather") == nil }
             "#,
         )
         .unwrap();
     assert!(run_for(&server, 3).is_empty());
-    assert_eq!(server.eval("return got").unwrap(), json!(["rain", 3, "rain"]));
+    assert_eq!(server.eval("return got").unwrap(), json!(["rain", 3, "rain", true, true]));
     assert_eq!(server.eval("return heard").unwrap(), json!([["global", "weather", "rain", true]]));
     let sets: Vec<_> = said.borrow().iter().filter(|(x, _)| x == "player_data.set").cloned().collect();
     assert_eq!(
