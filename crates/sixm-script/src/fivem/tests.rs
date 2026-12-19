@@ -1510,7 +1510,8 @@ weapon = { current = function() return "362c337e" end, remove = log("weapon.remo
 ammo = { count = function() return 12, 250 end, fill = log("ammo.fill") }
 health = { set = log("health.set"), revive = function(...) __log("health.revive", ...) return false end }
 car = { engine = log("car.engine"), repair = log("car.repair"), health = function() return if car_body then { body = car_body, parts = 0 } else nil end,
-    door = function(...) __log("car.door", ...) return true end, doors = function(id) return if id == nil then open_doors or {} else { "boot" } end }
+    door = function(...) __log("car.door", ...) return true end, doors = function(id) return if id == nil then open_doors or {} else { "boot" } end,
+    lights = function(...) if select('#', ...) == 0 then return lights_now end __log("car.lights", ...) return true end }
 anim = { play = function(dict, ...) if dict == "" then error("bad dictionary") end __log("anim.play", dict, ...) end,
     stop = log("anim.stop"), playing = function() return true end,
     is = function(dict, clip) return (anim_state or {})[dict .. "/" .. clip] end }
@@ -1641,6 +1642,39 @@ fn doors_go_through_sixms_car_door() {
             ("car.door".into(), vec![Json::Null, json!("front_right"), json!(true)]),
             ("car.door".into(), vec![Json::Null, json!("rear_left"), json!(false)]),
             ("car.door".into(), vec![json!(900), json!("boot"), json!(true)]),
+        ]
+    );
+}
+
+/// FiveM's light calls, one part at a time, reach `car.lights` with every
+/// part set so far, for the car the player drives; reads come from it.
+#[test]
+fn lights_go_through_sixms_car_lights() {
+    let (vm, said) = game_vm();
+    vm.load_fivem(
+        "c.lua",
+        r#"
+        in_car, driver = 22, true
+        SetVehicleIndicatorLights(22, 1, true)
+        SetVehicleIndicatorLights(22, 0, true)
+        SetVehicleSiren(22, true)
+        SetVehicleLights(22, 2)
+        SetVehicleIndicatorLights(22, 1, false)
+        SetVehicleFullbeam(33, true)
+        lights_now = { headlights = true, high_beams = false, siren = 2 }
+        got = { IsVehicleSirenOn(22), { GetVehicleLightsState(22) }, IsVehicleSirenOn(33) }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return got").unwrap(), json!([true, [true, true, false], false]));
+    assert_eq!(
+        logged(&said),
+        vec![
+            ("car.lights".into(), vec![json!({"indicators": "left"})]),
+            ("car.lights".into(), vec![json!({"indicators": "hazard"})]),
+            ("car.lights".into(), vec![json!({"indicators": "hazard", "siren": 1})]),
+            ("car.lights".into(), vec![json!({"indicators": "hazard", "siren": 1, "headlights": true})]),
+            ("car.lights".into(), vec![json!({"indicators": "right", "siren": 1, "headlights": true})]),
         ]
     );
 }
