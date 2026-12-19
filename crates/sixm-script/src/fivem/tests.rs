@@ -1511,7 +1511,7 @@ ammo = { count = function() return 12, 250 end, fill = log("ammo.fill") }
 health = { set = log("health.set"), revive = function(...) __log("health.revive", ...) return false end }
 car = { engine = log("car.engine"), repair = log("car.repair"), health = function() return if car_body then { body = car_body, parts = 0 } else nil end,
     door = function(...) __log("car.door", ...) return true end, doors = function(id) return if id == nil then open_doors or {} else { "boot" } end,
-    lights = function(...) if select('#', ...) == 0 then return lights_now end __log("car.lights", ...) return true end }
+    lights = function(...) if select('#', ...) == 0 then return lights_now end __log("car.lights", ...) return lights_ok ~= false end }
 anim = { play = function(dict, ...) if dict == "" then error("bad dictionary") end __log("anim.play", dict, ...) end,
     stop = log("anim.stop"), playing = function() return true end,
     is = function(dict, clip) return (anim_state or {})[dict .. "/" .. clip] end }
@@ -1677,6 +1677,27 @@ fn lights_go_through_sixms_car_lights() {
             ("car.lights".into(), vec![json!({"indicators": "right", "siren": 1, "headlights": true})]),
         ]
     );
+
+    // A refused call keeps nothing: the next one sends what was taken before.
+    said.borrow_mut().clear();
+    vm.load("t", "lights_ok = false SetVehicleSiren(22, false) SetVehicleIndicatorLights(22, 1, true) lights_ok = true SetVehicleFullbeam(22, true)").unwrap();
+    assert_eq!(
+        logged(&said),
+        vec![
+            ("car.lights".into(), vec![json!({"indicators": "right", "siren": 0, "headlights": true})]),
+            ("car.lights".into(), vec![json!({"indicators": "hazard", "siren": 1, "headlights": true})]),
+            ("car.lights".into(), vec![json!({"indicators": "right", "siren": 1, "headlights": true, "high_beams": true})]),
+        ]
+    );
+    // Out of the driver's seat and back: nothing kept from before.
+    said.borrow_mut().clear();
+    vm.load("t", "driver = false").unwrap();
+    assert!(vm.fire("tick", &[]).is_empty());
+    vm.load("t", "driver = true SetVehicleIndicatorLights(22, 1, true)").unwrap();
+    assert_eq!(logged(&said), vec![("car.lights".into(), vec![json!({"indicators": "left"})])]);
+    // The reads are the driver's.
+    vm.load("t", "driver = false").unwrap();
+    assert_eq!(vm.eval("return { IsVehicleSirenOn(22), GetVehicleLightsState(22) }").unwrap(), json!([false, false, false, false]));
 }
 
 /// What FiveM scripts change in the game goes through sixm's own functions,
