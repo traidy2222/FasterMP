@@ -2696,6 +2696,17 @@ fn point_in_angled_area_checks_width_length_and_optional_z() {
 }
 
 #[test]
+fn vehicle_dashboard_speed_forwards_entity_speed() {
+    let (vm, _) = vm_with("dspd", false, &Info::default(), None, |vm, _| {
+        vm.load(
+            "mocks",
+            "__fivem.game = { PlayerPedId = function() return 1 end, GetEntitySpeed = function(v) return v == 44 and 22.5 or 0 end }",
+        )
+        .unwrap();
+    });
+    vm.load_fivem("dspd.lua", "GOT = { GetVehicleDashboardSpeed(44), GetVehicleDashboardSpeed(99) }").unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([22.5, 0]));
+
 fn flush_resource_kvp_is_callable_after_nosync_writes() {
     let store: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, String>>> = Default::default();
     let s1 = store.clone();
