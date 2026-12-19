@@ -2365,6 +2365,21 @@ do
         function GetSelectedPedWeapon(ped)
             return if mine(ped, "GetSelectedPedWeapon") then in_hand() or 0 else 0
         end
+        -- Bare hands, as `weapon.current` names them.
+        local UNARMED = 0x5595784f
+        -- `local ok, hash = GetCurrentPedWeapon(ped, true)`: ok is false
+        -- for bare hands, as on FiveM.
+        function GetCurrentPedWeapon(ped)
+            local w = if mine(ped, "GetCurrentPedWeapon") then in_hand() else nil
+            if not w then return false, UNARMED end
+            return w ~= UNARMED, w
+        end
+        -- Anything but bare hands in them; FiveM's flags (melee, guns) are
+        -- not told apart here.
+        function IsPedArmed(ped)
+            local w = if mine(ped, "IsPedArmed") then in_hand() else nil
+            return w ~= nil and w ~= UNARMED
+        end
         function RemoveWeaponFromPed(ped, hash)
             local w = hex(hash)
             if w and mine(ped, "RemoveWeaponFromPed") then sixm_weapon.remove(w) end

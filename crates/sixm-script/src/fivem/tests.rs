@@ -1537,7 +1537,7 @@ marker = {
 }
 map = { load = log("map.load"), unload = log("map.unload"), loaded = function(n) return n == "shown" end, waypoint = log("map.waypoint") }
 waypoint = function() if wp then return 10, 20, 30 end return nil end
-weapon = { current = function() return "362c337e" end, remove = log("weapon.remove") }
+weapon = { current = function() return held or "362c337e" end, remove = log("weapon.remove") }
 ammo = { count = function() return 12, 250 end, fill = log("ammo.fill") }
 health = { set = log("health.set"), revive = function(...) __log("health.revive", ...) return false end }
 car = { engine = log("car.engine"), repair = log("car.repair"), health = function() return if car_body then { body = car_body, parts = 0 } else nil end,
@@ -2015,6 +2015,29 @@ fn anims_fades_and_wanted_go_through_sixms_own_functions() {
             ("wanted.clear".into(), vec![]),
             ("wanted.set_max".into(), vec![json!(0)]),
         ]
+    );
+}
+
+/// The weapon in hand, as FiveM's scripts ask: bare hands are not a weapon,
+/// and another ped has none known.
+#[test]
+fn the_weapon_in_hand_is_read_as_fivem_asks() {
+    let (vm, _) = game_vm();
+    vm.load_fivem(
+        "c.lua",
+        r#"
+        local me = PlayerPedId()
+        local function current(p) local ok, w = GetCurrentPedWeapon(p, true) return { ok, w } end
+        got = { current(me), IsPedArmed(me, 7), current(99), IsPedArmed(99, 7) }
+        held = "5595784f"
+        table.insert(got, current(me))
+        table.insert(got, IsPedArmed(me, 7))
+        "#,
+    )
+    .unwrap();
+    assert_eq!(
+        vm.eval("return got").unwrap(),
+        json!([[true, 0x362c337e], true, [false, 0x5595784f], false, [false, 0x5595784f], false])
     );
 }
 
