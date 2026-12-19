@@ -428,6 +428,8 @@ fn buckets_commands_and_deaths_on_the_server() {
         SetRoutingBucketPopulationEnabled(7, false)
         SetGameType("race")
         SetMapName("city")
+        SetConvarServerInfo("tags", "rp")
+        later = { #GetPlayerTokens(3), GetGameBuildNumber() }
         got = { GetPlayerRoutingBucket(3), GetPlayerRoutingBucket(9), GetEntityRoutingBucket(GetPlayerPed(3)), GetNumPlayerTokens(3),
             GetPlayerToken(3, 0) == nil, GetPlayerGuid(3), GetSelectedPedWeapon(GetPlayerPed(3)), GetSelectedPedWeapon(0),
             GetRegisteredCommands()[1].name }
@@ -437,6 +439,7 @@ fn buckets_commands_and_deaths_on_the_server() {
     )
     .unwrap();
     assert_eq!(vm.eval("return got").unwrap(), json!([4, 0, 4, 0, true, "ab", 908866430, 0, "car"]));
+    assert_eq!(vm.eval("return later").unwrap(), json!([0, 0]), "no tokens, no GTA V build");
     assert_eq!(vm.eval("return refused").unwrap(), json!([false, false, false, false, false]), "a bucket that is no whole number moves nobody");
     assert!(vm.fire("player_died", &[json!({"id": 3, "name": "p"}), json!({"weapon": 5, "killer": 4})]).is_empty());
     assert!(vm.fire("player_died", &[json!({"id": 3, "name": "p"}), json!({"weapon": 0})]).is_empty());

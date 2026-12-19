@@ -594,6 +594,9 @@ function SetConvarReplicated() end
 function GetGameTimer() return math.floor(sixm_now() * 1000) end
 function IsDuplicityVersion() return SIDE_SERVER end
 function GetGameName() return "sixm" end
+-- Not GTA V's: scripts that check a minimum build see 0 and take their
+-- oldest path.
+function GetGameBuildNumber() return 0 end
 
 -- Distances and random numbers: plain maths, nothing kept between calls.
 local function numbers(name, ...)
@@ -931,6 +934,8 @@ if SIDE_SERVER then
     -- A player's game sends no hardware tokens to a sixm server.
     function GetNumPlayerTokens() return 0 end
     function GetPlayerToken() return nil end
+    -- No hardware tokens: an empty list, as ban scripts loop over it.
+    function GetPlayerTokens() return {} end
     -- Their key, as `license:` has it.
     function GetPlayerGuid(id)
         local p = who(id)
@@ -955,6 +960,7 @@ if SIDE_SERVER then
     -- What the server list shows in FiveM: sixm's list shows the server's own words.
     function SetGameType() end
     function SetMapName() end
+    function SetConvarServerInfo() end
 
     -- FiveM's `playerConnecting(name, setKickReason, deferrals)`, from sixm's
     -- `player_connecting`: CancelEvent, or `deferrals.done(why)`, refuses them.

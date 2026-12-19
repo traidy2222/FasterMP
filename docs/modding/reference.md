@@ -631,6 +631,7 @@ KVP is separate from `store`. Keep the serialized map within 1 MiB. NoSync names
 | `GetGameTimer` | none | Integer elapsed resource milliseconds. | `GetGameTimer()` |
 | `IsDuplicityVersion` | none | Boolean, true on server. | `IsDuplicityVersion()` |
 | `GetGameName` | none | Fixed string `sixm`. | `GetGameName()` |
+| `GetGameBuildNumber` | none | Always 0: this is not GTA V, so a script that checks a minimum build takes its oldest path. | `GetGameBuildNumber()` |
 | `GetDistanceBetweenCoords` | `x1, y1, z1, x2, y2, z2, useZ` | Number, the distance between two points. `useZ` false or missing ignores height. A non-number argument raises an error. Plain maths, safe to call every frame. | `GetDistanceBetweenCoords(0,0,0,3,4,12,true)` |
 | `Vdist` | `x1, y1, z1, x2, y2, z2` | Number, the distance in 3D. A non-number argument raises an error. Safe every frame. | `Vdist(0,0,0,3,4,12)` |
 | `Vdist2` | `x1, y1, z1, x2, y2, z2` | Number, the distance in 3D squared (no square root: cheaper to compare). A non-number argument raises an error. Safe every frame. | `Vdist2(0,0,0,3,4,12)` |
@@ -702,11 +703,13 @@ A player's state bag is their [player data](#server): `Player(id).state` and `Lo
 | `GetEntityRoutingBucket` | `e` | A player's ped's zone, otherwise 0. | `GetEntityRoutingBucket(GetPlayerPed(id))` |
 | `SetRoutingBucketPopulationEnabled` | `bucket, on` | Void. `set_zone_ambient(bucket, on)`: off, nobody in that zone shares people, traffic or parked cars. A bad bucket raises. | `SetRoutingBucketPopulationEnabled(5, false)` |
 | `GetNumPlayerTokens` | `id` | Always 0: a game sends no hardware tokens to a FasterMP server. | `GetNumPlayerTokens(id)` |
+| `GetPlayerTokens` | `id` | Always an empty list, for the same reason: ban scripts that loop over it find none. Ban by `GetPlayerIdentifiers` instead. | `for _, t in ipairs(GetPlayerTokens(src)) do end` |
 | `GetPlayerToken` | `id, i` | Always nil. | `GetPlayerToken(id, 0)` |
 | `GetPlayerGuid` | `id` | The player's key, as their `license:` identifier has it, or nil. | `GetPlayerGuid(id)` |
 | `GetSelectedPedWeapon` | `e` | The weapon in a player's hand as their game said (`player(id).weapon`), as a number; 0 when not known. A claim, not proof. | `GetSelectedPedWeapon(GetPlayerPed(id))` |
 | `GetRegisteredCommands` | none | The server's resource commands as `{name, arity = -1, resource}`, from `commands()`. | `GetRegisteredCommands()` |
 | `SetGameType` | `text` | Void, ignored: the server list shows the server's own words. | `SetGameType("race")` |
+| `SetConvarServerInfo` | `name, value` | Void, ignored, as `SetGameType`. | `SetConvarServerInfo("tags", "rp")` |
 | `SetMapName` | `text` | Void, ignored. | `SetMapName("city")` |
 
 ### Client players and local marks
