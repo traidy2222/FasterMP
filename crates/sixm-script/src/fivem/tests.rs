@@ -2636,3 +2636,25 @@ fn point_in_angled_area_checks_width_length_and_optional_z() {
     .unwrap();
     assert_eq!(vm.eval("return GOT").unwrap(), json!([true, true, false, true, false, false]));
 }
+
+#[test]
+fn ped_component_variation_round_trip() {
+    let (vm, _) = vm_with("pcomp", false, &Info::default(), None, |vm, _| {
+        vm.load("mocks", "__fivem.game = { PlayerPedId = function() return 7 end }").unwrap();
+    });
+    vm.load_fivem(
+        "pcomp.lua",
+        r#"
+        local d0 = GetPedDrawableVariation(7, 11)
+        SetPedComponentVariation(7, 11, 15, 2, 1)
+        GOT = {
+            d0,
+            GetPedDrawableVariation(7, 11),
+            GetPedTextureVariation(7, 11),
+            GetPedPaletteVariation(7, 11),
+        }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([0, 15, 2, 1]));
+}
