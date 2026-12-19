@@ -453,6 +453,7 @@ These are conventions, not extra VM functions. They depend on the [shipped resou
 | `chat:removeSuggestion` | `name` | Client. Takes away what `chat:addSuggestion` added under that name (the same name rules). Nothing happens if there is none, so calling it every frame is safe. | `TriggerEvent("chat:removeSuggestion", "/heal")` |
 | `chat:clear` | none | Client. Empties the chat box, as `/clear` does; what was sent (Up) stays. Nothing happens if it is empty, so calling it every frame is safe (it keeps the box empty). From a FiveM resource or the server, as `chat:addSuggestion`. | `TriggerEvent("chat:clear")` |
 | `chat:message` | `src, text` | Server. Cleans UTF-8, caps at 200 characters, five-line burst then one per 1.5 s. | `net.on("chat:message", fn)` |
+| `chat:said` | `src, kind, text` | Server-local, from the `chat` resource (1.7) to every server script once a line passed its checks: `kind` `say` (to everyone) or `me`, `text` as shown. Already sent to the players: it can't be held back. FiveM resources hear `say` lines as `chatMessage` (`source, author, text`). | `on("chat:said", function(src, kind, text) end)` |
 | `peds:open` | `src, ticket` | Server. Positive connected source; one decimal ticket string (1-9 digits); one response per 0.5 seconds per player. |
 | `menu_select` | `id` | Client local, only to the page owner. Visibility never authorises gameplay. | `on("menu_select", print)` |
 | `peds:pages` | `ticket, flags` | Client. One matching receipt within 3.5 seconds per open. Boolean true exposes a known local shortcut. Ignore late or duplicate replies. Never use this as shared authority. |
@@ -630,6 +631,10 @@ KVP is separate from `store`. Keep the serialized map within 1 MiB. NoSync names
 | `SetConvar` | `...` | Void. Ignored: settings come from `server.toml` and last until the server restarts. | `SetConvar("demo","1")` |
 | `SetConvarReplicated` | `...` | Void. Ignored. Only the host's `[convars_players]` names are sent to players. | `SetConvarReplicated("demo","1")` |
 | `GetGameTimer` | none | Integer elapsed resource milliseconds. | `GetGameTimer()` |
+| `GetCloudTimeAsInt` | none | Both. Current Unix timestamp in seconds (`os.time()`). | `GetCloudTimeAsInt()` |
+| `GetPosixTime` | none | Both. Current UTC date/time as `year, month, day, hour, minute, second`. | `GetPosixTime()` |
+| `GetUtcTime` | none | Both. Current UTC date/time as `year, month, day, hour, minute, second`. | `GetUtcTime()` |
+| `GetLocalTime` | none | Both. Current local date/time as `year, month, day, hour, minute, second`. | `GetLocalTime()` |
 | `IsDuplicityVersion` | none | Boolean, true on server. | `IsDuplicityVersion()` |
 | `GetGameName` | none | Fixed string `sixm`. | `GetGameName()` |
 | `GetDistanceBetweenCoords` | `x1, y1, z1, x2, y2, z2, useZ` | Number, the distance between two points. `useZ` false or missing ignores height. A non-number argument raises an error. Plain maths, safe to call every frame. | `GetDistanceBetweenCoords(0,0,0,3,4,12,true)` |
@@ -841,6 +846,10 @@ Only with the [client game bindings](../../mods/sixm/src/fivem.rs). Use returned
 | `IsModelAVehicle` | `m` | Boolean model test. Unknown tokens return false. | `IsModelAVehicle(m)` |
 | `IsPedInAnyVehicle` | `p, ignored?` | Boolean, currently riding. | `IsPedInAnyVehicle(p,false)` |
 | `GetVehiclePedIsIn` | `p, ignored?` | Current vehicle handle or 0, no last vehicle lookup. | `GetVehiclePedIsIn(p,false)` |
+| `SetVehicleEngineOn` | `veh, on, instantly?, noAutoStart?` | Client. For the car you drive, `car.engine(on)`: off is held, so the driver can't start it again until `true` (or the resource stops). Another car is left as it is, said once in the console. | `SetVehicleEngineOn(veh, false, true, true)` |
+| `SetVehicleFixed` | `veh` | Client. For the car you drive, `car.repair()`, with its limits (standing still, your own car). Another car is left as it is, said once in the console. | `SetVehicleFixed(GetVehiclePedIsIn(PlayerPedId(), false))` |
+| `SetVehicleDeformationFixed` | `veh` | Client. The same as `SetVehicleFixed`: `car.repair()` fixes the body too. | `SetVehicleDeformationFixed(veh)` |
+| `GetVehicleBodyHealth` | `veh` | Client. 0 to 1000 as on FiveM, from `car.health().body`, for the car you are in (any seat); 1000 for any other car, whose body this game can't read. | `if GetVehicleBodyHealth(veh) < 300 then end` |
 | `GetVehiclePedIsUsing` | `p` | Vehicle in use or 0. | `GetVehiclePedIsUsing(p)` |
 | `GetVehiclePedIsEntering` | `p` | Vehicle being entered or 0. | `GetVehiclePedIsEntering(p)` |
 | `IsPedGettingIntoAVehicle` | `p` | Boolean entry in progress. | `IsPedGettingIntoAVehicle(p)` |
