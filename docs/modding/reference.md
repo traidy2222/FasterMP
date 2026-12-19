@@ -640,6 +640,7 @@ KVP is separate from `store`. Keep the serialized map within 1 MiB. NoSync names
 | `SetResourceKvpFloatNoSync` | `key, value` | Void. Numeric; fallback 0. | `SetResourceKvpFloatNoSync("n",1.5)` |
 | `DeleteResourceKvp` | `key` | Void. Removes one key. | `DeleteResourceKvp("n")` |
 | `DeleteResourceKvpNoSync` | `key` | Void. Removes one key. | `DeleteResourceKvpNoSync("n")` |
+| `FlushResourceKvp` | `—` | Void. Flushes pending KVP writes (no-op; writes persist immediately). | `FlushResourceKvp()` |
 | `StartFindKvp` | `prefix` | Search handle over a snapshot of matching keys. | `StartFindKvp("ui:")` |
 | `FindKvp` | `h` | Next key or nil. | `FindKvp(h)` |
 | `EndFindKvp` | `h` | Void. Clears remaining matches. | `EndFindKvp(h)` |
@@ -917,6 +918,7 @@ Only with the [client game bindings](../../mods/sixm/src/fivem.rs). Use returned
 | `IsEntityPositionFrozen` | `entity` | Client. True if `entity` is frozen by this resource (or via host `IsEntityPositionFrozen`). | `IsEntityPositionFrozen(PlayerPedId())` |
 | `SetEntityInvincible` | `ped, on` | Client. Your own character only: `ped.set({invincible})`. | `SetEntityInvincible(PlayerPedId(), true)` |
 | `SetPlayerInvincible` | `player, on` | Client. Your own player (`PlayerId()` or -1) only: `ped.set({invincible})`. | `SetPlayerInvincible(PlayerId(), true)` |
+| `GetPlayerInvincible` | `player` | Client. True if your own player is marked invincible by this resource (or via host `GetPlayerInvincible`). | `GetPlayerInvincible(PlayerId())` |
 | `SetEntityHeading` | `ped, heading` | Client. Your own character, on foot: `ped.face(heading)`, degrees as on FiveM. | `SetEntityHeading(PlayerPedId(), 90.0)` |
 | `GetVehiclePedIsUsing` | `p` | Vehicle in use or 0. | `GetVehiclePedIsUsing(p)` |
 | `GetVehiclePedIsEntering` | `p` | Vehicle being entered or 0. | `GetVehiclePedIsEntering(p)` |
@@ -1042,6 +1044,8 @@ Made from FasterMP's own client functions, with their limits. The ones that chan
 | `TaskLeaveVehicle` | `p, ...` | Void. `seat.leave()`. | `TaskLeaveVehicle(PlayerPedId(), v, 0)` |
 | `TaskLeaveAnyVehicle` | `p, ...` | Void. `seat.leave()`. | `TaskLeaveAnyVehicle(PlayerPedId(), 0, 0)` |
 | `GetSelectedPedWeapon` | `p` | The weapon in hand as a number (`weapon.current()` read as hex), or 0. | `GetSelectedPedWeapon(PlayerPedId())` |
+| `GetCurrentPedWeapon` | `ped, ignored?` | Client. Two values for your own character: `false` with bare hands' hash (`0x5595784f`) when nothing is in hand, else `true` and the hash in hand (`weapon.current`). Another ped, or none known: `false` and bare hands. | `local ok, hash = GetCurrentPedWeapon(PlayerPedId(), true)` |
+| `IsPedArmed` | `ped, flags` | Client. Boolean: your own character holds anything but bare hands. FiveM's `flags` (melee, guns) are not told apart. Another ped: false. | `IsPedArmed(PlayerPedId(), 7)` |
 | `RemoveWeaponFromPed` | `p, hash` | Void. `weapon.remove` with the hash as 8 hex digits (a negative 32-bit hash too). | `RemoveWeaponFromPed(PlayerPedId(), w)` |
 | `GetAmmoInPedWeapon` | `p, hash` | `ammo.count()` when `hash` is the weapon in hand, else 0. | `GetAmmoInPedWeapon(ped, GetSelectedPedWeapon(ped))` |
 | `SetPedAmmo` | `p, hash, n` | Void. `ammo.fill(n)` for the weapon in hand only (another hash does nothing), within 0 to 9999. Never lowers it. | `SetPedAmmo(ped, w, 60)` |
