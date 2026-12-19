@@ -1481,6 +1481,96 @@ do
     end
 end
 
+-- FiveM's `DrawMarker` draws one marker for one frame, and scripts call it
+-- every frame they want it; sixm's `marker.set` keeps one. The n-th call of a
+-- frame is marker "fivem:n", and the markers a frame did not draw again are
+-- taken down at the next. sixm makes a changed marker anew, a few a frame:
+-- so a marker that moves keeps its last place until its turn, at most
+-- RESPEC a frame, the longest waiting first.
+local sixm_marker = marker
+if not SIDE_SERVER and raw_type(sixm_marker) == "table" and sixm_marker.set then
+    -- The colours sixm's markers have, by their tone.
+    local TONES = { red = { 255, 0, 0 }, blue = { 0, 0, 255 }, green = { 0, 255, 0 }, yellow = { 255, 255, 0 },
+        white = { 255, 255, 255 } }
+    -- FiveM's arrows and chevrons; the rest (cylinders, rings, circles) stand as a cylinder.
+    local CHEVRONS = { [0] = true, [2] = true, [3] = true, [4] = true, [20] = true, [21] = true, [22] = true,
+        [26] = true, [29] = true, [30] = true, [36] = true, [39] = true }
+    -- sixm keeps 32 markers a resource, and makes 4 a frame for everyone.
+    local MOST, RESPEC = 32, 2
+    local FIELDS = { "x", "y", "z", "kind", "colour", "scale", "rx", "ry", "rz", "alpha" }
+    -- This frame's draws, what sixm has for each place, and how long each
+    -- has waited for a change to go out.
+    local wanted, kept, waits, drawn, shown = {}, {}, {}, 0, 0
+    -- The refusals already said, so a script asking every frame says each once.
+    local said, says = {}, 0
+    local function tone(r, g, b)
+        local best, far = "red", math.huge
+        for name, t in TONES do
+            local d = (r - t[1]) ^ 2 + (g - t[2]) ^ 2 + (b - t[3]) ^ 2
+            if d < far then best, far = name, d end
+        end
+        return best
+    end
+    local function num(v, default)
+        v = tonumber(v)
+        return if v and v == v and math.abs(v) < math.huge then v else default
+    end
+    local function same(a, b)
+        for _, f in FIELDS do
+            if a[f] ~= b[f] then return false end
+        end
+        return true
+    end
+    local function id(i) return `fivem:{i}` end
+    local function put(i)
+        local ok, why = pcall(sixm_marker.set, id(i), wanted[i])
+        if ok then
+            kept[i], waits[i] = wanted[i], nil
+            return
+        end
+        -- Refused: nothing stands for this draw, not the one before it.
+        if kept[i] then sixm_marker.clear(id(i)) end
+        kept[i], waits[i] = nil, nil
+        why = tostring(why)
+        if not said[why] and says < 16 then
+            said[why], says = true, says + 1
+            sixm_print(`DrawMarker: {why}`)
+        end
+    end
+    function DrawMarker(kind, x, y, z, _, _, _, rx, ry, rz, sx, sy, _, r, g, b, a)
+        x, y, z = num(x), num(y), num(z)
+        if not (x and y and z) or drawn >= MOST then return end
+        drawn += 1
+        wanted[drawn] = {
+            x = x, y = y, z = z,
+            kind = if CHEVRONS[num(kind, 1)] then "chevron" else "cylinder",
+            colour = tone(num(r, 255), num(g, 0), num(b, 0)),
+            scale = math.clamp(math.max(num(sx, 1), num(sy, 1)), 0.1, 10),
+            rx = num(rx, 0) % 360, ry = num(ry, 0) % 360, rz = num(rz, 0) % 360,
+            alpha = math.clamp(num(a, 255) / 255, 0, 1),
+        }
+        -- A new place stands at once; a change waits for its turn.
+        if not kept[drawn] then put(drawn) end
+    end
+    DrawMarker_2 = DrawMarker
+    sixm_on("tick", function()
+        local late = {}
+        for i = 1, drawn do
+            if kept[i] and not same(kept[i], wanted[i]) then
+                waits[i] = (waits[i] or 0) + 1
+                table.insert(late, i)
+            end
+        end
+        table.sort(late, function(p, q) return waits[p] > waits[q] or (waits[p] == waits[q] and p < q) end)
+        for k = 1, math.min(RESPEC, #late) do put(late[k]) end
+        for i = drawn + 1, shown do
+            if kept[i] then sixm_marker.clear(id(i)) end
+            wanted[i], kept[i], waits[i] = nil, nil, nil
+        end
+        shown, drawn = drawn, 0
+    end)
+end
+
 -- The game's own functions, given by the host when it has them: plain
 -- numbers in and out, made into FiveM's shapes here.
 local game = host.game
