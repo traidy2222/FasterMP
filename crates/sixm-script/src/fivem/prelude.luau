@@ -2532,6 +2532,24 @@ do
             return if h then h.body * 1000 else 1000.0
         end
     end
+    -- Vehicle dirt: sixm does not expose it, so remember it per resource and
+    -- say once in the console.
+    if not game.SetVehicleDirtLevel and not game.GetVehicleDirtLevel then
+        local dirt = {}
+        function SetVehicleDirtLevel(veh, level)
+            if not said["SetVehicleDirtLevel"] then
+                said["SetVehicleDirtLevel"] = true
+                sixm_print("SetVehicleDirtLevel: sixm does not expose vehicle dirt; remembering per resource only")
+            end
+            if veh ~= nil and veh ~= 0 then
+                local n = tonumber(level) or 0.0
+                if n == n then dirt[veh] = math.clamp(n, 0.0, 15.0) end
+            end
+        end
+        function GetVehicleDirtLevel(veh)
+            return dirt[veh] or 0.0
+        end
+    end
 
     -- Doors: FiveM numbers them front left, front right, rear left, rear
     -- right, hood, boot; sixm names them. The car you are in, or a shared
