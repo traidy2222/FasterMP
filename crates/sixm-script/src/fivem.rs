@@ -273,6 +273,7 @@ impl Vm {
         (|| {
             host.raw_set("env", self.env.clone())?;
             host.raw_set("null", Value::NULL)?;
+            *self.fivem_meta.borrow_mut() = info.meta.clone();
             let meta = lua.create_table()?;
             for (k, v) in &info.meta {
                 meta.raw_set(k.as_str(), lua.create_sequence_from(v.iter().map(String::as_str))?)?;
@@ -324,6 +325,41 @@ impl Vm {
             "resource_state",
             lua.create_function(move |_, resource: String| {
                 Ok(if calls.borrow().has(&resource) { "started" } else { "missing" })
+            })
+            .map_err(err)?,
+        )
+        .map_err(err)?;
+        let calls_count = self.calls.clone();
+        host.raw_set(
+            "resource_count",
+            lua.create_function(move |_, ()| Ok(calls_count.borrow().count())).map_err(err)?,
+        )
+        .map_err(err)?;
+        let calls_index = self.calls.clone();
+        host.raw_set(
+            "resource_by_index",
+            lua.create_function(move |_, index: isize| {
+                Ok(usize::try_from(index).ok().and_then(|i| calls_index.borrow().by_index(i)))
+            })
+            .map_err(err)?,
+        )
+        .map_err(err)?;
+        let calls_meta = self.calls.clone();
+        host.raw_set(
+            "resource_meta",
+            lua.create_function(move |_, (res, key, index): (String, String, isize)| {
+                Ok(usize::try_from(index)
+                    .ok()
+                    .and_then(|i| calls_meta.borrow().metadata(&res, &key, i)))
+            })
+            .map_err(err)?,
+        )
+        .map_err(err)?;
+        let calls_meta_count = self.calls.clone();
+        host.raw_set(
+            "resource_meta_count",
+            lua.create_function(move |_, (res, key): (String, String)| {
+                Ok(calls_meta_count.borrow().metadata_count(&res, &key))
             })
             .map_err(err)?,
         )

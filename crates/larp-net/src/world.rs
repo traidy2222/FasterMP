@@ -58,6 +58,8 @@ pub const STREAM_SOUNDS: u32 = 2097152;
 pub const BIG_BUNDLES: u32 = 1 << 27;
 /// The client accepts models with a dedicated key and template.
 pub const KEYED_MODELS: u32 = 1 << 28;
+/// The model declaration reader accepts city-sized packs, not just a larger wire bundle.
+pub const LARGE_MODEL_PACKS: u32 = 1 << 29;
 /// Private invitations and responses for two players on foot.
 pub const GESTURES: u32 = 1 << 22;
 /// Wait for both players to line up before starting the gesture.
@@ -90,7 +92,7 @@ pub fn local_population_owner(at: [f32; 3], sources: impl Iterator<Item = (u32, 
 pub const PATROL_RETURN: u32 = 65536;
 pub const EMERGENCY_VEHICLES: u32 = 262144;
 /// Receive NPC pose sequences assigned by the relay across ownership changes.
-pub const ORDERED_NPC_POSE: u32 = 1 << 29;
+pub const ORDERED_NPC_POSE: u32 = 1 << 31;
 const ENABLED: u32 = SHOVE
     | COMPACT_POSE
     | COMPACT_STATE
@@ -110,13 +112,14 @@ const ENABLED: u32 = SHOVE
     | STREAM_SOUNDS
     | GESTURES
     | GESTURE_READY
-    | WANTED | VOICE_EFFECTS | BIG_BUNDLES | KEYED_MODELS | CARRIED_WEAPONS | ORDERED_NPC_POSE; // MAP stays off
+    | WANTED | VOICE_EFFECTS | BIG_BUNDLES | KEYED_MODELS | LARGE_MODEL_PACKS | CARRIED_WEAPONS | ORDERED_NPC_POSE; // MAP stays off
 /// Every feature, MAP too. A new one goes here as well.
-const FEATURES: [u32; 28] = [
+const FEATURES: [u32; 29] = [
     ORDERED_NPC_POSE,
     CARRIED_WEAPONS,
     BIG_BUNDLES,
     KEYED_MODELS,
+    LARGE_MODEL_PACKS,
     MAP,
     SHOVE,
     COMPACT_POSE,
@@ -211,6 +214,7 @@ const _: () = {
 };
 fn negotiate(local: u32, peer: Option<u32>) -> Option<u32> {
     let mut bits = local & peer.unwrap_or(0) & (MAP | ENABLED);
+    if bits & BIG_BUNDLES == 0 { bits &= !LARGE_MODEL_PACKS; }
     if bits & GESTURES == 0 { bits &= !GESTURE_READY; }
     if bits & GRAPPLE == 0 { bits &= !GRAPPLE_RENEW; }
     (bits != 0).then_some(bits)
@@ -305,7 +309,7 @@ mod tests {
                     | STREAM_SOUNDS
                     | GESTURES
                     | GESTURE_READY
-                    | WANTED | VOICE_EFFECTS | BIG_BUNDLES | KEYED_MODELS | CARRIED_WEAPONS | ORDERED_NPC_POSE
+                    | WANTED | VOICE_EFFECTS | BIG_BUNDLES | KEYED_MODELS | LARGE_MODEL_PACKS | CARRIED_WEAPONS | ORDERED_NPC_POSE
             )
         );
         assert_eq!(negotiate(ENABLED & !GRAPPLE, offer()), offer_without(GRAPPLE));
@@ -388,7 +392,7 @@ mod tests {
                     | STREAM_SOUNDS
                     | GESTURES
                     | GESTURE_READY
-                    | WANTED | VOICE_EFFECTS | BIG_BUNDLES | KEYED_MODELS | CARRIED_WEAPONS | ORDERED_NPC_POSE
+                    | WANTED | VOICE_EFFECTS | BIG_BUNDLES | KEYED_MODELS | LARGE_MODEL_PACKS | CARRIED_WEAPONS | ORDERED_NPC_POSE
             )
         );
     }
