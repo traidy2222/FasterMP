@@ -2696,6 +2696,32 @@ fn point_in_angled_area_checks_width_length_and_optional_z() {
 }
 
 #[test]
+fn entity_kind_checks_inspect_pools() {
+    let (vm, _) = vm_with("kind", true, &Info::default(), None, |vm, _| {
+        vm.load(
+            "objs",
+            r#"
+            object = function(id) return id == 10 and { id = 10, kind = 'vehicle', owner = 1 } or nil end
+            player = function(id) return id == 1 and { id = 1, name = 'a' } or nil end
+            "#,
+        )
+        .unwrap();
+    });
+    vm.load_fivem(
+        "kind.lua",
+        r#"
+        local veh = 0x40000000 + 10
+        local ped = 0x10000 + 1
+        GOT = {
+            IsEntityAVehicle(veh), IsEntityAVehicle(ped),
+            IsEntityAPed(ped), IsEntityAPed(veh),
+            IsEntityAnObject(veh), IsEntityAnObject(ped),
+        }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([true, false, true, false, false, false]));
+
 fn flush_resource_kvp_is_callable_after_nosync_writes() {
     let store: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, String>>> = Default::default();
     let s1 = store.clone();

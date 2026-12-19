@@ -1427,6 +1427,9 @@ if SIDE_SERVER then
     function DeleteEntity(e)
         if car_of(e) and sixm_remove then sixm_remove(e - VEHICLE) end
     end
+    function IsEntityAVehicle(e) return car_of(e) ~= nil end
+    function IsEntityAPed(e) return ped_of(e) ~= nil end
+    function IsEntityAnObject() return false end
     -- FiveM's entityCreated and entityRemoved, for the shared cars the
     -- server's entities are: sixm follows its objects only once a handler
     -- for either is added.
