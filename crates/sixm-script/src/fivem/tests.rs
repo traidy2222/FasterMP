@@ -250,6 +250,37 @@ fn data_vm(server: bool) -> (Vm, Said) {
     })
 }
 
+/// A player's hit is `weaponDamageEvent` for FiveM's server scripts, and
+/// CancelEvent in a handler stops it, as sixm's `impact` veto. Pushes are
+/// not weapon damage; nothing listens until a handler is added.
+#[test]
+fn weapon_damage_is_heard_and_can_be_cancelled() {
+    let (vm, _) = vm(true, &Info::default());
+    assert!(!vm.handles("impact"), "no handler, nothing to ask");
+    vm.load_fivem(
+        "s.lua",
+        r#"
+        heard = {}
+        AddEventHandler('weaponDamageEvent', function(sender, data)
+            table.insert(heard, { sender, source, data.weaponType, data.weaponDamage, data.hitGlobalId, data.hitPlayer or false, data.hitComponent, data.localPosX })
+            if data.weaponDamage > 50 then CancelEvent() end
+        end)
+        "#,
+    )
+    .unwrap();
+    assert!(vm.handles("impact"));
+    let hit = |target: Json, damage: i32| {
+        json!({"target": target, "kind": "bullet", "damage": damage, "weapon": 0x1b06d571, "bone": 31086, "at": [1.0, 2.0, 3.0]})
+    };
+    assert!(vm.ask("impact", &[json!(4), hit(json!({"player": 7}), 20)]).0, "a light hit goes on");
+    assert!(!vm.ask("impact", &[json!(4), hit(json!({"object": 900}), 80)]).0, "cancelled");
+    assert!(vm.ask("impact", &[json!(4), hit(json!({"player": 7}), 0)]).0, "a push is not weapon damage");
+    assert_eq!(
+        vm.eval("return heard").unwrap(),
+        json!([[4, 4, 0x1b06d571, 20, 0, 7, 31086, 1], [4, 4, 0x1b06d571, 80, 900, false, 31086, 1]])
+    );
+}
+
 /// A player's state bag is their player data: replicated sets go out, the
 /// rest stay in the resource, and handlers hear both.
 #[test]

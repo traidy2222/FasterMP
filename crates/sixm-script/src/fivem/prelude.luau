@@ -569,6 +569,9 @@ end
 
 local handlers, from_net, heard = {}, {}, {}
 local cancelled = false
+-- Events that need sixm to listen to something of its own, done when a
+-- handler for them is first added, not before: listening costs.
+local on_first_handler = {}
 
 local function run(name, src, ...)
     local list = handlers[name]
@@ -585,6 +588,7 @@ function AddEventHandler(name, f)
     -- Other resources' events reach this one through sixm.
     if not heard[name] then
         heard[name] = true
+        if on_first_handler[name] then on_first_handler[name]() end
         sixm_on(name, function(...) run(name, if SIDE_SERVER then 0 else "", revived(...)) end)
     end
     return handle
@@ -1302,6 +1306,36 @@ if SIDE_SERVER then
         local p = who(src)
         run("chatMessage", src, src, if p then p.name else "", text)
     end)
+    -- FiveM's `weaponDamageEvent` (sender, data): a player's hit on another
+    -- player or on a shared object, before it is passed on; CancelEvent in
+    -- a handler (before any Wait) stops it, as sixm's `impact` veto does.
+    on_first_handler.weaponDamageEvent = function()
+        sixm_on("impact", function(from, hit)
+            if raw_type(hit) ~= "table" or (tonumber(hit.damage) or 0) <= 0 then return end
+            local target = hit.target or {}
+            local at = hit.at or { 0, 0, 0 }
+            local data = {
+                weaponType = tonumber(hit.weapon) or 0,
+                weaponDamage = tonumber(hit.damage) or 0,
+                hitComponent = tonumber(hit.bone) or -1,
+                -- A shared object's network ID (its object id); 0 for a
+                -- player, who is `hitPlayer` instead.
+                hitGlobalId = tonumber(target.object) or 0,
+                hitGlobalIds = { tonumber(target.object) or 0 },
+                hitPlayer = tonumber(target.player),
+                localPosX = at[1], localPosY = at[2], localPosZ = at[3],
+                willKill = false,
+                silenced = false,
+                damageType = 0,
+            }
+            local outer = cancelled
+            cancelled = false
+            run("weaponDamageEvent", from, from, data)
+            local stop = cancelled
+            cancelled = outer
+            if stop then return false end
+        end)
+    end
     -- baseevents' deaths, which FiveM's own scripts send to the server.
     sixm_on("player_died", function(p, death)
         local killer = death and tonumber(death.killer)

@@ -88,7 +88,7 @@ FiveM's don't have.
 | `SetPedAmmo`, `AddAmmoToPed` | `ammo.fill(amount)` in the game, for the weapon in the player's hands |
 | `GetAmmoInPedWeapon` | `ammo.count()` in the game, for the weapon in the player's hands |
 | `SetPlayerRoutingBucket` | works; `set_zone(player, n)` on the server is the same |
-| `weaponDamageEvent` + `CancelEvent` | `on("impact", ...)` and return `false` |
+| `weaponDamageEvent` + `CancelEvent` | works on the server, from `impact` ([reference](reference.md)), best effort: a hit not answered within 25 ms goes on; in a FasterMP resource, `on("impact", ...)` and return `false` |
 | `IsControlJustPressed` | `input.pressed("e")` in the game, or `RegisterKeyMapping` |
 | `DrawText`, `AddTextEntry` | `ui.show`, `ui.notify`, or a page |
 | `GiveWeaponToPed` | `give_weapon(id, name)` on the server, with the bundled weapons resource |
