@@ -34,12 +34,15 @@ MOST_REACH = 1000.0
 @dataclass
 class Caps:
     """Per resource. Today's server: 4096 model files and parts (sixm-script content.rs), 20 MiB
-    of model text, 16 MiB of picture sidecars (base64 PNG + UV, counted per model), maps of at
-    most 32,768 entries and 4 MiB, 16 map files. Defaults leave headroom under each."""
+    of model text, maps of at most 32,768 entries and 4 MiB, 16 map files. Picture sidecars
+    (base64 PNG + UV, one per pictured model) are client files other than maps and models, which
+    every game must take: at most 6 MiB (larp-net proto.rs LEGACY_BUNDLE); a whole resource at
+    most 24 MiB (MAX_BUNDLE). Defaults leave headroom under each."""
     models: int = 4096
     parts: int = 4096
     model_bytes: int = 16 << 20
-    picture_bytes: int = 11 << 20
+    picture_bytes: int = 5 << 20
+    bundle_bytes: int = 22 << 20
     map_entries: int = 32_768
     map_bytes: int = 3 << 20
     maps: int = 16
@@ -385,8 +388,9 @@ def resources(stem: str, models: list[Model], pictures: dict, caps: Caps, counts
 
     used = Counter()
     for m in models:
-        need = Counter(models=1, parts=1, model_bytes=len(m.text), picture_bytes=sidecar(m))
-        if need["model_bytes"] > caps.model_bytes or need["picture_bytes"] > caps.picture_bytes:
+        need = Counter(models=1, parts=1, model_bytes=len(m.text), picture_bytes=sidecar(m),
+                       bundle_bytes=len(m.text) + sidecar(m))
+        if any(need[k] > getattr(caps, k) for k in ("model_bytes", "picture_bytes", "bundle_bytes")):
             counts["models over one resource's budget"] += 1
             continue
         if any(used[k] + need[k] > getattr(caps, k) for k in need):
