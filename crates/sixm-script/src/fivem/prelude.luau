@@ -2531,6 +2531,33 @@ do
             return if h then h.body * 1000 else 1000.0
         end
     end
+    do
+        local kits, mods = {}, {}
+        if not game.SetVehicleModKit then
+            function SetVehicleModKit(veh, kit)
+                if veh ~= nil and veh ~= 0 then kits[veh] = math.floor(tonumber(kit) or 0) end
+            end
+        end
+        if not game.SetVehicleMod then
+            function SetVehicleMod(veh, mod_type, mod_index)
+                if veh ~= nil and veh ~= 0 then
+                    local slot = math.floor(tonumber(mod_type) or 0)
+                    mods[veh] = mods[veh] or {}
+                    mods[veh][slot] = math.floor(tonumber(mod_index) or -1)
+                end
+            end
+        end
+        if not game.GetVehicleMod then
+            function GetVehicleMod(veh, mod_type)
+                local m = mods[veh]
+                local slot = math.floor(tonumber(mod_type) or 0)
+                return if m and m[slot] ~= nil then m[slot] else -1
+            end
+        end
+        if not game.GetNumVehicleMods then
+            function GetNumVehicleMods() return 0 end
+        end
+    end
 
     -- Doors: FiveM numbers them front left, front right, rear left, rear
     -- right, hood, boot; sixm names them. The car you are in, or a shared
