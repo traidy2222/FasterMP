@@ -35,8 +35,9 @@ pub(crate) const GAP: Duration = Duration::from_secs(2);
 pub(crate) const MOST_PER_LOOK: usize = 1;
 /// Nobody may be this close to a car that is taken away (m).
 pub(crate) const KEEP_CLEAR: f32 = 8.0;
-/// People this close are asked whether they are getting in, and cars this
-/// close whether they hang on it (m).
+/// People this close are asked whether they are getting into a vehicle (any
+/// one: see [`anyone_getting_in`]), and cars this close whether they hang on
+/// it (m).
 pub(crate) const LOOK_AROUND: f32 = 30.0;
 
 /// What the game said about a due ghost car and what is around it, read just
@@ -49,7 +50,8 @@ pub(crate) struct Around {
     pub attached: Option<bool>,
     /// Another vehicle hangs on it (a trailer, a towed car).
     pub towing: Option<bool>,
-    /// Someone near is getting in (or on the way to).
+    /// Someone within [`LOOK_AROUND`] is getting into a vehicle, this one or
+    /// any other (or on the way to).
     pub entering: Option<bool>,
     /// The closest person, the player too (m); infinite with nobody near.
     pub nearest_person: Option<f32>,
@@ -74,6 +76,21 @@ pub(crate) fn refusal(a: &Around) -> Option<&'static str> {
         return Some("someone is close to it (or unread)");
     }
     None
+}
+
+/// Whether anyone near a due car is getting into a vehicle, from each one's
+/// IS_PED_GETTING_INTO_A_VEHICLE read (None: the read failed). Any unread one
+/// leaves it unread, so the car stays. Which vehicle they are getting into is
+/// not asked: GET_VEHICLE_PED_IS_ENTERING on other people faulted in this
+/// build (an access violation at title+0x2146676, live 2026-12-19) and, once
+/// blocked, left every car unread. Anyone getting into anything near keeps
+/// the car: the safe side for #732.
+pub(crate) fn anyone_getting_in(reads: impl IntoIterator<Item = Option<bool>>) -> Option<bool> {
+    let mut any = false;
+    for r in reads {
+        any |= r?;
+    }
+    Some(any)
 }
 
 /// A speed read (m/s) that counts as moving; NaN never does.
@@ -240,6 +257,21 @@ mod tests {
         assert!(refused(|a| a.nearest_person = Some(KEEP_CLEAR)));
         assert!(refused(|a| a.nearest_person = Some(1.0)));
         assert!(refused(|a| a.nearest_person = Some(f32::NAN)));
+    }
+
+    #[test]
+    fn anyone_getting_in_anything_near_keeps_the_car() {
+        assert_eq!(anyone_getting_in([]), Some(false));
+        assert_eq!(anyone_getting_in([Some(false), Some(false)]), Some(false));
+        assert_eq!(anyone_getting_in([Some(false), Some(true)]), Some(true));
+        // One failed read leaves it unread, whatever the others said.
+        assert_eq!(anyone_getting_in([Some(false), None]), None);
+        assert_eq!(anyone_getting_in([None, Some(true)]), None);
+        // Nobody near: the car may go (if nothing else holds on to it).
+        let a = Around { entering: anyone_getting_in([]), ..clear() };
+        assert_eq!(refusal(&a), None);
+        let a = Around { entering: anyone_getting_in([Some(true)]), ..clear() };
+        assert_eq!(refusal(&a), Some("someone is getting in (or unread)"));
     }
 
     #[test]
