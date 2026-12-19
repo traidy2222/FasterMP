@@ -194,6 +194,9 @@ struct State {
     /// The loader wouldn't take the server's models (the hook isn't in): not tried again every
     /// tick, only once something changes (a resource starts or stops, `models server on`).
     stuck: bool,
+    /// Resources whose server models arrived and should refresh any early-spawned server props
+    /// once `refresh()` activates the hook.
+    refreshed_owners: Vec<String>,
 }
 static STATE: Mutex<State> = Mutex::new(State {
     capture: None,
@@ -204,6 +207,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     server_off: false,
     picture_routes: Vec::new(),
     stuck: false,
+    refreshed_owners: Vec::new(),
 });
 /// A part the server sent, its stock part, and its plan (made off the game's thread).
 type Served = (format::Part, Stock, Result<grow::Plan, &'static str>, Option<Own>, Option<Arc<pictures::Source>>);
@@ -519,6 +523,9 @@ fn take_ready(m: &larp_mod_api::Mod, s: &mut State) {
         }
         if !parts.is_empty() {
             m.log(&format!("models: [{owner}] {} part(s) from the server", parts.len()));
+            if !s.refreshed_owners.iter().any(|o| o == &owner) {
+                s.refreshed_owners.push(owner.clone());
+            }
         }
         place(&mut s.served, owner, parts);
         // Even when it can't be used now (mid mode switch, say): taken up on a later tick.
@@ -644,10 +651,27 @@ pub(super) fn command(m: &larp_mod_api::Mod, line: &str) -> Result<String, Strin
             if !on && s.from_server {
                 off(&mut s)?;
             }
-            if !refresh(m, &mut s) {
-                DIRTY.store(true, Release);
+            if on {
+                let st = &mut *s;
+                for (owner, _) in &st.served {
+                    if !st.refreshed_owners.iter().any(|o| o == owner) {
+                        st.refreshed_owners.push(owner.clone());
+                    }
+                }
             }
+            let refreshed = if !refresh(m, &mut s) {
+                DIRTY.store(true, Release);
+                Vec::new()
+            } else if s.from_server && s.active.is_some() {
+                std::mem::take(&mut s.refreshed_owners)
+            } else {
+                Vec::new()
+            };
             BUSY.store(true, Release);
+            drop(s);
+            if !refreshed.is_empty() {
+                crate::map_objects::recreate_server_props_for(&refreshed);
+            }
             return Ok(format!("server models {}", if on { "on" } else { "off for future loads" }));
         }
         _ => {}
@@ -727,11 +751,14 @@ pub(super) fn tick(m: &larp_mod_api::Mod) {
         s.stuck = false;
     }
     let dirty = DIRTY.swap(false, AcqRel);
-    if (dirty || (allowed(m) && s.active.is_none() && !s.observing && !s.served.is_empty() && !s.server_off && !s.stuck))
-        && !refresh(m, &mut s)
-    {
-        // The old models are still in: take them out on a later tick.
-        DIRTY.store(true, Release);
+    let mut refreshed_owners = Vec::new();
+    if dirty || (allowed(m) && s.active.is_none() && !s.observing && !s.served.is_empty() && !s.server_off && !s.stuck) {
+        if !refresh(m, &mut s) {
+            // The old models are still in: take them out on a later tick.
+            DIRTY.store(true, Release);
+        } else if s.from_server && s.active.is_some() && !s.refreshed_owners.is_empty() {
+            refreshed_owners = std::mem::take(&mut s.refreshed_owners);
+        }
     }
     if !allowed(m) {
         if s.active.is_some() && off(&mut s).is_err() {
@@ -761,11 +788,17 @@ pub(super) fn tick(m: &larp_mod_api::Mod) {
             }
         }
     }
-    if allowed(m) && let Some(a) = s.active.clone() {
-        let routes = s.picture_routes.clone();
-        drop(s);
+    let active = allowed(m).then(|| s.active.clone()).flatten();
+    let routes = active.as_ref().map(|_| s.picture_routes.clone());
+    drop(s);
+    if !refreshed_owners.is_empty() {
+        crate::map_objects::recreate_server_props_for(&refreshed_owners);
+    }
+    if let Some(a) = active {
         fit_bounds(m, a.as_ref());
-        pictures::tick(&routes);
+        if let Some(routes) = routes {
+            pictures::tick(&routes);
+        }
     }
 }
 
@@ -797,34 +830,99 @@ pub(crate) fn is_keyed(key: u64) -> bool {
     key >> 48 == 0x5a5a
 }
 
+/// Confirmed outcome of preparing solid collision on a model before `CREATE_OBJECT`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SolidStatus {
+    /// Collision boxes are confirmed active (installed or model already has native collision).
+    Ready,
+    /// Transiently unavailable (drawable/parts not paged in yet, or retryable archetype/flag miss).
+    Pending,
+    /// Permanently unavailable for this model or run (collision disabled, unsupported build,
+    /// no geometry, memory cap, or retry limit exhausted).
+    Refused,
+    /// Keyed model without a verified keyed shape: refuse placement rather than falling back.
+    RefusedPlacement,
+}
+
 /// Grows model `key`'s boxes around its grown parts now ([`bounds`]), if it has any.
-/// Whether the model has grown parts (its collision then comes from their shape).
-pub(crate) fn fit_model(m: &larp_mod_api::Mod, key: u64) -> bool {
-    let Some(a) = STATE.lock().unwrap_or_else(|e| e.into_inner()).active.clone() else { return false };
+/// Returns `(grown, solid_status)` where `grown` is whether the model has grown parts
+/// (or unread LOD 0 parts that may be grown, preventing `solid_stock` from replacing them).
+pub(crate) fn fit_model(m: &larp_mod_api::Mod, key: u64) -> (bool, SolidStatus) {
+    static SAID: Mutex<Vec<(u64, String)>> = Mutex::new(Vec::new());
+    let Some(a) = STATE.lock().unwrap_or_else(|e| e.into_inner()).active.clone() else {
+        return (false, SolidStatus::Refused);
+    };
     let shapes = if is_keyed(key) {
         if keys::known_slot(key).is_none() {
-            return false;
+            return (false, SolidStatus::Refused);
         }
         a.keyed_shapes(key)
     } else {
         a.shapes()
     };
-    if let Some(base) = (!shapes.is_empty()).then(crate::pool::title_at_hand).flatten() {
-        let f = bounds::fit(base, key, &shapes);
-        if f.info_grew || f.drawable_grew || f.buffer_grew {
-            m.log(&format!("models: {key:016x} boxes grown before its object is made ({} grown part(s))", f.parts));
+    let Some(base) = (!shapes.is_empty()).then(crate::pool::title_at_hand).flatten() else {
+        return (false, SolidStatus::Refused);
+    };
+    let f = bounds::fit(base, key, &shapes);
+    if f.info_grew || f.drawable_grew || f.buffer_grew {
+        m.log(&format!("models: {key:016x} boxes grown before its object is made ({} grown part(s))", f.parts));
+    }
+    if f.loading {
+        return (true, SolidStatus::Pending);
+    }
+    if f.drawable == 0 {
+        return (false, SolidStatus::Refused);
+    }
+    if f.parts == 0 {
+        if f.unread {
+            // LOD 0 buffers weren't readable yet: defer rather than letting `solid_stock`
+            // stamp stock collision onto what may be a grown model.
+            return (true, SolidStatus::Pending);
         }
-        // Its shape made solid, before its first object (objects made before keep none).
-        if f.drawable != 0 && !f.pieces.is_empty() {
-            match collision::install(base, key, f.info, f.drawable, &f.pieces) {
-                Ok(what) => m.log(&format!("models: {key:016x} collision from its shape: {what}")),
-                Err("off" | "done") => {}
-                Err(why) => m.log(&format!("models: {key:016x} {why}")),
+        return (false, SolidStatus::Refused);
+    }
+    // Its shape made solid, before its first object (objects made before keep none).
+    let (status, said) = if f.unread {
+        // Multi-part grown model with another LOD 0 part still unreadable: wait rather than
+        // installing partial collision missing the unread sibling part.
+        (SolidStatus::Pending, None)
+    } else if f.pieces.is_empty() {
+        match collision::existing_status(base, key, f.info, f.drawable) {
+            collision::InstallStatus::Ready(collision::ReadyNote::NativeKept(why)) => {
+                (SolidStatus::Ready, Some(why.to_owned()))
+            }
+            collision::InstallStatus::Ready(_) => (SolidStatus::Ready, None),
+            _ => (SolidStatus::Refused, Some("grown model has no LOD 0 collision pieces".to_owned())),
+        }
+    } else {
+        match collision::install_status(base, key, f.info, f.drawable, &f.pieces) {
+            collision::InstallStatus::Ready(collision::ReadyNote::Installed(what)) => {
+                (SolidStatus::Ready, Some(format!("collision from its shape: {what}")))
+            }
+            collision::InstallStatus::Ready(collision::ReadyNote::NativeKept(why)) => {
+                (SolidStatus::Ready, Some(why.to_owned()))
+            }
+            collision::InstallStatus::Ready(collision::ReadyNote::AlreadyDone) => (SolidStatus::Ready, None),
+            collision::InstallStatus::Pending(why) => (SolidStatus::Pending, Some(why.to_owned())),
+            collision::InstallStatus::Refused("off") => (SolidStatus::Refused, None),
+            collision::InstallStatus::Refused(why) => (SolidStatus::Refused, Some(why.to_owned())),
+        }
+    };
+    if let Some(said) = said {
+        let mut last = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        match last.iter_mut().find(|l| l.0 == key) {
+            Some(l) if l.1 == said => {}
+            Some(l) => {
+                l.1 = said.clone();
+                m.log(&format!("models: {key:016x} {said}"));
+            }
+            None => {
+                last.push((key, said.clone()));
+                m.log(&format!("models: {key:016x} {said}"));
             }
         }
-        return f.parts > 0;
     }
-    false
+    (true, status)
 }
 
 /// A stock model a map file places solid gets collision from its own parts' boxes before each of
@@ -832,7 +930,7 @@ pub(crate) fn fit_model(m: &larp_mod_api::Mod, key: u64) -> bool {
 /// got its own from its shape in [`fit_model`] (never call this for one: other boxes would replace
 /// its shape's), and one with collision of its own keeps it.
 ///
-/// [`collision::install`] decides each time from what is on the model now (its bound, its
+/// [`collision::install_status`] decides each time from what is on the model now (its bound, its
 /// archetype and our flags, under the native lock): done, put on again after a reload, retried
 /// after a failed maker, or refused. Only the boxes are kept here, per model, once a walk saw the
 /// whole model or found it past a fixed limit: a stock model's own boxes and part counts don't
@@ -840,26 +938,34 @@ pub(crate) fn fit_model(m: &larp_mod_api::Mod, key: u64) -> bool {
 /// parts not read yet is kept a while too ([`Retry`]), so more of the model's objects reuse its
 /// whole box instead of walking it again. Each outcome is logged when it differs from the model's
 /// last one.
-pub(crate) fn solid_stock(m: &larp_mod_api::Mod, key: u64) {
+pub(crate) fn solid_stock(m: &larp_mod_api::Mod, key: u64) -> SolidStatus {
     static BOXES: Mutex<Vec<(u64, Arc<Vec<collision::Piece>>)>> = Mutex::new(Vec::new());
     static RETRY: Mutex<Retry> = Mutex::new(Retry::new());
     static SAID: Mutex<Vec<(u64, String)>> = Mutex::new(Vec::new());
+    let Some(base) = crate::pool::title_at_hand() else { return SolidStatus::Refused };
+    let (info, drawable) = match bounds::stock_drawable_state(base, key) {
+        bounds::StockDrawable::Ready { info, drawable } => (info, drawable),
+        bounds::StockDrawable::Loading => return SolidStatus::Pending,
+        bounds::StockDrawable::OtherType | bounds::StockDrawable::Unavailable => return SolidStatus::Refused,
+    };
     if !collision::ON.load(Relaxed) {
-        return;
-    }
-    let Some(base) = crate::pool::title_at_hand() else { return };
-    let (info, drawable) = bounds::stock_drawable(base, key);
-    if drawable == 0 {
-        return;
+        return match collision::existing_status(base, key, info, drawable) {
+            collision::InstallStatus::Ready(_) => SolidStatus::Ready,
+            _ => SolidStatus::Refused,
+        };
     }
     let known = BOXES.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|b| b.0 == key).map(|b| b.1.clone());
+    let mut walk_not_yet = false;
     let pieces = match known {
         Some(p) => p,
         None => {
             let now = Instant::now();
             let waiting = RETRY.lock().unwrap_or_else(|e| e.into_inner()).waiting(key, drawable, now);
             match waiting {
-                Some(p) => p,
+                Some(p) => {
+                    walk_not_yet = true;
+                    p
+                }
                 None => {
                     // Kept when the walk saw the whole model, or found it past a fixed limit (its
                     // whole box for good); else (parts not all in yet) its whole box is used now
@@ -868,6 +974,7 @@ pub(crate) fn solid_stock(m: &larp_mod_api::Mod, key: u64) {
                     let p = Arc::new(p);
                     let mut retry = RETRY.lock().unwrap_or_else(|e| e.into_inner());
                     if walk == bounds::Walk::NotYet {
+                        walk_not_yet = true;
                         retry.not_yet(key, drawable, p.clone(), now);
                     } else {
                         retry.done(key);
@@ -881,25 +988,38 @@ pub(crate) fn solid_stock(m: &larp_mod_api::Mod, key: u64) {
         }
     };
     if pieces.is_empty() {
-        return;
+        if matches!(collision::existing_status(base, key, info, drawable), collision::InstallStatus::Ready(_)) {
+            return SolidStatus::Ready;
+        }
+        return if walk_not_yet { SolidStatus::Pending } else { SolidStatus::Refused };
     }
-    let said = match collision::install(base, key, info, drawable, &pieces) {
-        Ok(what) => format!("collision from its stock boxes: {what}"),
-        Err("off" | "done") => return,
-        Err(why) => why.to_string(),
+    let (status, said) = match collision::install_status(base, key, info, drawable, &pieces) {
+        collision::InstallStatus::Ready(collision::ReadyNote::Installed(what)) => {
+            (SolidStatus::Ready, Some(format!("collision from its stock boxes: {what}")))
+        }
+        collision::InstallStatus::Ready(collision::ReadyNote::NativeKept(why)) => {
+            (SolidStatus::Ready, Some(why.to_owned()))
+        }
+        collision::InstallStatus::Ready(collision::ReadyNote::AlreadyDone) => (SolidStatus::Ready, None),
+        collision::InstallStatus::Pending(why) => (SolidStatus::Pending, Some(why.to_owned())),
+        collision::InstallStatus::Refused("off") => (SolidStatus::Refused, None),
+        collision::InstallStatus::Refused(why) => (SolidStatus::Refused, Some(why.to_owned())),
     };
-    let mut last = SAID.lock().unwrap_or_else(|e| e.into_inner());
-    match last.iter_mut().find(|l| l.0 == key) {
-        Some(l) if l.1 == said => {}
-        Some(l) => {
-            l.1 = said.clone();
-            m.log(&format!("models: {key:016x} {said}"));
-        }
-        None => {
-            last.push((key, said.clone()));
-            m.log(&format!("models: {key:016x} {said}"));
+    if let Some(said) = said {
+        let mut last = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        match last.iter_mut().find(|l| l.0 == key) {
+            Some(l) if l.1 == said => {}
+            Some(l) => {
+                l.1 = said.clone();
+                m.log(&format!("models: {key:016x} {said}"));
+            }
+            None => {
+                last.push((key, said.clone()));
+                m.log(&format!("models: {key:016x} {said}"));
+            }
         }
     }
+    status
 }
 
 /// Stock models whose last walk found parts not read yet: their whole box (or nothing, when they
@@ -1339,6 +1459,7 @@ pub(crate) fn release(owner: Option<&str>) {
     let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let before = s.served.len();
     s.served.retain(|(o, _)| owner.is_some_and(|w| w != o));
+    s.refreshed_owners.retain(|o| owner.is_some_and(|w| w != o));
     if s.served.len() != before {
         // The next tick takes them out of the loader.
         s.stuck = false;

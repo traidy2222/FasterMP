@@ -58,6 +58,9 @@ pub const STREAM_SOUNDS: u32 = 2097152;
 pub const BIG_BUNDLES: u32 = 1 << 27;
 /// The client accepts models with a dedicated key and template.
 pub const KEYED_MODELS: u32 = 1 << 28;
+/// A game that places and removes map objects a server resource puts down (`sixm:props1`).
+/// Without it the server sends none.
+pub const SCRIPT_PROPS: u32 = 1 << 31;
 /// Private invitations and responses for two players on foot.
 pub const GESTURES: u32 = 1 << 22;
 /// Wait for both players to line up before starting the gesture.
@@ -108,12 +111,13 @@ const ENABLED: u32 = SHOVE
     | STREAM_SOUNDS
     | GESTURES
     | GESTURE_READY
-    | WANTED | VOICE_EFFECTS | BIG_BUNDLES | KEYED_MODELS | CARRIED_WEAPONS; // MAP stays off
+    | WANTED | VOICE_EFFECTS | BIG_BUNDLES | KEYED_MODELS | CARRIED_WEAPONS | SCRIPT_PROPS; // MAP stays off
 /// Every feature, MAP too. A new one goes here as well.
-const FEATURES: [u32; 27] = [
+const FEATURES: [u32; 28] = [
     CARRIED_WEAPONS,
     BIG_BUNDLES,
     KEYED_MODELS,
+    SCRIPT_PROPS,
     MAP,
     SHOVE,
     COMPACT_POSE,
@@ -302,7 +306,7 @@ mod tests {
                     | STREAM_SOUNDS
                     | GESTURES
                     | GESTURE_READY
-                    | WANTED | VOICE_EFFECTS | BIG_BUNDLES | KEYED_MODELS | CARRIED_WEAPONS
+                    | WANTED | VOICE_EFFECTS | BIG_BUNDLES | KEYED_MODELS | CARRIED_WEAPONS | SCRIPT_PROPS
             )
         );
         assert_eq!(negotiate(ENABLED & !GRAPPLE, offer()), offer_without(GRAPPLE));
@@ -385,9 +389,18 @@ mod tests {
                     | STREAM_SOUNDS
                     | GESTURES
                     | GESTURE_READY
-                    | WANTED | VOICE_EFFECTS | BIG_BUNDLES | KEYED_MODELS | CARRIED_WEAPONS
+                    | WANTED | VOICE_EFFECTS | BIG_BUNDLES | KEYED_MODELS | CARRIED_WEAPONS | SCRIPT_PROPS
             )
         );
+    }
+    #[test]
+    fn script_props_needs_both_sides() {
+        let before = COMPACT_POSE | COMPACT_STATE | BIG_BUNDLES;
+        assert_eq!(accepted(Some(before)), Some(before), "old client gets no SCRIPT_PROPS");
+        assert_eq!(accepted(Some(SCRIPT_PROPS)), Some(SCRIPT_PROPS));
+        assert_eq!(offer().unwrap() & SCRIPT_PROPS, SCRIPT_PROPS);
+        assert_eq!(offer_without(SCRIPT_PROPS).unwrap() & SCRIPT_PROPS, 0);
+        assert_eq!(negotiate(before, offer()), Some(before), "old server leaves SCRIPT_PROPS off");
     }
     #[test]
     fn response_links_are_reserved_until_both_ends_can_use_them() {

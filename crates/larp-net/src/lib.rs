@@ -1811,12 +1811,63 @@ mod tests {
         let bot = Client::connect_bot(&addr, "bot", Identity::generate().unwrap()).unwrap();
         let cache = std::env::temp_dir().join("sixm-grapple-streams");
         let files = Client::connect_streaming(&addr, "files", Identity::generate().unwrap(), None, Some(BUILD), false, cache).unwrap();
-        for c in [&bot, &files] {
+        let bridge = Client::connect_build(&addr, "bridge", Identity::generate().unwrap(), None, Some(BUILD)).unwrap();
+        for c in [&bot, &files, &bridge] {
             let v = wait_for(c, |v| v.id.is_some());
             assert!(v.id.is_some());
             assert_ne!(v.mod_bits & world::SHOVE, 0);
-            assert_eq!(v.mod_bits & (world::GRAPPLE | world::GRAPPLE_RENEW), 0);
+            assert_eq!(v.mod_bits & (world::GRAPPLE | world::GRAPPLE_RENEW | world::SCRIPT_PROPS), 0);
         }
+    }
+
+    #[test]
+    fn emit_to_viewer_guards_session_zone_and_feature() {
+        struct OwnedTempDir(std::path::PathBuf);
+        impl OwnedTempDir {
+            fn new(prefix: &str) -> Self {
+                static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let (base, pid) = (std::env::temp_dir(), std::process::id());
+                let ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+                for _ in 0..64 {
+                    let path = base.join(format!("{prefix}-{pid}-{ns}-{}", SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+                    match std::fs::create_dir(&path) {
+                        Ok(()) => return Self(path),
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                        Err(e) => panic!("create_dir {}: {e}", path.display()),
+                    }
+                }
+                panic!("unique temp dir {prefix}");
+            }
+        }
+        impl Drop for OwnedTempDir {
+            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+        }
+
+        let (_rt, server, addr) = serve();
+        let handle = server.handle();
+        let cache = OwnedTempDir::new("sixm-emit-viewer");
+        let game = Client::connect_game(&addr, "game", Identity::generate().unwrap(), None, Some(BUILD), false, cache.0.clone()).unwrap();
+        let bridge = Client::connect_build(&addr, "bridge", Identity::generate().unwrap(), None, Some(BUILD)).unwrap();
+        let gid = id_of(&game);
+        let bid = id_of(&bridge);
+        let g_viewer = handle.map_viewer(gid).expect("game viewer");
+        let b_viewer = handle.map_viewer(bid).expect("bridge viewer");
+
+        // Bridge lacks SCRIPT_PROPS -> refused.
+        assert!(!handle.emit_to_viewer(b_viewer, world::SCRIPT_PROPS, "sixm:props1", vec![serde_json::json!({"op":"set"})]));
+        // Stale session -> refused.
+        let mut stale_session = g_viewer;
+        stale_session.session = stale_session.session.wrapping_add(1);
+        assert!(!handle.emit_to_viewer(stale_session, world::SCRIPT_PROPS, "sixm:props1", vec![serde_json::json!({"op":"set"})]));
+        // Stale zone -> refused.
+        let mut stale_zone = g_viewer;
+        stale_zone.zone = 99;
+        assert!(!handle.emit_to_viewer(stale_zone, world::SCRIPT_PROPS, "sixm:props1", vec![serde_json::json!({"op":"set"})]));
+        // Exact session + zone + feature -> delivered.
+        assert!(handle.emit_to_viewer(g_viewer, world::SCRIPT_PROPS, "sixm:props1", vec![serde_json::json!({"op":"set","ok":true})]));
+        until(|| {
+            game.events().iter().any(|e| matches!(e, Event::Script { name, args } if name == "sixm:props1" && args.first().is_some_and(|v| v["ok"] == true)))
+        });
     }
 
     #[test]
@@ -2910,7 +2961,7 @@ mod tests {
         let legacy = Client::connect_with_mod_bits(&addr, "legacy-off", Identity::generate().unwrap(), Some(legacy_offer)).unwrap();
         let lv = wait_for(&legacy, |v| v.id.is_some());
         assert_eq!(lv.mod_bits & world::SHARED_WANTED, 0, "legacy game keeps the police away");
-        assert_eq!(lv.mod_bits, world::SHOVE | world::COMPACT_POSE | world::COMPACT_STATE | world::CAR_LOOKS | world::LARGE_LOOKS | world::COMPACT_VOICE | world::RADIO_VOICE | world::RADIO2_VOICE | world::EMPTY_WORLD | world::STATION_AUDIO | world::PHONE_HELD | world::LOCAL_POPULATION | world::GRAPPLE | world::GRAPPLE_RENEW | world::GESTURES | world::GESTURE_READY | world::VOICE_EFFECTS | world::BIG_BUNDLES | world::CARRIED_WEAPONS, "the other features stay");
+        assert_eq!(lv.mod_bits, world::SHOVE | world::COMPACT_POSE | world::COMPACT_STATE | world::CAR_LOOKS | world::LARGE_LOOKS | world::COMPACT_VOICE | world::RADIO_VOICE | world::RADIO2_VOICE | world::EMPTY_WORLD | world::STATION_AUDIO | world::PHONE_HELD | world::LOCAL_POPULATION | world::GRAPPLE | world::GRAPPLE_RENEW | world::GESTURES | world::GESTURE_READY | world::VOICE_EFFECTS | world::BIG_BUNDLES | world::CARRIED_WEAPONS | world::SCRIPT_PROPS, "the other features stay");
 
         // Build 194+ client (offers WANTED): keeps SHARED_WANTED negotiated so dynamic wanted
         // enabling or leaving a quiet start zone can still share vehicle stars; World::wanted=false

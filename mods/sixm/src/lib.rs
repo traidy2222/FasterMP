@@ -16,6 +16,10 @@
 
 static MAP_ICON_HOST_SUPPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+pub(crate) fn deferred_unload_supported() -> bool {
+    MAP_ICON_HOST_SUPPORTED.load(std::sync::atomic::Ordering::Acquire)
+}
+
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -220,10 +224,12 @@ mod game_notice;
 mod unload_release;
 mod leftovers;
 
-/// The host may retry unloading when the game has accepted all texture restores.
+/// The host may retry unloading once pending texture restores and map-object cleanup handoffs settle.
 #[unsafe(no_mangle)]
 pub extern "C" fn larp_mod_can_unload() -> bool {
-    map_icons::can_unload()
+    let icons_ready = map_icons::can_unload();
+    let objects_ready = map_objects::can_unload();
+    icons_ready && objects_ready
 }
 
 #[unsafe(no_mangle)]
@@ -593,7 +599,10 @@ fn main(m: Mod, provider: *const ()) {
         }
         leftovers::save(&unloader);
     });
+    let map_unloader = m.clone();
+    m.on_unload(move || map_objects::unload(&map_unloader));
     leftovers::load(&m);
+    map_objects::load_leftovers(&m);
     net::rejoin(&m);
     m.log("on: `mod sixm help`");
 }
