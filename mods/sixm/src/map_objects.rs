@@ -608,14 +608,30 @@ fn v3(a: [f32; 3]) -> Vector3 {
 /// last is the id box's type.
 enum CreateResult { Deferred, Dispatched, Uncertain }
 
-fn prepare_model(m: &Mod, s: &Spec) -> bool {
-    let grown = crate::own_models::fit_model(m, s.model);
-    if crate::own_models::is_keyed(s.model) && !grown {
-        m.log(&format!("map objects: {:016x} has no verified keyed shape; placement deferred", s.model));
-        return false;
+/// Whether an object of the model may be made now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Prepared {
+    Go,
+    /// Its parts are still coming in: asked again on the next look while it loads.
+    NotYet,
+    /// Not to be made now: tried again after [`RETRY_AFTER`].
+    No,
+}
+
+fn prepare_model(m: &Mod, s: &Spec) -> Prepared {
+    use crate::own_models::ModelFit;
+    match crate::own_models::fit_model(m, s.model) {
+        ModelFit::NotYet => Prepared::NotYet,
+        ModelFit::Grown => Prepared::Go,
+        ModelFit::Stock if crate::own_models::is_keyed(s.model) => {
+            m.log(&format!("map objects: {:016x} has no verified keyed shape; placement deferred", s.model));
+            Prepared::No
+        }
+        ModelFit::Stock => {
+            if s.solid { crate::own_models::solid_stock(m, s.model); }
+            Prepared::Go
+        }
     }
-    if s.solid && !grown { crate::own_models::solid_stock(m, s.model); }
-    true
 }
 
 fn ask(m: &Mod, s: &Spec, admit: impl FnOnce() -> bool) -> CreateResult {
@@ -1096,11 +1112,20 @@ fn look(m: &Mod, p: &mut Placer, now: Instant) {
             }
             continue;
         }
-        if !prepare_model(m, &spec) {
-            unload(m, spec.model);
-            p.entries[i].state = State::Wait(now + RETRY_AFTER);
-            candidates -= 1;
-            continue;
+        match prepare_model(m, &spec) {
+            Prepared::Go => {}
+            // Still loading as far as placement goes: its fit goes on next look.
+            Prepared::NotYet if now.saturating_duration_since(since) <= LOAD_FOR => continue,
+            refused => {
+                if refused == Prepared::NotYet {
+                    m.log(&format!("map objects: [{}] {:016x} not every grown part in after {} s; tried again later",
+                        p.entries[i].owner, spec.model, LOAD_FOR.as_secs()));
+                }
+                unload(m, spec.model);
+                p.entries[i].state = State::Wait(now + RETRY_AFTER);
+                candidates -= 1;
+                continue;
+            }
         }
         let Some(height) = model_height(m, spec.model) else {
             // Do not publish an object without a meaningful match envelope.

@@ -37,8 +37,10 @@ impl Region {
 }
 
 /// Bounded exact VirtualQuery snapshots, never widen or combine regions.
-/// Only use for title registration tables proved live under the native lock:
-/// these are not a general-purpose proof for a resource-owned pointer.
+/// Use for title registration tables proved live under the native lock, and
+/// for model box fits ([`super::bounds::fit`]), whose kept snapshots are short-lived and
+/// whose every write follows a fresh read of the same bytes: not a general-purpose
+/// proof for a resource-owned pointer.
 #[derive(Default)]
 pub(super) struct Regions(Vec<Region>);
 
@@ -46,17 +48,22 @@ impl Regions {
     pub(super) const fn new() -> Self { Self(Vec::new()) }
     pub(super) fn clear(&mut self) { self.0.clear(); }
 
-    pub(super) fn check(&mut self, at: usize, len: usize, mut query: impl FnMut(usize) -> Option<Region>) -> bool {
+    pub(super) fn check(&mut self, at: usize, len: usize, query: impl FnMut(usize) -> Option<Region>) -> bool {
+        self.check_where(at, len, true, query)
+    }
+
+    /// [`Regions::check`]; `data`: the title image's own read-write data counts too.
+    pub(super) fn check_where(&mut self, at: usize, len: usize, data: bool, mut query: impl FnMut(usize) -> Option<Region>) -> bool {
         let Some(end) = at.checked_add(len).filter(|_| len != 0) else {
             self.clear(); return false;
         };
         let mut here = at;
         while here < end {
-            if let Some(next) = self.0.iter().rev().find_map(|&r| r.end(here, true)) {
+            if let Some(next) = self.0.iter().rev().find_map(|&r| r.end(here, data)) {
                 here = next;
                 continue;
             }
-            let Some((r, next)) = query(here).and_then(|r| r.end(here, true).map(|next| (r, next))) else {
+            let Some((r, next)) = query(here).and_then(|r| r.end(here, data).map(|next| (r, next))) else {
                 self.clear(); return false;
             };
             // A miss may see an expanded or replaced region. Discard overlapping snapshots.

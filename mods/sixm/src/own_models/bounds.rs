@@ -76,10 +76,16 @@ fn drawable(base: usize, info: usize) -> Option<usize> {
 
 /// Grows the box (min at `at`, max at `at + 0x10`) to hold `low..high`. Whether it changed.
 pub(super) fn grow_box(at: usize, low: [f32; 3], high: [f32; 3]) -> Option<bool> {
-    if !super::hook::writable(at, 0x1C) {
+    grow_box_with(at, low, high, &mut super::hook::writable)
+}
+
+/// [`grow_box`], with `writable` the proof that the box may be written.
+fn grow_box_with(at: usize, low: [f32; 3], high: [f32; 3], writable: &mut dyn FnMut(usize, usize) -> bool) -> Option<bool> {
+    // Read first: the bytes are there now, whatever a kept region proof says.
+    let old = get::<[f32; 7]>(at)?;
+    if !writable(at, 0x1C) {
         return None;
     }
-    let old = get::<[f32; 7]>(at)?;
     if (0..3).any(|a| !old[a].is_finite() || !old[a+4].is_finite() || old[a] > old[a+4]) { return None; }
     let mut changed = false;
     for a in 0..3 {
@@ -110,8 +116,14 @@ pub(super) fn holds_box(at: usize) -> bool {
 /// The sphere at `at` (centre, radius) made to hold the box after it (min at +0x10, max at +0x20),
 /// as the game keeps them together. A sphere that holds the whole box from its own centre stays;
 /// else it becomes the box's own.
+#[cfg(test)]
 fn fit_sphere(at: usize) -> Option<()> {
-    if !super::hook::writable(at, 0x10) {
+    fit_sphere_with(at, &mut super::hook::writable)
+}
+
+/// [`fit_sphere`], with `writable` the proof that the sphere may be written.
+fn fit_sphere_with(at: usize, writable: &mut dyn FnMut(usize, usize) -> bool) -> Option<()> {
+    if !crate::pool::readable(at, 0x10) || !writable(at, 0x10) {
         return None;
     }
     let lo: [f32; 3] = [0, 1, 2].map(|a| get::<f32>(at + 0x10 + 4 * a).unwrap_or(f32::NAN));
@@ -357,7 +369,7 @@ fn merged(pieces: Vec<super::collision::Piece>, most: usize) -> Vec<super::colli
 }
 
 /// What [`fit`] did for one model.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct Fitted {
     /// Final for this drawable and shape set: every part read, every grown part's boxes written,
     /// the model's own boxes hold them, and a keyed model's every distinct shape was found. Only a
@@ -391,94 +403,161 @@ pub(super) fn still_holds(f: &Fitted) -> bool {
     f.parts == 0 || (holds(f.info + 0x30) && holds(f.drawable + 0x30))
 }
 
-/// Grows the boxes of model `key` around the grown parts in its drawable.
-pub(super) fn fit(base: usize, key: u64, expected: Binding, shapes: &[&Shape]) -> Fitted {
-    fit_walk(expected, super::is_keyed(key), &|| binding(base, key) == Some(expected), shapes)
+/// The shapes a model's boxes must hold: those published so far, and how many of its declared
+/// parts are still to come (their grown corners not built yet, or their key not bound yet). A
+/// fit is complete only once none is.
+#[derive(Default)]
+pub(super) struct Wanted<'a> {
+    pub shapes: Vec<&'a Shape>,
+    pub pending: usize,
+}
+
+/// Where a walk paused ([`fit`]), with what it found so far: the next call for the same drawable
+/// and shapes goes on from there.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct Progress {
+    /// The next part to look at: level, model, part.
+    at: (usize, usize, usize),
+    probes: usize,
+    whole: bool,
+    seen: std::collections::BTreeSet<usize>,
+    solid: std::collections::BTreeSet<usize>,
+    low: [f32; 3],
+    high: [f32; 3],
+    out: Fitted,
+}
+
+impl Progress {
+    /// What the walk found so far: partial.
+    pub(super) fn found(&self) -> Fitted {
+        Fitted { complete: false, ..self.out.clone() }
+    }
+}
+
+/// What one call of [`fit`] got to.
+#[derive(Debug, PartialEq)]
+pub(super) enum Fit {
+    Done(Fitted),
+    /// Out of time: what was found so far (never complete) and where to go on.
+    Paused(Box<Progress>),
+}
+
+/// What a fit may use: whether the model is still the one bound, whether a region may be
+/// written, and whether its time is up.
+pub(super) struct Ctx<'a> {
+    pub current: &'a dyn Fn() -> bool,
+    pub writable: &'a mut dyn FnMut(usize, usize) -> bool,
+    pub spent: &'a dyn Fn() -> bool,
+}
+
+/// Grows the boxes of model `key` around the grown parts in its drawable, from `from` (a walk
+/// paused before) or from the start.
+pub(super) fn fit(base: usize, key: u64, expected: Binding, wanted: &Wanted<'_>, from: Option<Box<Progress>>,
+    writable: &mut dyn FnMut(usize, usize) -> bool, spent: &dyn Fn() -> bool) -> Fit {
+    let current = || binding(base, key) == Some(expected);
+    fit_walk(expected, super::is_keyed(key), wanted, from, Ctx { current: &current, writable, spent })
 }
 
 /// [`fit`] on the drawable and model info of `expected`, as long as `current` says it is still
-/// the model's. Bounded: at most 64 models and [`MOST_PROBES`] part slots are looked at.
-fn fit_walk(expected: Binding, keyed: bool, current: &dyn Fn() -> bool, shapes: &[&Shape]) -> Fitted {
-    let mut out = Fitted::default();
-    if shapes.is_empty() || !current() { return out; }
+/// the model's. Bounded: at most 64 models and [`MOST_PROBES`] part slots are looked at, and once
+/// `spent` says so it pauses before the next part (at least one part a call, so it always moves).
+fn fit_walk(expected: Binding, keyed: bool, wanted: &Wanted<'_>, from: Option<Box<Progress>>, cx: Ctx<'_>) -> Fit {
+    let Ctx { current, writable, spent } = cx;
+    if wanted.shapes.is_empty() || !current() { return Fit::Done(Fitted::default()); }
     let (info, d) = (expected.info, expected.drawable);
-    (out.info, out.drawable) = (info, d);
-    let shapes = ShapeIndex::new(shapes);
-    let mut solid = std::collections::HashSet::new();
-    let mut seen = std::collections::HashSet::new();
-    let (mut low, mut high) = ([f32::MAX; 3], [f32::MIN; 3]);
-    let mut probes = 0;
-    // Every hop read and every grown part's boxes written: nothing left for a later walk.
-    let mut whole = true;
-    for (level, &list) in expected.lods.iter().enumerate() {
+    let shapes = ShapeIndex::new(&wanted.shapes);
+    let mut p = from.unwrap_or_else(|| Box::new(Progress {
+        whole: true, low: [f32::MAX; 3], high: [f32::MIN; 3],
+        out: Fitted { info, drawable: d, ..Fitted::default() }, ..Progress::default()
+    }));
+    let start = p.at;
+    let mut stepped = false;
+    for level in start.0..expected.lods.len() {
+        let list = expected.lods[level];
         if list == 0 { continue; }
-        if ptr(d + 0x50 + 8 * level) != Some(list) { return Fitted::default(); }
-        let (Some(models), Some(count)) = (ptr(list), get::<u16>(list + 8)) else { whole = false; continue };
-        if count > 64 { return Fitted::default(); }
-        for i in 0..usize::from(count) {
-            let Some(model) = ptr(models + 8 * i) else { whole = false; continue };
-            let (Some(n), Some(parts)) = (get::<u16>(model + 0x36), ptr(model + 8)) else { whole = false; continue };
-            probes += usize::from(n);
-            if n > 256 || probes > MOST_PROBES { return Fitted::default(); }
+        if ptr(d + 0x50 + 8 * level) != Some(list) { return Fit::Done(Fitted::default()); }
+        let (Some(models), Some(count)) = (ptr(list), get::<u16>(list + 8)) else { p.whole = false; continue };
+        if count > 64 { return Fit::Done(Fitted::default()); }
+        for i in (if level == start.0 { start.1 } else { 0 })..usize::from(count) {
+            let Some(model) = ptr(models + 8 * i) else { p.whole = false; continue };
+            let (Some(n), Some(parts)) = (get::<u16>(model + 0x36), ptr(model + 8)) else { p.whole = false; continue };
+            let first = if (level, i) == (start.0, start.1) { start.2 } else { 0 };
+            if first == 0 {
+                p.probes += usize::from(n);
+            }
+            if n > 256 || p.probes > MOST_PROBES { return Fit::Done(Fitted::default()); }
             let n = usize::from(n);
-            for j in 0..n {
-                let Some(part) = ptr(parts + 8 * j) else { whole = false; continue };
-                let Some(v) = ptr(part + 8) else { whole = false; continue };
+            for j in first..n {
+                if stepped && spent() {
+                    p.at = (level, i, j);
+                    return Fit::Paused(p);
+                }
+                stepped = true;
+                let Some(part) = ptr(parts + 8 * j) else { p.whole = false; continue };
+                let Some(v) = ptr(part + 8) else { p.whole = false; continue };
                 let (shape, s, memory) = match shape_at(v, &shapes) {
                     PartShape::Ours(shape, s, memory) => (shape, s, memory),
                     PartShape::Stock => continue,
-                    PartShape::Unread => { whole = false; continue }
+                    PartShape::Unread => { p.whole = false; continue }
                 };
                 let current_part = || current() && ptr(list) == Some(models)
                     && ptr(models + 8 * i) == Some(model) && ptr(model + 8) == Some(parts)
                     && ptr(parts + 8 * j) == Some(part) && ptr(part + 8) == Some(v)
                     && ptr(v + 0x18) == Some(memory);
-                if !current_part() { return Fitted::default(); }
-                let wrote = grow_box(v + 0x50, s.low, s.high);
-                if wrote == Some(true) { out.buffer_grew = true; }
+                if !current_part() { return Fit::Done(Fitted::default()); }
+                let wrote = grow_box_with(v + 0x50, s.low, s.high, writable);
+                if wrote == Some(true) { p.out.buffer_grew = true; }
                 let mut part_ok = wrote.is_some();
                 if let Some(pairs) = ptr(model + 0x18) {
-                    if !current_part() || ptr(model + 0x18) != Some(pairs) { return Fitted::default(); }
-                    part_ok &= grow_box(pairs + 0x20 * (j + usize::from(n >= 2)), s.low, s.high).is_some();
+                    if !current_part() || ptr(model + 0x18) != Some(pairs) { return Fit::Done(Fitted::default()); }
+                    part_ok &= grow_box_with(pairs + 0x20 * (j + usize::from(n >= 2)), s.low, s.high, writable).is_some();
                     if n >= 2 {
-                        if !current_part() || ptr(model + 0x18) != Some(pairs) { return Fitted::default(); }
-                        part_ok &= grow_box(pairs, s.low, s.high).is_some();
+                        if !current_part() || ptr(model + 0x18) != Some(pairs) { return Fit::Done(Fitted::default()); }
+                        part_ok &= grow_box_with(pairs, s.low, s.high, writable).is_some();
                     }
                 }
-                if part_ok { seen.insert(shape); } else { whole = false; }
-                out.parts += 1;
-                if !s.pieces.is_empty() && solid.insert(std::sync::Arc::as_ptr(&s.pieces)) {
-                    out.pieces.extend(s.pieces.iter().copied());
+                if part_ok { p.seen.insert(shape); } else { p.whole = false; }
+                p.out.parts += 1;
+                if !s.pieces.is_empty() && p.solid.insert(std::sync::Arc::as_ptr(&s.pieces) as usize) {
+                    p.out.pieces.extend(s.pieces.iter().copied());
                 }
                 for a in 0..3 {
-                    low[a] = low[a].min(s.low[a]);
-                    high[a] = high[a].max(s.high[a]);
+                    p.low[a] = p.low[a].min(s.low[a]);
+                    p.high[a] = p.high[a].max(s.high[a]);
                 }
             }
         }
     }
+    if stepped && spent() && p.out.parts != 0 {
+        // The model's own boxes next time: every part is walked.
+        p.at = (expected.lods.len(), 0, 0);
+        return Fit::Paused(p);
+    }
+    let Progress { whole, seen, low, high, mut out, .. } = *p;
+    // A keyed model is whole only with every declared part published and found.
+    let all_found = !keyed || (wanted.pending == 0 && seen.len() == shapes.by_header.len());
     if out.parts == 0 {
         // Nothing grown in it: final for a stock model walked whole; a keyed model's shape
         // is not in yet.
         out.complete = whole && !keyed && current();
-        return out;
+        return Fit::Done(out);
     }
-    if !current() { return Fitted::default(); }
+    if !current() { return Fit::Done(Fitted::default()); }
     (out.low, out.high) = (low, high);
     let mut envelope = false;
-    if let Some(grew) = grow_box(d + 0x30, low, high) {
-        if !current() { return Fitted::default(); }
-        envelope = fit_sphere(d + 0x20).is_some();
+    if let Some(grew) = grow_box_with(d + 0x30, low, high, writable) {
+        if !current() { return Fit::Done(Fitted::default()); }
+        envelope = fit_sphere_with(d + 0x20, writable).is_some();
         out.drawable_grew = grew;
     }
-    if !current() { return Fitted::default(); }
-    if let Some(grew) = grow_box(info + 0x30, low, high) {
-        if !current() { return Fitted::default(); }
-        envelope &= fit_sphere(info + 0x20).is_some();
+    if !current() { return Fit::Done(Fitted::default()); }
+    if let Some(grew) = grow_box_with(info + 0x30, low, high, writable) {
+        if !current() { return Fit::Done(Fitted::default()); }
+        envelope &= fit_sphere_with(info + 0x20, writable).is_some();
         out.info_grew = grew;
     } else { envelope = false; }
-    out.complete = whole && envelope && (!keyed || seen.len() == shapes.by_header.len());
-    out
+    out.complete = whole && envelope && all_found;
+    Fit::Done(out)
 }
 
 #[cfg(test)]
@@ -749,22 +828,32 @@ mod tests {
         Shape { len: 200, head: bytes[..128].to_vec(), low: [low; 3], high: [high; 3], pieces: Default::default() }
     }
 
+    fn done(f: Fit) -> Fitted {
+        match f { Fit::Done(f) => f, Fit::Paused(p) => panic!("paused at {:?}", p.at) }
+    }
+    /// A whole walk with no clock, checking regions as the game's hook does.
+    fn walk(m: &Model, keyed: bool, current: bool, wanted: &Wanted<'_>) -> Fitted {
+        let current = move || current;
+        done(fit_walk(bound(m), keyed, wanted, None,
+            Ctx { current: &current, writable: &mut super::super::hook::writable, spent: &|| false }))
+    }
+
     #[test]
     fn a_part_still_streaming_in_leaves_the_fit_partial_until_it_is_in() {
         let (a, b): (Vec<u8>, Vec<u8>) = ((0..200u8).collect(), (1..201u8).collect());
         let shapes = [grown(&a, -2., 2.), grown(&b, -3., 5.)];
-        let shapes: Vec<&Shape> = shapes.iter().collect();
+        let wanted = Wanted { shapes: shapes.iter().collect(), pending: 0 };
         let mut f = Fake(Vec::new());
         // The second grown part's bytes are not there yet.
         let m = model(&mut f, &[a.as_ptr() as usize, 0]);
-        let first = fit_walk(bound(&m), true, &|| true, &shapes);
+        let first = walk(&m, true, true, &wanted);
         assert_eq!((first.parts, first.complete), (1, false), "one part in: found, but partial");
         assert!(still_holds(&first));
         // The same for a stock model's replacement: a part not read yet is never final.
-        assert!(!fit_walk(bound(&m), false, &|| true, &shapes).complete);
+        assert!(!walk(&m, false, true, &wanted).complete);
         // In now: both found, the boxes hold both, complete.
         Fake::put(m.buffers[1] + 0x18, b.as_ptr() as usize);
-        let then = fit_walk(bound(&m), true, &|| true, &shapes);
+        let then = walk(&m, true, true, &wanted);
         assert_eq!((then.parts, then.complete), (2, true));
         assert_eq!((then.low, then.high), ([-3.; 3], [5.; 3]));
         assert!(still_holds(&then));
@@ -774,18 +863,87 @@ mod tests {
         // Every keyed shape present but one part's boxes not writable (not a box): partial.
         let m = model(&mut f, &[a.as_ptr() as usize, b.as_ptr() as usize]);
         Fake::boxed(m.buffers[0] + 0x50, [f32::NAN; 3], [1.; 3]);
-        assert!(!fit_walk(bound(&m), true, &|| true, &shapes).complete);
+        assert!(!walk(&m, true, true, &wanted).complete);
         // A part slot with nothing in it yet: partial.
         let m = model(&mut f, &[a.as_ptr() as usize, b.as_ptr() as usize]);
         let slots = ptr(ptr(ptr(ptr(m.d + 0x50).unwrap()).unwrap()).unwrap() + 8).unwrap();
         Fake::put(slots + 8, 0usize);
-        assert!(!fit_walk(bound(&m), true, &|| true, &shapes).complete);
+        assert!(!walk(&m, true, true, &wanted).complete);
         // A keyed model with none of its shapes in: not final; a stock model with none: final.
         let stock = f.block(200);
         let m = model(&mut f, &[stock]);
-        assert_eq!(fit_walk(bound(&m), true, &|| true, &shapes), Fitted { info: m.info, drawable: m.d, ..Fitted::default() });
-        assert!(fit_walk(bound(&m), false, &|| true, &shapes).complete);
+        assert_eq!(walk(&m, true, true, &wanted), Fitted { info: m.info, drawable: m.d, ..Fitted::default() });
+        assert!(walk(&m, false, true, &wanted).complete);
         // Not the model's any more: nothing, and nothing final.
-        assert_eq!(fit_walk(bound(&m), false, &|| false, &shapes), Fitted::default());
+        assert_eq!(walk(&m, false, false, &wanted), Fitted::default());
+    }
+
+    #[test]
+    fn a_keyed_model_is_complete_only_with_every_declared_part() {
+        let (a, b): (Vec<u8>, Vec<u8>) = ((0..200u8).collect(), (1..201u8).collect());
+        let shapes = [grown(&a, -2., 2.), grown(&b, -3., 5.)];
+        let mut f = Fake(Vec::new());
+        let m = model(&mut f, &[a.as_ptr() as usize, b.as_ptr() as usize]);
+        // Every published shape found, but a third declared part's corners aren't built yet.
+        let waiting = Wanted { shapes: shapes.iter().collect(), pending: 1 };
+        let partial = walk(&m, true, true, &waiting);
+        assert_eq!((partial.parts, partial.complete), (2, false));
+        // It came in (here: settled without a shape of its own): complete.
+        let all = Wanted { shapes: shapes.iter().collect(), pending: 0 };
+        assert!(walk(&m, true, true, &all).complete);
+        // Only one of the two published: partial, whatever else is settled.
+        let one = Wanted { shapes: vec![&shapes[0]], pending: 0 };
+        let m = model(&mut f, &[a.as_ptr() as usize]);
+        assert!(walk(&m, true, true, &one).complete);
+        assert!(!walk(&m, true, true, &all).complete);
+    }
+
+    /// Writability checks that take long (a slow VirtualQuery, here a stand-in that costs 2 ms of
+    /// a clock of the test's own, so a busy machine can't change the outcome): a walk stops at its
+    /// deadline, never more than one part (or the model's own boxes) past it, and later calls go
+    /// on from there to the same complete fit.
+    #[test]
+    fn a_slow_region_check_never_keeps_a_walk_past_its_deadline() {
+        use std::time::Duration;
+        const PARTS: usize = 40;
+        const SLOW: Duration = Duration::from_millis(2);
+        const DEADLINE: Duration = Duration::from_millis(5);
+        let a: Vec<u8> = (0..200u8).collect();
+        let shapes = [grown(&a, -2., 2.)];
+        let wanted = Wanted { shapes: shapes.iter().collect(), pending: 0 };
+        let mut f = Fake(Vec::new());
+        let m = model(&mut f, &vec![a.as_ptr() as usize; PARTS]);
+        let (clock, checks) = (std::cell::Cell::new(Duration::ZERO), std::cell::Cell::new(0));
+        let mut slow = |at: usize, len: usize| {
+            checks.set(checks.get() + 1);
+            clock.set(clock.get() + SLOW);
+            super::super::hook::writable(at, len)
+        };
+        let (mut from, mut calls) = (None, 0);
+        let fitted = loop {
+            calls += 1;
+            assert!(calls <= PARTS + 2, "the walk never ends");
+            let began = clock.get();
+            let spent = || clock.get() - began >= DEADLINE;
+            let step = fit_walk(bound(&m), true, &wanted, from.take(),
+                Ctx { current: &|| true, writable: &mut slow, spent: &spent });
+            // The deadline and at most one unit past it: a part (one box here) or the model's
+            // own boxes and spheres (four checks).
+            let took = clock.get() - began;
+            assert!(took < DEADLINE + SLOW * 4, "{took:?} in call {calls}");
+            match step {
+                Fit::Done(f) => break f,
+                Fit::Paused(p) => {
+                    assert!(!p.found().complete);
+                    from = Some(p);
+                }
+            }
+        };
+        // 40 checks of 2 ms in one go would be 80 ms; cut into pieces of a few ms instead.
+        assert!(calls >= 10, "{calls}");
+        assert_eq!((fitted.parts, fitted.complete), (PARTS, true));
+        assert_eq!((fitted.low, fitted.high), ([-2.; 3], [2.; 3]));
+        // Every part's box checked once, then the drawable's and info's boxes and spheres.
+        assert_eq!(checks.get(), PARTS + 4);
     }
 }

@@ -500,25 +500,43 @@ impl Lazy {
             .collect::<Vec<_>>()
             .join("; ")
     }
-    /// Shapes for this key only (or the unkeyed stock swaps). Each grown
-    /// corner block is measured once, and its proof remains owned by this plan.
-    pub(super) fn shapes_for(&self, key: Option<u64>) -> Vec<&super::bounds::Shape> {
+    /// Shapes for this key only (or the unkeyed stock swaps), and how many of its declared parts
+    /// are still to come. Each grown corner block is measured once, and its proof remains owned by
+    /// this plan.
+    ///
+    /// A part is to come while its key isn't bound, or while its corners are neither built nor
+    /// refused (not loaded yet, or being built on a loading thread right now). A part that failed,
+    /// or whose corners were refused ([`WHY`]: no plan, no table, growing off...), is settled: it
+    /// never brings a shape, so nothing waits for it.
+    pub(super) fn shapes_for(&self, key: Option<u64>) -> super::bounds::Wanted<'_> {
         let pairs: &[usize] = match key {
             Some(key) => self.keyed_pairs.get(&key).map(Vec::as_slice).unwrap_or_default(),
             None => &self.stock_pairs,
         };
-        pairs.iter().filter_map(|&i| {
+        let mut wanted = super::bounds::Wanted::default();
+        for &i in pairs {
             let big = &self.big[i];
-            if self.failed[i].load(Relaxed) || self.halves[i * 2].slot.as_ref().is_some_and(|(_, route)| route.get().is_none()) {
-                return None;
+            if self.failed[i].load(Relaxed) {
+                continue;
             }
-            let (grown, _, _) = big.corners.get()?.as_ref()?;
-            big.shape.get_or_init(|| {
+            if self.halves[i * 2].slot.as_ref().is_some_and(|(_, route)| route.get().is_none()) {
+                wanted.pending += 1;
+                continue;
+            }
+            let Some(built) = big.corners.get() else {
+                if self.why[i].load(Relaxed) == 0 { wanted.pending += 1; }
+                continue;
+            };
+            let Some((grown, _, _)) = built.as_ref() else { continue };
+            if let Some(shape) = big.shape.get_or_init(|| {
                 let mut shape = super::bounds::Shape::of(grown.bytes())?;
                 shape.pieces = big.plan.as_ref().map(|p| p.pieces.clone()).unwrap_or_default();
                 Some(shape)
-            }).as_ref()
-        }).collect()
+            }).as_ref() {
+                wanted.shapes.push(shape);
+            }
+        }
+        wanted
     }
     /// The corner half grown, if the part's table holds the stock corner count and its planes.
     fn grown_corners(&self, h: &Half, b: &[u8], at: &dyn Site) -> Option<&Grown> {

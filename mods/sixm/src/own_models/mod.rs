@@ -152,9 +152,9 @@ fn load(dir: &Path, mut add: impl FnMut(&format::Part, Stock) -> Result<(), Stri
 trait Live: hook::Find {
     fn disable(&self);
     fn status(&self) -> String;
-    /// Grown shapes for this key (or unkeyed stock replacements).
-    fn shapes(&self, _key: Option<u64>) -> Vec<&bounds::Shape> {
-        Vec::new()
+    /// Grown shapes for this key (or unkeyed stock replacements), and its parts still to come.
+    fn shapes(&self, _key: Option<u64>) -> bounds::Wanted<'_> {
+        bounds::Wanted::default()
     }
 }
 impl Live for Swaps {
@@ -172,7 +172,7 @@ impl Live for swaps::Lazy {
     fn status(&self) -> String {
         swaps::Lazy::status(self)
     }
-    fn shapes(&self, key: Option<u64>) -> Vec<&bounds::Shape> {
+    fn shapes(&self, key: Option<u64>) -> bounds::Wanted<'_> {
         self.shapes_for(key)
     }
 }
@@ -792,19 +792,23 @@ pub(super) fn tick(m: &larp_mod_api::Mod) {
     }
 }
 
-/// Budget the background sweep. The placement path has its own existing
-/// per-look admission cap and uses the same per-drawable cache, but only its complete fits
-/// ([`FitUse::Place`]).
+/// Budget the background sweep. The placement path has its own existing per-look admission cap
+/// and uses the same per-drawable cache, but only its complete fits ([`FitUse::Place`]). Both
+/// stop a fit's walk at their deadline ([`FIT_SLICE`]); the next call goes on where it stopped.
 const FIT_PROBES: usize = 24;
 const FIT_WRITES: usize = 2;
 const FIT_SLICE: std::time::Duration = std::time::Duration::from_micros(850);
 const FIT_RECHECK: std::time::Duration = std::time::Duration::from_millis(500);
+/// How long a region found writable stands for writes of a fit without being asked again.
+const REGIONS_FOR: std::time::Duration = std::time::Duration::from_secs(2);
 
 struct Memo<T> {
     binding: T,
     shapes: Vec<usize>,
     result: Arc<bounds::Fitted>,
     retry_at: Option<Instant>,
+    /// A walk stopped at its deadline: gone on with by the next fit of the same drawable and shapes.
+    paused: Option<Box<bounds::Progress>>,
 }
 impl<T: PartialEq> Memo<T> {
     /// Made for this drawable and this set of shapes.
@@ -813,7 +817,8 @@ impl<T: PartialEq> Memo<T> {
     }
     /// Whether it may stand for a fresh fit for this use.
     fn reusable(&self, use_: FitUse, now: Instant) -> bool {
-        self.result.complete || (use_ == FitUse::Sweep && self.retry_at.is_some_and(|at| now < at))
+        self.paused.is_none()
+            && (self.result.complete || (use_ == FitUse::Sweep && self.retry_at.is_some_and(|at| now < at)))
     }
 }
 
@@ -828,28 +833,46 @@ enum FitUse {
     Place,
 }
 
-/// The memo of `key` for this `use_`, or a fresh fit (`true`), which is remembered: a complete
-/// one for both uses, a partial one only to keep the sweep off it until its retry time.
-/// `holds` checks a complete memo against the game's boxes before it is reused.
+/// What [`memo_fit`] gave.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Got {
+    /// The memo, as it stands.
+    Kept,
+    /// A walk to its end, now.
+    Fitted,
+    /// A walk stopped at its deadline: partial, gone on with next time.
+    Paused,
+}
+
+/// The memo of `key` for this `use_`, or a fit, which is remembered: a complete one for both
+/// uses, a partial one only to keep the sweep off it until its retry time, a paused one to go on
+/// from. `holds` checks a complete memo against the game's boxes before it is reused.
 #[allow(clippy::too_many_arguments)]
 fn memo_fit<T: Copy + PartialEq>(
     entries: &mut std::collections::HashMap<u64, Memo<T>>, key: u64, binding: Option<T>, shapes: Vec<usize>,
-    now: Instant, use_: FitUse, holds: impl FnOnce(&bounds::Fitted) -> bool, fit: impl FnOnce(T) -> bounds::Fitted,
-) -> Option<(Arc<bounds::Fitted>, bool)> {
+    now: Instant, use_: FitUse, holds: impl FnOnce(&bounds::Fitted) -> bool,
+    fit: impl FnOnce(T, Option<Box<bounds::Progress>>) -> bounds::Fit,
+) -> Option<(Arc<bounds::Fitted>, Got)> {
     let Some(binding) = binding.filter(|_| !shapes.is_empty()) else {
         // An observed unload must invalidate even if the next load reuses the address.
         entries.remove(&key);
         return None;
     };
-    if let Some(e) = entries.get(&key).filter(|e| e.same(&binding, &shapes) && e.reusable(use_, now))
-        && (!e.result.complete || holds(&e.result))
-    {
-        return Some((e.result.clone(), false));
+    let mut from = None;
+    if let Some(e) = entries.get_mut(&key).filter(|e| e.same(&binding, &shapes)) {
+        if e.reusable(use_, now) && (!e.result.complete || holds(&e.result)) {
+            return Some((e.result.clone(), Got::Kept));
+        }
+        from = e.paused.take();
     }
-    let result = Arc::new(fit(binding));
-    let retry_at = (!result.complete).then_some(now + FIT_RECHECK);
-    entries.insert(key, Memo { binding, shapes, result: result.clone(), retry_at });
-    Some((result, true))
+    let (result, paused, got) = match fit(binding, from) {
+        bounds::Fit::Done(f) => (f, None, Got::Fitted),
+        bounds::Fit::Paused(p) => (p.found(), Some(p), Got::Paused),
+    };
+    let result = Arc::new(result);
+    let retry_at = (!result.complete && paused.is_none()).then_some(now + FIT_RECHECK);
+    entries.insert(key, Memo { binding, shapes, result: result.clone(), retry_at, paused });
+    Some((result, got))
 }
 
 #[derive(Default)]
@@ -858,7 +881,13 @@ struct FitCache {
     keys: Option<Arc<[u64]>>,
     cursor: usize,
     next_pass: Option<Instant>,
+    /// A model whose walk stopped at the last deadline: the next slice goes on with it first.
+    again: Option<u64>,
     entries: std::collections::HashMap<u64, Memo<bounds::Binding>>,
+    /// Regions found writable for fits, asked again after [`REGIONS_FOR`] or any failed check:
+    /// a model's boxes sit in a few heap regions, so a walk asks about each once, not each box.
+    regions: key_budget::Regions,
+    regions_since: Option<Instant>,
 }
 
 impl FitCache {
@@ -874,10 +903,12 @@ impl FitCache {
             self.keys = Some(keys);
             self.cursor = 0;
             self.next_pass = None;
+            self.again = None;
         }
     }
 
     fn next(&mut self, now: Instant) -> Option<u64> {
+        if let Some(key) = self.again.take() { return Some(key); }
         if self.next_pass.is_some_and(|at| now < at) { return None; }
         let keys = self.keys.as_ref()?;
         let key = *keys.get(self.cursor)?;
@@ -889,42 +920,65 @@ impl FitCache {
         Some(key)
     }
 
-    fn slice(&mut self, now: Instant, mut spent: impl FnMut() -> bool, mut check: impl FnMut(&mut Self, u64) -> bool) {
+    /// Up to [`FIT_PROBES`] models and [`FIT_WRITES`] fits, until `spent`. `check` says whether
+    /// it fitted (`Got::Fitted` or `Got::Paused`); a paused model is the next slice's first.
+    fn slice(&mut self, now: Instant, mut spent: impl FnMut() -> bool, mut check: impl FnMut(&mut Self, u64) -> Option<Got>) {
         let mut fits = 0;
         for _ in 0..FIT_PROBES {
             if fits >= FIT_WRITES || spent() { break; }
             let Some(key) = self.next(now) else { break; };
-            fits += usize::from(check(self, key));
+            match check(self, key) {
+                Some(Got::Paused) => { self.again = Some(key); break; }
+                Some(Got::Fitted) => fits += 1,
+                _ => {}
+            }
         }
     }
+
+}
+
+/// Whether `len` bytes at `at` may be written, from the kept `regions` where they cover it (kept
+/// since `since`, for at most [`REGIONS_FOR`]); a region not kept is asked about with `query`.
+fn region_writable(regions: &mut key_budget::Regions, since: &mut Option<Instant>, at: usize, len: usize, now: Instant,
+    query: impl FnMut(usize) -> Option<key_budget::Region>) -> bool {
+    if since.is_none_or(|t| now.saturating_duration_since(t) >= REGIONS_FOR) {
+        regions.clear();
+        *since = Some(now);
+    }
+    regions.check_where(at, len, false, query)
 }
 
 static FITS: std::sync::LazyLock<Mutex<FitCache>> = std::sync::LazyLock::new(|| Mutex::new(FitCache::default()));
 
 fn fit_cached(
-    cache: &mut FitCache, a: &dyn Live, base: usize, key: u64, now: Instant, use_: FitUse,
-) -> Option<(Arc<bounds::Fitted>, bool)> {
-    let shapes = a.shapes(is_keyed(key).then_some(key));
+    cache: &mut FitCache, a: &dyn Live, base: usize, key: u64, now: Instant, use_: FitUse, spent: &dyn Fn() -> bool,
+) -> Option<(Arc<bounds::Fitted>, Got)> {
+    let wanted = a.shapes(is_keyed(key).then_some(key));
     // No shapes: no model reads either.
-    let binding = if shapes.is_empty() { None } else { bounds::binding(base, key) };
-    let ids = shapes.iter().map(|&s| std::ptr::from_ref(s) as usize).collect();
-    memo_fit(&mut cache.entries, key, binding, ids, now, use_, bounds::still_holds,
-        |binding| bounds::fit(base, key, binding, &shapes))
+    let binding = if wanted.shapes.is_empty() { None } else { bounds::binding(base, key) };
+    // Its parts still to come are part of what it was fitted for: one coming in is a new set.
+    let ids = wanted.shapes.iter().map(|&s| std::ptr::from_ref(s) as usize).chain([wanted.pending]).collect();
+    let FitCache { entries, regions, regions_since, .. } = cache;
+    memo_fit(entries, key, binding, ids, now, use_, bounds::still_holds, |binding, from| {
+        let mut writable = |at: usize, len: usize| region_writable(regions, regions_since, at, len, Instant::now(), hook::query_region);
+        bounds::fit(base, key, binding, &wanted, from, &mut writable, spent)
+    })
 }
 
 fn fit_bounds(m: &larp_mod_api::Mod, a: &Arc<dyn Live>) {
     let keys = crate::map_objects::models();
     let Some(base) = (!keys.is_empty()).then(crate::pool::title_at_hand).flatten() else { return };
     let begin = Instant::now();
+    let spent = || begin.elapsed() >= FIT_SLICE;
     let mut cache = FITS.lock().unwrap_or_else(|e| e.into_inner());
     cache.plan(a);
     cache.follow(keys);
-    cache.slice(begin, || begin.elapsed() >= FIT_SLICE, |cache, key| {
-        let Some((f, true)) = fit_cached(cache, a.as_ref(), base, key, begin, FitUse::Sweep) else { return false; };
-        if f.info_grew || f.drawable_grew || f.buffer_grew {
+    cache.slice(begin, spent, |cache, key| {
+        let (f, got) = fit_cached(cache, a.as_ref(), base, key, begin, FitUse::Sweep, &spent)?;
+        if got == Got::Fitted && (f.info_grew || f.drawable_grew || f.buffer_grew) {
             m.log(&format!("models: {key:016x} loaded: {} grown part(s), its boxes grown to hold them", f.parts));
         }
-        true
+        Some(got)
     });
 }
 
@@ -935,20 +989,26 @@ mod fit_cache_tests {
     fn fitted(parts: usize, complete: bool) -> bounds::Fitted {
         bounds::Fitted { parts, complete, info: 1, drawable: 2, ..Default::default() }
     }
+    fn done(f: bounds::Fitted) -> impl FnOnce(u64, Option<Box<bounds::Progress>>) -> bounds::Fit {
+        move |_, _| bounds::Fit::Done(f)
+    }
+    fn never(_: u64, _: Option<Box<bounds::Progress>>) -> bounds::Fit {
+        unreachable!("the memo stands: no fit")
+    }
 
     #[test]
     fn unchanged_3000_drawables_do_not_fit_again() {
         let now = Instant::now();
         let entries: Vec<_> = (0..3000).map(|i| Memo {
             binding: (i, i + 3000), shapes: vec![i + 6000],
-            result: Arc::new(fitted(1, true)), retry_at: None,
+            result: Arc::new(fitted(1, true)), retry_at: None, paused: None,
         }).collect();
         let hit = |e: &Memo<(usize, usize)>, b, s: usize, u| e.same(&b, &[s]) && e.reusable(u, now);
         assert!(entries.iter().enumerate().all(|(i, e)| hit(e, (i, i + 3000), i + 6000, FitUse::Sweep)));
         assert!(entries.iter().enumerate().all(|(i, e)| hit(e, (i, i + 3000), i + 6000, FitUse::Place)));
         assert!(!hit(&entries[0], (0, 4000), 6000, FitUse::Sweep));
         assert!(!hit(&entries[0], (0, 3000), 7000, FitUse::Sweep));
-        let reloaded = Memo { binding: (0, 4000), shapes: vec![6000], result: entries[0].result.clone(), retry_at: None };
+        let reloaded = Memo { binding: (0, 4000), shapes: vec![6000], result: entries[0].result.clone(), retry_at: None, paused: None };
         assert!(hit(&reloaded, (0, 4000), 6000, FitUse::Sweep));
     }
 
@@ -957,17 +1017,17 @@ mod fit_cache_tests {
         let now = Instant::now();
         let mut entries = std::collections::HashMap::new();
         let fits = std::cell::Cell::new(0);
-        let fit = |f: bounds::Fitted| { let fits = &fits; move |_| { fits.set(fits.get() + 1); f } };
+        let fit = |f: bounds::Fitted| { let fits = &fits; move |_, _| { fits.set(fits.get() + 1); bounds::Fit::Done(f) } };
         // The sweep sees one grown part while the other still streams in: partial.
-        let (f, fresh) = memo_fit(&mut entries, 7, Some((1, 2)), vec![9, 10], now, FitUse::Sweep, |_| true, fit(fitted(1, false))).unwrap();
-        assert!(fresh && !f.complete && fits.get() == 1);
+        let (f, got) = memo_fit(&mut entries, 7, Some(1u64), vec![9, 10], now, FitUse::Sweep, |_| true, fit(fitted(1, false))).unwrap();
+        assert!(got == Got::Fitted && !f.complete && fits.get() == 1);
         // The sweep leaves it until its retry time...
-        assert!(!memo_fit(&mut entries, 7, Some((1, 2)), vec![9, 10], now, FitUse::Sweep, |_| true, |_| unreachable!()).unwrap().1);
+        assert_eq!(memo_fit(&mut entries, 7, Some(1), vec![9, 10], now, FitUse::Sweep, |_| true, never).unwrap().1, Got::Kept);
         // ...but placement, right away and with the same drawable and shapes, fits afresh,
         // however often it asks while the fit stays partial.
         for _ in 0..3 {
-            let (f, fresh) = memo_fit(&mut entries, 7, Some((1, 2)), vec![9, 10], now, FitUse::Place, |_| true, fit(fitted(1, false))).unwrap();
-            assert!(fresh && !f.complete);
+            let (f, got) = memo_fit(&mut entries, 7, Some(1), vec![9, 10], now, FitUse::Place, |_| true, fit(fitted(1, false))).unwrap();
+            assert!(got == Got::Fitted && !f.complete);
         }
         assert_eq!(fits.get(), 4);
         // Placement's own partial fit is no more reusable than the sweep's.
@@ -978,24 +1038,107 @@ mod fit_cache_tests {
     fn a_part_ready_later_is_picked_up_by_placement() {
         let now = Instant::now();
         let mut entries = std::collections::HashMap::new();
-        let once = |f: bounds::Fitted| move |_| f;
-        memo_fit(&mut entries, 7, Some((1, 2)), vec![9, 10], now, FitUse::Sweep, |_| true, once(fitted(1, false)));
+        memo_fit(&mut entries, 7, Some(1u64), vec![9, 10], now, FitUse::Sweep, |_| true, done(fitted(1, false)));
         // The second part is in now: placement finds both, and the fit is complete.
-        let (f, fresh) = memo_fit(&mut entries, 7, Some((1, 2)), vec![9, 10], now, FitUse::Place, |_| true, once(fitted(2, true))).unwrap();
-        assert!(fresh && f.complete && f.parts == 2);
+        let (f, got) = memo_fit(&mut entries, 7, Some(1), vec![9, 10], now, FitUse::Place, |_| true, done(fitted(2, true))).unwrap();
+        assert!(got == Got::Fitted && f.complete && f.parts == 2);
         // Complete: it stands for the next placement and the sweep, with no fit...
         for use_ in [FitUse::Place, FitUse::Sweep] {
-            let (f, fresh) = memo_fit(&mut entries, 7, Some((1, 2)), vec![9, 10], now, use_, |_| true, |_| unreachable!()).unwrap();
-            assert!(!fresh && f.parts == 2);
+            let (f, got) = memo_fit(&mut entries, 7, Some(1), vec![9, 10], now, use_, |_| true, never).unwrap();
+            assert!(got == Got::Kept && f.parts == 2);
         }
         // ...while the model's boxes still hold it: not after a reload put the stock box back.
-        let (_, fresh) = memo_fit(&mut entries, 7, Some((1, 2)), vec![9, 10], now, FitUse::Place, |_| false, once(fitted(2, true))).unwrap();
-        assert!(fresh);
+        assert_eq!(memo_fit(&mut entries, 7, Some(1), vec![9, 10], now, FitUse::Place, |_| false, done(fitted(2, true))).unwrap().1, Got::Fitted);
         // Another drawable, or another set of shapes: fitted again; unloaded: forgotten.
-        assert!(memo_fit(&mut entries, 7, Some((1, 3)), vec![9, 10], now, FitUse::Place, |_| true, once(fitted(2, true))).unwrap().1);
-        assert!(memo_fit(&mut entries, 7, Some((1, 3)), vec![9, 11], now, FitUse::Place, |_| true, once(fitted(2, true))).unwrap().1);
-        assert!(memo_fit(&mut entries, 7, None, vec![9, 11], now, FitUse::Place, |_| true, |_| unreachable!()).is_none());
+        assert_eq!(memo_fit(&mut entries, 7, Some(2), vec![9, 10], now, FitUse::Place, |_| true, done(fitted(2, true))).unwrap().1, Got::Fitted);
+        assert_eq!(memo_fit(&mut entries, 7, Some(2), vec![9, 11], now, FitUse::Place, |_| true, done(fitted(2, true))).unwrap().1, Got::Fitted);
+        assert!(memo_fit(&mut entries, 7, None, vec![9, 11], now, FitUse::Place, |_| true, never).is_none());
         assert!(entries.is_empty());
+    }
+
+    /// Placement as `fit_model` decides it: a fresh fit that found grown parts but not all of them
+    /// makes no object and installs no collision; once every part is in, both happen.
+    #[test]
+    fn placement_waits_for_every_part_before_the_object_and_its_collision() {
+        let now = Instant::now();
+        let mut entries = std::collections::HashMap::new();
+        let installs = std::cell::Cell::new(0);
+        let mut place = |f: bounds::Fitted, still: bool| {
+            let (f, _) = memo_fit(&mut entries, 7, Some(1u64), vec![9, 10, 1], now, FitUse::Place, |_| true, done(f)).unwrap();
+            settle_fit(Some(&f), |_| still, |_| installs.set(installs.get() + 1))
+        };
+        // One part of two in (or every published one found while a declared one is still to
+        // come): positive and fresh, still not made.
+        assert_eq!(place(fitted(1, false), true), ModelFit::NotYet);
+        assert_eq!(place(fitted(1, false), true), ModelFit::NotYet);
+        assert_eq!(installs.get(), 0, "no collision from a partial fit");
+        // Complete but the model went away meanwhile: not made either.
+        assert_eq!(place(fitted(2, true), false), ModelFit::NotYet);
+        assert_eq!(installs.get(), 0);
+        // Every part in: made, its collision installed.
+        assert_eq!(place(fitted(2, true), true), ModelFit::Grown);
+        assert_eq!(installs.get(), 1);
+        // A stock model walked whole, no grown part: made as it is; nothing found: stock.
+        assert_eq!(settle_fit(Some(&fitted(0, true)), |_| true, |_| panic!("no collision for stock")), ModelFit::Stock);
+        assert_eq!(settle_fit(None, |_| true, |_| panic!("no collision for stock")), ModelFit::Stock);
+        assert_eq!(settle_fit(Some(&fitted(0, false)), |_| true, |_| panic!()), ModelFit::NotYet);
+    }
+
+    /// A walk stopped at its deadline is gone on with, from where it stopped, first thing in the
+    /// next slice; placement never takes it for a fit.
+    #[test]
+    fn a_paused_walk_goes_on_first_next_tick() {
+        let now = Instant::now();
+        let mut cache = FitCache::default();
+        cache.follow((0..10).collect::<Vec<u64>>().into());
+        let mut entries = std::collections::HashMap::new();
+        let paused = || bounds::Fit::Paused(Box::default());
+        let mut order = Vec::new();
+        cache.slice(now, || false, |_, key| {
+            order.push(key);
+            Some(memo_fit(&mut entries, key, Some(key), vec![1], now, FitUse::Sweep, |_| true,
+                |_, from| { assert!(from.is_none()); if key == 1 { paused() } else { bounds::Fit::Done(fitted(0, true)) } })?.1)
+        });
+        assert_eq!(order, [0, 1], "a paused walk ends the slice");
+        assert!(!entries[&1].result.complete);
+        // Placement asks meanwhile: it goes on from the pause too, never takes it as done.
+        let (_, got) = memo_fit(&mut entries, 1, Some(1), vec![1], now, FitUse::Place, |_| true, |_, from| {
+            assert!(from.is_some(), "placement goes on with the paused walk");
+            paused()
+        }).unwrap();
+        assert_eq!(got, Got::Paused);
+        order.clear();
+        cache.slice(now, || false, |_, key| {
+            order.push(key);
+            Some(memo_fit(&mut entries, key, Some(key), vec![1], now, FitUse::Sweep, |_| true, |_, from| {
+                assert_eq!(from.is_some(), key == 1);
+                bounds::Fit::Done(fitted(0, true))
+            })?.1)
+        });
+        assert_eq!(order, [1, 2], "the paused one first, then on from the cursor");
+        assert!(entries[&1].result.complete && entries[&1].paused.is_none());
+    }
+
+    #[test]
+    fn cursor_keeps_its_place_across_budgeted_ticks() {
+        let now = Instant::now();
+        let mut cache = FitCache::default();
+        cache.follow((0..3000).collect::<Vec<_>>().into());
+        let mut seen = Vec::new();
+        // A burst of misses gets two fits; if the clock budget is already
+        // spent, no next key is consumed.
+        cache.slice(now, || false, |_, key| { seen.push(key); Some(Got::Fitted) });
+        assert_eq!(seen, [0, 1]);
+        cache.slice(now, || true, |_, _| panic!("budget had expired"));
+        cache.slice(now, || false, |_, key| { seen.push(key); Some(Got::Kept) });
+        assert_eq!(seen.len(), 2 + FIT_PROBES);
+        assert_eq!(seen[2], 2);
+        while seen.len() < 3000 {
+            cache.slice(now, || false, |_, key| { seen.push(key); None });
+        }
+        assert!(seen.iter().copied().eq(0..3000));
+        assert_eq!(cache.next(now), None);
+        assert_eq!(cache.next(now + FIT_RECHECK), Some(0));
     }
 
     /// 3000 placed models through the real sweep and memo: no slice does more than its budget,
@@ -1015,10 +1158,10 @@ mod fit_cache_tests {
                     let (mut fits, before) = (0, probes);
                     cache.slice(now, || false, |_, key| {
                         probes += 1;
-                        let Some((_, fresh)) = memo_fit(&mut entries, key, Some((key, 0u64)), vec![key as usize], now, FitUse::Sweep,
-                            |_| true, |_| fitted(1, complete)) else { return false };
-                        if fresh { fits += 1; fitted_keys.push(key); }
-                        fresh
+                        let (_, got) = memo_fit(&mut entries, key, Some(key), vec![key as usize], now, FitUse::Sweep,
+                            |_| true, done(fitted(1, complete)))?;
+                        if got == Got::Fitted { fits += 1; fitted_keys.push(key); }
+                        Some(got)
                     });
                     assert!(fits <= FIT_WRITES && probes - before <= FIT_PROBES);
                     slices += 1;
@@ -1040,26 +1183,25 @@ mod fit_cache_tests {
         }
     }
 
+    /// Regions found writable are kept for a while and asked about again after it.
     #[test]
-    fn cursor_keeps_its_place_across_budgeted_ticks() {
+    fn writable_regions_are_asked_once_then_kept_a_while() {
         let now = Instant::now();
-        let mut cache = FitCache::default();
-        cache.follow((0..3000).collect::<Vec<_>>().into());
-        let mut seen = Vec::new();
-        // A burst of misses gets two fits; if the clock budget is already
-        // spent, no next key is consumed.
-        cache.slice(now, || false, |_, key| { seen.push(key); true });
-        assert_eq!(seen, [0, 1]);
-        cache.slice(now, || true, |_, _| panic!("budget had expired"));
-        cache.slice(now, || false, |_, key| { seen.push(key); false });
-        assert_eq!(seen.len(), 2 + FIT_PROBES);
-        assert_eq!(seen[2], 2);
-        while seen.len() < 3000 {
-            cache.slice(now, || false, |_, key| { seen.push(key); false });
+        let (mut regions, mut since) = (key_budget::Regions::new(), None);
+        let asked = std::cell::Cell::new(0);
+        let query = |here: usize| {
+            asked.set(asked.get() + 1);
+            Some(key_budget::Region { base: here & !0xFFFF, region_size: 0x10000, state: 0x1000, protect: 4, kind: 0x20000, ..Default::default() })
+        };
+        for at in (0x10_0000..0x10_8000).step_by(0x70) {
+            assert!(region_writable(&mut regions, &mut since, at, 0x1C, now, query));
         }
-        assert!(seen.iter().copied().eq(0..3000));
-        assert_eq!(cache.next(now), None);
-        assert_eq!(cache.next(now + FIT_RECHECK), Some(0));
+        assert_eq!(asked.get(), 1, "one region, one question");
+        assert!(region_writable(&mut regions, &mut since, 0x10_0000, 0x1C, now + REGIONS_FOR, query));
+        assert_eq!(asked.get(), 2, "asked again once kept long enough");
+        // Not writable (read only): no.
+        let ro = |here: usize| Some(key_budget::Region { base: here, region_size: 0x1000, state: 0x1000, protect: 2, kind: 0x20000, ..Default::default() });
+        assert!(!region_writable(&mut regions, &mut since, 0x20_0000, 8, now + REGIONS_FOR, ro));
     }
 }
 
@@ -1083,30 +1225,53 @@ pub(crate) fn placement_key_pending(owner: &str, key: u64) -> bool {
         )))
 }
 
-/// Grows model `key`'s boxes around its grown parts now ([`bounds`]), if it has any.
-/// Whether the model has grown parts (its collision then comes from their shape).
-pub(crate) fn fit_model(m: &larp_mod_api::Mod, key: u64) -> bool {
-    let Some(a) = STATE.lock().unwrap_or_else(|e| e.into_inner()).active.clone() else { return false };
-    if is_keyed(key) && keys::known_slot(key).is_none() { return false; }
-    let Some(base) = crate::pool::title_at_hand() else { return false };
+/// What a model is to be made as, from its fit ([`fit_model`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ModelFit {
+    /// No grown parts: made as the stock model it is.
+    Stock,
+    /// Every grown part in and fitted, its boxes holding them: made, its collision from their shape.
+    Grown,
+    /// Not every part in yet (still streaming, or the walk stopped at its deadline): not made yet,
+    /// asked again.
+    NotYet,
+}
+
+/// The verdict on a fit for placement: only a complete fit, still the model's, lets an object be
+/// made with grown parts, and only then is its collision installed (`install`). A partial fit,
+/// however many parts it found, is [`ModelFit::NotYet`]: no collision, no object.
+fn settle_fit(f: Option<&bounds::Fitted>, still_bound: impl FnOnce(&bounds::Fitted) -> bool,
+    install: impl FnOnce(&bounds::Fitted)) -> ModelFit {
+    let Some(f) = f else { return ModelFit::Stock };
+    if !f.complete || f.drawable == 0 || !still_bound(f) { return ModelFit::NotYet; }
+    if f.parts == 0 { return ModelFit::Stock; }
+    install(f);
+    ModelFit::Grown
+}
+
+/// Grows model `key`'s boxes around its grown parts now ([`bounds`]), if it has any, and says
+/// whether its object may be made, and as what ([`ModelFit`]).
+pub(crate) fn fit_model(m: &larp_mod_api::Mod, key: u64) -> ModelFit {
+    let Some(a) = STATE.lock().unwrap_or_else(|e| e.into_inner()).active.clone() else { return ModelFit::Stock };
+    if is_keyed(key) && keys::known_slot(key).is_none() { return ModelFit::Stock; }
+    let Some(base) = crate::pool::title_at_hand() else { return ModelFit::Stock };
+    let begin = Instant::now();
     let f = {
         let mut cache = FITS.lock().unwrap_or_else(|e| e.into_inner());
         cache.plan(&a);
-        fit_cached(&mut cache, a.as_ref(), base, key, Instant::now(), FitUse::Place)
+        fit_cached(&mut cache, a.as_ref(), base, key, begin, FitUse::Place, &|| begin.elapsed() >= FIT_SLICE)
     };
-    let Some((f, fresh)) = f else { return false };
-    if fresh && (f.info_grew || f.drawable_grew || f.buffer_grew) {
+    if let Some((f, Got::Fitted)) = &f && (f.info_grew || f.drawable_grew || f.buffer_grew) {
         m.log(&format!("models: {key:016x} boxes grown before its object is made ({} grown part(s))", f.parts));
     }
-    if f.drawable == 0 || bounds::stock_drawable(base, key) != (f.info, f.drawable) { return false; }
-    if !f.pieces.is_empty() {
+    settle_fit(f.as_ref().map(|(f, _)| f.as_ref()), |f| bounds::stock_drawable(base, key) == (f.info, f.drawable), |f| {
+        if f.pieces.is_empty() { return; }
         match collision::install(base, key, f.info, f.drawable, &f.pieces) {
             Ok(what) => m.log(&format!("models: {key:016x} collision from its shape: {what}")),
             Err("off" | "done") => {}
             Err(why) => m.log(&format!("models: {key:016x} {why}")),
         }
-    }
-    f.parts > 0
+    })
 }
 
 /// A stock model a map file places solid gets collision from its own parts' boxes before each of

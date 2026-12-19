@@ -498,7 +498,7 @@ pub(super) fn writable_key_data(at: usize, len: usize) -> bool {
     KEY_REGIONS.lock().unwrap_or_else(|e| e.into_inner()).check(at, len, query_region)
 }
 
-fn query_region(at: usize) -> Option<Region> {
+pub(super) fn query_region(at: usize) -> Option<Region> {
     let mut r = Region::default();
     // SAFETY: VirtualQuery reads no memory at at; r is a writable out parameter.
     (unsafe { VirtualQuery(at as *const u8, &mut r, size_of::<Region>()) } == size_of::<Region>()).then_some(r)
