@@ -1113,13 +1113,34 @@ function joaat(text)
 end
 function GetHashKey(text) return if raw_type(text) == "number" then text else joaat(tostring(text)) end
 
--- A server's scripts don't reach the internet from sixm: the request fails,
--- as it would with no connection.
+-- On the server, `http.request` when the host gives it: only to the hosts
+-- server.toml's [network] allows, status 0 when refused or failed. Elsewhere
+-- the request fails, as it would with no connection.
+local sixm_request = SIDE_SERVER and raw_type(http) == "table" and http.request or nil
 local told = false
-function PerformHttpRequest(_, cb)
+function PerformHttpRequest(url, cb, method, data, headers, options)
+    if sixm_request then
+        -- FiveM's `followLocation = false` follows none. Left out, or true,
+        -- only redirects to the same origin are followed: another origin
+        -- needs `redirect = "follow"`.
+        local redirect = nil
+        if raw_type(options) == "table" then
+            redirect = if options.followLocation == false then "manual" else options.redirect
+        end
+        sixm_request({
+            url = tostring(url),
+            method = method,
+            headers = if raw_type(headers) == "table" then headers else nil,
+            body = if data == nil or data == "" then nil else tostring(data),
+            redirect = redirect,
+        }, function(status, body, answer, err)
+            if cb then Citizen.CreateThread(function() cb(status, body, answer, err) end) end
+        end)
+        return
+    end
     if not told then
         told = true
-        sixm_print("web requests are off in sixm: answering as if there was no connection")
+        sixm_print("web requests are off here: answering as if there was no connection")
     end
     if cb then Citizen.SetTimeout(0, function() cb(0, nil, {}) end) end
 end

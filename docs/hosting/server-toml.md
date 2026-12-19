@@ -317,6 +317,127 @@ are already here are not affected.
 ### Resource database
 Optional [database] settings and limits: [database guide](../modding/database.md).
 
+## Web requests from scripts ([network])
+
+Without `[network]`, your server's scripts reach nothing on the network:
+`http.request` and `PerformHttpRequest` fail with status 0, and `ws.connect`
+with an error. With it, they reach only the hosts you list, for web requests
+and WebSockets alike. Scripts in a player's game and resource pages
+never get any network. For modders, the [network guide](../modding/network.md)
+shows how scripts use it.
+
+```toml
+[network]
+allow = ["discord.com"]
+
+[network.resources]
+panel = ["api.example.com"]
+bridge = ["127.0.0.1:4000"]
+```
+
+- `allow` is for every resource.
+- A host under `[network.resources]` is only for the resources that list it.
+- A resource may reach both: all of `allow` plus its own. Nothing needs to be
+  written twice. Here `panel` reaches `discord.com` and `api.example.com`,
+  `bridge` reaches `discord.com` and `127.0.0.1:4000`, and every other
+  resource only `discord.com`.
+- The same host and port in `allow` and under `[network.resources]` stops
+  startup, and the message names it.
+- The name under `[network.resources]` is the resource's folder name. A name
+  no resource has is not an error: check the spelling if a resource is
+  refused.
+
+**An entry is a host and a port.** Write the port, or a scheme that gives it:
+
+| Entry | Frees |
+| --- | --- |
+| `discord.com` | `discord.com`, port 443 |
+| `api.example.com:8443` | that port only |
+| `https://api.example.com` or `wss://api.example.com` | port 443 (for both https and wss) |
+| `http://192.168.1.5` or `ws://192.168.1.5` | port 80 (for both http and ws) |
+| `127.0.0.1:4000`, `localhost:4000`, `[::1]:4000` | that address and port |
+
+The scheme only gives the port: `https://api.example.com` also lets a script
+open `wss://api.example.com`. Only `http`, `https`, `ws` and `wss` are taken;
+another scheme stops startup. Names are compared in lowercase.
+
+**Public hosts are always encrypted.** A script reaches a host on the internet
+only with `https://` or `wss://`, and its certificate must be valid. An
+unencrypted entry for a public host, such as `http://example.com`, stops
+startup. Each `https://` request and `wss://` socket does a full TLS
+handshake: the server keeps no session tickets, because a host chooses their
+size and they would stay in memory outside `queued_bytes`. Unencrypted `http://` and `ws://` work only to your own machine and
+local network, and only to addresses you list word for word.
+
+**Your own machine and network need their address.** `localhost`, `127.0.0.1`
+and private addresses (`192.168.x.x`, `10.x.x.x`, `fd00::...`) are reached only
+when an entry names that address and its port. A public name that leads to a
+private address is refused: a script can't reach into your network through a
+name. A name is looked up once per request, and only the addresses checked are
+connected to. `localhost` and `127.0.0.1` are different entries.
+
+**No paths, no wildcards.** An entry such as `https://example.com/panel/` stops
+startup, and `*.example.com` is not taken. To let different resources reach
+different services, give each service its own port or host name. For example,
+behind a reverse proxy on this machine, with services on 3001, 3002 and 3003:
+
+```toml
+[network]
+allow = ["127.0.0.1:3003"]          # every resource
+
+[network.resources]
+panel = ["127.0.0.1:3001"]          # only panel
+bridge = ["127.0.0.1:3002"]         # only bridge
+```
+
+Redirects to the same origin (scheme, host and port) are followed, at most 5,
+and each one is checked like the first request. A script only follows a
+redirect to another origin when it asks for that (`redirect = "follow"`), and
+then the `Authorization` and `Cookie` headers stay behind. A redirect from a
+public host to a local or private address is always refused, so a host you
+allow can't steer a request to the services you listed for direct use. A WebSocket never follows a redirect: it fails instead.
+
+**WebSockets** (`ws.connect`) take only text messages. A binary message
+closes the socket (code 1003), and so does one larger than `message_bytes`
+(1009). The server pings a socket after 20 seconds of quiet and gives it up
+after 60 seconds without any answer. A script that is slow to read doesn't
+lose messages: the server stops reading from that socket until the script
+catches up. Stopping or restarting a resource closes its sockets.
+
+The server window says once when a resource first connects to a host, and
+once when a host is refused for a resource, with the reason. Once means once
+while the server runs: restarting the resource doesn't say it again.
+
+Limits, each for one resource unless it says otherwise. A request over one
+fails with status 0, a socket with an error. The whole server has at most 128
+requests and 64 WebSockets open at once.
+
+Local and private addresses have rates of their own (`local_per_second`,
+`local_messages_per_second`). They are your own services, such as a game core
+next to the server, and may be asked far more often than a host on the
+internet, which a script that runs away must not flood. The
+[network guide](../modding/network.md#your-own-service) has measured numbers.
+
+| Key | Type | Default | Allowed values and effect | Example value |
+| --- | --- | --- | --- | --- |
+| `network.allow` | list | empty | Entries every resource may reach, as above. | `["discord.com"]` |
+| `network.resources` | table | empty | `[network.resources]`: a resource name to the entries only it may reach. | `bridge = ["127.0.0.1:4000"]` |
+| `network.open` | number | 16 | 1 to 128. Requests one resource may have open at once: requests a second × the seconds one takes. Each counts 1112 KiB of `queued_bytes` while it is open. More than that wait in line for a free connection, in call order, within `timeout_ms` from the call; at most 256 of a resource are under way or waiting. All resources together have 128 open, given in the order they are asked for. | `8` |
+| `network.per_second` | number | 10 | 1 to 5000. Requests one resource may start in a second to hosts that are not local or private. | `5` |
+| `network.local_per_second` | number | 1000 | 1 to 5000. Requests one resource may start in a second to local and private addresses. | `2000` |
+| `network.request_bytes` | number | 1048576 (1 MiB) | 1024 to 67108864. The most a request may send: address, headers and body. For a WebSocket, its opening: address and headers. The headers alone are at most 64 KiB, whatever this is. | `65536` |
+| `network.response_bytes` | number | 4194304 (4 MiB) | 1024 to 67108864. The most of a reply's body taken; a larger one fails. | `1048576` |
+| `network.timeout_ms` | number | 30000 | 1000 to 300000. The longest one request may take, all of it: finding the host, connecting, redirects and the reply. For a WebSocket, the longest opening it may take. | `10000` |
+| `network.sockets` | number | 4 | 1 to 16. WebSockets one resource may have open at once. | `2` |
+| `network.message_bytes` | number | 65536 (64 KiB) | 1024 to 16777216. The most one WebSocket message may hold, sent or received. A larger one to send is refused; a larger one received closes the socket. | `1048576` |
+| `network.messages_per_second` | number | 50 | 1 to 20000. WebSocket messages one resource may send in a second to hosts that are not local or private, all those sockets together. | `20` |
+| `network.local_messages_per_second` | number | 10000 | 1 to 20000. WebSocket messages one resource may send in a second to local and private addresses, all those sockets together. | `20000` |
+| `network.send_queue` | number | 1024 | 1 to 1024. Messages waiting to go out on one WebSocket: what a script sends in one go has to fit. When it is full, `send` returns `false`. | `256` |
+| `network.queued_bytes` | number | 33554432 (32 MiB) | 65536 to 1073741824. The bytes one resource may have in memory for the network, each counted for as long as it is in use. An open request: 1112 KiB for its connection (what the HTTP and TLS code may buffer at the limits the server sets) until the connection is gone, and its headers and body until the reply's head is in. A WebSocket, from `ws.connect` until it has closed: 384 KiB + the larger of 448 KiB and 7 × `message_bytes` + 202 KiB (1034 KiB by default), for its connection and the messages being read and written. Replies (headers and body) and messages not yet handed to its scripts, and messages not yet sent, at their size and 64 bytes each. A request that waits in line for a free connection: its headers, body and 8 KiB; all that wait may take what `queued_bytes` has beyond the least below (about 6 MiB with the defaults; with exactly the least, no request can wait and one over `open` is refused), and on the whole server what `server_queued_bytes` has beyond its least. When it is full, replies and messages wait to be read (the other side waits), and a new request, WebSocket or `send` is refused. Must be at least `open` × 1112 KiB + `sockets` × the WebSocket's count + `response_bytes` + 200 KiB, so a reply always fits in the end: about 25.6 MiB with the defaults. These counts are upper limits: a test measures them against the allocator, and an idle WebSocket really takes about 20 KiB. The start says the number when it is too small. | `67108864` |
+| `network.server_queued_bytes` | number | 268435456 (256 MiB) | 65536 to 4294967296. The same for all resources together. Must be at least `response_bytes` more than `queued_bytes`, and than the same sum for the server's 128 requests and 64 WebSockets: about 211.8 MiB with the defaults. The `response_bytes` are set aside for the one reply that may be copied at a time while it is read. | `536870912` |
+
+The settings are read at start: change them, then restart.
+
 ## Optional game mode
 
 Add `optional = ["online"]` at the top level of `server.toml` and restart for

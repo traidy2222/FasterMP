@@ -1388,6 +1388,7 @@ fn a_server_setting_never_reaches_a_players_game_unless_the_host_lists_it_for_pl
     let l = lines.clone();
     let _r = Resources::configured(
         crate::database::Engine::new(root.join("data"), Default::default()),
+        Default::default(),
         &server,
         root.clone(),
         Admins::default(),
@@ -2114,6 +2115,7 @@ fn admins_lines_carry_their_tag_and_each_admin_sets_their_own() {
         let db = crate::database::Engine::new(root.join("data"), Default::default());
         let resources = Resources::configured(
             db,
+            Default::default(),
             &server,
             dir.clone(),
             admins.clone(),
@@ -3966,6 +3968,23 @@ fn a_private_player_data_key_reaches_only_its_owner() {
     d.close();
     drop(r);
     let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_round_starts_after_the_resource_served_last() {
+    let running: BTreeMap<String, ()> = ["a", "b", "c"].map(|n| (n.to_owned(), ())).into();
+    let names = |after: Option<&str>| {
+        round(&running, after)
+            .map(|(n, _)| n.as_str())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(None), ["a", "b", "c"]);
+    // `a` used up the time: `b` and `c` go first next tick.
+    assert_eq!(names(Some("a")), ["b", "c", "a"]);
+    assert_eq!(names(Some("c")), ["a", "b", "c"]);
+    // The last one served has stopped since: the round goes on after its name.
+    assert_eq!(names(Some("bb")), ["c", "a", "b"]);
+    assert_eq!(round(&BTreeMap::<String, ()>::new(), Some("a")).count(), 0);
 }
 
 /// Which way a player faces and how fast they move, by their last state,
