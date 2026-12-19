@@ -981,6 +981,7 @@ function SetResourceKvpFloat(key, v) host.kvp_set(key, tonumber(v) or 0) end
 function DeleteResourceKvp(key) host.kvp_set(key, nil) end
 SetResourceKvpNoSync, SetResourceKvpIntNoSync, SetResourceKvpFloatNoSync, DeleteResourceKvpNoSync =
     SetResourceKvp, SetResourceKvpInt, SetResourceKvpFloat, DeleteResourceKvp
+function FlushResourceKvp() end
 local finds, next_find = {}, 0
 function StartFindKvp(prefix)
     local keys = {}
