@@ -2338,6 +2338,26 @@ do
             return if h then h.body * 1000 else 1000.0
         end
     end
+    do
+        local engine_hp = {}
+        if not game.SetVehicleEngineHealth then
+            function SetVehicleEngineHealth(veh, health)
+                if veh ~= nil and veh ~= 0 then
+                    engine_hp[veh] = math.clamp(tonumber(health) or 1000.0, -4000.0, 1000.0)
+                end
+            end
+        end
+        if not game.GetVehicleEngineHealth then
+            function GetVehicleEngineHealth(veh)
+                if engine_hp[veh] ~= nil then return engine_hp[veh] end
+                if sixm_car and sixm_car.health and in_car(veh) then
+                    local h = sixm_car.health()
+                    if h and h.engine ~= nil then return h.engine * 1000 end
+                end
+                return 1000.0
+            end
+        end
+    end
 
     -- Doors: FiveM numbers them front left, front right, rear left, rear
     -- right, hood, boot; sixm names them. The car you are in, or a shared
