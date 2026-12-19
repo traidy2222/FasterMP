@@ -2696,6 +2696,30 @@ fn point_in_angled_area_checks_width_length_and_optional_z() {
 }
 
 #[test]
+fn set_interval_repeats_and_clears_cleanly() {
+    let (vm, _) = vm_with("iv", true, &Info::default(), None, |_, _| {});
+    vm.load_fivem(
+        "iv.lua",
+        r#"
+        COUNT_A, COUNT_B = 0, 0
+        local id_a
+        id_a = SetInterval(function(step)
+            COUNT_A = COUNT_A + step
+            if COUNT_A >= 6 then ClearInterval(id_a) end
+        end, 5, 2)
+        local id_b = Citizen.SetInterval(5, function()
+            COUNT_B = COUNT_B + 1
+        end)
+        Citizen.ClearInterval(id_b)
+        "#,
+    )
+    .unwrap();
+    for _ in 0..8 {
+        std::thread::sleep(std::time::Duration::from_millis(8));
+        assert_eq!(vm.tick(), Vec::<String>::new());
+    }
+    assert_eq!(vm.eval("return { COUNT_A, COUNT_B }").unwrap(), json!([6, 0]));
+
 fn flush_resource_kvp_is_callable_after_nosync_writes() {
     let store: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, String>>> = Default::default();
     let s1 = store.clone();
