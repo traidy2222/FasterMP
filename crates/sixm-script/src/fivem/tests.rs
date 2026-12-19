@@ -2432,3 +2432,16 @@ fn the_games_dead_or_dying_wins_over_the_alias() {
     vm.load_fivem("d.lua", "GOT = { IsPedDeadOrDying(PlayerPedId(), true), IsPlayerDead(PlayerId()) }").unwrap();
     assert_eq!(vm.eval("return GOT").unwrap(), json!([true, false]));
 }
+
+#[test]
+fn delete_vehicle_and_delete_ped_forward_cleanly() {
+    let (vm, _) = vm_with("del", false, &Info::default(), None, |vm, _| {
+        vm.load(
+            "mocks",
+            "DEL = {}; __fivem.game = { PlayerPedId = function() return 1 end, DeleteEntity = function(e) table.insert(DEL, e) end }",
+        )
+        .unwrap();
+    });
+    vm.load_fivem("del.lua", "DeleteVehicle(101); DeletePed(202)").unwrap();
+    assert_eq!(vm.eval("return DEL").unwrap(), json!([101, 202]));
+}
