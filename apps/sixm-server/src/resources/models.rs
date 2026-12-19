@@ -2,7 +2,7 @@
 //! Checked here, checked again in every game before anything is used.
 use super::Manifest;
 use serde::Deserialize;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 const MAX_FILES: usize = sixm_script::content::MAX_MODELS;
@@ -17,6 +17,11 @@ const MAX_STOCK: u32 = 16 * 1024 * 1024;
 #[serde(deny_unknown_fields)]
 struct Model {
     version: u8,
+    /// Set by the server for a named model only: its own key and its template's.
+    #[serde(default)]
+    key: Option<String>,
+    #[serde(default)]
+    like: Option<String>,
     parts: Vec<Part>,
 }
 
@@ -72,7 +77,55 @@ fn check(p: &Part) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn validate(text: &str) -> Result<usize, String> {
+/// Signed volume only when every geometric edge has one face in each direction.
+/// Match positions rather than corner indices: a hard normal seam has two
+/// corners at the same point, not a hole. Do not weld nearby positions.
+fn closed_signed_volume(corners: &[[f32; 6]], faces: &[[u32; 3]]) -> Option<f64> {
+    if !(3..=MAX_CORNERS).contains(&corners.len()) || !(4..=MAX_FACES).contains(&faces.len()) {
+        return None;
+    }
+    let mut points = HashMap::new();
+    let ids: Vec<_> = corners.iter().enumerate().map(|(i, p)| {
+        let key = [p[0], p[1], p[2]].map(|x| if x == 0.0 { 0 } else { x.to_bits() });
+        *points.entry(key).or_insert(i)
+    }).collect();
+    let origin = corners.get(faces[0][0] as usize)?;
+    let mut edges = HashMap::new();
+    let mut sum = 0.0;
+    let mut abs_sum = 0.0;
+    for [a, b, c] in faces.iter().map(|f| f.map(|i| i as usize)) {
+        let [i, j, k] = [*ids.get(a)?, *ids.get(b)?, *ids.get(c)?];
+        for (u, v) in [(i, j), (j, k), (k, i)] {
+            if u == v { return None; }
+            let (key, sign) = if u < v { ((u, v), 1) } else { ((v, u), -1) };
+            match edges.entry(key) {
+                std::collections::hash_map::Entry::Vacant(e) => { e.insert(sign); }
+                std::collections::hash_map::Entry::Occupied(mut e) => {
+                    if *e.get() != -sign { return None; }
+                    e.insert(0);
+                }
+            }
+        }
+        let local = |i: usize| -> [f64; 3] {
+            std::array::from_fn(|k| f64::from(corners[i][k]) - f64::from(origin[k]))
+        };
+        let ([ax, ay, az], [bx, by, bz], [cx, cy, cz]) = (local(a), local(b), local(c));
+        let v = ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx);
+        sum += v;
+        abs_sum += v.abs();
+    }
+    if edges.values().any(|&direction| direction != 0) { return None; }
+    // Ignore cancellation at numerical noise scale, not small real volumes.
+    Some(if sum.abs() <= abs_sum * 1e-10 { 0.0 } else { sum / 6.0 })
+}
+
+fn winding_warning(model: &str, part: u16, lod: u8, corners: &[[f32; 6]], faces: &[[u32; 3]]) -> Option<String> {
+    closed_signed_volume(corners, faces).is_some_and(|v| v > 0.).then(|| format!(
+        "{model}: part {part} LOD {lod}: faces wind the wrong way: it will show inside out (reverse each face, or convert with tools/convert_obj_model.py)"
+    ))
+}
+
+fn validated(text: &str) -> Result<Model, String> {
     let model: Model = serde_json::from_str(text).map_err(|e| e.to_string())?;
     let shape: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
     if !shape["parts"].as_array().is_some_and(|rows| rows.iter().all(|r| r.is_object())) {
@@ -80,6 +133,9 @@ fn validate(text: &str) -> Result<usize, String> {
     }
     if model.version != 1 {
         return Err("expected model version 1".into());
+    }
+    if model.key.is_some() != model.like.is_some() {
+        return Err("a key without its template".into());
     }
     if !(1..=MAX_PARTS).contains(&model.parts.len()) {
         return Err(format!("expected 1..={MAX_PARTS} parts"));
@@ -91,7 +147,11 @@ fn validate(text: &str) -> Result<usize, String> {
             return Err(format!("parts[{i}]: part and lod listed twice"));
         }
     }
-    Ok(model.parts.len())
+    Ok(model)
+}
+
+fn validate(text: &str) -> Result<usize, String> {
+    validated(text).map(|m| m.parts.len())
 }
 
 /// A model of a name of its own ([`super::names`]): its shape per detail level, no stock part.
@@ -137,6 +197,7 @@ impl Named {
         Ok(Some(n))
     }
     /// The box of its finest part.
+    #[cfg(test)]
     fn shape(&self) -> ([f32; 3], [f32; 3]) {
         let p = self.parts.iter().min_by_key(|p| p.lod).expect("1..4 parts");
         let mut b = ([f32::MAX; 3], [f32::MIN; 3]);
@@ -179,7 +240,7 @@ impl Named {
 
 /// The resource's model files, as every player's game gets them, and its model names with the
 /// keys they stand for.
-pub(super) fn load(resource: &str, dir: &Path, m: &Manifest) -> Result<(BTreeMap<String, String>, BTreeMap<String, u64>), String> {
+pub(super) fn load(resource: &str, dir: &Path, m: &Manifest, warnings: &mut Vec<String>) -> Result<(BTreeMap<String, String>, BTreeMap<String, u64>), String> {
     if m.models.len() > MAX_FILES {
         return Err(format!("at most {MAX_FILES} model files per resource"));
     }
@@ -213,30 +274,103 @@ pub(super) fn load(resource: &str, dir: &Path, m: &Manifest) -> Result<(BTreeMap
                 named.push((p.clone(), n));
             }
             None => {
-                validate(&text).map_err(|e| format!("{p}: {e}"))?;
+                let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{p}: {e}"))?;
+                if v.get("key").is_some() || v.get("like").is_some() {
+                    return Err(format!("{p}: a model's own key is the server's to give: give the model a name"));
+                }
+                let model = validated(&text).map_err(|e| format!("{p}: {e}"))?;
+                for part in &model.parts {
+                    warnings.extend(winding_warning(p, part.part, part.lod, &part.corners, &part.faces));
+                }
                 files.insert(p.clone(), text);
             }
         }
     }
     let mut names = BTreeMap::new();
     if !named.is_empty() {
-        let shapes: Vec<_> = named.iter().map(|(_, n)| (n.name.clone(), n.shape())).collect();
-        let donors = super::names::assign(resource, &shapes)?;
-        for ((p, n), d) in named.iter().zip(donors) {
-            let text = n.for_donor(d);
+        let like = template()?;
+        for (p, n) in &named {
+            let key = own_key(resource, &n.name, &n.for_donor(like));
+            let text = keyed(&n.for_donor(like), key, like.key());
             validate(&text).map_err(|e| format!("{p}: {e}"))?;
             if text.len() > MAX_BYTES {
                 return Err(format!("{p}: models exceed 16 MiB per resource"));
             }
+            // Named LODs may be copied to several donor LODs. Warn once per
+            // authored part, not once for every copied or blank donor part.
+            for (i, part) in n.parts.iter().enumerate() {
+                warnings.extend(winding_warning(p, i as u16, part.lod, &part.corners, &part.faces));
+            }
             files.insert(p.clone(), text);
-            names.insert(n.name.clone(), u64::from_str_radix(d.key.trim_start_matches("0x"), 16).unwrap_or(0));
+            names.insert(n.name.clone(), key);
         }
     }
     Ok((files, names))
 }
 
+/// What every named model is shaped like in a game until its own shape goes in: a one-part prop
+/// whose drawable is found and grown live. Its key's model info and file are copied; the prop
+/// itself is never touched.
+const TEMPLATE: u64 = 0x441b_6c55_5b26_8ee6;
+
+fn template() -> Result<&'static super::names::Donor, String> {
+    super::names::table().iter().find(|d| d.key() == TEMPLATE).ok_or_else(|| "the model template is missing from the donor table".to_owned())
+}
+
+/// The top 16 bits of every own key: none of the game's keys seen has them, and a game that has
+/// one anyway refuses the model rather than take it over.
+const OWN: u64 = 0x5A5A << 48;
+
+/// A named model's own key: from the resource, the name and the model itself, so the same model
+/// has the same key in every game and on every start, and a changed one a new key (a game keeps a
+/// key's shape until it exits).
+fn own_key(resource: &str, name: &str, text: &str) -> u64 {
+    let hex = larp_net::update::sha256_hex(format!("{resource}\0{name}\0{text}").as_bytes());
+    OWN | u64::from_str_radix(&hex[..12], 16).unwrap_or(1).max(1)
+}
+
+/// The model file with its own key and its template.
+fn keyed(text: &str, key: u64, like: u64) -> String {
+    let mut v: serde_json::Value = serde_json::from_str(text).expect("for_donor writes JSON");
+    v["key"] = format!("{key:#018x}").into();
+    v["like"] = format!("{like:#018x}").into();
+    v.to_string()
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn winding_warning_requires_a_closed_consistently_wound_part() {
+        // Hard-edged cube: each of the six sides has its own four corners.
+        let xyz = [[0.,0.,0.], [1.,0.,0.], [1.,1.,0.], [0.,1.,0.],
+                   [0.,0.,1.], [1.,0.,1.], [1.,1.,1.], [0.,1.,1.]];
+        let mut corners = Vec::new();
+        let mut faces = Vec::new();
+        for quad in [[0,3,2,1], [4,5,6,7], [0,1,5,4],
+                     [1,2,6,5], [2,3,7,6], [3,0,4,7]] {
+            let i = corners.len() as u32;
+            for k in quad {
+                let [x,y,z] = xyz[k];
+                corners.push([x + 100., y, z, 0., 0., 1.]);
+            }
+            faces.extend([[i,i+1,i+2], [i,i+2,i+3]]);
+        }
+        let warn = |f: &[[u32; 3]]| winding_warning("models/cube.model.json", 3, 1, &corners, f);
+        assert_eq!(closed_signed_volume(&corners, &faces), Some(1.0));
+        assert!(warn(&faces).unwrap().contains("cube.model.json: part 3 LOD 1: faces wind the wrong way"));
+        assert!(warn(&faces[..2]).is_none(), "open quad");
+        assert!(warn(&faces[..10]).is_none(), "open cube");
+        faces.push(faces[0]);
+        assert!(warn(&faces).is_none(), "nonmanifold edge");
+        faces.pop();
+        faces[0].swap(1,2);
+        assert!(warn(&faces).is_none(), "inconsistent winding");
+        faces[0].swap(1,2);
+        for f in &mut faces { f.swap(1,2); }
+        assert_eq!(closed_signed_volume(&corners, &faces), Some(-1.0));
+        assert!(warn(&faces).is_none(), "clockwise");
+    }
+
     use super::*;
 
     const SHA: &str = "4505b9a7a2643c1d017b13a71b1fdec6a2c374cb7f70a3795dc7a8e48cd8c9f2";
@@ -274,19 +408,19 @@ mod tests {
         let path = "models/kiosk.model.json";
         let mut m = Manifest { models: vec![path.into(), "models/Kiosk.model.json".into()], ..Default::default() };
         let dir = Path::new("missing");
-        assert!(load("t", dir, &m).unwrap_err().contains("duplicate"));
+        assert!(load("t", dir, &m, &mut Vec::new()).unwrap_err().contains("duplicate"));
         m.models.pop();
         m.files.push(path.into());
-        assert!(load("t", dir, &m).unwrap_err().contains("models-only"));
+        assert!(load("t", dir, &m, &mut Vec::new()).unwrap_err().contains("models-only"));
         m.client_scripts.push("client.luau".into());
-        assert!(load("t", dir, &m).unwrap_err().contains("duplicate"));
+        assert!(load("t", dir, &m, &mut Vec::new()).unwrap_err().contains("duplicate"));
         m.files.clear();
         for p in ["../a.model.json", "models/a.json", "maps/a.model.json"] {
             m.models = vec![p.into()];
-            assert!(load("t", dir, &m).unwrap_err().contains("expected models/"));
+            assert!(load("t", dir, &m, &mut Vec::new()).unwrap_err().contains("expected models/"));
         }
         m.models = vec![path.into(); MAX_FILES + 1];
-        assert!(load("t", dir, &m).unwrap_err().contains("at most"));
+        assert!(load("t", dir, &m, &mut Vec::new()).unwrap_err().contains("at most"));
     }
 
     #[test]
@@ -347,6 +481,31 @@ mod tests {
     }
 
     #[test]
+    fn small_keyed_bundle_strips_only_keyed_content_for_an_unkeyed_client() {
+        let (owned, stock, map, empty) = ("models/owned.model.json", "models/stock.model.json", "maps/a.map.json", "maps/b.map.json");
+        let key = "0x5a5a000000000001";
+        let files = BTreeMap::from([
+            (owned.into(), format!(r#"{{"key":"{key}","like":"0x0000000000000002"}}"#)),
+            (stock.into(), "{}".into()),
+            ("client.luau".into(), "".into()),
+            (map.into(), format!(r#"{{"version":1,"objects":[{{"model":"{key}"}},{{"model":"0x0000000000000002"}}]}}"#)),
+            (empty.into(), format!(r#"{{"version":1,"hide":[{{"model":"{key}"}}]}}"#)),
+        ]);
+        let m = Manifest { models: vec![owned.into(), stock.into()], maps: vec![map.into(), empty.into()], ..Default::default() };
+        let full = larp_net::proto::Bundle::new("demo", vec!["client.luau".into()], files);
+        assert!(super::super::legacy_bundle(&full, &m, true).is_none());
+        let fallback = super::super::keyless_bundle(&full, &m).unwrap();
+        let (maps, models) = sixm_script::content::declared(&fallback.files).unwrap();
+        assert_eq!(maps.len(), 1);
+        assert_eq!(models.len(), 1);
+        assert!(!fallback.files.contains_key(owned) && !fallback.files.contains_key(empty));
+        assert!(fallback.files.contains_key(stock) && fallback.files.contains_key("client.luau"));
+        let map: serde_json::Value = serde_json::from_str(&fallback.files[map]).unwrap();
+        assert_eq!(map["objects"].as_array().unwrap().len(), 1);
+        assert_eq!(map["objects"][0]["model"], "0x0000000000000002");
+    }
+
+    #[test]
     fn a_named_model_is_its_donors_model() {
         let text = r#"{"version":1,"name":"my_bench","parts":[
             {"corners":[[0,0,0,0,0,1],[1.5,0,0,0,0,1],[0,1.5,3,0,0,1]],"faces":[[0,1,2]]}]}"#;
@@ -363,6 +522,20 @@ mod tests {
         assert_eq!(v["parts"][0]["points"][0], 2400);
         // Ordinary files are not named; bad names and twice-listed lods are refused.
         assert!(Named::read(&data()).unwrap().is_none());
+        // On the server, a named model is the template's file under a key of its own: the same
+        // key for the same model, another for another resource or a changed model.
+        let like = template().unwrap();
+        let k = own_key("r1", "my_bench", &out);
+        assert_eq!((k >> 48, k), (0x5A5A, own_key("r1", "my_bench", &out)));
+        assert_ne!(k, own_key("r2", "my_bench", &out));
+        assert_ne!(k, own_key("r1", "my_bench", &out.replace("1.5", "1.25")));
+        let keyed = keyed(&n.for_donor(like), k, like.key());
+        assert_eq!(validate(&keyed), Ok(1));
+        let v: serde_json::Value = serde_json::from_str(&keyed).unwrap();
+        assert_eq!((v["key"].as_str(), v["like"].as_str()), (Some(format!("{k:#018x}").as_str()), Some("0x441b6c555b268ee6")));
+        let mut half = v.clone();
+        half.as_object_mut().unwrap().remove("like");
+        assert!(validate(&half.to_string()).is_err(), "a key without its template");
         assert!(Named::read(&text.replace("my_bench", "My Bench")).is_err());
         assert!(Named::read(&text.replace("{\"corners\"", "{\"lod\":0,\"corners\"").replace("]]}]}", "]]},{\"corners\":[[0,0,0,0,0,1],[1,0,0,0,0,1],[0,1,0,0,0,1]],\"faces\":[[0,1,2]]}]}")).is_err());
     }
