@@ -115,9 +115,16 @@ fn vm_with(name: &str, server: bool, info: &Info, calls: Option<&crate::Calls>, 
     (vm, said)
 }
 
+/// The frames [`run_for`] runs at the least.
+const FEWEST_FRAMES: u32 = 3;
+
+/// Frames for `ms` of wall time, and never fewer than [`FEWEST_FRAMES`]: a
+/// busy machine can let a few milliseconds pass in one frame, and a test
+/// that waits for "the next frame" must see it.
 fn run_for(vm: &Vm, ms: u64) -> Vec<String> {
-    let (start, mut errors) = (Instant::now(), Vec::new());
-    while start.elapsed() < Duration::from_millis(ms) {
+    let (start, mut errors, mut frames) = (Instant::now(), Vec::new(), 0);
+    while frames < FEWEST_FRAMES || start.elapsed() < Duration::from_millis(ms) {
+        frames += 1;
         errors.extend(vm.fire("tick", &[]));
         errors.extend(vm.tick());
         std::thread::sleep(Duration::from_millis(1));
