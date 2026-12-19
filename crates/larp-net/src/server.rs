@@ -2699,6 +2699,22 @@ impl Handle {
 
     /// A shared car `ahead` metres in front of player `owner`, theirs to
     /// run. None without their place, a model, or room for another.
+    /// Spawns a shared car for `owner`: at `place` (`pos, heading`) within
+    /// reach when given, or 5 m ahead of them.
+    pub fn spawn_car_at(&self, owner: u32, model: u64, place: Option<([f32; 3], f32)>) -> Option<u32> {
+        let (pos, heading, auto_place) = {
+            let h = hub(&self.hub);
+            let p = h.peers.get(&owner)?;
+            handoff::spawn_origin(p.pos?, p.heading, place)?
+        };
+        let (said, msg) = object_msg(&self.hub, owner, ClientMsg::Spawn { auto_place, kind: ObjectKind::Vehicle, model, pos, heading });
+        (self.log)(said);
+        let msg = msg?;
+        let ServerMsg::Object { object } = &msg else { return None };
+        hub(&self.hub).script_cars.insert(object.id);
+        Some(object.id)
+    }
+
     pub fn spawn_car(&self, owner: u32, model: u64, ahead: f32) -> Option<u32> {
         let (pos, heading) = {
             let h = hub(&self.hub);
