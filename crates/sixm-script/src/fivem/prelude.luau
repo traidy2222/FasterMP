@@ -2531,6 +2531,21 @@ do
             return if h then h.body * 1000 else 1000.0
         end
     end
+    do
+        local liveries = {}
+        if not game.SetVehicleLivery then
+            function SetVehicleLivery(veh, livery)
+                if veh ~= nil and veh ~= 0 then
+                    liveries[veh] = math.floor(tonumber(livery) or -1)
+                end
+            end
+        end
+        if not game.GetVehicleLivery then
+            function GetVehicleLivery(veh)
+                return liveries[veh] or -1
+            end
+        end
+    end
 
     -- Doors: FiveM numbers them front left, front right, rear left, rear
     -- right, hood, boot; sixm names them. The car you are in, or a shared
