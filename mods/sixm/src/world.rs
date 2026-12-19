@@ -946,25 +946,35 @@ pub fn seat_occupant(m: &Mod, vehicle: Guid, seat: i32) -> Option<Option<Guid>> 
 /// - Returns `Some(false)` if any checked seat is occupied (even if another
 ///   seat was unreadable), `None` if the count is unknown or any checked seat
 ///   failed to read, and `Some(true)` only when every checked seat read empty.
-pub fn all_seats_empty_with(
+/// Resolves the exclusive upper passenger seat index (`-1..upper`) for
+/// `GET_PED_IN_VEHICLE_SEAT` checks, reusing the `-1` / zero-seat fallback
+/// verified from `title+0x213c8a0` (`GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS`).
+fn seat_check_upper(
     engine_passengers: Option<i32>,
     model_seats: impl FnOnce() -> (bool, Option<i32>),
-    mut seat: impl FnMut(i32) -> Option<Option<Guid>>,
-) -> Option<bool> {
-    let upper = match engine_passengers {
-        Some(p) if p >= 0 => p.min(MAX_PASSENGERS),
+) -> Option<i32> {
+    match engine_passengers {
+        Some(p) if p >= 0 => Some(p.min(MAX_PASSENGERS)),
         Some(-1) => {
             let (loaded, seats) = model_seats();
             if !loaded {
                 return None;
             }
             match seats {
-                Some(n) if (0..=i32::from(MAX_SEATS)).contains(&n) => MAX_PASSENGERS,
-                _ => return None,
+                Some(n) if (0..=i32::from(MAX_SEATS)).contains(&n) => Some(MAX_PASSENGERS),
+                _ => None,
             }
         }
-        _ => return None,
-    };
+        _ => None,
+    }
+}
+
+pub fn all_seats_empty_with(
+    engine_passengers: Option<i32>,
+    model_seats: impl FnOnce() -> (bool, Option<i32>),
+    mut seat: impl FnMut(i32) -> Option<Option<Guid>>,
+) -> Option<bool> {
+    let upper = seat_check_upper(engine_passengers, model_seats)?;
     let mut unknown = false;
     for s in -1..upper {
         match seat(s) {
@@ -1263,6 +1273,18 @@ mod seat_count_tests {
         assert_eq!(super::all_seats_empty_with(Some(-1), || (true, Some(17)), |_| Some(None)), None);
         assert_eq!(super::all_seats_empty_with(Some(-2), || (true, Some(0)), |_| Some(None)), None);
         assert_eq!(super::all_seats_empty_with(None, || (true, Some(0)), |_| Some(None)), None);
+    }
+
+    #[test]
+    fn seat_check_upper_allows_zero_seat_vehicles_for_empty_vehicle() {
+        assert_eq!(super::seat_check_upper(Some(3), || (false, None)), Some(3));
+        assert_eq!(super::seat_check_upper(Some(99), || (false, None)), Some(super::MAX_PASSENGERS));
+        // Models 4b07db8965f39ab4 / 7d26acdbd3bcb481 report engine_passengers=-1, model_seats=0.
+        assert_eq!(super::seat_check_upper(Some(-1), || (true, Some(0))), Some(super::MAX_PASSENGERS));
+        assert_eq!(super::seat_check_upper(Some(-1), || (false, Some(0))), None);
+        assert_eq!(super::seat_check_upper(Some(-1), || (true, None)), None);
+        assert_eq!(super::seat_check_upper(Some(-1), || (true, Some(-1))), None);
+        assert_eq!(super::seat_check_upper(None, || (true, Some(0))), None);
     }
 }
 
@@ -1660,8 +1682,21 @@ pub fn go_to_facing(m: &Mod, ped: Guid, to: Vector3, speed: f32, heading: f32) -
 /// Puts occupants beside the vehicle. Inspect every reported passenger seat;
 /// an unavailable seat read is not evidence that the vehicle is empty.
 pub fn empty_vehicle(m: &Mod, vehicle: Guid) -> Option<bool> {
-    let count = m.call(n::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS, &Args::new().guid(vehicle))?.int();
-    let count = capped_passengers(count)?;
+    let engine_passengers = m
+        .call(n::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS, &Args::new().guid(vehicle))
+        .map(|r| r.int());
+    let count = seat_check_upper(engine_passengers, || {
+        let model = model_of(m, vehicle).filter(|&mo| mo != 0);
+        let loaded = model.is_some_and(|mo| {
+            m.call(n::HAS_MODEL_LOADED, &Args::new().u64(mo))
+                .is_some_and(|r| r.bool())
+        });
+        let seats = model.filter(|_| loaded).and_then(|mo| {
+            m.call(n::GET_VEHICLE_MODEL_NUMBER_OF_SEATS, &Args::new().u64(mo))
+                .map(|r| r.int())
+        });
+        (loaded, seats)
+    })?;
     let mut occupants = Vec::new();
     for seat in -1..count {
         let ped = m.call(n::GET_PED_IN_VEHICLE_SEAT, &Args::new().guid(vehicle).int(seat))?.guid();

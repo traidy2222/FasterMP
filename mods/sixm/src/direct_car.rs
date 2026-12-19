@@ -361,6 +361,14 @@ pub(crate) fn for_slot(g: Guid, key: crate::puppets::VehicleKey) -> bool {
     answers(|a| a.book.leases.get(&g).is_some_and(|r| r.2 == key))
 }
 
+/// True if `g` was delivered by `direct_car` (in either free roam or story mode).
+/// Unlike [`receipt`], this does not require a story-mode `pin()` lease, so
+/// mid-session retro-conversion can identify pre-existing free-roam `direct_car`
+/// copies without ever touching `world::request_vehicle` fallback cars.
+pub(crate) fn was_created(g: Guid) -> bool {
+    answers(|a| a.book.proven(g).is_some() || a.book.leases.contains_key(&g))
+}
+
 pub(crate) fn pin(g: Guid, key: crate::puppets::VehicleKey, id: u32, model: u64) -> bool {
     answers(|a| {
         let Some((seq,expected)) = a.book.proven(g) else { return false };
@@ -805,6 +813,21 @@ mod tests {
         answers(|st| {
             assert!(!st.asked.contains_key(&10));
             assert!(!st.asked.contains_key(&11));
+        });
+    }
+
+    #[test]
+    fn was_created_matches_free_roam_direct_car_without_story_lease() {
+        let g_free = Guid { low: 0xDEAD_0001, high: 0xBEEF_0001 };
+        let g_fallback = Guid { low: 0xDEAD_0002, high: 0xBEEF_0002 };
+        answers(|a| {
+            a.book.delivered((99_001, 0xABCD), Some(g_free));
+        });
+        assert!(receipt(g_free).is_none());
+        assert!(was_created(g_free));
+        assert!(!was_created(g_fallback));
+        answers(|a| {
+            a.book.cars.retain(|r| r.0 != g_free);
         });
     }
 

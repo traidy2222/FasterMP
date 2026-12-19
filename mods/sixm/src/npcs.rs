@@ -1043,7 +1043,13 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
                 // nobody was near: 100 such cars, and no other player's car
                 // could be made here any more.
                 if let Some(car) = made {
-                    world::release(m, car);
+                    if crate::copy_budget::is_converted(car) {
+                        // Never call world::release on a raw_pop=6 car that could
+                        // not be promoted back to 7; retire it cleanly instead.
+                        puppets::retire_car(m, car);
+                    } else {
+                        world::release(m, car);
+                    }
                 }
                 world::release(m, guid);
                 with(|s| {

@@ -2253,14 +2253,24 @@ pub fn take_npc(m: &Mod, id: u32) -> (Option<Guid>, Option<Guid>) {
     let Some(mut p) = puppets().by_object.remove(&id) else { return (None, None) };
     let (ped, car) = (p.ped.guid(), p.vehicle.guid());
     if let Slot::VerifyVehicle { guid, .. } = p.vehicle {
-        crate::copy_budget::forget_converted(guid);
+        let _ = crate::copy_budget::release_converted(
+            m,
+            guid,
+            "take_npc",
+            crate::copy_budget::ReleaseAction::PromoteForHandoff,
+        );
     }
     if let Some(g) = ped {
         crate::outfit::retire_look(g);
     }
     if let Some(g) = car {
         crate::far_cars::forget(m, g);
-        crate::copy_budget::forget_converted(g);
+        let _ = crate::copy_budget::release_converted(
+            m,
+            g,
+            "take_npc",
+            crate::copy_budget::ReleaseAction::PromoteForHandoff,
+        );
         p.lights.stop_horn_and_reset(m, g);
         crate::drive::release(m, g, false);
         crate::vehicle_lights::forget_vehicle(g);
@@ -2326,7 +2336,12 @@ fn remove_object(m: &Mod, p: &mut Puppet) {
                 p.lights.stop_horn_and_reset(m, g);
                 retire_car(m, g);
             } else {
-                crate::copy_budget::forget_converted(g);
+                let _ = crate::copy_budget::release_converted(
+                    m,
+                    g,
+                    "remove_foreign",
+                    crate::copy_budget::ReleaseAction::ForeignHandle,
+                );
             }
         }
         _ => {}
@@ -2521,13 +2536,28 @@ fn car_event(m: &Mod, car: Guid, phase: &str) {
 pub(crate) fn retire_car(m: &Mod, car: Guid) {
     if !crate::story::free(m) && !story_car(m,car) { return; }
     crate::far_cars::forget(m, car);
-    crate::copy_budget::forget_converted(car);
+    // Keep `car` in `copy_budget::converted` until `bury()` confirms deletion
+    // or definite `Some(false)` so queued cars are never lost from tracking.
     crate::drive::release(m, car, false);
     crate::vehicle_lights::forget_vehicle(car);
     if retired(car) { return; }
     if !world::exists(m, car) {
-        crate::direct_car::disposition(car,"retirement_missing",true);
-        return;
+        if crate::world::existence(m, car) == Some(false) {
+            let _ = crate::copy_budget::release_converted(
+                m,
+                car,
+                "retire_missing",
+                crate::copy_budget::ReleaseAction::AlreadyGone,
+            );
+            crate::direct_car::disposition(car,"retirement_missing",true);
+            return;
+        }
+        // Unreadable existence on a converted car: still queue it so `bury()`
+        // retries deletion instead of silently leaking a raw_pop=6 handle.
+        if !crate::copy_budget::is_converted(car) {
+            crate::direct_car::disposition(car,"retirement_missing",true);
+            return;
+        }
     }
     let hidden = if car_is_clear(m, car) {
         hide_car(m, car);
@@ -2648,7 +2678,21 @@ fn bury(m: &Mod, unloading: bool) {
         // Most entries are just waiting for their grace. Do not poll every handle each frame.
         if action != Disposal::Wait && !world::exists(m, g) {
             if !car && world::existence(m, g) == Some(false) { forget_block(g); }
-            if car { crate::direct_car::disposition(g,"retirement_lost_or_unreadable",true); }
+            if car {
+                if world::existence(m, g) == Some(false) {
+                    let _ = crate::copy_budget::release_converted(
+                        m,
+                        g,
+                        "retire_gone",
+                        crate::copy_budget::ReleaseAction::AlreadyGone,
+                    );
+                } else if crate::copy_budget::is_converted(g) && !unloading {
+                    // Unreadable existence on a converted car: keep in queue so it retries.
+                    wait.push((g, hidden, car, proof));
+                    continue;
+                }
+                crate::direct_car::disposition(g,"retirement_lost_or_unreadable",true);
+            }
             continue;
         }
         match action {
@@ -2657,7 +2701,16 @@ fn bury(m: &Mod, unloading: bool) {
                     deleted += 1;
                     if gone {
                         if !car { forget_block(g); }
-                        if car { car_event(m,g,"deleted"); crate::direct_car::disposition(g,"taken_away evidence=delete_ack",true); }
+                        if car {
+                            let _ = crate::copy_budget::release_converted(
+                                m,
+                                g,
+                                "delete_ack",
+                                crate::copy_budget::ReleaseAction::AlreadyDeleted,
+                            );
+                            car_event(m,g,"deleted");
+                            crate::direct_car::disposition(g,"taken_away evidence=delete_ack",true);
+                        }
                         continue;
                     }
                 }
@@ -2672,6 +2725,14 @@ fn bury(m: &Mod, unloading: bool) {
                 retired_hidden(m, g, false);
                 if unloading && clear == Some(true) {
                     if !car { world::block_events(m, g, false); }
+                    if car {
+                        let _ = crate::copy_budget::release_converted(
+                            m,
+                            g,
+                            "unload_restore",
+                            crate::copy_budget::ReleaseAction::PromoteForHandoff,
+                        );
+                    }
                     crate::leftovers::note(m, g, car);
                     world::release(m, g);
                 }
@@ -4324,14 +4385,24 @@ fn drive_slot_with_player(m:&Mod,slot:&mut Slot,key:Option<VehicleKey>,model:u64
     if story_vehicle {
         if let Slot::Have { guid, .. } | Slot::VerifyVehicle { guid, .. } = *slot
             && (!key.is_some_and(|k| crate::direct_car::for_slot(guid,k)) || !story_car(m,guid)) {
-                crate::copy_budget::forget_converted(guid);
+                let _ = crate::copy_budget::release_converted(
+                    m,
+                    guid,
+                    "story_not_ours",
+                    crate::copy_budget::ReleaseAction::PromoteOrRetire,
+                );
                 *slot = Slot::None;
                 return;
             }
         if !crate::story::active(m) {
             if let Some(g) = slot.guid() {
                 crate::direct_car::disposition(g,"unknown_mode",true);
-                crate::copy_budget::forget_converted(g);
+                let _ = crate::copy_budget::release_converted(
+                    m,
+                    g,
+                    "unknown_mode",
+                    crate::copy_budget::ReleaseAction::PromoteOrRetire,
+                );
             }
             *slot = Slot::None;
             return;
@@ -4346,14 +4417,24 @@ fn drive_slot_with_player(m:&Mod,slot:&mut Slot,key:Option<VehicleKey>,model:u64
             if Instant::now()<next{set_out(outcome.as_deref_mut(),DriveOutcome::Unreadable(guid));return}
             *slot=match world::existence(m,guid) {
                 Some(false)=>{
-                    crate::copy_budget::forget_converted(guid);
+                    let _ = crate::copy_budget::release_converted(
+                        m,
+                        guid,
+                        "vanished",
+                        crate::copy_budget::ReleaseAction::AlreadyGone,
+                    );
                     set_out(outcome.as_deref_mut(),DriveOutcome::ConfirmedGone(guid));
                     Slot::None
                 }
                 Some(true) => match world::model_of(m,guid){
                     Some(current) if current==had=>Slot::Have{guid,model:had},
                     Some(_)=>{
-                        crate::copy_budget::forget_converted(guid);
+                        let _ = crate::copy_budget::release_converted(
+                            m,
+                            guid,
+                            "foreign_handle",
+                            crate::copy_budget::ReleaseAction::ForeignHandle,
+                        );
                         Slot::None // foreign handle; do not retire it
                     }
                     None=>{
@@ -4379,7 +4460,12 @@ fn drive_slot_with_player(m:&Mod,slot:&mut Slot,key:Option<VehicleKey>,model:u64
             let ex = world::existence(m, guid);
             if story_vehicle && !matches!(ex, Some(true)) {
                 crate::direct_car::disposition(guid,"existence_lost",true);
-                crate::copy_budget::forget_converted(guid);
+                let act = if ex == Some(false) {
+                    crate::copy_budget::ReleaseAction::AlreadyGone
+                } else {
+                    crate::copy_budget::ReleaseAction::PromoteOrRetire
+                };
+                let _ = crate::copy_budget::release_converted(m, guid, "story_existence_lost", act);
                 *slot=Slot::None;
                 return;
             }
@@ -4387,12 +4473,24 @@ fn drive_slot_with_player(m:&Mod,slot:&mut Slot,key:Option<VehicleKey>,model:u64
                 VehicleSlotAction::Keep => {}
                 VehicleSlotAction::ModelSwap => {
                     if world::model_of(m,guid)==Some(had){retire_car(m,guid);}
-                    else {crate::copy_budget::forget_converted(guid);}
+                    else {
+                        let _ = crate::copy_budget::release_converted(
+                            m,
+                            guid,
+                            "model_swap_foreign",
+                            crate::copy_budget::ReleaseAction::ForeignHandle,
+                        );
+                    }
                     *slot=Slot::None;
                     set_out(outcome.as_deref_mut(),DriveOutcome::ModelChanged(guid));
                 }
                 VehicleSlotAction::Gone => {
-                    crate::copy_budget::forget_converted(guid);
+                    let _ = crate::copy_budget::release_converted(
+                        m,
+                        guid,
+                        "vanished",
+                        crate::copy_budget::ReleaseAction::AlreadyGone,
+                    );
                     *slot=Slot::None;
                     set_out(outcome.as_deref_mut(),DriveOutcome::ConfirmedGone(guid));
                 }
@@ -5352,7 +5450,12 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
                     .and_then(|mp| game::coords(m, mp))
                     .zip(p.vehicle_vanish.last_pos)
                     .map(|(a, b)| a.distance(b));
-                crate::copy_budget::forget_converted(old);
+                let _ = crate::copy_budget::release_converted(
+                    m,
+                    old,
+                    "vanished",
+                    crate::copy_budget::ReleaseAction::AlreadyGone,
+                );
                 crate::far_cars::forget(m, old);
                 crate::vehicle_lights::forget_vehicle(old);
                 p.lights.stop_horn_and_reset(m, old);
@@ -5384,7 +5487,12 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
                 .and_then(|mp| game::coords(m, mp))
                 .zip(p.vehicle_vanish.last_pos)
                 .map(|(a, b)| a.distance(b));
-            crate::copy_budget::forget_converted(old);
+            let _ = crate::copy_budget::release_converted(
+                m,
+                old,
+                "vanished",
+                crate::copy_budget::ReleaseAction::AlreadyGone,
+            );
             crate::far_cars::forget(m, old);
             crate::vehicle_lights::forget_vehicle(old);
             p.lights.stop_horn_and_reset(m, old);

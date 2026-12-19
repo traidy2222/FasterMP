@@ -1804,6 +1804,12 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
     } else {
         0
     };
+    let mut retro_stats = crate::copy_budget::RetroTickStats::default();
+    let retro_gate = if crate::copy_budget::active() {
+        crate::copy_budget::retro_gate_ok()
+    } else {
+        Ok(())
+    };
     for (_, _, _, id, net, outer_parked_new, traffic_remote, outer_traffic_flag) in queue {
         let _lap = Lap { at: Instant::now(), id: *id, laps: &laps };
         if outer_parked_new {
@@ -1986,7 +1992,12 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
                 }
                 crate::vehicle_lights::forget_vehicle(g);
                 crate::far_cars::forget(m, g);
-                crate::copy_budget::forget_converted(g);
+                let _ = crate::copy_budget::release_converted(
+                    m,
+                    g,
+                    "vanished",
+                    crate::copy_budget::ReleaseAction::AlreadyGone,
+                );
                 l.slot = Slot::None;
                 l.copied = Default::default();
                 l.looks_receiver = Default::default();
@@ -2084,7 +2095,12 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
             let dist = here.zip(l.vanish.last_pos).map(|(a, b)| a.distance(b));
             crate::vehicle_lights::forget_vehicle(old_g);
             crate::far_cars::forget(m, old_g);
-            crate::copy_budget::forget_converted(old_g);
+            let _ = crate::copy_budget::release_converted(
+                m,
+                old_g,
+                "vanished",
+                crate::copy_budget::ReleaseAction::AlreadyGone,
+            );
             l.copied = Default::default();
             l.looks_receiver = Default::default();
             l.paint_playback = Default::default();
@@ -2319,45 +2335,80 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
             let driving = player.is_some_and(|p| crate::low_fps::span("car_vehicle", || world::vehicle_of(m, p)) == Some(veh) && crate::low_fps::span("car_seat", || world::seat_of(m, p, veh)) == Some(-1))
                 && !crate::ride::is_remotely_driven(m, view, veh, Some(*id));
             // Gradually convert pre-existing eligible type-7 background copies
-            // when `copybudget on` is enabled mid-session (3 per tick, same
-            // ownership/kind/police/occupant guards as at creation).
-            if retro_budget > 0
-                && crate::copy_budget::active()
+            // (both parked and moving) when `copybudget on` is enabled mid-session
+            // (3 per tick; same direct_car, ownership, police, occupant, floor, and
+            // breaker guards as at creation).
+            if crate::copy_budget::active()
                 && !l.retro_tried
                 && remote_bg
-                && crate::direct_car::available()
-                && crate::direct_car::receipt(veh).is_some()
+                && !crate::copy_budget::is_converted(veh)
                 && l.asked_take.is_none()
             {
-                let entering_state = if driving {
-                    Some(Some(veh))
-                } else if let Some(p) = player {
-                    if world::vehicle_of(m, p) == Some(veh) {
-                        Some(Some(veh))
-                    } else {
-                        crate::traffic_vehicles::player_entering_vehicle(m, p)
-                    }
+                if !crate::direct_car::available() || !crate::direct_car::was_created(veh) {
+                    l.retro_tried = true;
+                    retro_stats.note_skip(crate::copy_budget::RetroSkip::NotDirectCar);
+                } else if crate::vehicle_looks::is_police_model(net.model) {
+                    l.retro_tried = true;
+                    retro_stats.note_skip(crate::copy_budget::RetroSkip::Police);
+                } else if let Err(skip) = retro_gate {
+                    // Transient floor or breaker hold: leave retro_tried false so it retries.
+                    retro_stats.left += 1;
+                    retro_stats.note_skip(skip);
+                } else if remote_occupant_alive(view, *id) {
+                    retro_stats.left += 1;
+                    retro_stats.note_skip(crate::copy_budget::RetroSkip::RemoteOccupied);
+                } else if retro_budget == 0 {
+                    retro_stats.left += 1;
                 } else {
-                    Some(None)
-                };
-                if let Some(entering) = entering_state {
-                    let local_in_or_entering = driving || entering == Some(veh);
-                    if local_in_or_entering {
-                        // Never auto-convert a car the local player is in or entering,
-                        // even if they later leave it.
-                        l.retro_tried = true;
-                    } else if crate::copy_budget::should_retro_convert(
-                        true,
-                        crate::copy_budget::is_converted(veh),
-                        l.retro_tried,
-                        remote_bg,
-                        crate::vehicle_looks::is_police_model(net.model),
-                        remote_occupant_alive(view, *id),
-                        local_in_or_entering,
-                    ) {
-                        retro_budget -= 1;
-                        l.retro_tried = true;
-                        let _ = crate::copy_budget::convert_existing_to_pop6(m, veh);
+                    let entering_state = if driving {
+                        Some(Some(veh))
+                    } else if let Some(p) = player {
+                        if world::vehicle_of(m, p) == Some(veh) {
+                            Some(Some(veh))
+                        } else {
+                            crate::traffic_vehicles::player_entering_vehicle(m, p)
+                        }
+                    } else {
+                        Some(None)
+                    };
+                    match entering_state {
+                        None => {
+                            retro_stats.left += 1;
+                            retro_stats.note_skip(crate::copy_budget::RetroSkip::Unreadable);
+                        }
+                        Some(entering) => {
+                            let local_in_or_entering = driving || entering == Some(veh);
+                            if local_in_or_entering {
+                                // Never auto-convert a car the local player is in or entering,
+                                // even if they later leave it.
+                                l.retro_tried = true;
+                                retro_stats.note_skip(crate::copy_budget::RetroSkip::LocalInOrEntering);
+                            } else if crate::copy_budget::should_retro_convert(
+                                true,
+                                false,
+                                l.retro_tried,
+                                remote_bg,
+                                false,
+                                false,
+                                false,
+                            ) {
+                                retro_budget -= 1;
+                                match crate::copy_budget::convert_existing_to_pop6(m, veh) {
+                                    Ok(()) => {
+                                        l.retro_tried = true;
+                                        retro_stats.done += 1;
+                                    }
+                                    Err(skip @ (crate::copy_budget::RetroSkip::Floor | crate::copy_budget::RetroSkip::Breaker)) => {
+                                        retro_stats.left += 1;
+                                        retro_stats.note_skip(skip);
+                                    }
+                                    Err(skip) => {
+                                        l.retro_tried = true;
+                                        retro_stats.note_skip(skip);
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -2423,6 +2474,9 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
             crate::background_room::note_pass(waiting, crate::background_room::script_cars_now(), in_flight);
         }
         crate::background_room::maybe_log(m, Instant::now());
+        if crate::copy_budget::active() {
+            crate::copy_budget::record_retro_tick(m, &retro_stats, Instant::now());
+        }
     }
     phases[2] = began.elapsed();
     if phases[2] >= SLOW_TICK {
