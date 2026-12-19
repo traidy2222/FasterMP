@@ -3721,11 +3721,14 @@ impl Runtime {
                     && !id.is_some_and(|id| crate::voice::mutes().contains(&id)))
             })?;
         }
-        // The player list's microphone buttons. Who this player muted is theirs
-        // to say: no other resource can read or change it.
+        // The player list's microphone buttons, and `voice` so it can tell the
+        // server who muted whom. Only `roster` can change mutes.
+        #[cfg(windows)]
+        if name == ROSTER_RESOURCE || name == larp_net::server::VOICE_RESOURCE {
+            vm.function("voice", "mutes", |_, ()| Ok(voice_running().then(crate::voice::mutes)))?;
+        }
         #[cfg(windows)]
         if name == ROSTER_RESOURCE {
-            vm.function("voice", "mutes", |_, ()| Ok(voice_running().then(crate::voice::mutes)))?;
             let shared = self.shared.clone();
             vm.function("voice", "mute", move |_, (id, mute): (u32, bool)| {
                 let here = shared.borrow().view.as_ref().is_some_and(|v| v.players.contains_key(&id));

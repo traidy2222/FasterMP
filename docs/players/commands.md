@@ -82,6 +82,7 @@ scripts; running client scripts get the next chance, then the server.
 | `/rebinds` | none | Open the controls page. |
 | `/voice` | none | Open voice settings. |
 | `/voicerange` | `whisper`, `normal` or `shout` | Change speaking range. |
+| `/voicemutes` | `id?` | List active local voice mutes, or mutes involving one player ID. |
 | `/bug` | `description` | Save a report on the server (first 300 bytes, one per 20 seconds; admins don't wait); see [privacy](privacy.md). |
 | `/bugs` | none | **Admin:** print up to ten latest reports in the server console, not in chat. |
 

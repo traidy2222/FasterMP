@@ -19,8 +19,9 @@ FiveM script or a TeamSpeak plugin. No extra client install or voice port.
   restart the resource to configure them. Each new session starts in normal mode.
 
 Players mute someone with the microphone next to their name in the player list
-(needs the `roster` resource), or with `voice mute <id>` in F9. It is theirs
-alone: the one muted is not told, and it ends with the session.
+(needs the `roster` resource), or with `voice mute <id>` in F9. It stays local
+to their audio and ends with the session, while the `voice` resource tells the
+muted player and lets `/voicemutes [id]` show active mutes to staff.
 
 The server owns range, same-zone routing, rate limits, and switching the
 relay on and off. FasterMP's native backend owns capture, playback, and player
