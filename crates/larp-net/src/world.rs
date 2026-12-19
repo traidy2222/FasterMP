@@ -302,7 +302,7 @@ mod tests {
                     | STREAM_SOUNDS
                     | GESTURES
                     | GESTURE_READY
-                    | WANTED | VOICE_EFFECTS | BIG_BUNDLES | KEYED_MODELS
+                    | WANTED | VOICE_EFFECTS | BIG_BUNDLES | KEYED_MODELS | CARRIED_WEAPONS
             )
         );
         assert_eq!(negotiate(ENABLED & !GRAPPLE, offer()), offer_without(GRAPPLE));
@@ -385,7 +385,7 @@ mod tests {
                     | STREAM_SOUNDS
                     | GESTURES
                     | GESTURE_READY
-                    | WANTED | VOICE_EFFECTS | BIG_BUNDLES | KEYED_MODELS
+                    | WANTED | VOICE_EFFECTS | BIG_BUNDLES | KEYED_MODELS | CARRIED_WEAPONS
             )
         );
     }

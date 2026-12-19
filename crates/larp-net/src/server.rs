@@ -5885,6 +5885,7 @@ fn a_server_without_wanted_levels_leaves_shared_wanted_out() {
                 | crate::world::VOICE_EFFECTS
                 | crate::world::BIG_BUNDLES
                 | crate::world::KEYED_MODELS
+                | crate::world::CARRIED_WEAPONS
         )
     );
     assert_eq!(welcome_bits(Some(SHARED_WANTED), true, true), Some(SHARED_WANTED));

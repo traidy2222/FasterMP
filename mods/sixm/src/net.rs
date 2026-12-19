@@ -1242,14 +1242,16 @@ fn shared_objects_are_counted_not_logged_one_by_one() {
 const CARRIED_EVERY: Duration = Duration::from_secs(1);
 
 /// Sends the weapons we carry, stowed or in hand, when they change or we are
-/// on a new connection, read once a [`CARRIED_EVERY`].
+/// on a new connection (each connection counts in [`CONNECTION`], so one that
+/// keeps our player id still hears the list), read once a [`CARRIED_EVERY`].
 fn send_carried(m: &Mod, c: &Client) {
     if world::carried_off() { return; }
-    static LAST: Mutex<(Option<Instant>, Option<(u32, Vec<u32>)>)> = Mutex::new((None, None));
+    static LAST: Mutex<(Option<Instant>, Option<(u64, Vec<u32>)>)> = Mutex::new((None, None));
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     if last.0.is_some_and(|at| at.elapsed() < CARRIED_EVERY) { return; }
     last.0 = Some(Instant::now());
-    let Some(id) = c.with_view(|v| v.id) else { return };
+    if c.with_view(|v| v.id).is_none() { return; }
+    let id = u64::from(CONNECTION.load(Ordering::Relaxed));
     let Some(me) = game::player_ped(m) else { return };
     let Some(weapons) = world::carried(m, me) else { return };
     if !carried_due(last.1.as_ref(), id, &weapons) { return; }
@@ -1260,8 +1262,8 @@ fn send_carried(m: &Mod, c: &Client) {
     last.1 = Some((id, weapons));
 }
 
-/// Whether a carried list is to be sent: new, changed, or on a new connection (id).
-fn carried_due(last: Option<&(u32, Vec<u32>)>, id: u32, weapons: &[u32]) -> bool {
+/// Whether a carried list is to be sent: new, changed, or on a new connection.
+fn carried_due(last: Option<&(u64, Vec<u32>)>, id: u64, weapons: &[u32]) -> bool {
     last.is_none_or(|(was_id, was)| *was_id != id || was.as_slice() != weapons)
 }
 
@@ -1271,7 +1273,7 @@ fn carried_weapons_are_sent_once_per_change_and_connection() {
     let sent = (1, vec![5, 9]);
     assert!(!carried_due(Some(&sent), 1, &[5, 9]));
     assert!(carried_due(Some(&sent), 1, &[5]));
-    assert!(carried_due(Some(&sent), 2, &[5, 9]), "a new connection is told again");
+    assert!(carried_due(Some(&sent), 2, &[5, 9]), "a new connection is told again, the same list too");
 }
 
 pub fn tick(m: &Mod) {
