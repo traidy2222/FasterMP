@@ -2035,6 +2035,7 @@ impl Host {
                 with_weapon(&mut j, h.weapon(p.id));
                 with_motion(&mut j, h.motion(p.id));
                 with_ping(&mut j, h.ping(p.id));
+                with_online(&mut j, h.online(p.id));
                 j
             }).collect();
             sixm_script::to_lua(lua, &Json::Array(list))
@@ -2073,6 +2074,7 @@ impl Host {
                 with_weapon(&mut j, h.weapon(id));
                 with_motion(&mut j, h.motion(id));
                 with_ping(&mut j, h.ping(id));
+                with_online(&mut j, h.online(id));
                 sixm_script::to_lua(lua, &j)
             }
             None => Ok(Value::Nil),
@@ -2509,6 +2511,14 @@ fn player_json(p: &PlayerInfo, pos: Option<[f32; 3]>, zone: Option<u32>, fluxer:
 fn with_ping(player: &mut Json, ping: Option<u32>) {
     if let Some(p) = ping {
         player["ping"] = Json::from(p);
+    }
+}
+
+/// `online`: whole seconds since the player was let in. Only `player` and
+/// `players` carry it.
+fn with_online(player: &mut Json, online: Option<std::time::Duration>) {
+    if let Some(d) = online {
+        player["online"] = Json::from(d.as_secs());
     }
 }
 

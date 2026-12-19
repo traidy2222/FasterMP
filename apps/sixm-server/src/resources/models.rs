@@ -136,10 +136,10 @@ fn winding_warning(model: &str, part: u16, lod: u8, corners: &[[f32; 6]], faces:
     ))
 }
 
-/// The winding check needs position/normal only; pictured corners also have UVs.
+/// [`winding_warning`] for a named model's part, whose corners may carry a
+/// picture's U and V after place and normal: the winding needs the place.
 fn named_winding_warning(model: &str, index: u16, part: &NamedPart) -> Option<String> {
-    let corners: Vec<[f32; 6]> = part.corners.iter()
-        .map(|c| c.get(..6)?.try_into().ok()).collect::<Option<_>>()?;
+    let corners: Vec<[f32; 6]> = part.corners.iter().map(|c| c.get(..6)?.try_into().ok()).collect::<Option<_>>()?;
     winding_warning(model, index, part.lod, &corners, &part.faces)
 }
 
@@ -471,16 +471,19 @@ mod tests {
         assert_eq!(closed_signed_volume(&corners, &faces), Some(-1.0));
         assert!(warn(&faces).is_none(), "clockwise");
         for f in &mut faces { f.swap(1,2); }
+
+        // A pictured named part: U and V after each corner's place and
+        // normal still give the warning.
         let pictured = NamedPart {
             lod: 1,
             picture: Some("models/cube.png".into()),
             corners: corners.iter().map(|c| [c.as_slice(), &[0.5, 0.5]].concat()).collect(),
-            faces,
+            faces: faces.clone(),
         };
-        assert!(named_winding_warning("models/cube.model.json", 3, &pictured).is_some());
-        let mut pictured = pictured;
-        for f in &mut pictured.faces { f.swap(1,2); }
-        assert!(named_winding_warning("models/cube.model.json", 3, &pictured).is_none());
+        assert!(named_winding_warning("models/cube.model.json", 3, &pictured).unwrap().contains("part 3 LOD 1: faces wind the wrong way"));
+        for f in &mut faces { f.swap(1,2); }
+        let pictured = NamedPart { faces: faces.clone(), ..pictured };
+        assert!(named_winding_warning("models/cube.model.json", 3, &pictured).is_none(), "clockwise");
     }
 
     use super::*;

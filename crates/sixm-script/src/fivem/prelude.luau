@@ -1228,6 +1228,11 @@ if SIDE_SERVER then
         local p = who(id)
         return if p and p.ping then p.ping else 0
     end
+    -- Whole seconds since they came in, as FiveM gives it.
+    function GetPlayerTimeOnline(id)
+        local p = who(id)
+        return if p and p.online then p.online else 0
+    end
     function DropPlayer(id, why) return sixm_kick(tonumber(id) or 0, why) end
     function IsPlayerAceAllowed(id) return sixm_admin(tonumber(id) or -1) end
     function IsPrincipalAceAllowed() return false end
@@ -1980,10 +1985,19 @@ if game.GetModelDimensions then
         return vector3(a, b, c), vector3(x, y, z)
     end
 end
+if game.StartShapeTestRay and not game.StartShapeTestLosProbe then
+    function StartShapeTestLosProbe(x1, y1, z1, x2, y2, z2, radius, mask, e)
+        return game.StartShapeTestRay(x1, y1, z1, x2, y2, z2, radius, mask, e)
+    end
+end
 if game.GetShapeTestResult then
     function GetShapeTestResult(ray)
         local state, hit, x, y, z, a, b, c, entity = game.GetShapeTestResult(ray)
         return state, hit, vector3(x, y, z), vector3(a, b, c), entity
+    end
+    function GetShapeTestResultIncludingMaterial(ray)
+        local state, hit, pos, up, entity = GetShapeTestResult(ray)
+        return state, hit, pos, up, 0, entity
     end
 end
 local POOLS = { CVehicle = "_vehicles", CPed = "_peds", CObject = "_objects" }

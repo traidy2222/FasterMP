@@ -115,9 +115,16 @@ fn vm_with(name: &str, server: bool, info: &Info, calls: Option<&crate::Calls>, 
     (vm, said)
 }
 
+/// The frames [`run_for`] runs at the least.
+const FEWEST_FRAMES: u32 = 3;
+
+/// Frames for `ms` of wall time, and never fewer than [`FEWEST_FRAMES`]: a
+/// busy machine can let a few milliseconds pass in one frame, and a test
+/// that waits for "the next frame" must see it.
 fn run_for(vm: &Vm, ms: u64) -> Vec<String> {
-    let (start, mut errors) = (Instant::now(), Vec::new());
-    while start.elapsed() < Duration::from_millis(ms) {
+    let (start, mut errors, mut frames) = (Instant::now(), Vec::new(), 0);
+    while frames < FEWEST_FRAMES || start.elapsed() < Duration::from_millis(ms) {
+        frames += 1;
         errors.extend(vm.fire("tick", &[]));
         errors.extend(vm.tick());
         std::thread::sleep(Duration::from_millis(1));
@@ -2054,6 +2061,38 @@ fn cloud_posix_utc_and_local_time_return_valid_components() {
         )
         .unwrap(),
         json!([true, true, true, true])
+    );
+}
+
+#[test]
+fn shape_test_los_probe_and_material_aliases() {
+    let (vm, _) = vm_with("radar", false, &Info::default(), None, |vm, _| {
+        vm.load(
+            "mocks",
+            r#"
+            __fivem.game = {
+                StartShapeTestRay = function(x1, y1, z1, x2, y2, z2, radius, mask, e)
+                    return if radius == 0.25 and mask == 2 and e == 7 then 42 else 0
+                end,
+                GetShapeTestResult = function(ray)
+                    if ray == 42 then return 2, 1, 10, 20, 30, 0, 0, 1, 99 end
+                    return 0, 0, 0, 0, 0, 0, 0, 1, 0
+                end,
+            }
+            "#,
+        )
+        .unwrap();
+    });
+    assert_eq!(
+        vm.eval(
+            r#"
+            local ray = StartShapeTestLosProbe(0, 0, 0, 10, 20, 30, 0.25, 2, 7)
+            local state, hit, pos, up, mat, ent = GetShapeTestResultIncludingMaterial(ray)
+            return { ray, state, hit, pos.x, pos.y, pos.z, up.z, mat, ent }
+            "#
+        )
+        .unwrap(),
+        json!([42, 2, 1, 10, 20, 30, 1, 0, 99])
     );
 }
 
