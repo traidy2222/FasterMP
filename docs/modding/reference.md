@@ -847,30 +847,18 @@ FiveM's `spawnmanager` resource needs game calls FasterMP doesn't have, so in th
 
 Only with the [client game bindings](../../mods/sixm/src/fivem.rs). Use returned local handles, not server object IDs, except where a row below turns one into the other. `e` is an entity, `p` a ped, `v` a vehicle, `m` a model token. No more than 4096 entity handles at once. Missing handles generally yield zero, false or zero vectors. Check existence before interpreting a result.
 
+#### Entities
+
 | Function | Arguments | Result and limits | Example |
 |---|---|---|---|
-| `PlayerPedId` | none | Own ped handle or 0. | `PlayerPedId()` |
-| `GetPlayerPed` | `id` | Ped handle or 0; negative ID means self. | `GetPlayerPed(id)` |
-| `IsPedAPlayer` | `p` | Boolean, recognised player ped. | `IsPedAPlayer(p)` |
-| `NetworkGetPlayerIndexFromPed` | `p` | Player ID or −1. | `NetworkGetPlayerIndexFromPed(p)` |
 | `NetworkGetNetworkIdFromEntity` | `v` | The shared car's object ID, the one the server and `player(id).car` use, or 0. Only a car this game has bound to one shared car gives an ID. A street or private car, a ped, an object, a missing handle and a car of the same model standing nearby give 0. Read only; cheap enough to call every frame. | `local id = NetworkGetNetworkIdFromEntity(v)` |
-| `VehToNet` | `v` | Same as `NetworkGetNetworkIdFromEntity`. | `TriggerServerEvent("lock", VehToNet(v))` |
 | `NetworkGetEntityFromNetworkId` | `id` | The local handle of the car this game has bound to shared car `id`, or 0 (an unknown ID, a car not bound here yet, a handle that is gone). Read only; cheap enough to call every frame. | `local v = NetworkGetEntityFromNetworkId(id)` |
-| `NetToVeh` | `id` | Same as `NetworkGetEntityFromNetworkId`. | `local v = NetToVeh(id)` |
 | `DoesEntityExist` | `e` | Boolean local handle valid. | `DoesEntityExist(e)` |
-| `IsEntityAVehicle` | `e` | Boolean test for named entity type. | `IsEntityAVehicle(e)` |
-| `IsEntityAPed` | `e` | Boolean test for named entity type. | `IsEntityAPed(e)` |
 | `IsEntityAnObject` | `e` | Boolean test for named entity type. | `IsEntityAnObject(e)` |
 | `GetEntityType` | `e` | Type number: 0 missing, 1 ped, 2 vehicle, 3 other. | `GetEntityType(e)` |
 | `GetEntityCoords` | `e, ignored?` | World position vector3. | `GetEntityCoords(e,false)` |
 | `GetEntityHeading` | `e` | Heading degrees in [0,360). | `GetEntityHeading(e)` |
 | `GetEntityRotation` | `e, ignored?` | Degree vector3, fixed rotation order 2. | `GetEntityRotation(e,2)` |
-| `GetGameplayCamCoord` | none | World position vector3 of the gameplay camera, or `0,0,0` before the game answers. | `GetGameplayCamCoord()` |
-| `GetGameplayCamRot` | `ignored?` | Degree vector3 (pitch, roll, yaw) of the gameplay camera, fixed rotation order 2. | `GetGameplayCamRot(2)` |
-| `GetGameplayCamFov` | none | Field of view in degrees of the gameplay camera. | `GetGameplayCamFov()` |
-| `GetFinalRenderedCamCoord` | none | World position vector3 of the camera the player sees through (the gameplay camera, or a scripted one). | `GetFinalRenderedCamCoord()` |
-| `GetFinalRenderedCamRot` | `ignored?` | Degree vector3 (pitch, roll, yaw) of the rendered camera, fixed rotation order 2. | `GetFinalRenderedCamRot(2)` |
-| `GetFinalRenderedCamFov` | none | Field of view in degrees of the rendered camera. | `GetFinalRenderedCamFov()` |
 | `GetEntityPitch` | `e` | Rotation x in degrees. | `GetEntityPitch(e)` |
 | `GetEntityRoll` | `e` | Rotation y in degrees. | `GetEntityRoll(e)` |
 | `GetEntitySpeed` | `e` | Scalar game speed. | `GetEntitySpeed(e)` |
@@ -878,17 +866,45 @@ Only with the [client game bindings](../../mods/sixm/src/fivem.rs). Use returned
 | `GetEntityForwardVector` | `e` | Forward vector3. | `GetEntityForwardVector(e)` |
 | `GetEntityHealth` | `e` | Integer health. | `GetEntityHealth(e)` |
 | `GetEntityMaxHealth` | `e` | Integer maximum health the game gives the entity; 0 for no entity. | `GetEntityHealth(e) / GetEntityMaxHealth(e)` |
-| `GetPedMaxHealth` | `ped` | Integer maximum health of a ped; 0 when it is not a ped. | `GetPedMaxHealth(PlayerPedId())` |
 | `IsEntityDead` | `e, ignored?` | Boolean dead flag. | `IsEntityDead(e,false)` |
-| `IsPedDeadOrDying` | `ped, ignored?` | Client. Boolean: the game's dead-or-dying for a ped (false for anything else or a handle that is gone); where the mod does not give it, `IsEntityDead`. | `IsPedDeadOrDying(PlayerPedId(), true)` |
-| `IsPedRagdoll` | `ped` | Boolean: the ped is ragdolled (knocked over, falling). | `IsPedRagdoll(PlayerPedId())` |
-| `IsPedMale` | `ped` | Boolean: the game's male flag for a ped's model. | `IsPedMale(ped)` |
-| `IsPlayerDead` | `player` | Client, boolean dead flag for `PlayerId()`, false for others. | `IsPlayerDead(PlayerId())` |
-| `GetEntityModel` | `e` | Numeric low-53-bit token, not full model hash. | `GetEntityModel(e)` |
 | `GetOffsetFromEntityInWorldCoords` | `e, x, y, z` | World vector3 from local offset; each component finite and below 100000 in magnitude. | `GetOffsetFromEntityInWorldCoords(e,0,1,0)` |
 | `GetOffsetFromEntityGivenWorldCoords` | `e, x, y, z` | Local offset vector3 relative to `e` for a world position. | `GetOffsetFromEntityGivenWorldCoords(e,10,20,3)` |
 | `GetEntityMatrix` | `e` | Four vector3s: `forward`, `right`, `up`, `position`. | `GetEntityMatrix(e)` |
 | `HasEntityClearLosToEntity` | `a, b, flags?` | Boolean visibility, flags default 17. | `HasEntityClearLosToEntity(a,b,17)` |
+| `FreezeEntityPosition` | `ped, frozen` | Client. Your own character only: `ped.set({frozen})`, held until set again or the resource stops. Another entity is left, said once in the console. | `FreezeEntityPosition(PlayerPedId(), true)` |
+| `SetEntityInvincible` | `ped, on` | Client. Your own character only: `ped.set({invincible})`. | `SetEntityInvincible(PlayerPedId(), true)` |
+| `SetEntityHeading` | `ped, heading` | Client. Your own character, on foot: `ped.face(heading)`, degrees as on FiveM. | `SetEntityHeading(PlayerPedId(), 90.0)` |
+
+#### Players and peds
+
+| Function | Arguments | Result and limits | Example |
+|---|---|---|---|
+| `PlayerPedId` | none | Own ped handle or 0. | `PlayerPedId()` |
+| `GetPlayerPed` | `id` | Ped handle or 0; negative ID means self. | `GetPlayerPed(id)` |
+| `IsPedAPlayer` | `p` | Boolean, recognised player ped. | `IsPedAPlayer(p)` |
+| `NetworkGetPlayerIndexFromPed` | `p` | Player ID or −1. | `NetworkGetPlayerIndexFromPed(p)` |
+| `IsEntityAPed` | `e` | Boolean test for named entity type. | `IsEntityAPed(e)` |
+| `GetPedMaxHealth` | `ped` | Integer maximum health of a ped; 0 when it is not a ped. | `GetPedMaxHealth(PlayerPedId())` |
+| `IsPedDeadOrDying` | `ped, ignored?` | Client. Boolean: the game's dead-or-dying for a ped (false for anything else or a handle that is gone); where the mod does not give it, `IsEntityDead`. | `IsPedDeadOrDying(PlayerPedId(), true)` |
+| `IsPedRagdoll` | `ped` | Boolean: the ped is ragdolled (knocked over, falling). | `IsPedRagdoll(PlayerPedId())` |
+| `IsPedMale` | `ped` | Boolean: the game's male flag for a ped's model. | `IsPedMale(ped)` |
+| `IsPlayerDead` | `player` | Client, boolean dead flag for `PlayerId()`, false for others. | `IsPlayerDead(PlayerId())` |
+| `IsPedOnFoot` | `ped` | Client. Boolean: the ped exists and is in no vehicle. | `IsPedOnFoot(PlayerPedId())` |
+| `IsPlayerPlaying` | `player` | Client. Boolean: `GetPlayerPed(player)` gives a character and it isn't dead. | `IsPlayerPlaying(PlayerId())` |
+| `SetPlayerInvincible` | `player, on` | Client. Your own player (`PlayerId()` or -1) only: `ped.set({invincible})`. | `SetPlayerInvincible(PlayerId(), true)` |
+| `GetPlayerInvincible` | `player` | Client. True if your own player is marked invincible by this resource (or via host `GetPlayerInvincible`). | `GetPlayerInvincible(PlayerId())` |
+| `FindFirstPed` | none | Snapshot cursor and first handle or 0. Object pool empty. | `FindFirstPed()` |
+| `FindNextPed` | `h` | Boolean and next handle, false and 0 when exhausted. | `FindNextPed(h)` |
+| `EndFindPed` | `h` | Void. Discard cursor. | `EndFindPed(h)` |
+
+#### Vehicles
+
+| Function | Arguments | Result and limits | Example |
+|---|---|---|---|
+| `VehToNet` | `v` | Same as `NetworkGetNetworkIdFromEntity`. | `TriggerServerEvent("lock", VehToNet(v))` |
+| `NetToVeh` | `id` | Same as `NetworkGetEntityFromNetworkId`. | `local v = NetToVeh(id)` |
+| `IsEntityAVehicle` | `e` | Boolean test for named entity type. | `IsEntityAVehicle(e)` |
+| `GetEntityModel` | `e` | Numeric low-53-bit token, not full model hash. | `GetEntityModel(e)` |
 | `GetModelDimensions` | `m` | Two vector3 bounds. Use a token returned by this VM. | `GetModelDimensions(m)` |
 | `IsThisModelABoat` | `m` | Boolean model test. Unknown tokens return false. | `IsThisModelABoat(m)` |
 | `IsThisModelACar` | `m` | Boolean model test. Unknown tokens return false. | `IsThisModelACar(m)` |
@@ -901,12 +917,10 @@ Only with the [client game bindings](../../mods/sixm/src/fivem.rs). Use returned
 | `IsPedSittingInAnyVehicle` | `ped` | Client. Boolean: the game has the ped in a vehicle, as `GetVehiclePedIsIn` reads it (getting in doesn't count yet). | `IsPedSittingInAnyVehicle(PlayerPedId())` |
 | `IsPedSittingInVehicle` | `ped, vehicle` | Client. Boolean: the ped is in that vehicle. | `IsPedSittingInVehicle(PlayerPedId(), veh)` |
 | `IsPedInVehicle` | `ped, vehicle, atGetIn?` | Client. The same as `IsPedSittingInVehicle`; `atGetIn` is not read, so getting in doesn't count. | `IsPedInVehicle(ped, veh, false)` |
-| `IsPedOnFoot` | `ped` | Client. Boolean: the ped exists and is in no vehicle. | `IsPedOnFoot(PlayerPedId())` |
 | `IsPedInAnyHeli` | `ped` | Client. Boolean: the model of the vehicle the ped is in is a helicopter, as the game reads the model. False on foot. | `IsPedInAnyHeli(PlayerPedId())` |
 | `IsPedInAnyPlane` | `ped` | Client. The same for a plane. | `IsPedInAnyPlane(PlayerPedId())` |
 | `IsPedInAnyBoat` | `ped` | Client. The same for a boat; a jet ski counts. | `IsPedInAnyBoat(PlayerPedId())` |
 | `IsPedOnAnyBike` | `ped` | Client. Boolean: the ped's vehicle is of class 8 (motorcycles) or 13 (bicycles), as `GetVehicleClass` gives it. A model `GetVehicleClass` doesn't know is class 1, so not a bike. | `IsPedOnAnyBike(PlayerPedId())` |
-| `IsPlayerPlaying` | `player` | Client. Boolean: `GetPlayerPed(player)` gives a character and it isn't dead. | `IsPlayerPlaying(PlayerId())` |
 | `SetVehicleEngineOn` | `veh, on, instantly?, noAutoStart?` | Client. For the car you drive, `car.engine(on)`: off is held, so the driver can't start it again until `true` (or the resource stops). Another car is left as it is, said once in the console. | `SetVehicleEngineOn(veh, false, true, true)` |
 | `SetVehicleFixed` | `veh` | Client. For the car you drive, `car.repair()`, with its limits (standing still, your own car). Another car is left as it is, said once in the console. | `SetVehicleFixed(GetVehiclePedIsIn(PlayerPedId(), false))` |
 | `SetVehicleDeformationFixed` | `veh` | Client. The same as `SetVehicleFixed`: `car.repair()` fixes the body too. | `SetVehicleDeformationFixed(veh)` |
@@ -921,11 +935,6 @@ Only with the [client game bindings](../../mods/sixm/src/fivem.rs). Use returned
 | `SetVehicleSiren` | `veh, on` | Client. As `SetVehicleIndicatorLights`, for the emergency light pattern: on is pattern 1, off is 0. The sound stays the driver's own siren button, as with `car.lights`. | `SetVehicleSiren(veh, true)` |
 | `IsVehicleSirenOn` | `veh` | Client. True when `car.lights()` reads a siren pattern above 0 for the car you drive; false otherwise, and in any other seat (`car.lights()` reads the driver's car only). The pattern, not the sound. | `IsVehicleSirenOn(veh)` |
 | `GetVehicleLightsState` | `veh` | Client. Three values, `ok, lightsOn, highbeamsOn`, from `car.lights()` for the car you drive; `false, false, false` for another car or any other seat (`car.lights()` reads the driver's car only). | `local ok, on, high = GetVehicleLightsState(veh)` |
-| `FreezeEntityPosition` | `ped, frozen` | Client. Your own character only: `ped.set({frozen})`, held until set again or the resource stops. Another entity is left, said once in the console. | `FreezeEntityPosition(PlayerPedId(), true)` |
-| `SetEntityInvincible` | `ped, on` | Client. Your own character only: `ped.set({invincible})`. | `SetEntityInvincible(PlayerPedId(), true)` |
-| `SetPlayerInvincible` | `player, on` | Client. Your own player (`PlayerId()` or -1) only: `ped.set({invincible})`. | `SetPlayerInvincible(PlayerId(), true)` |
-| `GetPlayerInvincible` | `player` | Client. True if your own player is marked invincible by this resource (or via host `GetPlayerInvincible`). | `GetPlayerInvincible(PlayerId())` |
-| `SetEntityHeading` | `ped, heading` | Client. Your own character, on foot: `ped.face(heading)`, degrees as on FiveM. | `SetEntityHeading(PlayerPedId(), 90.0)` |
 | `GetVehiclePedIsUsing` | `p` | Vehicle in use or 0. | `GetVehiclePedIsUsing(p)` |
 | `GetVehiclePedIsEntering` | `p` | Vehicle being entered or 0. | `GetVehiclePedIsEntering(p)` |
 | `IsPedGettingIntoAVehicle` | `p` | Boolean entry in progress. | `IsPedGettingIntoAVehicle(p)` |
@@ -938,6 +947,14 @@ Only with the [client game bindings](../../mods/sixm/src/fivem.rs). Use returned
 | `GetVehicleFuelLevel` | `v` | Local resource value for a known car, starts at 100; returns 0 for an invalid handle. Not engine fuel. | `GetVehicleFuelLevel(v)` |
 | `SetVehicleFuelLevel` | `v, level` | Updates this resource's value, clamped to 0-100; no wire update or fuel consumption. | `SetVehicleFuelLevel(v, 42.5)` |
 | `IsVehiclePreviouslyOwnedByPlayer` | `v` | Fixed false. | `IsVehiclePreviouslyOwnedByPlayer(v)` |
+| `FindFirstVehicle` | none | Snapshot cursor and first handle or 0. Object pool empty. | `FindFirstVehicle()` |
+| `FindNextVehicle` | `h` | Boolean and next handle, false and 0 when exhausted. | `FindNextVehicle(h)` |
+| `EndFindVehicle` | `h` | Void. Discard cursor. | `EndFindVehicle(h)` |
+
+#### Blips
+
+| Function | Arguments | Result and limits | Example |
+|---|---|---|---|
 | `AddBlipForCoord` | `x, y, z` | Point marker; returns a resource-local handle or 0. | `AddBlipForCoord(1, 2, 3)` |
 | `AddBlipForRadius` | `x, y, z, radius` | Unsupported filled circle; returns 0, not a point substitute. | `AddBlipForRadius(1, 2, 3, 100)` |
 | `DoesBlipExist` | `id` | Checks a marker owned by this resource. | `DoesBlipExist(id)` |
@@ -955,21 +972,27 @@ Only with the [client game bindings](../../mods/sixm/src/fivem.rs). Use returned
 | `SetBlipHighDetail` | `id, on` | Client. No change. | `SetBlipHighDetail(blip, true)` |
 | `SetBlipFlashes` | `id, on` | Client. No change. | `SetBlipFlashes(blip, true)` |
 | `SetBlipRouteColour` | `id, colour` | Client. No change: the route is the waypoint's. | `SetBlipRouteColour(blip, 5)` |
+
+#### World, camera and the rest
+
+| Function | Arguments | Result and limits | Example |
+|---|---|---|---|
+| `GetGameplayCamCoord` | none | World position vector3 of the gameplay camera, or `0,0,0` before the game answers. | `GetGameplayCamCoord()` |
+| `GetGameplayCamRot` | `ignored?` | Degree vector3 (pitch, roll, yaw) of the gameplay camera, fixed rotation order 2. | `GetGameplayCamRot(2)` |
+| `GetGameplayCamFov` | none | Field of view in degrees of the gameplay camera. | `GetGameplayCamFov()` |
+| `GetFinalRenderedCamCoord` | none | World position vector3 of the camera the player sees through (the gameplay camera, or a scripted one). | `GetFinalRenderedCamCoord()` |
+| `GetFinalRenderedCamRot` | `ignored?` | Degree vector3 (pitch, roll, yaw) of the rendered camera, fixed rotation order 2. | `GetFinalRenderedCamRot(2)` |
+| `GetFinalRenderedCamFov` | none | Field of view in degrees of the rendered camera. | `GetFinalRenderedCamFov()` |
 | `IsPauseMenuActive` | none | Boolean title overlay state. | `IsPauseMenuActive()` |
 | `GetClockHours` | none | The game's hour of day, 0 to 23: the server's clock (`world.get().hour`) on a server, 0 if the game can't say. | `if GetClockHours() >= 22 then end` |
 | `GetClockMinutes` | none | The game's minute, 0 to 59, 0 if the game can't say. | `GetClockMinutes()` |
 | `GetClockSeconds` | none | The game's second, 0 to 59, 0 if the game can't say. | `GetClockSeconds()` |
 | `GetClockDayOfWeek` | none | The game's day of the week, 0 (Sunday) to 6, 0 if the game can't say. | `GetClockDayOfWeek()` |
 | `GetGamePool` | `name` | Handle list within 424 m for CVehicle or CPed. CObject and unknown pools empty. | `GetGamePool("CPed")` |
-| `FindFirstVehicle` | none | Snapshot cursor and first handle or 0. Object pool empty. | `FindFirstVehicle()` |
-| `FindFirstPed` | none | Snapshot cursor and first handle or 0. Object pool empty. | `FindFirstPed()` |
 | `FindFirstObject` | none | Snapshot cursor and first handle or 0. Object pool empty. | `FindFirstObject()` |
-| `FindNextVehicle` | `h` | Boolean and next handle, false and 0 when exhausted. | `FindNextVehicle(h)` |
-| `FindNextPed` | `h` | Boolean and next handle, false and 0 when exhausted. | `FindNextPed(h)` |
 | `FindNextObject` | `h` | Boolean and next handle, false and 0 when exhausted. | `FindNextObject(h)` |
-| `EndFindVehicle` | `h` | Void. Discard cursor. | `EndFindVehicle(h)` |
-| `EndFindPed` | `h` | Void. Discard cursor. | `EndFindPed(h)` |
 | `EndFindObject` | `h` | Void. Discard cursor. | `EndFindObject(h)` |
+
 
 What you look at, as a ray from the camera 3 m along its direction (the heading turns left of north, as `GetEntityHeading`):
 
