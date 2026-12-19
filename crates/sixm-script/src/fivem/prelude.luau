@@ -2402,15 +2402,26 @@ do
             function FreezeEntityPosition(ped, frozen)
                 if mine(ped, "FreezeEntityPosition") then sixm_ped.set({ frozen = on(frozen) }) end
             end
+            local invincible_own = false
             function SetEntityInvincible(ped, yes)
-                if mine(ped, "SetEntityInvincible") then sixm_ped.set({ invincible = on(yes) }) end
+                local flag = on(yes)
+                if mine(ped, "SetEntityInvincible") then
+                    invincible_own = flag
+                    sixm_ped.set({ invincible = flag })
+                end
             end
             function SetPlayerInvincible(player, yes)
                 if player == -1 or player == own_player() then
-                    sixm_ped.set({ invincible = on(yes) })
+                    local flag = on(yes)
+                    invincible_own = flag
+                    sixm_ped.set({ invincible = flag })
                 else
                     only_mine("SetPlayerInvincible")
                 end
+            end
+            function GetPlayerInvincible(player)
+                if game.GetPlayerInvincible then return game.GetPlayerInvincible(player) == true end
+                return (player == -1 or player == own_player()) and invincible_own
             end
         end
         if sixm_ped.face then
@@ -2579,6 +2590,21 @@ do
     if sixm_weapon then
         function GetSelectedPedWeapon(ped)
             return if mine(ped, "GetSelectedPedWeapon") then in_hand() or 0 else 0
+        end
+        -- Bare hands, as `weapon.current` names them.
+        local UNARMED = 0x5595784f
+        -- `local ok, hash = GetCurrentPedWeapon(ped, true)`: ok is false
+        -- for bare hands, as on FiveM.
+        function GetCurrentPedWeapon(ped)
+            local w = if mine(ped, "GetCurrentPedWeapon") then in_hand() else nil
+            if not w then return false, UNARMED end
+            return w ~= UNARMED, w
+        end
+        -- Anything but bare hands in them; FiveM's flags (melee, guns) are
+        -- not told apart here.
+        function IsPedArmed(ped)
+            local w = if mine(ped, "IsPedArmed") then in_hand() else nil
+            return w ~= nil and w ~= UNARMED
         end
         function RemoveWeaponFromPed(ped, hash)
             local w = hex(hash)
