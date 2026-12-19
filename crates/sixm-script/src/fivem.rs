@@ -301,15 +301,34 @@ impl Vm {
             })?)
         })().map_err(err)?;
         // `exports[res]:name(...)`: `call`, but a refusal is an error, as in FiveM.
-        let (calls, deadline) = (self.calls.clone(), self.deadline.clone());
+        let (calls, deadline, caller) = (self.calls.clone(), self.deadline.clone(), self.name.clone());
         let call = lua.create_function(
             move |lua, (resource, name, args): (String, String, Variadic<Value>)| {
                 let hub = calls.borrow().clone();
-                hub.call(lua, deadline.get(), &resource, &name, args)
+                hub.call(lua, deadline.get(), &caller, &resource, &name, args)
                     .map_err(mlua::Error::runtime)
             },
         );
         host.raw_set("call", call.map_err(err)?).map_err(err)?;
+        let (calls, me) = (self.calls.clone(), self.name.clone());
+        host.raw_set(
+            "invoking",
+            lua.create_function(move |lua, ()| {
+                let thread = lua.current_thread().to_pointer() as usize;
+                Ok(calls.borrow().invoker_for(&me, thread))
+            })
+            .map_err(err)?,
+        )
+        .map_err(err)?;
+        let calls = self.calls.clone();
+        host.raw_set(
+            "resource_state",
+            lua.create_function(move |_, resource: String| {
+                Ok(if calls.borrow().has(&resource) { "started" } else { "missing" })
+            })
+            .map_err(err)?,
+        )
+        .map_err(err)?;
         let calls_count = self.calls.clone();
         host.raw_set(
             "resource_count",
