@@ -1586,10 +1586,11 @@ mod tests {
         let (_rt, server, addr) = serve();
         let good = Client::connect_pinned(&addr, "a", Identity::generate().unwrap(), Some(&server.fingerprint.to_uppercase())).unwrap();
         assert!(wait_for(&good, |v| v.id.is_some()).id.is_some(), "the listed certificate got in");
+        drop(good);
         let bad = Client::connect_pinned(&addr, "b", Identity::generate().unwrap(), Some(&"00".repeat(32))).unwrap();
         let v = wait_for(&bad, |v| v.status.starts_with("not connected"));
         assert!(v.id.is_none() && v.status.starts_with("not connected"), "another certificate was refused: {}", v.status);
-        drop((good, bad, server));
+        drop((bad, server));
     }
 
     /// Joined by address alone, a game still knows which server it is on:
