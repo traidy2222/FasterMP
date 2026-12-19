@@ -1554,6 +1554,8 @@ anim = { play = function(dict, ...) if dict == "" then error("bad dictionary") e
     stop = log("anim.stop"), playing = function() return true end,
     is = function(dict, clip) return (anim_state or {})[dict .. "/" .. clip] end }
 screen = { fade = function(...) __log("screen.fade", ...) return fade_ok ~= false end,
+    effect = function(...) __log("screen.effect", ...) return true end, effect_stop = log("screen.effect_stop"),
+    filter = function(...) __log("screen.filter", ...) return true end,
     faded = function() local c = cover or { 0, 0 } return c[1], c[2] end }
 wanted = { get = function() return 2 end, set = log("wanted.set"), clear = log("wanted.clear"), set_max = log("wanted.set_max") }
 ped = { set = log("ped.set"), face = log("ped.face") }
@@ -1811,6 +1813,42 @@ fn game_calls_go_through_sixms_own_functions() {
     assert_eq!(
         vm.fivem_missing(["SetEntityCoords(a) GetSelectedPedWeapon(a) IsControlJustPressed(0, 38) CreateVehicle(a) IsModelValid(m) HasModelLoaded(m)"].into_iter()),
         ["CreateVehicle", "HasModelLoaded", "IsModelValid"]
+    );
+}
+
+/// FiveM's screen effects and colour filter go through `screen.effect` and
+/// `screen.filter`: a timed effect stops by itself unless started again,
+/// and the strength set after a filter applies to it.
+#[test]
+fn screen_effects_and_filters_go_through_sixms_screen() {
+    let (vm, said) = game_vm();
+    vm.load_fivem(
+        "c.lua",
+        r#"
+        StartScreenEffect("DrugsMichaelAliensFight", 5, false)
+        AnimpostfxPlay("Rampage", 0, true)
+        StartScreenEffect("", 0, false)
+        SetTimecycleModifier("spectator5")
+        SetTimecycleModifierStrength(0.5)
+        running = { AnimpostfxIsRunning("Rampage"), AnimpostfxIsRunning("Other") }
+        "#,
+    )
+    .unwrap();
+    assert!(run_for(&vm, 40).is_empty());
+    vm.load("t", "AnimpostfxStop('Rampage') ClearTimecycleModifier() StopAllScreenEffects()").unwrap();
+    assert_eq!(vm.eval("return running").unwrap(), json!([true, false]));
+    assert_eq!(
+        logged(&said),
+        vec![
+            ("screen.effect".into(), vec![json!("DrugsMichaelAliensFight")]),
+            ("screen.effect".into(), vec![json!("Rampage")]),
+            ("screen.filter".into(), vec![json!("spectator5"), json!({"strength": 1})]),
+            ("screen.filter".into(), vec![json!("spectator5"), json!({"strength": 0.5})]),
+            ("screen.effect_stop".into(), vec![json!("DrugsMichaelAliensFight")]),
+            ("screen.effect_stop".into(), vec![json!("Rampage")]),
+            ("screen.filter".into(), vec![Json::Null]),
+            ("screen.effect_stop".into(), vec![]),
+        ]
     );
 }
 

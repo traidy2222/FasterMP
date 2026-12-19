@@ -975,6 +975,16 @@ Made from FasterMP's own client functions, with their limits. The ones that chan
 | `IsScreenFadingOut` | none | Boolean: this resource's cover is getting darker now. | `IsScreenFadingOut()` |
 | `IsScreenFadedIn` | none | Boolean: this resource's cover is clear as drawn now (true with no cover). | `IsScreenFadedIn()` |
 | `IsScreenFadingIn` | none | Boolean: this resource's cover is getting clearer now, also when it lifts by itself. | `IsScreenFadingIn()` |
+| `StartScreenEffect` | `name, ms, loop` | Client. `screen.effect(name)`: only the effects `screen.effect` takes show, any other name changes nothing (most of GTA V's names are not among them). With `ms` above 0 and `loop` false it stops after `ms`, unless started again meanwhile; otherwise it runs until stopped. | `StartScreenEffect("Rampage", 0, true)` |
+| `AnimpostfxPlay` | `name, ms, loop` | Client. As `StartScreenEffect`. | `AnimpostfxPlay("Rampage", 0, true)` |
+| `StopScreenEffect` | `name` | Client. `screen.effect_stop(name)`. | `StopScreenEffect("Rampage")` |
+| `AnimpostfxStop` | `name` | Client. As `StopScreenEffect`. | `AnimpostfxStop("Rampage")` |
+| `StopAllScreenEffects` | none | Client. Stops all of this resource's effects (`screen.effect_stop()`). | `StopAllScreenEffects()` |
+| `AnimpostfxStopAll` | none | Client. As `StopAllScreenEffects`. | `AnimpostfxStopAll()` |
+| `AnimpostfxIsRunning` | `name` | Client. Boolean: this resource started that effect and it has not stopped. | `AnimpostfxIsRunning("Rampage")` |
+| `SetTimecycleModifier` | `name` | Client. `screen.filter(name)` at full strength: only the filters `screen.filter` takes show, any other name changes nothing. | `SetTimecycleModifier("spectator5")` |
+| `SetTimecycleModifierStrength` | `strength` | Client. 0 to 1, for the filter set last. | `SetTimecycleModifierStrength(0.5)` |
+| `ClearTimecycleModifier` | none | Client. Lets this resource's filter go (`screen.filter(nil)`). | `ClearTimecycleModifier()` |
 | `GetPlayerWantedLevel` | `player` | `wanted.get()` for `PlayerId()`; 0 for another player. | `GetPlayerWantedLevel(PlayerId())` |
 | `SetPlayerWantedLevel` | `player, level, ...` | Void. `wanted.set(level)` for `PlayerId()` (clamped to 0 to 6; refused where `wanted.set` refuses); another player is left as they are. `SetPlayerWantedLevelNoDrop` is the same. | `SetPlayerWantedLevel(PlayerId(), 2, false)` |
 | `SetPlayerWantedLevelNow` | `player, ...` | Void. Nothing to do: `SetPlayerWantedLevel` sets it at once. | `SetPlayerWantedLevelNow(PlayerId(), false)` |

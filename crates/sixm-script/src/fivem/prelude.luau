@@ -2386,6 +2386,65 @@ do
         function IsScreenFadingIn() local a, going = sixm_screen.faded() return a > 0 and going < a end
     end
 
+    -- Screen effects by name (`screen.effect` hashes it; one it doesn't take
+    -- changes nothing). A timed one that doesn't loop stops after `ms`, unless
+    -- it was started again meanwhile.
+    if sixm_screen and sixm_screen.effect and sixm_screen.effect_stop then
+        local runs = {}
+        local function play(name, ms, looped)
+            if raw_type(name) ~= "string" or name == "" then return end
+            local run = (runs[name] or 0) + 1
+            runs[name] = run
+            sixm_screen.effect(name)
+            ms = tonumber(ms) or 0
+            if ms > 0 and not (looped == true or looped == 1) then
+                Citizen.SetTimeout(ms, function()
+                    if runs[name] == run then
+                        runs[name] = nil
+                        sixm_screen.effect_stop(name)
+                    end
+                end)
+            end
+        end
+        local function stop(name)
+            if raw_type(name) ~= "string" then return end
+            runs[name] = nil
+            sixm_screen.effect_stop(name)
+        end
+        local function stop_all()
+            table.clear(runs)
+            sixm_screen.effect_stop()
+        end
+        function StartScreenEffect(name, ms, looped) play(name, ms, looped) end
+        function AnimpostfxPlay(name, ms, looped) play(name, ms, looped) end
+        function StopScreenEffect(name) stop(name) end
+        function AnimpostfxStop(name) stop(name) end
+        function StopAllScreenEffects() stop_all() end
+        function AnimpostfxStopAll() stop_all() end
+        function AnimpostfxIsRunning(name) return runs[name] ~= nil end
+    end
+    -- The colour filter by name (`screen.filter`; one it doesn't take changes
+    -- nothing). The strength set after it applies to it.
+    if sixm_screen and sixm_screen.filter then
+        local current, strength = nil, 1
+        local function apply()
+            if current then sixm_screen.filter(current, { strength = strength }) else sixm_screen.filter(nil) end
+        end
+        function SetTimecycleModifier(name)
+            if raw_type(name) ~= "string" or name == "" then return end
+            current, strength = name, 1
+            apply()
+        end
+        function SetTimecycleModifierStrength(s)
+            strength = math.clamp(tonumber(s) or 1, 0, 1)
+            if current then apply() end
+        end
+        function ClearTimecycleModifier()
+            current = nil
+            apply()
+        end
+    end
+
     -- The player's own wanted level, with sixm's wanted.
     local sixm_wanted = wanted
     if sixm_wanted then
