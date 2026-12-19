@@ -2696,6 +2696,24 @@ fn point_in_angled_area_checks_width_length_and_optional_z() {
 }
 
 #[test]
+fn set_vehicle_number_plate_text_index_is_a_noop_matching_host_getter() {
+    let (vm, _) = vm_with("plti", false, &Info::default(), None, |vm, _| {
+        vm.load(
+            "mocks",
+            "__fivem.game = { PlayerPedId = function() return 1 end, GetVehicleNumberPlateTextIndex = function() return 0 end }",
+        )
+        .unwrap();
+    });
+    vm.load_fivem(
+        "plti.lua",
+        r#"
+        SetVehicleNumberPlateTextIndex(66, 3)
+        GOT = GetVehicleNumberPlateTextIndex(66)
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!(0));
+
 fn flush_resource_kvp_is_callable_after_nosync_writes() {
     let store: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, String>>> = Default::default();
     let s1 = store.clone();

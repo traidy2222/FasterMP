@@ -933,6 +933,7 @@ Only with the [client game bindings](../../mods/sixm/src/fivem.rs). Use returned
 | `GetVehicleClass` | `v` | List estimate, unknown model 1, no model 0. | `GetVehicleClass(v)` |
 | `GetVehicleNumberPlateText` | `v` | Fixed empty string. | `GetVehicleNumberPlateText(v)` |
 | `GetVehicleNumberPlateTextIndex` | `v` | Fixed 0. | `GetVehicleNumberPlateTextIndex(v)` |
+| `SetVehicleNumberPlateTextIndex` | `v, index` | Client. Void. Does nothing: plate index is not changed and `GetVehicleNumberPlateTextIndex` returns `0`. | `SetVehicleNumberPlateTextIndex(v, 1)` |
 | `GetVehicleFuelLevel` | `v` | Local resource value for a known car, starts at 100; returns 0 for an invalid handle. Not engine fuel. | `GetVehicleFuelLevel(v)` |
 | `SetVehicleFuelLevel` | `v, level` | Updates this resource's value, clamped to 0-100; no wire update or fuel consumption. | `SetVehicleFuelLevel(v, 42.5)` |
 | `IsVehiclePreviouslyOwnedByPlayer` | `v` | Fixed false. | `IsVehiclePreviouslyOwnedByPlayer(v)` |
