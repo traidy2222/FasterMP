@@ -2096,6 +2096,8 @@ struct Runtime {
     block_taken: Option<bool>,
     /// The game's own HUD as the scripts last heard of it (`hud_changed`).
     hud_visible: Option<bool>,
+    /// Shared deadline across `other_resource_started` notifications in a start batch.
+    start_budget: Option<std::time::Instant>,
 }
 
 /// The runtime, behind a lock: larp calls a mod's ticks from whichever
@@ -2343,7 +2345,7 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<std::sync::Arc<View>>
     // Clothes a script put on go on, or back, with or without a connection.
     crate::outfit::script_tick(m, client.is_some());
     with_rt(|rt| {
-        rt.finish_change(|rt, name| rt.stop(m, name));
+        rt.finish_change(|rt, name| rt.stop_one(m, name, false));
         {
             let mut s = rt.shared.borrow_mut();
             // The saved name is a file: read it on a new id or a new name,
@@ -2364,6 +2366,7 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<std::sync::Arc<View>>
         for e in std::mem::take(&mut rt.queue) {
             rt.event(m, client, e);
         }
+        rt.start_budget = None;
         // The game's own HUD came or went: `hud_changed(visible)`. Hidden until
         // it is first seen, and a moment it can't be read changes nothing.
         if let Some(visible) = crate::money_hud::hud_visible() {
@@ -2377,7 +2380,7 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<std::sync::Arc<View>>
         if client.is_none() && !rt.running.is_empty() {
             let names: Vec<String> = rt.running.keys().cloned().collect();
             for n in names {
-                rt.stop(m, &n);
+                rt.stop_one(m, &n, false);
             }
             rt.wanted.clear();
             // Withdraw the map now; the placement tick keeps confirming deletes after disconnect.
@@ -2677,7 +2680,7 @@ fn stop_all(m: &Mod) {
     with_rt(|rt| {
         let names: Vec<String> = rt.running.keys().cloned().collect();
         for n in names {
-            rt.stop(m, &n);
+            rt.stop_one(m, &n, false);
         }
         // No tick comes after this: the routes of the resources just
         // stopped go now, with the same checks.
@@ -2974,7 +2977,7 @@ impl Runtime {
                 // An ended connection ends its resources.
                 let names: Vec<String> = self.running.keys().cloned().collect();
                 for n in names {
-                    self.stop(m, &n);
+                    self.stop_one(m, &n, false);
                 }
                 self.wanted.clear();
                 let _ = drain_local_wanted();
@@ -3133,6 +3136,10 @@ impl Runtime {
     }
 
     fn stop(&mut self, m: &Mod, name: &str) {
+        self.stop_one(m, name, true);
+    }
+
+    fn stop_one(&mut self, m: &Mod, name: &str, broadcast: bool) {
         // Its map objects and hides go at the next looks, even for a resource with only map files.
         crate::map_objects::release(name);
         crate::stream_sounds::release(name);
@@ -3149,6 +3156,14 @@ impl Runtime {
         }
         for e in end_scripts(&r.vm, name) {
             say(m, &format!("[{name}] {e}"), Tone::Warn);
+        }
+        if broadcast {
+            let stopped = [Json::from(name)];
+            for (other, r) in &self.running {
+                for e in r.vm.fire("other_resource_stopping", &stopped) {
+                    say(m, &format!("[{other}] {e}"), Tone::Warn);
+                }
+            }
         }
         // Its Discord words go with it (after its last handlers ran).
         crate::discord::forget(name);
@@ -3366,9 +3381,23 @@ impl Runtime {
                 let _ = models;
                 crate::map_objects::load(m, &name, maps);
                 let voice = name == larp_net::server::VOICE_RESOURCE;
-                self.running.insert(name, Running { vm, hash: b.hash });
+                let started = [Json::from(name.as_str())];
+                self.running.insert(name.clone(), Running { vm, hash: b.hash });
                 if voice { VOICE_RUNNING.store(true, std::sync::atomic::Ordering::Release); }
                 self.refresh_commands();
+                let until = *self
+                    .start_budget
+                    .get_or_insert_with(|| std::time::Instant::now() + sixm_script::Limits::CLIENT.per_call);
+                for (other, r) in &self.running {
+                    if std::time::Instant::now() >= until {
+                        break;
+                    }
+                    if other != &name {
+                        for e in r.vm.fire_until("other_resource_started", &started, until) {
+                            say(m, &format!("[{other}] {e}"), Tone::Warn);
+                        }
+                    }
+                }
             }
             Err(e) => {
                 // A script can ask for input, map marks or animations before a
@@ -6083,6 +6112,146 @@ mod input_tests {
         );
         rt.start(&m, bundle);
         assert_eq!(rt.running["camera-get"].vm.eval("return { seen }").unwrap(), serde_json::json!([true]));
+    }
+
+    #[test]
+    fn start_notifications_share_one_lifecycle_budget() {
+        use super::Runtime;
+        let m = larp_mod_api::Mod::new(&bare_host::API, "start-budget-test").unwrap();
+        let mut rt = Runtime::default();
+        let bundle = |name: &str, code: &str| {
+            larp_net::Bundle::new(
+                name,
+                vec!["main.luau".into()],
+                [("main.luau".to_owned(), code.to_owned())].into(),
+            )
+        };
+
+        rt.start(&m, bundle("a-slow", r#"
+            seen = 0
+            on("other_resource_started", function(other)
+                seen = seen + 1
+                if other == "c-trigger" then
+                    while true do end
+                end
+            end)
+        "#));
+        rt.start_budget = None;
+        rt.start(&m, bundle("b-after", r#"
+            seen = 0
+            on("other_resource_started", function(_)
+                seen = seen + 1
+            end)
+        "#));
+
+        // Tight shared budget: a-slow exhausts it, so b-after is skipped within the same budget.
+        rt.start_budget = Some(std::time::Instant::now() + std::time::Duration::from_millis(20));
+        rt.start(&m, bundle("c-trigger", "-- empty"));
+        assert_eq!(rt.running["a-slow"].vm.eval("return seen").unwrap(), serde_json::json!(2));
+        assert_eq!(rt.running["b-after"].vm.eval("return seen").unwrap(), serde_json::json!(0));
+
+        // A second start in the same batch also respects the already-exhausted shared budget.
+        rt.start(&m, bundle("d-second", "-- empty"));
+        assert_eq!(rt.running["a-slow"].vm.eval("return seen").unwrap(), serde_json::json!(2));
+        assert_eq!(rt.running["b-after"].vm.eval("return seen").unwrap(), serde_json::json!(0));
+    }
+
+    #[test]
+    fn start_notifications_preserve_export_publication_order() {
+        use super::Runtime;
+        let m = larp_mod_api::Mod::new(&bare_host::API, "start-order-test").unwrap();
+        let mut rt = Runtime::default();
+        let bundle = |name: &str, code: &str| {
+            larp_net::Bundle::new(
+                name,
+                vec!["main.luau".into()],
+                [("main.luau".to_owned(), code.to_owned())].into(),
+            )
+        };
+
+        rt.start(&m, bundle("listener", r#"
+            got = nil
+            on("other_resource_started", function(other)
+                if other == "provider" then
+                    got = call("provider", "ping", 41)
+                end
+            end)
+        "#));
+        rt.start(&m, bundle("provider", r#"
+            provide("ping", function(n) return n + 1 end)
+            on("resource_started", function()
+                self_call = call("provider", "ping", 9)
+            end)
+        "#));
+
+        assert_eq!(rt.running["provider"].vm.eval("return self_call").unwrap(), serde_json::json!(10));
+        assert_eq!(rt.running["listener"].vm.eval("return got").unwrap(), serde_json::json!(42));
+    }
+
+    #[test]
+    fn server_switch_teardown_skips_cross_resource_stop_events() {
+        use super::Runtime;
+        let m = larp_mod_api::Mod::new(&bare_host::API, "switch-stop-test").unwrap();
+        let mut rt = Runtime::default();
+        let bundle = |name: &str, code: &str| {
+            larp_net::Bundle::new(
+                name,
+                vec!["main.luau".into()],
+                [("main.luau".to_owned(), code.to_owned())].into(),
+            )
+        };
+        rt.start(&m, bundle("res-a", r#"
+            own, other = 0, 0
+            on("resource_stopping", function() own = own + 1 end)
+            on("other_resource_stopping", function() other = other + 1 end)
+        "#));
+        rt.start(&m, bundle("res-b", r#"
+            own, other = 0, 0
+            on("resource_stopping", function() own = own + 1 end)
+            on("other_resource_stopping", function() other = other + 1 end)
+        "#));
+        let a_vm = rt.running["res-a"].vm.clone();
+        let b_vm = rt.running["res-b"].vm.clone();
+
+        rt.change_server();
+        rt.finish_change(|rt, name| rt.stop_one(&m, name, false));
+
+        assert!(rt.running.is_empty());
+        assert_eq!(a_vm.eval("return { own, other }").unwrap(), serde_json::json!([1, 0]));
+        assert_eq!(b_vm.eval("return { own, other }").unwrap(), serde_json::json!([1, 0]));
+    }
+
+    #[test]
+    fn disconnect_tick_teardown_skips_cross_resource_stop_events() {
+        use super::{with_rt, Runtime};
+        let m = larp_mod_api::Mod::new(&bare_host::API, "disconnect-tick-test").unwrap();
+        let bundle = |name: &str, code: &str| {
+            larp_net::Bundle::new(
+                name,
+                vec!["main.luau".into()],
+                [("main.luau".to_owned(), code.to_owned())].into(),
+            )
+        };
+        let (a_vm, b_vm) = with_rt(|rt| {
+            *rt = Runtime::default();
+            rt.start(&m, bundle("res-a", r#"
+                own, other = 0, 0
+                on("resource_stopping", function() own = own + 1 end)
+                on("other_resource_stopping", function() other = other + 1 end)
+            "#));
+            rt.start(&m, bundle("res-b", r#"
+                own, other = 0, 0
+                on("resource_stopping", function() own = own + 1 end)
+                on("other_resource_stopping", function() other = other + 1 end)
+            "#));
+            (rt.running["res-a"].vm.clone(), rt.running["res-b"].vm.clone())
+        });
+
+        super::tick(&m, None, None, false);
+
+        with_rt(|rt| assert!(rt.running.is_empty()));
+        assert_eq!(a_vm.eval("return { own, other }").unwrap(), serde_json::json!([1, 0]));
+        assert_eq!(b_vm.eval("return { own, other }").unwrap(), serde_json::json!([1, 0]));
     }
 
     /// Resources in the game call each other's functions once they run, and

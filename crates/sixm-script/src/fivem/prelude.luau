@@ -1680,10 +1680,19 @@ sixm_on("resource_started", function(name)
     run(if SIDE_SERVER then "onServerResourceStart" else "onClientResourceStart", source, name)
     if not SIDE_SERVER then run("playerSpawned", source, {}) end
 end)
+sixm_on("other_resource_started", function(name)
+    run("onResourceStart", source, name)
+    run("onResourceStarting", source, name)
+    run(if SIDE_SERVER then "onServerResourceStart" else "onClientResourceStart", source, name)
+end)
 sixm_on("resource_stopping", function()
     for name in next, suggested do host.others("chat:removeSuggestion", name) end
     run("onResourceStop", source, me_name)
     run(if SIDE_SERVER then "onServerResourceStop" else "onClientResourceStop", source, me_name)
+end)
+sixm_on("other_resource_stopping", function(name)
+    run("onResourceStop", source, name)
+    run(if SIDE_SERVER then "onServerResourceStop" else "onClientResourceStop", source, name)
 end)
 
 if SIDE_SERVER then return end

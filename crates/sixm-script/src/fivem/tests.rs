@@ -1382,6 +1382,60 @@ fn a_server_resource_keeps_no_chat_suggestions_for_the_games() {
 }
 
 #[test]
+fn other_resource_lifecycle_events_do_not_trigger_own_side_effects() {
+    let (client, said) = vm(false, &Info::default());
+    client
+        .load_fivem(
+            "c.lua",
+            r#"
+            seen = {}
+            spawned = 0
+            TriggerEvent("chat:addSuggestion", "/keep", "keep me")
+            AddEventHandler("onResourceStart", function(n) table.insert(seen, "start:" .. n) end)
+            AddEventHandler("onResourceStarting", function(n) table.insert(seen, "starting:" .. n) end)
+            AddEventHandler("onClientResourceStart", function(n) table.insert(seen, "client_start:" .. n) end)
+            AddEventHandler("playerSpawned", function() spawned += 1 end)
+            AddEventHandler("onResourceStop", function(n) table.insert(seen, "stop:" .. n) end)
+            AddEventHandler("onClientResourceStop", function(n) table.insert(seen, "client_stop:" .. n) end)
+            "#,
+        )
+        .unwrap();
+    said.borrow_mut().clear();
+
+    assert!(client.fire("other_resource_started", &[json!("lib")]).is_empty());
+    assert!(client.fire("other_resource_stopping", &[json!("lib")]).is_empty());
+    assert_eq!(
+        client.eval("return { seen = seen, spawned = spawned }").unwrap(),
+        json!({
+            "seen": ["start:lib", "starting:lib", "client_start:lib", "stop:lib", "client_stop:lib"],
+            "spawned": 0
+        })
+    );
+    assert!(
+        suggested(&said, "chat:removeSuggestion").is_empty(),
+        "stopping another resource must not withdraw this resource's suggestions"
+    );
+
+    let (server, _) = vm(true, &Info::default());
+    server
+        .load_fivem(
+            "s.lua",
+            r#"
+            seen = {}
+            AddEventHandler("onServerResourceStart", function(n) table.insert(seen, "srv_start:" .. n) end)
+            AddEventHandler("onServerResourceStop", function(n) table.insert(seen, "srv_stop:" .. n) end)
+            "#,
+        )
+        .unwrap();
+    assert!(server.fire("other_resource_started", &[json!("core")]).is_empty());
+    assert!(server.fire("other_resource_stopping", &[json!("core")]).is_empty());
+    assert_eq!(
+        server.eval("return seen").unwrap(),
+        json!(["srv_start:core", "srv_stop:core"])
+    );
+}
+
+#[test]
 fn cfx_hashes_are_case_insensitive_and_only_translate_complete_literals() {
     let src = r#"local h = @AdDeR@
 local empty = @@

@@ -546,14 +546,14 @@ Use `AddEventHandler`. No return expected. Start events fire in the order below,
 
 | Event | Arguments | Result and limits | Example |
 |---|---|---|---|
-| `onResourceStart` | `name` | Both, own start. | `AddEventHandler("onResourceStart", print)` |
+| `onResourceStart` | `name` | Both, own and other resources' starts (after exports are published). | `AddEventHandler("onResourceStart", print)` |
 | `onResourceStarting` | `name` | Both, after start notification. | `AddEventHandler("onResourceStarting", print)` |
-| `onServerResourceStart` | `name` | Server only. | `AddEventHandler("onServerResourceStart", print)` |
-| `onClientResourceStart` | `name` | Client only. | `AddEventHandler("onClientResourceStart", print)` |
+| `onServerResourceStart` | `name` | Server only, own and other resources' starts. | `AddEventHandler("onServerResourceStart", print)` |
+| `onClientResourceStart` | `name` | Client only, own and other resources' starts. | `AddEventHandler("onClientResourceStart", print)` |
 | `playerSpawned` | `data` | Client start, empty table, not an actual respawn detector. | `AddEventHandler("playerSpawned", fn)` |
-| `onResourceStop` | `name` | Both, own stop. | `AddEventHandler("onResourceStop", print)` |
-| `onServerResourceStop` | `name` | Server stop. | `AddEventHandler("onServerResourceStop", print)` |
-| `onClientResourceStop` | `name` | Client stop. | `AddEventHandler("onClientResourceStop", print)` |
+| `onResourceStop` | `name` | Both, own and other resources' stops/restarts (bulk server shutdown or client disconnect notifies only each stopping resource). | `AddEventHandler("onResourceStop", print)` |
+| `onServerResourceStop` | `name` | Server stop/restart. | `AddEventHandler("onServerResourceStop", print)` |
+| `onClientResourceStop` | `name` | Client stop/restart. | `AddEventHandler("onClientResourceStop", print)` |
 | `playerConnecting` | `name, setKickReason, deferrals` | Server, from `player_connecting`. `source` is a number above 65535 for this join, until they are in: `GetPlayerName`, `GetPlayerIdentifiers` and their kin answer for it (a guest has no `license:`). `CancelEvent()` refuses them, with the reason given to `setKickReason` (or "Connection rejected"). `deferrals.defer()` makes them wait; `deferrals.done()` lets them in, `deferrals.done(why)` refuses them. Called synchronously, `done(why)` refuses as well. Each handler gets deferrals of its own: the join waits for every handler that deferred, and one handler's refusal refuses it. `deferrals.update`, `presentCard` and `handover` do nothing: the joining game shows no words from the server. Limits are `player_connecting`'s: 8 seconds at most. | `AddEventHandler("playerConnecting", function(name, setKickReason, deferrals) deferrals.defer() ... deferrals.done() end)` |
 | `playerJoining` | `oldIdText` | Server, numeric `source`. `oldIdText` is the `source` they had in `playerConnecting`, as text (whether or not a handler deferred), or their ID when the join was never asked about. | `AddEventHandler("playerJoining", fn)` |
 | `playerDropped` | `reason` | Server, numeric `source`. `reason` from `player_left`'s, in FiveM's words: `Exiting` (quit), `Game crashed`, `Timed out`, `Kicked`, `Server shutting down`, or `Disconnected` for anything else. | `AddEventHandler("playerDropped", fn)` |

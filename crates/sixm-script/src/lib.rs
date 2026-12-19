@@ -649,6 +649,23 @@ impl Vm {
         self.fire_with_rollback(event, args, || || ())
     }
 
+    /// Fires local event `event` with `args`, bounded by a shared `until` deadline.
+    pub fn fire_until(&self, event: &str, args: &[Json], until: Instant) -> Vec<String> {
+        if Instant::now() >= until {
+            return Vec::new();
+        }
+        let args = match self.args(None, args) {
+            Ok(a) => a,
+            Err(e) => return vec![e],
+        };
+        let outer = self.deadline.get();
+        let own = Instant::now() + self.limits.per_call;
+        self.deadline.set(Some(outer.map_or(until.min(own), |d| d.min(until))));
+        let out = call_each(&self.handlers, event, &args, || || ());
+        self.deadline.set(outer);
+        out
+    }
+
     /// As `fire`, with a host checkpoint before each handler. Run the
     /// returned rollback only if that handler fails, before its next sibling.
     pub fn fire_with_rollback<F: FnOnce()>(&self, event: &str, args: &[Json], checkpoint: impl FnMut() -> F) -> Vec<String> {
