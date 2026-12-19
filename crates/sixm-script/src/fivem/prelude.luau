@@ -1772,7 +1772,10 @@ for _, name in { "GetEntityCoords", "GetEntityVelocity", "GetEntityRotation", "G
     end
 end
 if game.IsEntityDead then
-    function IsPedDeadOrDying(ped) return game.IsEntityDead(ped) end
+    -- The game's own dead-or-dying when the mod gives it; else dead.
+    if not game.IsPedDeadOrDying then
+        function IsPedDeadOrDying(ped) return game.IsEntityDead(ped) end
+    end
     if game.PlayerPedId then
         function IsPlayerDead(player) return if player == PlayerId() then game.IsEntityDead(game.PlayerPedId()) else false end
     end

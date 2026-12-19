@@ -1964,3 +1964,18 @@ fn register_client_event_and_ped_player_dead_aliases() {
     .unwrap();
     assert_eq!(vm.eval("return GOT").unwrap(), json!([42, true, false, true, false]));
 }
+
+/// Where the mod gives the game's own `IsPedDeadOrDying` (dying counts), the
+/// dead-only alias does not replace it.
+#[test]
+fn the_games_dead_or_dying_wins_over_the_alias() {
+    let (vm, _) = vm_with("radar", false, &Info::default(), None, |vm, _| {
+        vm.load(
+            "mocks",
+            "__fivem.game = { PlayerPedId = function() return 77 end, IsEntityDead = function() return false end, IsPedDeadOrDying = function(e) return e == 77 end }",
+        )
+        .unwrap();
+    });
+    vm.load_fivem("d.lua", "GOT = { IsPedDeadOrDying(PlayerPedId(), true), IsPlayerDead(PlayerId()) }").unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([true, false]));
+}

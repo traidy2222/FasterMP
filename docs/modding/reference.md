@@ -838,7 +838,9 @@ Only with the [client game bindings](../../mods/sixm/src/fivem.rs). Use returned
 | `GetEntityMaxHealth` | `e` | Integer maximum health the game gives the entity; 0 for no entity. | `GetEntityHealth(e) / GetEntityMaxHealth(e)` |
 | `GetPedMaxHealth` | `ped` | Integer maximum health of a ped; 0 when it is not a ped. | `GetPedMaxHealth(PlayerPedId())` |
 | `IsEntityDead` | `e, ignored?` | Boolean dead flag. | `IsEntityDead(e,false)` |
-| `IsPedDeadOrDying` | `ped, check?` | Client, alias of `IsEntityDead`. | `IsPedDeadOrDying(PlayerPedId(),true)` |
+| `IsPedDeadOrDying` | `ped, ignored?` | Client. Boolean: the game's dead-or-dying for a ped (false for anything else or a handle that is gone); where the mod does not give it, `IsEntityDead`. | `IsPedDeadOrDying(PlayerPedId(), true)` |
+| `IsPedRagdoll` | `ped` | Boolean: the ped is ragdolled (knocked over, falling). | `IsPedRagdoll(PlayerPedId())` |
+| `IsPedMale` | `ped` | Boolean: the game's male flag for a ped's model. | `IsPedMale(ped)` |
 | `IsPlayerDead` | `player` | Client, boolean dead flag for `PlayerId()`, false for others. | `IsPlayerDead(PlayerId())` |
 | `GetEntityModel` | `e` | Numeric low-53-bit token, not full model hash. | `GetEntityModel(e)` |
 | `GetOffsetFromEntityInWorldCoords` | `e, x, y, z` | World vector3 from local offset; each component finite and below 100000 in magnitude. | `GetOffsetFromEntityInWorldCoords(e,0,1,0)` |
