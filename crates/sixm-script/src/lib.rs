@@ -175,6 +175,8 @@ pub struct Vm {
     /// Errors from calls the host did not wait on (timers, `emit` inside
     /// scripts), until [`Vm::take_errors`].
     errors: Rc<RefCell<Vec<String>>>,
+    /// FiveM manifest metadata for cross-resource `GetResourceMetadata`.
+    fivem_meta: RefCell<std::collections::BTreeMap<String, Vec<String>>>,
 }
 
 /// Globals mlua or Luau give that a sandboxed script must not have.
@@ -240,6 +242,7 @@ impl Vm {
             start: Instant::now(),
             log,
             errors: Rc::new(RefCell::new(Vec::new())),
+            fivem_meta: RefCell::default(),
             env,
             lua,
         };
@@ -872,12 +875,7 @@ impl Calls {
 
     /// Whether `name` is currently running on this side.
     pub fn has(&self, name: &str) -> bool {
-        self.0
-            .running
-            .borrow()
-            .get(name)
-            .and_then(std::rc::Weak::upgrade)
-            .is_some()
+        self.upgrade(name).is_some()
     }
 
     /// The resource currently calling into `callee` on `thread` via an export,
@@ -889,6 +887,48 @@ impl Calls {
             .filter(|(_, target, target_thread)| target == callee && *target_thread == thread)
             .map(|(from, _, _)| from.clone());
         (caller, stack.len() as u32)
+    }
+    /// Number of running resources on this side.
+    pub fn count(&self) -> usize {
+        self.0
+            .running
+            .borrow()
+            .values()
+            .filter(|vm| vm.upgrade().is_some())
+            .count()
+    }
+
+    /// The `index`th (0-based) running resource name on this side, in name order.
+    pub fn by_index(&self, index: usize) -> Option<String> {
+        self.0
+            .running
+            .borrow()
+            .iter()
+            .filter(|(_, vm)| vm.upgrade().is_some())
+            .nth(index)
+            .map(|(name, _)| name.clone())
+    }
+
+    fn upgrade(&self, resource: &str) -> Option<Rc<Vm>> {
+        self.0
+            .running
+            .borrow()
+            .get(resource)
+            .and_then(std::rc::Weak::upgrade)
+    }
+
+    /// Reads manifest metadata `key` at 0-based `index` from a running resource.
+    pub fn metadata(&self, resource: &str, key: &str, index: usize) -> Option<String> {
+        let vm = self.upgrade(resource)?;
+        vm.fivem_meta.borrow().get(key).and_then(|list| list.get(index)).cloned()
+    }
+
+    /// Number of manifest metadata entries under `key` on a running resource.
+    pub fn metadata_count(&self, resource: &str, key: &str) -> usize {
+        let Some(vm) = self.upgrade(resource) else {
+            return 0;
+        };
+        vm.fivem_meta.borrow().get(key).map_or(0, Vec::len)
     }
     /// `resource`'s function `name` called with `args` (the values of the
     /// caller's `lua`), for a caller whose time ends at `until`. The values

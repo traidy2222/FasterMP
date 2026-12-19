@@ -496,13 +496,32 @@ function GetInvokingResource()
     if top ~= nil and top >= depth then return me_name end
     return inv
 end
+local function nonneg_int(v)
+    local n = tonumber(v)
+    return if n and n >= 0 and n % 1 == 0 and n <= 0x7fffffff then n else nil
+end
+function GetNumResources() return host.resource_count() end
+function GetResourceByFindIndex(i)
+    local n = nonneg_int(i)
+    return if n then host.resource_by_index(n) else nil
+end
 function GetResourceMetadata(res, key, i)
-    local list = res == me_name and host.meta[key]
-    return if list then list[(i or 0) + 1] else nil
+    if raw_type(res) ~= "string" or raw_type(key) ~= "string" then return nil end
+    local idx = if i == nil then 0 else nonneg_int(i)
+    if not idx then return nil end
+    if res == me_name then
+        local list = host.meta[key]
+        return if list then list[idx + 1] else nil
+    end
+    return host.resource_meta(res, key, idx)
 end
 function GetNumResourceMetadata(res, key)
-    local list = res == me_name and host.meta[key]
-    return if list then #list else 0
+    if raw_type(res) ~= "string" or raw_type(key) ~= "string" then return 0 end
+    if res == me_name then
+        local list = host.meta[key]
+        return if list then #list else 0
+    end
+    return host.resource_meta_count(res, key)
 end
 function GetResourceState(res)
     if res == me_name then return "started" end

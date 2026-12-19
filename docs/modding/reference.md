@@ -599,8 +599,10 @@ KVP is separate from `store`. Keep the serialized map within 1 MiB. NoSync names
 |---|---|---|---|
 | `GetCurrentResourceName` | none | Own resource name, even for invoking resource. | `GetCurrentResourceName()` |
 | `GetInvokingResource` | none | Caller resource name inside an export call, or `nil` outside one. | `GetInvokingResource()` |
-| `GetResourceMetadata` | `res, key, i?` | String or nil, own resource only; index starts at 0, default 0. | `GetResourceMetadata(res,"version",0)` |
-| `GetNumResourceMetadata` | `res, key` | Count, zero if absent or not self. | `GetNumResourceMetadata(res,"version")` |
+| `GetNumResources` | none | Count of running resources on this side. | `GetNumResources()` |
+| `GetResourceByFindIndex` | `i` | Resource name at 0-based index `i` (in name order), or `nil` if out of range. | `GetResourceByFindIndex(0)` |
+| `GetResourceMetadata` | `res, key, i?` | String or `nil` for running resources on this side (and own resource during load); 0-based index, default 0. | `GetResourceMetadata(res,"version",0)` |
+| `GetNumResourceMetadata` | `res, key` | Count for running resources on this side (and own resource during load); 0 if absent. | `GetNumResourceMetadata(res,"version")` |
 | `GetResourceState` | `res` | `"started"` when running on this side, `"missing"` otherwise. | `GetResourceState(res)` |
 | `GetResourcePath` | `res` | Returns argument, not filesystem path. | `GetResourcePath(res)` |
 | `exports` | `name, fn` | Void. Registers `fn` here and also provides it as `name` (see `provide`) to the other resources on the same side, which call it with `exports[res]:count()`. As in FiveM, that raises an error when the call can't be answered (the resource is not running, or has no such export). A name `provide` refuses (a space, over 64 characters, a 257th) stays this resource's own and is reported. Exports a manifest declares (`export`, `server_export`) are provided automatically as the global of that name when called. A cross-resource export must return without yielding or calling Citizen.Wait. | `exports("count",fn)` |

@@ -793,6 +793,97 @@ fn an_info_file_without_convars_still_reads() {
 }
 
 #[test]
+fn resource_enumeration_and_cross_resource_metadata_work() {
+    let calls = crate::Calls::default();
+    let core_info = Info {
+        meta: [
+            ("version".into(), vec!["2.4".into()]),
+            ("tag".into(), vec!["auth".into(), "sql".into()]),
+        ]
+        .into(),
+        ..Default::default()
+    };
+    let (core_vm, _) = vm_named("core", true, &core_info, Some(&calls));
+    let core_vm = Rc::new(core_vm);
+    calls.publish(&core_vm);
+
+    let app_info = Info {
+        meta: [("version".into(), vec!["1.0".into()])].into(),
+        ..Default::default()
+    };
+    let (app_vm, _) = vm_named("app", true, &app_info, Some(&calls));
+    // Own metadata is already readable before `publish`.
+    assert_eq!(
+        app_vm
+            .eval("return GetResourceMetadata('app', 'version')")
+            .unwrap(),
+        json!("1.0")
+    );
+    let app_vm = Rc::new(app_vm);
+    calls.publish(&app_vm);
+
+    assert_eq!(
+        app_vm
+            .eval(
+                r#"
+                local names = {}
+                for i = 0, GetNumResources() - 1 do
+                    table.insert(names, GetResourceByFindIndex(i))
+                end
+                return {
+                    count = GetNumResources(),
+                    names = names,
+                    neg = GetResourceByFindIndex(-1) == nil,
+                    oob = GetResourceByFindIndex(2) == nil,
+                    frac = GetResourceByFindIndex(0.5) == nil,
+                    ver = GetResourceMetadata('core', 'version'),
+                    tags_n = GetNumResourceMetadata('core', 'tag'),
+                    tag0 = GetResourceMetadata('core', 'tag', 0),
+                    tag1 = GetResourceMetadata('core', 'tag', 1),
+                    tag_oob = GetResourceMetadata('core', 'tag', 2) == nil,
+                    tag_neg = GetResourceMetadata('core', 'tag', -1) == nil,
+                    missing_n = GetNumResourceMetadata('ghost', 'version'),
+                    missing_v = GetResourceMetadata('ghost', 'version') == nil,
+                    nil_res = GetResourceMetadata(nil, 'version') == nil,
+                    nil_key = GetResourceMetadata('core', nil) == nil,
+                    false_idx = GetResourceMetadata('core', 'version', false) == nil,
+                    nil_count = GetNumResourceMetadata(nil, 'version'),
+                }
+                "#
+            )
+            .unwrap(),
+        json!({
+            "count": 2,
+            "names": ["app", "core"],
+            "neg": true,
+            "oob": true,
+            "frac": true,
+            "ver": "2.4",
+            "tags_n": 2,
+            "tag0": "auth",
+            "tag1": "sql",
+            "tag_oob": true,
+            "tag_neg": true,
+            "missing_n": 0,
+            "missing_v": true,
+            "nil_res": true,
+            "nil_key": true,
+            "false_idx": true,
+            "nil_count": 0,
+        })
+    );
+
+    calls.withdraw("core");
+    assert_eq!(app_vm.eval("return GetNumResources()").unwrap(), json!(1));
+    assert_eq!(
+        app_vm
+            .eval("return { GetNumResourceMetadata('core', 'tag'), GetResourceMetadata('core', 'version') == nil }")
+            .unwrap(),
+        json!([0, true])
+    );
+}
+
+#[test]
 fn a_fluxer_account_is_an_identifier_of_a_player_signed_in_with_it() {
     let (vm, _) = vm(true, &Info::default());
     vm.load_fivem(
