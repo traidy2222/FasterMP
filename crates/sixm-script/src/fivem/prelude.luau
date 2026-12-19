@@ -2573,4 +2573,63 @@ do
             end
         end
     end
+    -- The set-up scripts give a blip after AddBlipForCoord. sixm's blips have
+    -- no name, display mode, category, flashing or short range: these change
+    -- nothing, so the script goes on.
+    function BeginTextCommandSetBlipName() begin_note() end
+    function EndTextCommandSetBlipName() begin_note() end
+    function SetBlipDisplay() end
+    function SetBlipAsShortRange() end
+    function SetBlipCategory() end
+    function SetBlipHighDetail() end
+    function SetBlipFlashes() end
+    function SetBlipRouteColour() end
+    -- Where this resource put its blips: their place reads back, and a
+    -- route to one is the waypoint there.
+    local add_blip = game.AddBlipForCoord
+    local sixm_wp = if map and map.waypoint_release then map.waypoint else nil
+    local wp_release = if sixm_wp then map.waypoint_release else nil
+    if add_blip then
+        local places, routed = {}, nil
+        function AddBlipForCoord(x, y, z)
+            local b = add_blip(x, y, z)
+            if b and b ~= 0 then places[b] = { tonumber(x) or 0, tonumber(y) or 0, tonumber(z) or 0 } end
+            return b
+        end
+        local coord = GetBlipInfoIdCoord
+        function GetBlipInfoIdCoord(blip)
+            local at = places[blip]
+            if at then return vector3(at[1], at[2], at[3]) end
+            if coord then return coord(blip) end
+            return vector3(0, 0, 0)
+        end
+        -- A route's waypoint is taken off again only while it is still the
+        -- one this resource set (`map.waypoint_release`): never one the
+        -- player or another resource set since.
+        if sixm_wp then
+            function SetBlipRoute(blip, on)
+                local at = places[blip]
+                if not at then return end
+                if on == true or on == 1 then
+                    if sixm_wp(at[1], at[2], at[3]) then routed = blip end
+                elseif routed == blip then
+                    routed = nil
+                    wp_release()
+                end
+            end
+        end
+        local remove = RemoveBlip
+        if remove then
+            function RemoveBlip(blip)
+                if places[blip] then
+                    places[blip] = nil
+                    if routed == blip then
+                        routed = nil
+                        wp_release()
+                    end
+                end
+                return remove(blip)
+            end
+        end
+    end
 end

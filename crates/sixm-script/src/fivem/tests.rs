@@ -1535,7 +1535,8 @@ marker = {
     end,
     clear = log("marker.clear"),
 }
-map = { load = log("map.load"), unload = log("map.unload"), loaded = function(n) return n == "shown" end, waypoint = log("map.waypoint") }
+map = { load = log("map.load"), unload = log("map.unload"), loaded = function(n) return n == "shown" end, waypoint = function(...) __log("map.waypoint", ...) return wp_ok ~= false end,
+    waypoint_release = function(...) __log("map.waypoint_release", ...) return true end }
 waypoint = function() if wp then return 10, 20, 30 end return nil end
 weapon = { current = function() return "362c337e" end, remove = log("weapon.remove") }
 ammo = { count = function() return 12, 250 end, fill = log("ammo.fill") }
@@ -1568,6 +1569,8 @@ __fivem.game = {
     GetPedInVehicleSeat = function(v, s) return if v == in_car and s == -1 and driver then 11 else 0 end,
     DoesBlipExist = function(b) return b == 5 end,
     RemoveBlip = log("RemoveBlip"),
+    AddBlipForCoord = function() blips = (blips or 40) + 1 return blips end,
+    SetBlipSprite = function() end, SetBlipScale = function() end, SetBlipColour = function() end,
 }
 "#;
 
@@ -1931,6 +1934,55 @@ fn said_after_last_play(said: &Said, name: &str) -> bool {
     let last_play = log.iter().rposition(|(f, a)| f == "screen.effect" && a.first() == Some(&json!(name)));
     let last_stop = log.iter().rposition(|(f, a)| f == "screen.effect_stop" && a.first() == Some(&json!(name)));
     matches!((last_play, last_stop), (Some(p), Some(s)) if s > p)
+}
+
+/// A blip set up the usual FiveM way gets through its name, display and
+/// range calls; its place reads back, and a route to it is the waypoint.
+#[test]
+fn blips_set_up_as_fivem_scripts_do() {
+    let (vm, said) = game_vm();
+    vm.load_fivem(
+        "c.lua",
+        r#"
+        local blip = AddBlipForCoord(100.0, 200.0, 30.0)
+        SetBlipSprite(blip, 52)
+        SetBlipDisplay(blip, 4)
+        SetBlipScale(blip, 0.8)
+        SetBlipColour(blip, 2)
+        SetBlipAsShortRange(blip, true)
+        BeginTextCommandSetBlipName("STRING")
+        AddTextComponentString("Shop")
+        EndTextCommandSetBlipName(blip)
+        local other = AddBlipForCoord(1, 2, 3)
+        SetBlipRoute(blip, true)
+        SetBlipRoute(other, false)
+        SetBlipRoute(blip, false)
+        SetBlipRoute(other, true)
+        RemoveBlip(other)
+        local at = GetBlipInfoIdCoord(blip)
+        got = { blip, at.x, at.y, at.z }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return got").unwrap(), json!([41, 100, 200, 30]));
+    assert_eq!(
+        logged(&said),
+        vec![
+            ("map.waypoint".into(), vec![json!(100), json!(200), json!(30)]),
+            ("map.waypoint_release".into(), vec![]),
+            ("map.waypoint".into(), vec![json!(1), json!(2), json!(3)]),
+            ("map.waypoint_release".into(), vec![]),
+            ("RemoveBlip".into(), vec![json!(42)]),
+        ]
+    );
+    // A route the game refused is not this resource's: turning it off or
+    // removing the blip leaves the waypoint alone.
+    said.borrow_mut().clear();
+    vm.load("t", "local b = AddBlipForCoord(5, 6, 7) wp_ok = false SetBlipRoute(b, true) wp_ok = true SetBlipRoute(b, false) RemoveBlip(b)").unwrap();
+    assert_eq!(
+        logged(&said),
+        vec![("map.waypoint".into(), vec![json!(5), json!(6), json!(7)]), ("RemoveBlip".into(), vec![json!(43)])]
+    );
 }
 
 /// Animations, fades and the wanted level go through sixm's anim, screen and

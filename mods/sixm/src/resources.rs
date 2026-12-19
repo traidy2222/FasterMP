@@ -4359,9 +4359,7 @@ impl Runtime {
         let mm = m.clone();
         vm.function("", "waypoint", move |lua, ()| {
             use mlua::IntoLuaMulti;
-            let active = mm.call(larp_mod_api::natives::IS_WAYPOINT_ACTIVE,
-                &larp_mod_api::Args::new()).map(|r| r.int());
-            if let Some(point) = read_marker(active, || larp_mod_api::script::map::get_waypoint_coords(&mm)) {
+            if let Some(point) = current_waypoint(&mm) {
                 return (point.x, point.y, point.z).into_lua_multi(lua);
             }
             Value::Nil.into_lua_multi(lua)
@@ -4870,12 +4868,67 @@ fn map_api(vm: &Vm, m: &Mod) -> Result<(), String> {
         let k = key("map.loaded", part)?;
         Ok(mm.call(n::IS_IPL_ACTIVE_HASH, &Args::new().u64(k)).is_some_and(|r| r.bool()))
     })?;
-    let mm = m.clone();
-    vm.function("map", "waypoint", waypoint_fn(move |place| match place {
-        Some((x, y, z)) => larp_mod_api::script::map::set_new_waypoint_at_coord(&mm, x, y, z, 0).is_some(),
-        None => larp_mod_api::script::map::set_waypoint_off(&mm).is_some(),
+    let (mm, owner) = (m.clone(), vm.name().to_owned());
+    vm.function("map", "waypoint", waypoint_fn(move |place| {
+        let ok = match place {
+            Some((x, y, z)) => larp_mod_api::script::map::set_new_waypoint_at_coord(&mm, x, y, z, 0).is_some(),
+            None => larp_mod_api::script::map::set_waypoint_off(&mm).is_some(),
+        };
+        if ok {
+            *waypoint_set() = place.map(|(x, y, _)| (owner.clone(), [x, y]));
+        }
+        ok
     }))?;
+    // Takes off the waypoint this resource set, only while it is still the
+    // one the player has: not one the player or another resource set since.
+    let (mm, owner) = (m.clone(), vm.name().to_owned());
+    vm.function("map", "waypoint_release", move |_, ()| {
+        let now = current_waypoint(&mm).map(|p| [p.x, p.y]);
+        let mut set = waypoint_set();
+        let mine = waypoint_still_mine(set.as_ref(), &owner, now);
+        if set.as_ref().is_some_and(|(o, _)| *o == owner) {
+            *set = None;
+        }
+        drop(set);
+        Ok(mine && larp_mod_api::script::map::set_waypoint_off(&mm).is_some())
+    })?;
     Ok(())
+}
+
+/// The waypoint a resource set last with `map.waypoint`, and where: which
+/// resource may take it off again with `map.waypoint_release`.
+fn waypoint_set() -> std::sync::MutexGuard<'static, Option<(String, [f32; 2])>> {
+    static SET: std::sync::Mutex<Option<(String, [f32; 2])>> = std::sync::Mutex::new(None);
+    SET.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The player's waypoint now, as `waypoint()` reads it.
+fn current_waypoint(m: &Mod) -> Option<larp_mod_api::Vector3> {
+    let active = m.call(larp_mod_api::natives::IS_WAYPOINT_ACTIVE, &larp_mod_api::Args::new()).map(|r| r.int());
+    read_marker(active, || larp_mod_api::script::map::get_waypoint_coords(m))
+}
+
+/// Whether the player's waypoint `now` is still the one `owner` set: no
+/// other resource set one since, and it is where they put it (within a
+/// metre; the game may move its height). Taken off or moved by the player:
+/// not theirs any more.
+fn waypoint_still_mine(set: Option<&(String, [f32; 2])>, owner: &str, now: Option<[f32; 2]>) -> bool {
+    match (set, now) {
+        (Some((o, at)), Some(now)) => o == owner && (at[0] - now[0]).hypot(at[1] - now[1]) <= 1.0,
+        _ => false,
+    }
+}
+
+#[test]
+fn a_resource_takes_off_only_the_waypoint_it_still_has() {
+    let mine = Some(("police".to_string(), [100.0, -50.0]));
+    assert!(waypoint_still_mine(mine.as_ref(), "police", Some([100.4, -50.2])));
+    // Another resource set the last one, or none was set.
+    assert!(!waypoint_still_mine(mine.as_ref(), "taxi", Some([100.0, -50.0])));
+    assert!(!waypoint_still_mine(None, "police", Some([100.0, -50.0])));
+    // The player moved it or took it off.
+    assert!(!waypoint_still_mine(mine.as_ref(), "police", Some([300.0, 20.0])));
+    assert!(!waypoint_still_mine(mine.as_ref(), "police", None));
 }
 
 /// `map.waypoint` as Lua calls it: the arguments are checked as they came,
