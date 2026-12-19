@@ -2348,6 +2348,21 @@ if game.GetModelDimensions then
         return vector3(a, b, c), vector3(x, y, z)
     end
 end
+do
+    local mission = {}
+    if not game.SetEntityAsMissionEntity then
+        function SetEntityAsMissionEntity(e, value)
+            if e ~= nil and e ~= 0 then
+                mission[e] = (value ~= false and value ~= 0) or nil
+            end
+        end
+    end
+    if not game.IsEntityAMissionEntity then
+        function IsEntityAMissionEntity(e)
+            return mission[e] == true
+        end
+    end
+end
 if game.StartShapeTestRay and not game.StartShapeTestLosProbe then
     function StartShapeTestLosProbe(x1, y1, z1, x2, y2, z2, radius, mask, e)
         return game.StartShapeTestRay(x1, y1, z1, x2, y2, z2, radius, mask, e)

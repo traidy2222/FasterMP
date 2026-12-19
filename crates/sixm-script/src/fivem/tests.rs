@@ -2696,6 +2696,24 @@ fn point_in_angled_area_checks_width_length_and_optional_z() {
 }
 
 #[test]
+fn entity_mission_flag_round_trip() {
+    let (vm, _) = vm_with("miss", false, &Info::default(), None, |vm, _| {
+        vm.load("mocks", "__fivem.game = { PlayerPedId = function() return 1 end }").unwrap();
+    });
+    vm.load_fivem(
+        "miss.lua",
+        r#"
+        local a = IsEntityAMissionEntity(15)
+        SetEntityAsMissionEntity(15, true, true)
+        local b = IsEntityAMissionEntity(15)
+        SetEntityAsMissionEntity(15, false, true)
+        local c = IsEntityAMissionEntity(15)
+        GOT = { a, b, c }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([false, true, false]));
+
 fn flush_resource_kvp_is_callable_after_nosync_writes() {
     let store: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, String>>> = Default::default();
     let s1 = store.clone();
