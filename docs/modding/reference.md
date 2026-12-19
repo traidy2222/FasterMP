@@ -640,6 +640,7 @@ KVP is separate from `store`. Keep the serialized map within 1 MiB. NoSync names
 | `SetResourceKvpFloatNoSync` | `key, value` | Void. Numeric; fallback 0. | `SetResourceKvpFloatNoSync("n",1.5)` |
 | `DeleteResourceKvp` | `key` | Void. Removes one key. | `DeleteResourceKvp("n")` |
 | `DeleteResourceKvpNoSync` | `key` | Void. Removes one key. | `DeleteResourceKvpNoSync("n")` |
+| `FlushResourceKvp` | `—` | Void. Flushes pending KVP writes (no-op; writes persist immediately). | `FlushResourceKvp()` |
 | `StartFindKvp` | `prefix` | Search handle over a snapshot of matching keys. | `StartFindKvp("ui:")` |
 | `FindKvp` | `h` | Next key or nil. | `FindKvp(h)` |
 | `EndFindKvp` | `h` | Void. Clears remaining matches. | `EndFindKvp(h)` |
