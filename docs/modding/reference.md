@@ -883,6 +883,10 @@ Only with the [client game bindings](../../mods/sixm/src/fivem.rs). Use returned
 | `IsPedDeadOrDying` | `ped, ignored?` | Client. Boolean: the game's dead-or-dying for a ped (false for anything else or a handle that is gone); where the mod does not give it, `IsEntityDead`. | `IsPedDeadOrDying(PlayerPedId(), true)` |
 | `IsPedRagdoll` | `ped` | Boolean: the ped is ragdolled (knocked over, falling). | `IsPedRagdoll(PlayerPedId())` |
 | `IsPedMale` | `ped` | Boolean: the game's male flag for a ped's model. | `IsPedMale(ped)` |
+| `SetPedComponentVariation` | `ped, componentId, drawableId, textureId, paletteId?` | Client. Stores per-resource ped component variation (`0..11`); does not change game appearance or sync. | `SetPedComponentVariation(ped, 11, 5, 1, 0)` |
+| `GetPedDrawableVariation` | `ped, componentId` | Client. Returns drawable index stored by this resource (`0` if unset). | `GetPedDrawableVariation(ped, 11)` |
+| `GetPedTextureVariation` | `ped, componentId` | Client. Returns texture index stored by this resource (`0` if unset). | `GetPedTextureVariation(ped, 11)` |
+| `GetPedPaletteVariation` | `ped, componentId` | Client. Returns palette index stored by this resource (`0` if unset). | `GetPedPaletteVariation(ped, 11)` |
 | `IsPlayerDead` | `player` | Client, boolean dead flag for `PlayerId()`, false for others. | `IsPlayerDead(PlayerId())` |
 | `GetEntityModel` | `e` | Numeric low-53-bit token, not full model hash. | `GetEntityModel(e)` |
 | `GetOffsetFromEntityInWorldCoords` | `e, x, y, z` | World vector3 from local offset; each component finite and below 100000 in magnitude. | `GetOffsetFromEntityInWorldCoords(e,0,1,0)` |
