@@ -117,6 +117,8 @@ struct Manifest {
     #[serde(default = "yes")]
     autostart: bool,
     #[serde(default)]
+    dependencies: Vec<String>,
+    #[serde(default)]
     voice: Option<VoiceManifest>,
 }
 
@@ -1096,6 +1098,64 @@ fn good_name(name: &str) -> bool {
     !name.is_empty() && name.len() <= 48 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
+/// Topological autostart order for discovered `(name, autostart, dependencies)`
+/// tuples, breaking ties alphabetically and reporting any dependency cycles.
+fn start_order(resources: &[(String, bool, Vec<String>)]) -> (Vec<String>, Vec<String>) {
+    let enabled: std::collections::BTreeSet<&str> = resources
+        .iter()
+        .filter(|(_, auto, _)| *auto)
+        .map(|(name, _, _)| name.as_str())
+        .collect();
+    let mut indegree: BTreeMap<&str, usize> = enabled.iter().map(|&n| (n, 0)).collect();
+    let mut dependents: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (name, auto, deps) in resources {
+        if !*auto {
+            continue;
+        }
+        let mut seen = HashSet::new();
+        for dep in deps {
+            let d = dep.as_str();
+            if d != name && enabled.contains(d) && seen.insert(d) {
+                *indegree.get_mut(name.as_str()).unwrap() += 1;
+                dependents.entry(d).or_default().push(name.as_str());
+            }
+        }
+    }
+    let mut ready: std::collections::BTreeSet<&str> = indegree
+        .iter()
+        .filter(|&(_, &deg)| deg == 0)
+        .map(|(&n, _)| n)
+        .collect();
+    let mut order = Vec::with_capacity(enabled.len());
+    while let Some(next) = ready.pop_first() {
+        order.push(next.to_owned());
+        if let Some(children) = dependents.get(next) {
+            for &child in children {
+                let deg = indegree.get_mut(child).unwrap();
+                *deg -= 1;
+                if *deg == 0 {
+                    ready.insert(child);
+                }
+            }
+        }
+    }
+    let mut warnings = Vec::new();
+    if order.len() < enabled.len() {
+        let cycle: Vec<&str> = enabled
+            .into_iter()
+            .filter(|n| indegree.get(n).copied().unwrap_or(0) > 0)
+            .collect();
+        warnings.push(format!(
+            "resources: dependency cycle among {}; starting them in name order",
+            cycle.join(", ")
+        ));
+        for name in cycle {
+            order.push(name.to_owned());
+        }
+    }
+    (order, warnings)
+}
+
 impl Host {
     fn new(
         db: crate::database::Engine,
@@ -1137,7 +1197,7 @@ impl Host {
     }
 
     /// The resources in the folder, by name, with whether they start on
-    /// their own.
+    /// their own. Kept cheap for `resources` and `refresh`.
     fn found(&self) -> Vec<(String, bool)> {
         let mut out = Vec::new();
         let Ok(entries) = std::fs::read_dir(&self.dir) else { return out };
@@ -1156,16 +1216,52 @@ impl Host {
         out
     }
 
+    fn found_with_deps(&self) -> Vec<(String, bool, Vec<String>)> {
+        let mut out = Vec::new();
+        let Ok(entries) = std::fs::read_dir(&self.dir) else { return out };
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if !enabled(&name, self.online) { continue; }
+            let manifest = e.path().join("resource.toml");
+            if good_name(&name) && manifest.is_file() {
+                let (auto, deps) = std::fs::read_to_string(&manifest)
+                    .ok()
+                    .and_then(|t| toml::from_str::<Manifest>(&t).ok())
+                    .map_or((true, Vec::new()), |m| (m.autostart, m.dependencies));
+                out.push((name, auto, deps));
+            } else if good_name(&name)
+                && let Some(fx_file) = fivem::file(&e.path())
+            {
+                let deps = std::fs::read_to_string(e.path().join(fx_file))
+                    .ok()
+                    .and_then(|t| sixm_script::fivem::Manifest::read(&t).ok())
+                    .map(|m| {
+                        m.list("dependency")
+                            .iter()
+                            .filter(|d| !d.starts_with('/'))
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                out.push((name, true, deps));
+            }
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
     fn run(mut self, rx: mpsc::Receiver<In>, warnings: mpsc::Receiver<u32>) {
-        let found = self.found();
+        let found = self.found_with_deps();
         if found.is_empty() {
             self.say(format!("resources: none in {} (a folder per resource, with a resource.toml or a FiveM fxmanifest.lua)", self.dir.display()));
         }
-        for (name, auto) in found {
-            if auto {
-                let said = self.start(&name);
-                self.say(said);
-            }
+        let (order, cycle_warnings) = start_order(&found);
+        for warning in cycle_warnings {
+            self.say(warning);
+        }
+        for name in order {
+            let said = self.start(&name);
+            self.say(said);
         }
         let mut next_database = 0usize;
         loop {
