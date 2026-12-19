@@ -2345,7 +2345,7 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<std::sync::Arc<View>>
     // Clothes a script put on go on, or back, with or without a connection.
     crate::outfit::script_tick(m, client.is_some());
     with_rt(|rt| {
-        rt.finish_change(|rt, name| rt.stop(m, name));
+        rt.finish_change(|rt, name| rt.stop_one(m, name, false));
         {
             let mut s = rt.shared.borrow_mut();
             // The saved name is a file: read it on a new id or a new name,
@@ -6136,6 +6136,7 @@ mod input_tests {
                 end
             end)
         "#));
+        rt.start_budget = None;
         rt.start(&m, bundle("b-after", r#"
             seen = 0
             on("other_resource_started", function(_)
@@ -6185,6 +6186,39 @@ mod input_tests {
 
         assert_eq!(rt.running["provider"].vm.eval("return self_call").unwrap(), serde_json::json!(10));
         assert_eq!(rt.running["listener"].vm.eval("return got").unwrap(), serde_json::json!(42));
+    }
+
+    #[test]
+    fn server_switch_teardown_skips_cross_resource_stop_events() {
+        use super::Runtime;
+        let m = larp_mod_api::Mod::new(&bare_host::API, "switch-stop-test").unwrap();
+        let mut rt = Runtime::default();
+        let bundle = |name: &str, code: &str| {
+            larp_net::Bundle::new(
+                name,
+                vec!["main.luau".into()],
+                [("main.luau".to_owned(), code.to_owned())].into(),
+            )
+        };
+        rt.start(&m, bundle("res-a", r#"
+            own, other = 0, 0
+            on("resource_stopping", function() own = own + 1 end)
+            on("other_resource_stopping", function() other = other + 1 end)
+        "#));
+        rt.start(&m, bundle("res-b", r#"
+            own, other = 0, 0
+            on("resource_stopping", function() own = own + 1 end)
+            on("other_resource_stopping", function() other = other + 1 end)
+        "#));
+        let a_vm = rt.running["res-a"].vm.clone();
+        let b_vm = rt.running["res-b"].vm.clone();
+
+        rt.change_server();
+        rt.finish_change(|rt, name| rt.stop_one(&m, name, false));
+
+        assert!(rt.running.is_empty());
+        assert_eq!(a_vm.eval("return { own, other }").unwrap(), serde_json::json!([1, 0]));
+        assert_eq!(b_vm.eval("return { own, other }").unwrap(), serde_json::json!([1, 0]));
     }
 
     /// Resources in the game call each other's functions once they run, and
