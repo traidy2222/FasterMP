@@ -2166,6 +2166,21 @@ if game.GetModelDimensions then
         return vector3(a, b, c), vector3(x, y, z)
     end
 end
+do
+    local hidden = {}
+    if not game.SetEntityVisible then
+        function SetEntityVisible(e, toggle)
+            if e ~= nil then
+                hidden[e] = if (toggle == false or toggle == 0) then true else nil
+            end
+        end
+    end
+    if not game.IsEntityVisible then
+        function IsEntityVisible(e)
+            return not hidden[e]
+        end
+    end
+end
 if game.StartShapeTestRay and not game.StartShapeTestLosProbe then
     function StartShapeTestLosProbe(x1, y1, z1, x2, y2, z2, radius, mask, e)
         return game.StartShapeTestRay(x1, y1, z1, x2, y2, z2, radius, mask, e)

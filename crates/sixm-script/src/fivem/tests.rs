@@ -2432,3 +2432,23 @@ fn the_games_dead_or_dying_wins_over_the_alias() {
     vm.load_fivem("d.lua", "GOT = { IsPedDeadOrDying(PlayerPedId(), true), IsPlayerDead(PlayerId()) }").unwrap();
     assert_eq!(vm.eval("return GOT").unwrap(), json!([true, false]));
 }
+
+#[test]
+fn entity_visible_set_and_get() {
+    let (vm, _) = vm_with("vis", false, &Info::default(), None, |vm, _| {
+        vm.load("mocks", "__fivem.game = { PlayerPedId = function() return 11 end }").unwrap();
+    });
+    vm.load_fivem(
+        "vis.lua",
+        r#"
+        local a = IsEntityVisible(11)
+        SetEntityVisible(11, false, false)
+        local b = IsEntityVisible(11)
+        SetEntityVisible(11, true, false)
+        local c = IsEntityVisible(11)
+        GOT = { a, b, c }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([true, false, true]));
+}
