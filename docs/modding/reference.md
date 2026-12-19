@@ -581,6 +581,7 @@ Use `AddEventHandler`. No return expected. Start events fire in the order below,
 | `RemoveEventHandler` | `handler` | Void. Remove matching callback. | `RemoveEventHandler(handler)` |
 | `RegisterNetEvent` | `name, fn?` | Enables incoming name; handler record with callback, nil without. Both aliases on either side. | `RegisterNetEvent("demo:ready",fn)` |
 | `RegisterServerEvent` | `name, fn?` | Enables incoming name; handler record with callback, nil without. Both aliases on either side. | `RegisterServerEvent("demo:ready",fn)` |
+| `RegisterClientEvent` | `name, fn?` | Alias of `RegisterNetEvent`. | `RegisterClientEvent("demo:ready",fn)` |
 | `TriggerEvent` | `name, ...` | Boolean, false if cancelled. Also forwards to other resources; cancellation does not retract that send. | `TriggerEvent("ready",1)` |
 | `CancelEvent` | none | Void. Sets this VM's cancellation flag. | `CancelEvent()` |
 | `WasEventCanceled` | none | Boolean cancellation flag since last local trigger. | `WasEventCanceled()` |
@@ -834,6 +835,8 @@ Only with the [client game bindings](../../mods/sixm/src/fivem.rs). Use returned
 | `GetEntityMaxHealth` | `e` | Integer maximum health the game gives the entity; 0 for no entity. | `GetEntityHealth(e) / GetEntityMaxHealth(e)` |
 | `GetPedMaxHealth` | `ped` | Integer maximum health of a ped; 0 when it is not a ped. | `GetPedMaxHealth(PlayerPedId())` |
 | `IsEntityDead` | `e, ignored?` | Boolean dead flag. | `IsEntityDead(e,false)` |
+| `IsPedDeadOrDying` | `ped, check?` | Client, alias of `IsEntityDead`. | `IsPedDeadOrDying(PlayerPedId(),true)` |
+| `IsPlayerDead` | `player` | Client, boolean dead flag for `PlayerId()`, false for others. | `IsPlayerDead(PlayerId())` |
 | `GetEntityModel` | `e` | Numeric low-53-bit token, not full model hash. | `GetEntityModel(e)` |
 | `GetOffsetFromEntityInWorldCoords` | `e, x, y, z` | World vector3 from local offset; each component finite and below 100000 in magnitude. | `GetOffsetFromEntityInWorldCoords(e,0,1,0)` |
 | `HasEntityClearLosToEntity` | `a, b, flags?` | Boolean visibility, flags default 17. | `HasEntityClearLosToEntity(a,b,17)` |
@@ -850,6 +853,10 @@ Only with the [client game bindings](../../mods/sixm/src/fivem.rs). Use returned
 | `SetVehicleFixed` | `veh` | Client. For the car you drive, `car.repair()`, with its limits (standing still, your own car). Another car is left as it is, said once in the console. | `SetVehicleFixed(GetVehiclePedIsIn(PlayerPedId(), false))` |
 | `SetVehicleDeformationFixed` | `veh` | Client. The same as `SetVehicleFixed`: `car.repair()` fixes the body too. | `SetVehicleDeformationFixed(veh)` |
 | `GetVehicleBodyHealth` | `veh` | Client. 0 to 1000 as on FiveM, from `car.health().body`, for the car you are in (any seat); 1000 for any other car, whose body this game can't read. | `if GetVehicleBodyHealth(veh) < 300 then end` |
+| `FreezeEntityPosition` | `ped, frozen` | Client. Your own character only: `ped.set({frozen})`, held until set again or the resource stops. Another entity is left, said once in the console. | `FreezeEntityPosition(PlayerPedId(), true)` |
+| `SetEntityInvincible` | `ped, on` | Client. Your own character only: `ped.set({invincible})`. | `SetEntityInvincible(PlayerPedId(), true)` |
+| `SetPlayerInvincible` | `player, on` | Client. Your own player (`PlayerId()` or -1) only: `ped.set({invincible})`. | `SetPlayerInvincible(PlayerId(), true)` |
+| `SetEntityHeading` | `ped, heading` | Client. Your own character, on foot: `ped.face(heading)`, degrees as on FiveM. | `SetEntityHeading(PlayerPedId(), 90.0)` |
 | `GetVehiclePedIsUsing` | `p` | Vehicle in use or 0. | `GetVehiclePedIsUsing(p)` |
 | `GetVehiclePedIsEntering` | `p` | Vehicle being entered or 0. | `GetVehiclePedIsEntering(p)` |
 | `IsPedGettingIntoAVehicle` | `p` | Boolean entry in progress. | `IsPedGettingIntoAVehicle(p)` |

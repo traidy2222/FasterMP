@@ -256,18 +256,21 @@ do
         if not (is_quat(a) and is_quat(b) and raw_type(t) == "number") then
             error("slerp: expected (quat, quat, number)", 2)
         end
-        local cos_theta = a.w * b.w + a.x * b.x + a.y * b.y + a.z * b.z
-        local target = b
+        local la, lb = #a, #b
+        if la == 0 or lb == 0 then error("slerp: zero quaternion", 2) end
+        local qa, qb = a / la, b / lb
+        local cos_theta = qa.w * qb.w + qa.x * qb.x + qa.y * qb.y + qa.z * qb.z
+        local target = qb
         if cos_theta < 0 then
-            target = -b
+            target = -qb
             cos_theta = -cos_theta
         end
         if cos_theta > 0.9995 then
             return norm(make_quat(
-                a.w + t * (target.w - a.w),
-                a.x + t * (target.x - a.x),
-                a.y + t * (target.y - a.y),
-                a.z + t * (target.z - a.z)
+                qa.w + t * (target.w - qa.w),
+                qa.x + t * (target.x - qa.x),
+                qa.y + t * (target.y - qa.y),
+                qa.z + t * (target.z - qa.z)
             ))
         end
         local angle = math.acos(math.clamp(cos_theta, -1, 1))
@@ -275,10 +278,10 @@ do
         local wa = math.sin((1 - t) * angle) / sin_angle
         local wb = math.sin(t * angle) / sin_angle
         return make_quat(
-            wa * a.w + wb * target.w,
-            wa * a.x + wb * target.x,
-            wa * a.y + wb * target.y,
-            wa * a.z + wb * target.z
+            wa * qa.w + wb * target.w,
+            wa * qa.x + wb * target.x,
+            wa * qa.y + wb * target.y,
+            wa * qa.z + wb * target.z
         )
     end
 end
@@ -481,6 +484,7 @@ function RegisterNetEvent(name, f)
     return nil
 end
 RegisterServerEvent = RegisterNetEvent
+RegisterClientEvent = RegisterNetEvent
 
 -- FiveM's chat, as sixm's chat box shows it.
 local function chat_line(name, ...)
@@ -1625,6 +1629,12 @@ for _, name in { "GetEntityCoords", "GetEntityVelocity", "GetEntityRotation", "G
         end
     end
 end
+if game.IsEntityDead then
+    function IsPedDeadOrDying(ped) return game.IsEntityDead(ped) end
+    if game.PlayerPedId then
+        function IsPlayerDead(player) return if player == PlayerId() then game.IsEntityDead(game.PlayerPedId()) else false end
+    end
+end
 if game.GetModelDimensions then
     function GetModelDimensions(model)
         local a, b, c, x, y, z = game.GetModelDimensions(model)
@@ -1669,6 +1679,8 @@ FindFirstObject, FindNextObject, EndFindObject = walk("CObject")
 do
     local sixm_teleport, sixm_seat, sixm_weapon, sixm_ammo, sixm_health = teleport, seat, weapon, ammo, health
     local sixm_car = car
+    local sixm_ped = if raw_type(ped) == "table" then ped else nil
+    local own_player = PlayerId
     local player_ped, to_net = game.PlayerPedId, game.VehToNet
     local ped_in, in_seat = game.GetVehiclePedIsIn, game.GetPedInVehicleSeat
     local said = {}
@@ -1703,6 +1715,33 @@ do
         end
         function SetEntityHealth(ped, n)
             if mine(ped, "SetEntityHealth") then sixm_health.set(math.clamp(tonumber(n) or 0, 0, 100000)) end
+        end
+    end
+
+    if sixm_ped then
+        -- Held still, kept from harm and turned: sixm's own holds,
+        -- given back when the resource stops.
+        local function on(v) return v == true or v == 1 end
+        if sixm_ped.set then
+            function FreezeEntityPosition(ped, frozen)
+                if mine(ped, "FreezeEntityPosition") then sixm_ped.set({ frozen = on(frozen) }) end
+            end
+            function SetEntityInvincible(ped, yes)
+                if mine(ped, "SetEntityInvincible") then sixm_ped.set({ invincible = on(yes) }) end
+            end
+            function SetPlayerInvincible(player, yes)
+                if player == -1 or player == own_player() then
+                    sixm_ped.set({ invincible = on(yes) })
+                else
+                    only_mine("SetPlayerInvincible")
+                end
+            end
+        end
+        if sixm_ped.face then
+            function SetEntityHeading(ped, heading)
+                local h = tonumber(heading)
+                if h and mine(ped, "SetEntityHeading") then sixm_ped.face(h % 360) end
+            end
         end
     end
 
