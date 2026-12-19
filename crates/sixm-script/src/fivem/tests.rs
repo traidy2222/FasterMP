@@ -1729,4 +1729,10 @@ fn controls_are_their_keyboard_keys() {
     shut();
     vm.fire("tick", &[]);
     assert_eq!(logged(&said), both, "no second release");
+
+    press("e");
+    assert_eq!(
+        vm.eval("return { GetControlNormal(0, 38), GetDisabledControlNormal(0, 38), GetControlUnboundNormal(0, 38), GetDisabledControlUnboundNormal(0, 38), GetControlNormal(0, 24), GetDisabledControlNormal(0, 999) }").unwrap(),
+        json!([1, 1, 1, 1, 0, 0])
+    );
 }

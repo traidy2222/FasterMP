@@ -1441,6 +1441,10 @@ do
         function IsDisabledControlJustPressed(group, control) return IsControlJustPressed(group, control) end
         function IsDisabledControlJustReleased(group, control) return IsControlJustReleased(group, control) end
         function IsDisabledControlReleased(group, control) return IsControlReleased(group, control) end
+        function GetControlNormal(group, control) return if IsControlPressed(group, control) then 1.0 else 0.0 end
+        function GetDisabledControlNormal(group, control) return GetControlNormal(group, control) end
+        function GetControlUnboundNormal(group, control) return GetControlNormal(group, control) end
+        function GetDisabledControlUnboundNormal(group, control) return GetControlNormal(group, control) end
 
         -- Turning a control off lasts a frame in FiveM, so scripts ask every
         -- frame: sixm's block is kept while they do and given back once they stop.

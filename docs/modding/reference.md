@@ -958,6 +958,10 @@ Made from FasterMP's own client functions, with their limits. The ones that chan
 | `IsControlJustReleased` | `group, control` | Boolean: that key went up, seen one frame after. | `IsControlJustReleased(0, 38)` |
 | `IsControlReleased` | `group, control` | Boolean: not `IsControlPressed`. | `IsControlReleased(0, 38)` |
 | `IsDisabledControlPressed` | `group, control` | As `IsControlPressed`. | `IsDisabledControlPressed(0, 24)` |
+| `GetControlNormal` | `group, control` | `1.0` when `IsControlPressed` is true, else `0.0` (keyboard controls only). | `GetControlNormal(0, 38)` |
+| `GetDisabledControlNormal` | `group, control` | As `GetControlNormal`. | `GetDisabledControlNormal(0, 24)` |
+| `GetControlUnboundNormal` | `group, control` | As `GetControlNormal`. | `GetControlUnboundNormal(0, 38)` |
+| `GetDisabledControlUnboundNormal` | `group, control` | As `GetControlNormal`. | `GetDisabledControlUnboundNormal(0, 24)` |
 | `IsDisabledControlJustPressed` | `group, control` | As `IsControlJustPressed`. | `IsDisabledControlJustPressed(0, 38)` |
 | `IsDisabledControlJustReleased` | `group, control` | As `IsControlJustReleased`. | `IsDisabledControlJustReleased(0, 38)` |
 | `IsDisabledControlReleased` | `group, control` | As `IsControlReleased`. | `IsDisabledControlReleased(0, 38)` |
