@@ -92,7 +92,14 @@ to both commands. This doesn't move your existing mods or change saves.
 IF IT DOESN'T WORK
 ------------------
 - "Extract the full ZIP": use Extract All first; don't run it from the ZIP.
-- "Close LARP": close the game and runner before trying again.
+- "Close LARP" / "still running": PLAY needs the game closed first.
+  INSTALL ONLY works with it open, but nothing changes in the running
+  game: the verified new files wait beside the old ones (sixm.dll.new,
+  sixm_host.dll.new) and go in together at the next PLAY or INSTALL with
+  the game closed.
+- "Something still has the old sixm.dll open": the verified new build
+  waits beside it (sixm.dll.new) and goes in by itself at the next PLAY
+  or INSTALL. If it keeps happening, restart the PC.
 - Wrong game or runner: open the extracted folder in File Explorer,
   type cmd in the address bar, press Enter, then run launcher.bat --setup.
 - No F8 menu: confirm the game started from launcher.bat and check the
