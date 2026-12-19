@@ -2487,6 +2487,39 @@ do
             return if h then h.body * 1000 else 1000.0
         end
     end
+    do
+        local neons, neon_rgb = {}, {}
+        if not game.SetVehicleNeonLightEnabled then
+            function SetVehicleNeonLightEnabled(veh, index, toggle)
+                if veh ~= nil and veh ~= 0 then
+                    local slot = math.clamp(math.floor(tonumber(index) or 0), 0, 3)
+                    neons[veh] = neons[veh] or {}
+                    neons[veh][slot] = (toggle == true or toggle == 1)
+                end
+            end
+        end
+        if not game.IsVehicleNeonLightEnabled then
+            function IsVehicleNeonLightEnabled(veh, index)
+                local n = neons[veh]
+                local slot = math.clamp(math.floor(tonumber(index) or 0), 0, 3)
+                return n ~= nil and n[slot] == true
+            end
+        end
+        if not game.SetVehicleNeonLightsColour then
+            function SetVehicleNeonLightsColour(veh, r, g, b)
+                if veh ~= nil and veh ~= 0 then
+                    local clamp255 = function(v) return math.clamp(math.floor(tonumber(v) or 255), 0, 255) end
+                    neon_rgb[veh] = { clamp255(r), clamp255(g), clamp255(b) }
+                end
+            end
+        end
+        if not game.GetVehicleNeonLightsColour then
+            function GetVehicleNeonLightsColour(veh)
+                local c = neon_rgb[veh]
+                return if c then c[1] else 255, if c then c[2] else 0, if c then c[3] else 255
+            end
+        end
+    end
 
     -- Doors: FiveM numbers them front left, front right, rear left, rear
     -- right, hood, boot; sixm names them. The car you are in, or a shared
