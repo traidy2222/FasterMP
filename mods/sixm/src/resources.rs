@@ -635,11 +635,13 @@ fn input_claims(vm: &Vm, shared: &Rc<RefCell<Shared>>) -> Result<(), String> {
             }
         }
         let held = s.blocked.entry(owner.clone()).or_default();
-        if on { held.insert(action); } else { held.remove(&action); }
+        // Whether this call changed the resource's hold: a block it already
+        // had, or one it gives back without having it, is false.
+        let changed = if on { held.insert(action) } else { held.remove(&action) };
         if held.is_empty() {
             s.blocked.remove(&owner);
         }
-        Ok(())
+        Ok(changed)
     })?;
     Ok(())
 }
@@ -8273,18 +8275,30 @@ mod input_tests {
         vm.set("CLIENT", true).unwrap();
         vm.enable_fivem(&sixm_script::fivem::Info::default()).unwrap();
         let held = |vm: &Vm| shared.borrow().blocked.get(vm.name()).map_or(0, |b| b.len());
-        // Ten of the sixteen taken: the eight of SetPlayerControl don't fit.
-        vm.load("fill", "for i = 1, 10 do input.block(i, true) end").unwrap();
+        let jump = crate::control_actions::action("jump").unwrap();
+        let has_jump = || shared.borrow().blocked.get("editor").is_some_and(|b| b.contains(&jump));
+        // Ten of the sixteen taken, one of them a control SetPlayerControl
+        // locks too: its other seven don't fit.
+        vm.load("fill", "input.block('jump', true) for i = 1, 9 do input.block(i, true) end").unwrap();
         vm.load_fivem("off", "SetPlayerControl(PlayerId(), false) on_after = IsPlayerControlOn(PlayerId())").unwrap();
         assert_eq!(held(&vm), 10, "nothing of the refused set is left");
+        assert!(has_jump(), "the resource's own jump block is not given back");
         assert_eq!(vm.eval("return on_after").unwrap(), Json::Bool(true));
-        // Room made: the same call takes all eight.
-        vm.load("free", "for i = 1, 4 do input.block(i, false) end").unwrap();
+        // Room made: the same call takes the seven it lacks.
+        vm.load("free", "for i = 1, 3 do input.block(i, false) end").unwrap();
         vm.load_fivem("again", "SetPlayerControl(PlayerId(), false) on_after = IsPlayerControlOn(PlayerId())").unwrap();
         assert_eq!(held(&vm), 14);
         assert_eq!(vm.eval("return on_after").unwrap(), Json::Bool(false));
         vm.load_fivem("on", "SetPlayerControl(PlayerId(), true)").unwrap();
-        assert_eq!(held(&vm), 6, "the resource's own blocks stay");
+        assert_eq!(held(&vm), 7, "the resource's own blocks stay");
+        assert!(has_jump(), "and its jump with them");
+        // A per-frame block of a control the resource holds its own way
+        // doesn't give it back when the frames stop asking.
+        vm.load_fivem("frame", "DisableControlAction(0, 22, true)").unwrap();
+        assert!(vm.fire("tick", &[]).is_empty());
+        assert!(vm.fire("tick", &[]).is_empty());
+        assert!(has_jump());
+        assert_eq!(held(&vm), 7);
     }
 
     /// Two resources block apart: one stopping keeps the other's.

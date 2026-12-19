@@ -1883,9 +1883,11 @@ do
                 local name = BLOCKS[tonumber(control) or -1]
                 if not name then return end
                 asked[name] = true
-                if not blocked[name] then
+                -- `input.block` says whether this call took the block: one
+                -- the resource already held its own way stays its own, and
+                -- is never given back from here.
+                if not blocked[name] and sixm_input.block(name, true) ~= false then
                     blocked[name] = true
-                    sixm_input.block(name, true)
                 end
             end
             function EnableControlAction(_, control)
@@ -1902,12 +1904,15 @@ do
             local locked, said_full = false, false
             -- All the blocks or none: one the host refuses (its limit of
             -- blocks) gives back those this call took, and control stays on,
-            -- so a later call tries again.
+            -- so a later call tries again. A block the resource already held
+            -- its own way (`input.block` says it took nothing) is left to it,
+            -- now and when control comes back.
             local function lock()
                 local took = {}
                 for _, name in LOCKED do
                     if not blocked[name] then
                         local ok, why = pcall(sixm_input.block, name, true)
+                        if ok and why == false then continue end
                         if not ok then
                             for _, back in took do
                                 blocked[back] = nil
@@ -1923,7 +1928,9 @@ do
                         table.insert(took, name)
                     end
                 end
-                for _, name in LOCKED do kept[name] = true end
+                for _, name in LOCKED do
+                    if blocked[name] then kept[name] = true end
+                end
                 return true
             end
             function SetPlayerControl(player, on)
