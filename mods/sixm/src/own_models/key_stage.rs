@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 pub(super) type Sources = Vec<(String, Arc<Vec<Served>>)>;
 type Row = (usize, usize);
+pub(super) type KeySet = std::collections::BTreeSet<u64>;
 type Queued = (String, u64, u64, swaps::SlotRoute, Option<Arc<pictures::Source>>);
 
 pub(super) struct Stage {
@@ -48,7 +49,7 @@ impl Stage {
     }
 
     /// True when another stage step is possible.
-    fn step(&mut self, mut log: impl FnMut(&str), failed: &mut usize) -> bool {
+    fn step(&mut self, mut log: impl FnMut(&str), failed: &mut usize, settled: &mut KeySet) -> bool {
         if let Some((owner, parts)) = self.sources.get(self.owner) {
             if let Some((p, st, plan, own, _)) = parts.get(self.part) {
                 if let Some((key, like)) = *own {
@@ -89,6 +90,7 @@ impl Stage {
                     self.current = Some(c);
                 } else {
                     *failed += 1;
+                    settled.insert(c.key);
                     log(&format!("models: [{owner}] {:016x}: conflicting or invalid keyed parts", c.key));
                 }
             } else if !c.adding {
@@ -111,6 +113,7 @@ impl Stage {
         let Some((key, group)) = self.groups.pop_first() else { return false };
         if group.conflict {
             *failed += 1;
+            settled.insert(key);
             log(&format!("models: [{}] {key:016x}: conflicting or too many keyed parts", self.sources[group.owner].0));
         } else {
             self.current = Some(Checking { key, group, vertices: Vec::new(), at: 0,
@@ -124,6 +127,7 @@ impl Stage {
 pub(super) struct Progress {
     pub stage: Option<Stage>,
     waiting: VecDeque<Queued>,
+    pub(super) settled: KeySet,
     made: usize,
     failed: usize,
     max: Duration,
@@ -131,15 +135,20 @@ pub(super) struct Progress {
 
 impl Progress {
     pub(super) const fn new() -> Self {
-        Self { stage: None, waiting: VecDeque::new(), made: 0, failed: 0, max: Duration::ZERO }
+        Self { stage: None, waiting: VecDeque::new(), settled: KeySet::new(), made: 0, failed: 0, max: Duration::ZERO }
     }
 
     pub(super) fn cancel(&mut self) {
         self.stage = None;
         self.waiting.clear();
+        self.settled.clear();
     }
 
     pub(super) fn pending(&self) -> bool { self.stage.is_some() || !self.waiting.is_empty() }
+
+    pub(super) fn placement_pending(&self, key: u64, declared: bool, refreshing: bool) -> bool {
+        declared && !self.settled.contains(&key) && (self.pending() || refreshing)
+    }
 
     pub(super) fn status(&self) -> String {
         let queued = self.waiting.len() + self.stage.as_ref().map_or(0, Stage::queued);
@@ -154,7 +163,7 @@ pub(super) fn advance(m: &larp_mod_api::Mod, s: &mut State) {
     let started = Instant::now();
     super::key_budget::slice(|| started.elapsed(), || {
         if let Some(stage) = &mut s.registration.stage {
-            if stage.step(|l| m.log(l), &mut s.registration.failed) { return true; }
+            if stage.step(|l| m.log(l), &mut s.registration.failed, &mut s.registration.settled) { return true; }
             let Some(stage) = s.registration.stage.take() else { return false };
             // Adopt the existing process mapping even when an earlier DLL
             // already registered the game's key and we may not republish it.
@@ -176,7 +185,9 @@ pub(super) fn advance(m: &larp_mod_api::Mod, s: &mut State) {
         let Some((owner, key, like, route, picture)) = s.registration.waiting.pop_front() else { return false };
         // make holds the native lock for one registration and publishes the key
         // only after the shape hook and route are ready.
-        match keys::make(key, like, &route) {
+        let result = keys::make(key, like, &route);
+        s.registration.settled.insert(key);
+        match result {
             Ok(slot) => {
                 s.registration.made += 1;
                 if let Some(picture) = picture {
@@ -199,6 +210,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_map_look_between_slices_only_retries_the_keys_that_settled() {
+        let mut progress = Progress::new();
+        progress.stage = Some(Stage::new(Vec::new()));
+        assert!(progress.placement_pending(1, true, false));
+        assert!(progress.placement_pending(2, true, false));
+        assert!(!progress.placement_pending(3, false, false));
+        // Key 1 was made by this slice; key 2 is still paused.
+        progress.settled.insert(1);
+        assert!(!progress.placement_pending(1, true, false));
+        assert!(progress.placement_pending(2, true, false));
+        // A refused registration likewise becomes eligible for the normal
+        // validity check, which refuses it instead of deferring it forever.
+        progress.settled.insert(2);
+        assert!(!progress.placement_pending(2, true, false));
+        progress.cancel();
+        assert!(!progress.placement_pending(2, true, false));
+    }
+
+    #[test]
     fn staged_keys_keep_order_and_conflicts_do_not_block_later_keys() {
         let json = super::super::sent_tests::data();
         let picture = Arc::new(pictures::Source::staging_fixture());
@@ -214,10 +244,12 @@ mod tests {
         ];
         let mut stage = Stage::new(source);
         let mut failed = 0;
-        assert!(stage.step(|_| {}, &mut failed));
+        let mut settled = KeySet::new();
+        assert!(stage.step(|_| {}, &mut failed, &mut settled));
         assert!(stage.ready.is_empty(), "one staging unit does not publish a key");
-        while stage.step(|_| {}, &mut failed) {}
+        while stage.step(|_| {}, &mut failed, &mut settled) {}
         assert_eq!(failed, 1);
+        assert_eq!(settled, KeySet::from([5]), "only the rejected key settled, not queued keys");
         assert_eq!(stage.ready.iter().map(|x| x.1).collect::<Vec<_>>(), [3, 9]);
         assert!(Arc::ptr_eq(stage.ready[0].4.as_ref().unwrap(), &picture));
         assert!(stage.ready[1].4.is_none());

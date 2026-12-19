@@ -846,7 +846,7 @@ fn client_bundle(
     fx: Option<&fivem::Fx>,
     convars: &BTreeMap<String, String>,
 ) -> Result<Bundle, String> {
-    client_bundle_picked(name, dir, manifest, fx, convars, &mut Vec::new()).map(|(bundle, _)| bundle)
+    client_bundle_picked(name, dir, manifest, fx, convars, &mut Vec::new()).map(|(bundle, _, _)| bundle)
 }
 
 /// [`client_bundle`], with the donors it picked for named models (name -> key): nothing is
@@ -858,9 +858,9 @@ fn client_bundle_picked(
     fx: Option<&fivem::Fx>,
     convars: &BTreeMap<String, String>,
     warnings: &mut Vec<String>,
-) -> Result<(Bundle, BTreeMap<String, u64>), String> {
+) -> Result<(Bundle, BTreeMap<String, u64>, bool), String> {
     use sixm_script::nui;
-    let (models, names) = models::load(name, dir, manifest, warnings)?;
+    let (models, names, large_models) = models::load(name, dir, manifest, warnings)?;
     let mut files = maps::load(dir, manifest, &names)?;
     files.extend(models);
     if manifest.files.iter().chain(&manifest.client_scripts).chain(&manifest.ui_page)
@@ -943,7 +943,7 @@ fn client_bundle_picked(
             larp_net::proto::MAX_BUNDLE / 1024
         ));
     }
-    Ok((bundle, names))
+    Ok((bundle, names, large_models))
 }
 
 // One reserved name, even on case-insensitive filesystems. A stale folder
@@ -1806,7 +1806,7 @@ impl Host {
             let publication = store.preflight(name, files)?;
             // The client's files, checked before anything runs.
             let mut model_warnings = Vec::new();
-            let (bundle, picks) = client_bundle_picked(name, &dir, &manifest, fx.as_ref(), &self.convars.public(), &mut model_warnings)?;
+            let (bundle, picks, large_models) = client_bundle_picked(name, &dir, &manifest, fx.as_ref(), &self.convars.public(), &mut model_warnings)?;
             for warning in model_warnings {
                 self.say(format!("[{name}] warning: {warning}"));
             }
@@ -1860,7 +1860,7 @@ impl Host {
             if has_client {
                 let legacy = legacy_bundle(&bundle, &manifest, !picks.is_empty());
                 let keyless = keyless_bundle(&bundle, &manifest);
-                self.handle.start_resource_variants(bundle, legacy, keyless);
+                self.handle.start_resource_for_packs(bundle, legacy, keyless, large_models);
             }
             Ok(Running {
                 db,

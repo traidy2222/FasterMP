@@ -191,6 +191,8 @@ struct State {
     /// The models each running resource of the server sent, checked, with their plans.
     served: key_stage::Sources,
     registration: key_stage::Progress,
+    reading: std::collections::BTreeMap<String, u64>,
+    declared_keys: std::collections::BTreeMap<String, key_stage::KeySet>,
     /// The player's switch for the server's models (`models server off`).
     server_off: bool,
     picture_routes: Option<Arc<Vec<pictures::Route>>>,
@@ -207,6 +209,8 @@ static STATE: Mutex<State> = Mutex::new(State {
     server_off: false,
     picture_routes: None,
     registration: key_stage::Progress::new(),
+    reading: std::collections::BTreeMap::new(),
+    declared_keys: std::collections::BTreeMap::new(),
     stuck: false,
 });
 /// A part the server sent, its stock part, and its plan (made off the game's thread).
@@ -216,7 +220,7 @@ type Own = (u64, u64);
 
 /// Resources' models read and planned by a worker, for the tick to take up: owner, the ask's
 /// number, the parts, what to log.
-type Ready = (String, u64, Vec<Served>, Vec<String>);
+type Ready = (String, u64, Vec<Served>, Vec<String>, key_stage::KeySet);
 static READY: Mutex<Vec<Ready>> = Mutex::new(Vec::new());
 /// The latest start per running resource, and whether its models were taken: a worker's result
 /// for an older one is dropped. A stop or leaving the server takes the entry out.
@@ -495,7 +499,8 @@ fn work() {
         if UNLOADING.load(Acquire) {
             return;
         }
-        READY.lock().unwrap_or_else(|e| e.into_inner()).push((owner, n, parts, said));
+        let keys = parts.iter().filter_map(|row| row.3.map(|(key, _)| key)).collect();
+        READY.lock().unwrap_or_else(|e| e.into_inner()).push((owner, n, parts, said, keys));
         result_ready();
     }
 }
@@ -514,10 +519,13 @@ fn place(served: &mut key_stage::Sources, owner: String, parts: Vec<Served>) {
 /// The tick takes up what the workers read.
 fn take_ready(m: &larp_mod_api::Mod, s: &mut State) {
     let ready = std::mem::take(&mut *READY.lock().unwrap_or_else(|e| e.into_inner()));
-    for (owner, n, parts, said) in ready {
+    for (owner, n, parts, said, keys) in ready {
         if !current(&owner, n) {
             continue;
         }
+        s.reading.remove(&owner);
+        s.declared_keys.remove(&owner);
+        if !keys.is_empty() { s.declared_keys.insert(owner.clone(), keys); }
         let omitted = said.len().saturating_sub(16);
         for l in said.into_iter().take(16) {
             m.log(&l);
@@ -810,6 +818,20 @@ fn fit_bounds(m: &larp_mod_api::Mod, a: &dyn Live) {
 /// placement fallback for keys in this range, even after a client reload.
 pub(crate) fn is_keyed(key: u64) -> bool {
     key >> 48 == 0x5a5a
+}
+
+/// A reserved key may be unknown to the title until its registration slice runs.
+/// While this owner's files are read, defer only the server's dedicated key
+/// namespace. Afterwards the worker's validated key set narrows that answer.
+pub(crate) fn placement_key_pending(owner: &str, key: u64) -> bool {
+    if !is_keyed(key) { return false; }
+    let s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    !s.server_off && (s.reading.contains_key(owner)
+        || (!s.stuck && s.registration.placement_pending(
+            key,
+            s.declared_keys.get(owner).is_some_and(|keys| keys.contains(&key)),
+            !s.from_server || DIRTY.load(Acquire),
+        )))
 }
 
 /// Grows model `key`'s boxes around its grown parts now ([`bounds`]), if it has any.
@@ -1215,12 +1237,17 @@ pub(crate) fn serve(m: &larp_mod_api::Mod, owner: &str, files: &[(&String, &Stri
         return;
     }
     let (n, taken) = ask(owner, !files.is_empty());
+    {
+        let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        s.reading.remove(owner);
+        if taken { s.reading.insert(owner.to_owned(), n); }
+    }
     let owner = owner.to_owned();
     let mut jobs = JOBS.lock().unwrap_or_else(|e| e.into_inner());
     // Nothing to read (most resources): done here, no copy, no thread. A full queue: this one is
     // refused aloud, its earlier models go, and a restart of it tries again.
     let done = |said: Vec<String>| {
-        READY.lock().unwrap_or_else(|e| e.into_inner()).push((owner.clone(), n, Vec::new(), said));
+        READY.lock().unwrap_or_else(|e| e.into_inner()).push((owner.clone(), n, Vec::new(), said, Default::default()));
         result_ready();
     };
     if files.is_empty() || !taken {
@@ -1262,8 +1289,15 @@ pub(crate) fn serve(m: &larp_mod_api::Mod, owner: &str, files: &[(&String, &Stri
     match std::thread::Builder::new().name("sixm-models".into()).spawn(work) {
         Ok(h) => *worker = Some(h),
         Err(_) => {
+            // Settle every job admitted while this worker was starting.
+            let mut jobs = JOBS.lock().unwrap_or_else(|e| e.into_inner());
+            let mut ready = READY.lock().unwrap_or_else(|e| e.into_inner());
+            for (owner, n, _) in jobs.drain(..) {
+                let why = format!("models: [{owner}] can't read models (no worker thread)");
+                ready.push((owner, n, Vec::new(), vec![why], Default::default()));
+            }
             RUNNING.store(false, Release);
-            m.log("models: the server's models can't be read now (no thread)");
+            result_ready();
         }
     }
 }
@@ -1274,6 +1308,8 @@ pub(crate) fn release(owner: Option<&str>) {
     retire(owner);
     unqueue(&mut JOBS.lock().unwrap_or_else(|e| e.into_inner()), owner);
     let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    s.reading.retain(|o, _| owner.is_some_and(|w| w != o));
+    s.declared_keys.retain(|o, _| owner.is_some_and(|w| w != o));
     let before = s.served.len();
     s.served.retain(|(o, _)| owner.is_some_and(|w| w != o));
     if s.served.len() != before {

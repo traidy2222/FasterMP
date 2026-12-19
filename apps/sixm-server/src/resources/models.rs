@@ -10,6 +10,11 @@ const MAX_BYTES: usize = sixm_script::content::MAX_MODEL_BYTES;
 const MAX_PARTS: usize = 64; // per file; distinct from the pack limit
 const PACK_PARTS: usize = sixm_script::content::MAX_MODEL_PARTS;
 
+/// Use the validated emitted payload, not the size of the source models.
+fn needs_large_model_packs(files: usize, parts: usize, bytes: usize) -> bool {
+    files > 16 || parts > 64 || bytes > 16 * 1024 * 1024
+}
+
 fn account_pack(parts: &mut usize, bytes: &mut usize, n: usize, len: usize) -> Result<(), String> {
     let new_parts = parts.checked_add(n).filter(|&n| n <= PACK_PARTS)
         .ok_or_else(|| format!("models exceed {PACK_PARTS} parts per resource"))?;
@@ -302,7 +307,7 @@ impl Named {
 
 /// The resource's model files, as every player's game gets them, and its model names with the
 /// keys they stand for.
-pub(super) fn load(resource: &str, dir: &Path, m: &Manifest, warnings: &mut Vec<String>) -> Result<(BTreeMap<String, String>, BTreeMap<String, u64>), String> {
+pub(super) fn load(resource: &str, dir: &Path, m: &Manifest, warnings: &mut Vec<String>) -> Result<(BTreeMap<String, String>, BTreeMap<String, u64>, bool), String> {
     if m.models.len() > MAX_FILES {
         return Err(format!("at most {MAX_FILES} model files per resource"));
     }
@@ -397,7 +402,7 @@ pub(super) fn load(resource: &str, dir: &Path, m: &Manifest, warnings: &mut Vec<
             names.insert(n.name.clone(), key);
         }
     }
-    Ok((files, names))
+    Ok((files, names, needs_large_model_packs(m.models.len(), outgoing_parts, outgoing_bytes)))
 }
 
 /// What every named model is shaped like in a game until its own shape goes in: a one-part prop
@@ -431,6 +436,15 @@ fn keyed(text: &str, key: u64, like: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn escalation_uses_the_emitted_declaration_file_and_byte_limits() {
+        let bytes = 16 * 1024 * 1024;
+        assert!(!super::needs_large_model_packs(16, 64, bytes));
+        assert!(super::needs_large_model_packs(16, 64, bytes + 1));
+        assert!(super::needs_large_model_packs(17, 17, 1000));
+        assert!(super::needs_large_model_packs(2, 65, 1000));
+    }
+
     #[test]
     fn outgoing_pack_counts_actual_parts_and_bytes_across_files() {
         let (mut parts, mut bytes) = (0, 0);

@@ -684,6 +684,17 @@ fn look(m: &Mod, p: &mut Placer, now: Instant) {
         .filter(|(_, e)| e.state == State::Away)
         .map(|(i, e)| (i, dist(e.spec.pos, me)))
         .filter(|&(i, d)| in_reach(d, p.entries[i].spec.distance, false))
+        // A pending placement stays Away and costs no native call or ask slot.
+        // Each key can enter this list on the first look after it settles.
+        .filter(|&(i, _)| {
+            #[cfg(windows)]
+            {
+                let e = &p.entries[i];
+                !crate::own_models::placement_key_pending(&e.owner, e.spec.model)
+            }
+            #[cfg(not(windows))]
+            { let _ = i; true }
+        })
         .collect();
     let room = SHOWN_MAX.saturating_sub(shown_now + busy);
     for i in pick(wanted, room, ASK_A_LOOK.saturating_sub(asks)) {

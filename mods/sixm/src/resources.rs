@@ -3274,11 +3274,11 @@ impl Runtime {
                     say(m, &format!("[{name}] maps and models not used: {e}"), Tone::Warn);
                     Default::default()
                 });
-                crate::map_objects::load(m, &name, maps);
                 #[cfg(windows)]
                 crate::own_models::serve(m, &name, &models, &b.files);
                 #[cfg(not(windows))]
                 let _ = models;
+                crate::map_objects::load(m, &name, maps);
                 let voice = name == larp_net::server::VOICE_RESOURCE;
                 self.running.insert(name, Running { vm, hash: b.hash });
                 if voice { VOICE_RUNNING.store(true, std::sync::atomic::Ordering::Release); }
