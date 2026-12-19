@@ -130,7 +130,7 @@ mod tests {
         let install = || install_proven(&host, &old, &sha256_hex(&old), &key.public_hex());
         for _ in 0..2 {
             super::super::forget_server_build(super::super::Act::Play, mods);
-            super::super::update(mods).unwrap();
+            super::super::update(mods, false).unwrap();
             install().unwrap();
             assert_eq!(fs::read(&host).unwrap(), new);
             assert_eq!(fs::read(&client).unwrap(), b"pinned client");

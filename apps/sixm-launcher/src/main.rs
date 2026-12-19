@@ -107,6 +107,13 @@ fn side(dest: &Path, ext: &str) -> PathBuf {
 /// If even that is refused, the new file waits and [`finish_pending`] puts it
 /// in at the next start.
 fn put(dest: &Path, bytes: &[u8]) -> Result<Put, String> {
+    let new = stage(dest, bytes)?;
+    Ok(if swap(&new, dest) { Put::Now } else { Put::NextStart })
+}
+
+/// Writes `bytes` beside `dest` as `.new` and reads them back (antivirus may
+/// take the file). `dest` itself is not touched.
+fn stage(dest: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
     let new = side(dest, "new");
     atomic(&new, bytes).map_err(|e| format!("Could not write {}: {e}", new.display()))?;
     if read(&new, DLL_LIMIT).ok().as_deref() != Some(bytes) {
@@ -116,7 +123,20 @@ fn put(dest: &Path, bytes: &[u8]) -> Result<Put, String> {
             dest.file_name().unwrap_or_default().to_string_lossy()
         ));
     }
-    Ok(if swap(&new, dest) { Put::Now } else { Put::NextStart })
+    Ok(new)
+}
+
+/// The client goes in through [`put`], except while a runner is running: the
+/// host loads a copy of `sixm.dll` and reloads it as soon as the file changes,
+/// so a swap would put a new build into the running game, on a server too.
+/// Then the verified build only waits as `.new` until [`finish_pending`] puts
+/// it in at the next PLAY or INSTALL with the game closed.
+fn place_client(dest: &Path, bytes: &[u8], live: bool) -> Result<Put, String> {
+    if live {
+        stage(dest, bytes)?;
+        return Ok(Put::NextStart);
+    }
+    put(dest, bytes)
 }
 
 /// `new` in place of `dest`; false, with nothing changed, if `dest` can't
@@ -130,6 +150,13 @@ fn swap(new: &Path, dest: &Path) -> bool {
         .map(|i| side(dest, &if i == 0 { "old".into() } else { format!("old{i}") }))
         .find(|p| !p.exists())
     else {
+        static TOLD: std::sync::Once = std::sync::Once::new();
+        TOLD.call_once(|| {
+            say!(
+                "Could not clear the old copies beside {} (they are still held), so the new file waits.",
+                dest.file_name().unwrap_or_default().to_string_lossy()
+            )
+        });
         return false;
     };
     if fs::rename(dest, &old).is_err() {
@@ -142,7 +169,8 @@ fn swap(new: &Path, dest: &Path) -> bool {
     false
 }
 
-/// Old copies moved aside before: gone once nothing has them loaded.
+/// Old copies moved aside before: gone once nothing has them loaded. This
+/// also clears the `.old<pid>` copies the in-game updater leaves.
 fn clear_old(dest: &Path) {
     let (Some(dir), Some(name)) = (dest.parent(), dest.file_name()) else {
         return;
@@ -158,8 +186,12 @@ fn clear_old(dest: &Path) {
 /// A `.new` an earlier start left goes in now, if it is the build verified
 /// then (`sha256`). Any other `.new` is left alone.
 fn finish_pending(dest: &Path, sha256: &str) -> bool {
-    let new = side(dest, "new");
-    matches!(read(&new, DLL_LIMIT), Ok(b) if sha256_hex(&b) == sha256) && swap(&new, dest)
+    waiting(dest, sha256) && swap(&side(dest, "new"), dest)
+}
+
+/// A `.new` beside `dest` that is the verified build `sha256`.
+fn waiting(dest: &Path, sha256: &str) -> bool {
+    matches!(read(&side(dest, "new"), DLL_LIMIT), Ok(b) if sha256_hex(&b) == sha256)
 }
 
 fn is_exe(p: &Path) -> bool {
@@ -533,7 +565,8 @@ fn save_profile(p: &Profile, file: &Path) -> Result<(), String> {
     )
     .map_err(|e| e.to_string())
 }
-fn update(mods: &Path) -> Result<(), String> {
+/// `live`: a runner is running (see [`place_client`]).
+fn update(mods: &Path, live: bool) -> Result<(), String> {
     #[cfg(windows)]
     use std::os::windows::fs::OpenOptionsExt;
     fs::create_dir_all(mods).map_err(|e| format!("{}: {e}", mods.display()))?;
@@ -553,11 +586,16 @@ fn update(mods: &Path) -> Result<(), String> {
         say!("The server you play on runs FasterMP build {build}: FasterMP is left as it is, not replaced by the latest release. Run the launcher with --install-only to put the latest release in.");
         return Ok(());
     }
-    // A verified build that couldn't go in last time (the old file was held).
-    if let Ok(m) = json::<Manifest>(&state)
-        && finish_pending(&target, &m.sha256)
-    {
-        say!("FasterMP build {} is in place now (it was waiting from the last update).", m.build);
+    // A verified build that couldn't go in last time (the old file was held,
+    // or the game was running).
+    if let Ok(m) = json::<Manifest>(&state) {
+        if live && waiting(&target, &m.sha256) {
+            say!("FasterMP build {} is downloaded and waiting: it goes in the next time you press PLAY or INSTALL here with the game closed.", m.build);
+            return Ok(());
+        }
+        if !live && finish_pending(&target, &m.sha256) {
+            say!("FasterMP build {} is in place now (it was waiting from the last update).", m.build);
+        }
     }
     let old = match read(&target, DLL_LIMIT) {
         Ok(b) => Some(b),
@@ -600,12 +638,16 @@ fn update(mods: &Path) -> Result<(), String> {
             atomic(&mods.join("sixm.dll.before-launcher.bak"), &bytes)
                 .map_err(|e| format!("Could not back up FasterMP: {e}"))?;
         }
-        put_now = put(&target, &dll)?;
+        put_now = place_client(&target, &dll, live)?;
     }
     // Written also when the file waits, so the next start knows it as verified.
     let s = serde_json::to_vec(&Manifest { build, sha256 }).map_err(|e| e.to_string())?;
     atomic(&state, &s)
         .map_err(|e| format!("FasterMP installed, but version record could not be written: {e}"))?;
+    if put_now == Put::NextStart && live {
+        say!("FasterMP build {build} is downloaded and verified. The game is running, so sixm.dll is left as it is: the new build goes in the next time you press PLAY or INSTALL here with the game closed.");
+        return Ok(());
+    }
     if put_now == Put::NextStart {
         return Err(format!("FasterMP build {build} is downloaded and verified, but something still has the old sixm.dll open (a game that is still closing, or antivirus). It goes in by itself the next time you press PLAY or INSTALL here; if this keeps happening, restart the PC."));
     }
@@ -891,21 +933,24 @@ fn act(selected: &Plan, what: Act) -> Result<(), String> {
     if what == Act::OpenMods {
         return open_mods_folder(&selected.mods);
     }
-    // Files go in with the game open (the old ones move aside); only a second
+    // Install works with the game open: the host file goes in (the loaded one
+    // moves aside), FasterMP itself waits (see place_client). Only a second
     // start of the game needs it closed.
     let running = game_running()?;
     if let Some(name) = running.as_ref().filter(|_| what == Act::Play) {
         return Err(format!(
-            "{name} is still running: close the game, then press PLAY. Installing works with it open; the new build loads at the next start."
+            "{name} is still running: close the game, then press PLAY. INSTALL works with it open, but the new build only goes in at the next PLAY or INSTALL with the game closed."
         ));
     }
     portable_host::verify()?;
     forget_server_build(what, &selected.mods);
-    update(&selected.mods)?;
+    update(&selected.mods, running.is_some())?;
     portable_host::install_in(&selected.host_dir)?;
     prepare_port_profile(selected)?;
-    if let Some(name) = running {
-        say!("{name} is running: FasterMP's new files load the next time the game starts.");
+    if let Some(name) = running
+        && side(&selected.mods.join("sixm.dll"), "new").exists()
+    {
+        say!("{name} is running: nothing changes in the running game. Press PLAY or INSTALL here after closing it to finish.");
     }
     let Some(verb) = selected.family.start_verb() else {
         say!("FasterMP is installed in this runner's mods folder.");
@@ -1244,7 +1289,7 @@ mod tests {
         fs::write(&dll, b"The server's build").unwrap();
         larp_net::same_build::pin(&mods, 200).unwrap();
         // Nothing is asked of the release page, and nothing is installed.
-        update(&mods).unwrap();
+        update(&mods, false).unwrap();
         assert_eq!(fs::read(&dll).unwrap(), b"The server's build");
         assert!(!mods.join(".sixm-launcher-state.json").exists());
         // Play keeps the note. Install takes it away, so the release is
@@ -1272,7 +1317,7 @@ mod tests {
         fs::write(&dll, b"Old local copy").unwrap();
         let other = mods.join("another.dll");
         fs::write(&other, b"Separate mod").unwrap();
-        update(&mods).unwrap();
+        update(&mods, false).unwrap();
         let bytes = fs::read(&dll).unwrap();
         assert!(bytes.starts_with(b"MZ"));
         let stamp = fs::metadata(&dll).unwrap().modified().unwrap();
@@ -1283,7 +1328,7 @@ mod tests {
             fs::read(mods.join("sixm.dll.before-launcher.bak")).unwrap(),
             b"Old local copy"
         );
-        update(&mods).unwrap();
+        update(&mods, false).unwrap();
         assert_eq!(fs::metadata(&dll).unwrap().modified().unwrap(), stamp);
         assert_eq!(fs::read(save).unwrap(), b"Existing save");
         assert_eq!(fs::read(shader).unwrap(), b"Existing shader cache");
@@ -1318,6 +1363,31 @@ mod tests {
         fs::write(side(&dll, "old3"), b"old").unwrap();
         assert_eq!(put(&dll, b"MZ three").unwrap(), Put::Now);
         assert!(!side(&dll, "old").exists() && !side(&dll, "old3").exists());
+    }
+
+    /// INSTALL with a runner running: the host would reload a changed
+    /// sixm.dll at once (on a server too), so it stays as it is and the
+    /// verified build waits until the next start with the game closed.
+    #[test]
+    fn an_install_with_the_game_running_leaves_sixm_dll_alone() {
+        let t = tempfile::tempdir().unwrap();
+        let dll = t.path().join("sixm.dll");
+        fs::write(&dll, b"MZ running").unwrap();
+        let before = fs::metadata(&dll).unwrap().modified().unwrap();
+        assert_eq!(place_client(&dll, b"MZ next", true).unwrap(), Put::NextStart);
+        assert_eq!(fs::read(&dll).unwrap(), b"MZ running");
+        assert_eq!(fs::metadata(&dll).unwrap().modified().unwrap(), before);
+        assert_eq!(fs::read(side(&dll, "new")).unwrap(), b"MZ next");
+        assert!(waiting(&dll, &sha256_hex(b"MZ next")));
+        // A second install while it still runs only finds it waiting.
+        assert!(!waiting(&dll, &sha256_hex(b"MZ other")));
+        // With the game closed, the next PLAY or INSTALL puts it in.
+        assert!(finish_pending(&dll, &sha256_hex(b"MZ next")));
+        assert_eq!(fs::read(&dll).unwrap(), b"MZ next");
+        assert!(!side(&dll, "new").exists());
+        // Not running: it goes straight in.
+        assert_eq!(place_client(&dll, b"MZ after", false).unwrap(), Put::Now);
+        assert_eq!(fs::read(&dll).unwrap(), b"MZ after");
     }
 
     /// A DLL the game has loaded moves aside; the new one takes its name.

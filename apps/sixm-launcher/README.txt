@@ -93,8 +93,9 @@ IF IT DOESN'T WORK
 ------------------
 - "Extract the full ZIP": use Extract All first; don't run it from the ZIP.
 - "Close LARP" / "still running": PLAY needs the game closed first.
-  INSTALL ONLY works with it open: the old files move aside and the new
-  build loads at the next start.
+  INSTALL ONLY works with it open, but nothing changes in the running
+  game: the verified new build waits beside it (sixm.dll.new) and goes in
+  at the next PLAY or INSTALL with the game closed.
 - "Something still has the old sixm.dll open": the verified new build
   waits beside it (sixm.dll.new) and goes in by itself at the next PLAY
   or INSTALL. If it keeps happening, restart the PC.
