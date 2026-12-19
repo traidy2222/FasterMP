@@ -563,9 +563,45 @@ function Citizen.SetTimeout(ms, f)
     return set_timeout(ms or 0, function() spawn("timeout", if SIDE_SERVER then 0 else "", f) end)
 end
 function Citizen.ClearTimeout(id) clear_timer(id) end
+do
+    local intervals, next_id = {}, 0
+    function Citizen.SetInterval(a, b, ...)
+        local f, ms, args
+        if raw_type(a) == "function" then
+            f, ms, args = a, math.max(0, tonumber(b) or 0), { ... }
+        elseif raw_type(b) == "function" then
+            ms, f, args = math.max(0, tonumber(a) or 0), b, { ... }
+        else
+            error("SetInterval: expected a callback function", 2)
+        end
+        next_id += 1
+        local id = next_id
+        local entry = { cancelled = false, timer = nil }
+        intervals[id] = entry
+        local function schedule()
+            if entry.cancelled then return end
+            entry.timer = set_timeout(ms, function()
+                if entry.cancelled then return end
+                spawn("interval", if SIDE_SERVER then 0 else "", function()
+                    f(table.unpack(args))
+                end)
+                if not entry.cancelled then schedule() end
+            end)
+        end
+        schedule()
+        return id
+    end
+    function Citizen.ClearInterval(id)
+        local entry = intervals[id]
+        if not entry then return end
+        entry.cancelled = true
+        if entry.timer ~= nil then clear_timer(entry.timer) end
+        intervals[id] = nil
+    end
+end
 function Citizen.Trace(text) sixm_print((tostring(text):gsub("\n$", ""))) end
 function Citizen.InvokeNative() error("sixm: game functions can't be called by their hash", 2) end
-Wait, CreateThread, SetTimeout, ClearTimeout = Citizen.Wait, Citizen.CreateThread, Citizen.SetTimeout, Citizen.ClearTimeout
+Wait, CreateThread, SetTimeout, ClearTimeout, SetInterval, ClearInterval = Citizen.Wait, Citizen.CreateThread, Citizen.SetTimeout, Citizen.ClearTimeout, Citizen.SetInterval, Citizen.ClearInterval
 
 promise = {}
 promise.__index = promise

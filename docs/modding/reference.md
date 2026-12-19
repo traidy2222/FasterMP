@@ -583,6 +583,10 @@ Use `AddEventHandler`. No return expected. Start events fire in the order below,
 | `SetTimeout` | `ms, fn` | Timer ID. Starts a coroutine when due. | `SetTimeout(500,fn)` |
 | `Citizen.ClearTimeout` | `id` | Void. Cancel timer. | `Citizen.ClearTimeout(timerId)` |
 | `ClearTimeout` | `id` | Void. Cancel timer. | `ClearTimeout(timerId)` |
+| `Citizen.SetInterval` | `fn, ms, ...` (or `ms, fn, ...`) | Interval ID. Repeats coroutine every `ms` milliseconds until cleared. | `Citizen.SetInterval(tick,500)` |
+| `SetInterval` | `fn, ms, ...` (or `ms, fn, ...`) | Interval ID. Repeats coroutine every `ms` milliseconds until cleared. | `SetInterval(tick,500)` |
+| `Citizen.ClearInterval` | `id` | Void. Cancel repeating interval. | `Citizen.ClearInterval(intervalId)` |
+| `ClearInterval` | `id` | Void. Cancel repeating interval. | `ClearInterval(intervalId)` |
 | `Citizen.Trace` | `text` | Void. Print without final newline. | `Citizen.Trace("ready")` |
 | `Citizen.InvokeNative` | `...` | Always raises. No native hash dispatch. | `pcall(Citizen.InvokeNative)` |
 | `promise.new` | `fn?` | Pending promise. Optional executor gets resolve and reject functions. | `promise.new()` |

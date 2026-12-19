@@ -2432,3 +2432,29 @@ fn the_games_dead_or_dying_wins_over_the_alias() {
     vm.load_fivem("d.lua", "GOT = { IsPedDeadOrDying(PlayerPedId(), true), IsPlayerDead(PlayerId()) }").unwrap();
     assert_eq!(vm.eval("return GOT").unwrap(), json!([true, false]));
 }
+
+#[test]
+fn set_interval_repeats_and_clears_cleanly() {
+    let (vm, _) = vm_with("iv", true, &Info::default(), None, |_, _| {});
+    vm.load_fivem(
+        "iv.lua",
+        r#"
+        COUNT_A, COUNT_B = 0, 0
+        local id_a
+        id_a = SetInterval(function(step)
+            COUNT_A = COUNT_A + step
+            if COUNT_A >= 6 then ClearInterval(id_a) end
+        end, 5, 2)
+        local id_b = Citizen.SetInterval(5, function()
+            COUNT_B = COUNT_B + 1
+        end)
+        Citizen.ClearInterval(id_b)
+        "#,
+    )
+    .unwrap();
+    for _ in 0..8 {
+        std::thread::sleep(std::time::Duration::from_millis(8));
+        assert_eq!(vm.tick(), Vec::<String>::new());
+    }
+    assert_eq!(vm.eval("return { COUNT_A, COUNT_B }").unwrap(), json!([6, 0]));
+}
