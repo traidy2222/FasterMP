@@ -20,14 +20,27 @@ pub fn enabled() -> bool { OFFER_HELD.load(Ordering::Relaxed) }
 const EVERY: Duration = Duration::from_millis(100);
 /// Things made at once, and how far away a holder may be (m).
 const MOST: usize = 24;
+/// The server scripts' props made at once, nearest first. Counted apart from
+/// [`MOST`]: neither kind ever takes the other's places.
+const SCRIPT_MOST: usize = 16;
 const NEAR: f32 = 60.0;
-/// Where a new one is made: this far above the copy, each slot apart.
+/// Where a new one is made: this far above the copy, each slot apart, this
+/// many slots in a line.
 const ABOVE: f32 = 20.0;
 const APART: f32 = 3.0;
+const IN_A_LINE: usize = MOST + 1;
 const LOADS_WITHIN: Duration = Duration::from_secs(10);
 const FOUND_WITHIN: Duration = Duration::from_secs(12);
 /// The longest side a thing in a hand may have (m): nobody sends a house.
 const LONGEST: f32 = 1.5;
+/// The longest side of a prop a server script hangs on someone (m): the
+/// server's owner chose it, so more than a hand's, but still no house.
+const SCRIPT_LONGEST: f32 = 4.0;
+/// A failure that may pass (a model slow to load, a read or create the game
+/// refused, one lost) is tried again after this, twice as long each time, at
+/// most [`RETRIES`] times on one body.
+const RETRY_FIRST: Duration = Duration::from_secs(2);
+const RETRIES: u8 = 5;
 /// Between two requests to the game.
 const APART_IN_TIME: Duration = Duration::from_millis(250);
 /// Asked to go and still there after this: said in the log and left.
@@ -38,6 +51,12 @@ const STEADY: Duration = Duration::from_millis(250);
 const IN_HAND: f32 = 0.35;
 /// Tags of the right hand in games of this family, for `held try`.
 const HAND_TAGS: [i32; 3] = [22798, 57005, 28422];
+/// The server scripts' props ([`crate::attached`]) are wanted under their
+/// number with this bit: apart from the server's things, a trial's (0) and a
+/// clip's (`u64::MAX` has it too, but the server never counts that high).
+const SCRIPT: u64 = 1 << 63;
+/// Bone indexes looked up for the scripts' props, kept per body and tag.
+const KEPT_BONES: usize = 128;
 
 /// Where a thing belongs: on somebody's body, or out in the world.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -55,8 +74,23 @@ enum Stage {
     Hold(Guid),
     /// It didn't stay in the hand: it goes, then nothing more.
     Bad(Guid),
+    /// Failed for now: tried again from the start at that moment.
+    Wait(Instant),
     /// Given up: nothing more until the thing or the body changes.
     Rest(&'static str),
+}
+
+/// A server script's prop rather than a held item (see [`SCRIPT`]).
+fn scripted(id: u64) -> bool { id & SCRIPT != 0 && id != u64::MAX }
+
+/// The body a thing hangs on, if any.
+fn body(on: On) -> Option<Guid> { match on { On::Body(ped) => Some(ped), On::World(_) => None } }
+
+/// How long until a failure `why` is tried again, after `tries` earlier
+/// tries; `None`: not again on this body.
+fn retry_after(why: &str, tries: u8) -> Option<Duration> {
+    let passes = matches!(why, "load" | "read" | "create" | "find" | "lost");
+    (passes && tries < RETRIES).then(|| RETRY_FIRST * 2u32.pow(u32::from(tries)))
 }
 
 struct Row {
@@ -65,6 +99,8 @@ struct Row {
     stage: Stage,
     since: Instant,
     again: u8,
+    /// Failures tried again on this body, for [`retry_after`].
+    tries: u8,
     /// The model is an object's: asked once, the answer doesn't change.
     object: bool,
     /// Since when it should go.
@@ -102,8 +138,8 @@ fn publication_due(present: bool, asked: Option<Instant>, now: Instant) -> bool 
 /// Our own item: what was seen last, and since when.
 struct Own { item: Guid, model: u64, since: Instant, prop: Option<Prop>, at: Vector3 }
 
-struct State { rows: Vec<Row>, gone: Vec<Gone>, frame: Option<Instant>, own: Option<Own>, asked: Option<Instant>, next: Option<Instant>, made: Option<Instant>, trial: Option<(Prop, Instant)> }
-impl State { const fn new() -> Self { State { rows: Vec::new(), gone: Vec::new(), frame: None, own: None, asked: None, next: None, made: None, trial: None } } }
+struct State { rows: Vec<Row>, gone: Vec<Gone>, frame: Option<Instant>, own: Option<Own>, asked: Option<Instant>, next: Option<Instant>, made: Option<Instant>, trial: Option<(Prop, Instant)>, bones: Vec<((Guid, u16), Option<u16>)> }
+impl State { const fn new() -> Self { State { rows: Vec::new(), gone: Vec::new(), frame: None, own: None, asked: None, next: None, made: None, trial: None, bones: Vec::new() } } }
 
 /// What a clip of ours puts in our hand (anim.play's prop), until it ends.
 /// Apart from `STATE`: set from the anim tick, which runs before ours.
@@ -164,6 +200,14 @@ fn bone_by_tag(m: &Mod, ped: Guid, tag: i32) -> Option<u16> {
     u16::try_from(i).ok().filter(|&b| usize::from(b) < crate::pose::bone_count(ped).unwrap_or(0))
 }
 
+/// The index of the bone with tag `tag` on `ped`: `Some(None)` when it has
+/// none, `None` when the game didn't say.
+fn tag_bone(m: &Mod, ped: Guid, tag: u16) -> Option<Option<u16>> {
+    let i = m.call(n::GET_PED_BONE_INDEX, &Args::new().guid(ped).int(i32::from(tag)))?.int();
+    let count = crate::pose::bone_count(ped)?;
+    Some(u16::try_from(i).ok().filter(|&b| usize::from(b) < count))
+}
+
 /// The bone `item` hangs nearest to, and how far off (m).
 fn nearest_bone(m: &Mod, ped: Guid, item: Guid) -> Option<(u16, f32)> {
     let at = game::coords(m, item)?;
@@ -200,16 +244,22 @@ fn object_model(m: &Mod, model: u64) -> Option<bool> {
 
 /// Small enough for a hand. The size is only known once the model is loaded.
 fn fits_a_hand(m: &Mod, model: u64) -> bool {
+    size(m, model).is_some_and(|(min, max)| small(min, max, LONGEST))
+}
+
+/// The model's box, as the game measures it once it is loaded.
+fn size(m: &Mod, model: u64) -> Option<(Vector3, Vector3)> {
     // Room for a vector in any of the ways the game stores one.
     let (mut min, mut max) = ([0f32; 8], [0f32; 8]);
     let args = Args::new().u64(model).ptr(min.as_mut_ptr()).ptr(max.as_mut_ptr());
     let v = |a: [f32; 8]| Vector3::new(a[0], a[1], a[2]);
-    m.call(n::GET_MODEL_DIMENSIONS, &args).is_some() && small(v(min), v(max))
+    m.call(n::GET_MODEL_DIMENSIONS, &args)?;
+    Some((v(min), v(max)))
 }
 
-fn small(min: Vector3, max: Vector3) -> bool {
+fn small(min: Vector3, max: Vector3, longest: f32) -> bool {
     let sides = [max.x - min.x, max.y - min.y, max.z - min.z];
-    sides.iter().all(|s| s.is_finite() && (0.0..=LONGEST).contains(s)) && sides.iter().any(|&s| s > 0.0)
+    sides.iter().all(|s| s.is_finite() && (0.0..=longest).contains(s)) && sides.iter().any(|&s| s > 0.0)
 }
 
 /// The object with `model` at the place of a request.
@@ -262,9 +312,44 @@ fn attach(m: &Mod, g: Guid, want: &Want, ped: Guid) -> bool {
 impl Row {
     fn go(&mut self, stage: Stage, now: Instant) { self.stage = stage; self.since = now; }
 
-    fn give_up(&mut self, why: &'static str, now: Instant) {
-        crate::stats::event(format!("ev=held_rest model={:016x} why={why}", self.want.prop.model));
-        self.go(Stage::Rest(why), now);
+    fn give_up(&mut self, m: &Mod, why: &'static str, now: Instant) {
+        self.fail(why, now);
+        let (ev, more) = match self.stage {
+            Stage::Wait(t) => ("held_wait", format!(", tried again in {} s", t.duration_since(now).as_secs())),
+            _ => ("held_rest", String::new()),
+        };
+        // A script's prop that isn't shown is said where its author can read it.
+        if scripted(self.want.id) {
+            m.log(&format!("held: props: {:016x} on bone {} not shown: {why}{more}", self.want.prop.model, self.want.prop.bone));
+        }
+        crate::stats::event(format!("ev={ev} model={:016x} why={why}", self.want.prop.model));
+    }
+
+    /// Waits to try again after a failure that may pass, else gives up.
+    fn fail(&mut self, why: &'static str, now: Instant) {
+        match retry_after(why, self.tries) {
+            Some(d) => { self.tries += 1; self.go(Stage::Wait(now + d), now); }
+            None => self.go(Stage::Rest(why), now),
+        }
+    }
+
+    /// Given up on, or waiting to be tried again, on the body `w` wants: it
+    /// takes no place in [`choose`].
+    fn failed(&self, w: &Want, now: Instant) -> bool {
+        self.leaving.is_none() && body(self.want.on) == body(w.on)
+            && match self.stage { Stage::Rest(_) => true, Stage::Wait(t) => now < t, _ => false }
+    }
+
+    /// `w` is wanted now. On another body, what failed was the old body's:
+    /// a failed one starts afresh, with all its tries.
+    fn renew(&mut self, w: &Want, now: Instant) {
+        if body(self.want.on) == body(w.on) { return; }
+        self.tries = 0;
+        if matches!(self.stage, Stage::Rest(_) | Stage::Wait(_)) {
+            self.again = 0;
+            self.put = None;
+            self.go(Stage::Load, now);
+        }
     }
 
     /// The next step for a thing that should be seen. `make` is the one
@@ -273,41 +358,50 @@ impl Row {
         let model = self.want.prop.model;
         match self.stage {
             Stage::Rest(_) => {}
-            Stage::Bad(g) => if removed(m, g, model, self.holder()) || now.duration_since(self.since) > GONE_WITHIN { self.give_up("fell", now); },
+            Stage::Wait(at) => if now >= at { self.again = 0; self.put = None; self.go(Stage::Load, now); },
+            Stage::Bad(g) => if removed(m, g, model, self.holder()) || now.duration_since(self.since) > GONE_WITHIN { self.give_up(m, "fell", now); },
             Stage::Load => {
-                if now.duration_since(self.since) > LOADS_WITHIN { return self.give_up("load", now); }
+                if now.duration_since(self.since) > LOADS_WITHIN { return self.give_up(m, "load", now); }
                 if !self.object {
                     match object_model(m, model) {
                         None => return,
-                        Some(false) => return self.give_up("model", now),
+                        Some(false) => return self.give_up(m, "model", now),
                         Some(true) => self.object = true,
                     }
                 }
                 if !*make || !crate::world::load_model(m, model) { return; }
-                if !fits_a_hand(m, model) { return self.give_up("size", now); }
+                let Some((min, max)) = size(m, model) else { return self.give_up(m, "read", now) };
+                let longest = if scripted(self.want.id) {
+                    // A script's: said, so its author can see what the game measured.
+                    m.log(&format!("held: props: {model:016x} measures {:.2} x {:.2} x {:.2} m",
+                        max.x - min.x, max.y - min.y, max.z - min.z));
+                    SCRIPT_LONGEST
+                } else { LONGEST };
+                if !small(min, max, longest) { return self.give_up(m, "size", now); }
                 let p = match self.want.on {
                     On::World(p) => p,
                     On::Body(ped) => {
-                        if crate::pose::bone_count(ped).is_none_or(|c| usize::from(self.want.prop.bone) >= c) { return self.give_up("bone", now); }
+                        if crate::pose::bone_count(ped).is_none_or(|c| usize::from(self.want.prop.bone) >= c) { return self.give_up(m, "bone", now); }
                         let Some(p) = game::coords(m, ped) else { return };
                         p
                     }
                 };
-                let spot = Vector3::new(p.x + APART * self.slot as f32, p.y, p.z + ABOVE);
+                let (along, line) = (self.slot % IN_A_LINE, self.slot / IN_A_LINE);
+                let spot = Vector3::new(p.x + APART * along as f32, p.y + APART * line as f32, p.z + ABOVE);
                 // A failed lookup is not proof that the spot is empty.
                 if !spot_available(spot, pending) || !matches!(at_spot(m, spot, model), Some(None)) { return; }
                 *make = false;
                 if create(m, spot, model) {
                     pending.push(spot);
                     self.go(Stage::Find(spot), now);
-                } else { self.give_up("create", now); }
+                } else { self.give_up(m, "create", now); }
             }
             Stage::Find(spot) => {
                 if let Some(g) = made_here(m, spot, model) {
                     self.put = None;
                     let stage = if self.place(m, g) { Stage::Hold(g) } else { Stage::Bad(g) };
                     self.go(stage, now);
-                } else if now.duration_since(self.since) > FOUND_WITHIN { self.give_up("find", now); }
+                } else if now.duration_since(self.since) > FOUND_WITHIN { self.give_up(m, "find", now); }
             }
             Stage::Hold(g) => {
                 if !self.place(m, g) { return self.go(Stage::Bad(g), now); }
@@ -316,7 +410,7 @@ impl Row {
                 let parent = m.call(n::GET_ENTITY_ATTACHED_TO, &Args::new().guid(g)).map(|r| r.guid());
                 if !here {
                     self.again += 1;
-                    return if self.again > 3 { self.give_up("lost", now) } else { self.go(Stage::Load, now) };
+                    return if self.again > 3 { self.give_up(m, "lost", now) } else { self.go(Stage::Load, now) };
                 }
                 let should = match self.want.on { On::Body(ped) => ped, On::World(_) => Guid::NONE };
                 match parent {
@@ -389,7 +483,7 @@ impl Row {
         let model = self.want.prop.model;
         let since = *self.leaving.get_or_insert(now);
         match self.stage {
-            Stage::Load | Stage::Rest(_) => true,
+            Stage::Load | Stage::Wait(_) | Stage::Rest(_) => true,
             Stage::Hold(g) | Stage::Bad(g) => {
                 if removed(m, g, model, self.holder()) { return true; }
                 let late = now.duration_since(since) > GONE_WITHIN;
@@ -443,11 +537,20 @@ fn nearer(at: Vector3, to: Vector3, dt: f32) -> Vector3 {
     Vector3::new(at.x + (to.x - at.x) * k, at.y + (to.y - at.y) * k, at.z + (to.z - at.z) * k)
 }
 
-/// The nearest ones within reach, at most [`MOST`].
-fn choose(mut all: Vec<Want>) -> Vec<Want> {
+/// The nearest ones within reach: at most [`MOST`] of the server's things and
+/// at most [`SCRIPT_MOST`] scripts' props, each kind counted apart. One that
+/// `failed` takes no place, so the next one gets it; it stays in the list so
+/// what failed is remembered.
+fn choose(mut all: Vec<Want>, failed: impl Fn(&Want) -> bool) -> Vec<Want> {
     all.retain(|w| w.away <= NEAR && w.prop.bounded() && w.on != On::Body(Guid::NONE));
     all.sort_by(|a, b| a.away.total_cmp(&b.away).then(a.id.cmp(&b.id)));
-    all.truncate(MOST);
+    let (mut things, mut props) = (0, 0);
+    all.retain(|w| {
+        if failed(w) { return true; }
+        let (n, most) = if scripted(w.id) { (&mut props, SCRIPT_MOST) } else { (&mut things, MOST) };
+        *n += 1;
+        *n <= most
+    });
     all
 }
 
@@ -462,8 +565,10 @@ fn tell(prop: Option<Prop>, there: Option<(u64, u64, Prop)>) -> Option<ThingActi
     }
 }
 
-fn own(m: &Mod, me: Guid, was: Option<Own>, now: Instant) -> Option<Own> {
+fn own(m: &Mod, me: Guid, was: Option<Own>, now: Instant, made: &[Guid]) -> Option<Own> {
     let (item, model) = in_hand(m, me)?;
+    // One we made and hung there ourselves is nobody's item to tell about.
+    if made.contains(&item) { return None; }
     let mut o = match was {
         Some(o) if o.item == item && o.model == model => o,
         _ => Own { item, model, since: now, prop: None, at: Vector3::default() },
@@ -521,7 +626,7 @@ pub fn tick(m: &Mod) {
     let now = Instant::now();
     {
         let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
-        if !enabled() && s.rows.is_empty() && s.trial.is_none() && given().is_none() { return; }
+        if !enabled() && s.rows.is_empty() && s.trial.is_none() && given().is_none() && !crate::attached::any() { return; }
         let due = s.next.is_none_or(|t| now >= t);
         let moving = s.rows.iter().any(Row::gliding);
         if !due && !moving { s.frame = None; return; }
@@ -566,7 +671,9 @@ pub fn tick(m: &Mod) {
             want.push(Want { id: t.id, prop: t.prop, on, away: a.distance(b) });
         }
     }
-    let mut want = choose(want);
+    if let Some(me) = me { scripts_props(m, me, &mut s.bones, &mut want); }
+    let same = |r: &Row, w: &Want| w.id == r.want.id && w.prop == r.want.prop;
+    let mut want = choose(want, |w| s.rows.iter().any(|r| same(r, w) && r.failed(w, now)));
     s.trial = s.trial.filter(|t| now < t.1);
     let given = given();
     if let (Some(me), Some(prop)) = (me, given) {
@@ -577,14 +684,14 @@ pub fn tick(m: &Mod) {
         // Id 0 is never the server's.
         want.push(Want { id: 0, prop, on: On::Body(me), away: 0.0 });
     }
-    let same = |r: &Row, w: &Want| w.id == r.want.id && w.prop == r.want.prop;
     // Once one is on its way out it goes, also if it's wanted again: the game
     // may be removing it already. A new one is made after it.
     s.rows.retain_mut(|r| (r.leaving.is_none() && want.iter().any(|w| same(r, w))) || !r.leave(m, now));
     for &w in &want {
         if s.rows.iter().any(|r| same(r, &w)) { continue; }
-        let Some(slot) = (0..=MOST).find(|i| s.rows.iter().all(|r| r.slot != *i)) else { break };
-        s.rows.push(Row { want: w, slot, stage: Stage::Load, since: now, again: 0, object: false, leaving: None, put: None });
+        // Failed ones keep theirs too, so there may be more rows than places.
+        let slot = (0..).find(|i| s.rows.iter().all(|r| r.slot != *i)).unwrap_or_default();
+        s.rows.push(Row { want: w, slot, stage: Stage::Load, since: now, again: 0, tries: 0, object: false, leaving: None, put: None });
     }
     let mut pending: Vec<_> = s.rows.iter().filter_map(|r| match r.stage {
         Stage::Find(spot) => Some(spot),
@@ -595,6 +702,7 @@ pub fn tick(m: &Mod) {
     for r in &mut s.rows {
         if r.leaving.is_some() { continue; }
         if let Some(w) = want.iter().find(|w| same(r, w)) {
+            r.renew(w, now);
             r.want = *w;
             r.step(m, now, &mut make, &mut pending);
         }
@@ -607,7 +715,8 @@ pub fn tick(m: &Mod) {
         let there = held.iter().find(|t| id.is_some_and(|me| t.place == (Place::Attached { holder: me, slot: Slot::Right })));
         // Let go of what the server has in our hand?
         let was = had.as_ref().filter(|o| o.prop.is_some()).map(|o| (o.item, o.model, o.at));
-        s.own = me.and_then(|me| own(m, me, had, now));
+        let made: Vec<Guid> = s.rows.iter().filter_map(|r| match r.stage { Stage::Hold(g) | Stage::Bad(g) => Some(g), _ => None }).collect();
+        s.own = me.and_then(|me| own(m, me, had, now, &made));
         if let (Some((item, model, at)), Some(t)) = (was, there)
             && me.is_some() && s.own.as_ref().is_none_or(|o| o.item != item) && t.prop.model == model
             && at != Vector3::default() && s.gone.iter().all(|g| g.id != t.id) && let_go(m, item, model) {
@@ -633,6 +742,34 @@ pub fn tick(m: &Mod) {
     else { s.gone.clear(); }
     // A command while this ran can't be: both are on the game's thread.
     put(s);
+}
+
+/// The server scripts' props near us, on their holders' copies or on us (`me`).
+fn scripts_props(m: &Mod, me: Guid, bones: &mut Vec<((Guid, u16), Option<u16>)>, want: &mut Vec<Want>) {
+    let all = crate::attached::all();
+    if all.is_empty() { return; }
+    let mine = crate::net::with_client(|c| c.with_view(|v| v.id)).flatten();
+    let Some(at) = game::coords(m, me) else { return };
+    for (id, h) in all {
+        let ped = if Some(h.holder) == mine { Some(me) } else { crate::puppets::ped_of(h.holder) };
+        let Some(ped) = ped else { continue };
+        let Some(away) = game::coords(m, ped).map(|p| at.distance(p)).filter(|d| *d <= NEAR) else { continue };
+        let bone = match bones.iter().find(|(k, _)| *k == (ped, h.tag)) {
+            Some((_, b)) => *b,
+            None => {
+                // Each body's own skeleton says where the tag is; asked once
+                // it answers.
+                let Some(b) = tag_bone(m, ped, h.tag) else { continue };
+                m.log(&format!("held: props: bone tag {} is index {}", h.tag, b.map_or(-1, i32::from)));
+                if bones.len() >= KEPT_BONES { bones.clear(); }
+                bones.push(((ped, h.tag), b));
+                b
+            }
+        };
+        let Some(bone) = bone else { continue };
+        let prop = Prop { model: h.model, bone, offset: Some(h.offset), rotation: Some(h.rotation) };
+        want.push(Want { id: SCRIPT | id, prop, on: On::Body(ped), away });
+    }
 }
 
 /// The mod goes: what we made goes with it. One asked for in the last moment
@@ -698,12 +835,97 @@ mod tests {
     #[test]
     fn the_nearest_are_shown_and_not_too_many() {
         let all = (0..40).map(|i| want(i, 59.0 - i as f32)).chain([want(90, 61.0), want(91, f32::NAN)]).collect();
-        let got = choose(all);
+        let got = choose(all, |_| false);
         assert_eq!(got.len(), MOST);
         assert_eq!(got[0].id, 39);
         assert!(got.iter().all(|w| w.id < 40));
         let nobody = Want { on: On::Body(Guid::NONE), ..want(1, 1.0) };
-        assert!(choose(vec![nobody]).is_empty());
+        assert!(choose(vec![nobody], |_| false).is_empty());
+    }
+
+    #[test]
+    fn scripts_props_never_crowd_out_held_items() {
+        // Forty props of scripts, all nearer than thirty held items.
+        let props = (0..40).map(|i| want(SCRIPT | i, i as f32 * 0.1));
+        let items = (1..=30).map(|i| want(i, 10.0 + i as f32));
+        let got = choose(props.chain(items).collect(), |_| false);
+        assert_eq!(got.iter().filter(|w| scripted(w.id)).count(), SCRIPT_MOST);
+        assert_eq!(got.iter().filter(|w| !scripted(w.id)).count(), MOST);
+        assert!(got.iter().filter(|w| scripted(w.id)).all(|w| w.id & !SCRIPT < SCRIPT_MOST as u64));
+        // A clip's (u64::MAX) is never a script's.
+        assert!(!scripted(u64::MAX) && !scripted(0) && scripted(SCRIPT | 3));
+    }
+
+    #[test]
+    fn a_failed_one_gives_its_place_to_the_next() {
+        let all = || (0..30).map(|i| want(i, i as f32)).chain((0..20).map(|i| want(SCRIPT | i, i as f32))).collect();
+        let failed = |w: &Want| w.id == 0 || w.id == SCRIPT | 1;
+        let got = choose(all(), failed);
+        let ids: Vec<u64> = got.iter().map(|w| w.id).collect();
+        // Kept, so what failed is remembered, but not counted.
+        assert!(ids.contains(&0) && ids.contains(&(SCRIPT | 1)));
+        assert_eq!(got.iter().filter(|w| !failed(w) && !scripted(w.id)).count(), MOST);
+        assert_eq!(got.iter().filter(|w| !failed(w) && scripted(w.id)).count(), SCRIPT_MOST);
+        assert!(ids.contains(&(MOST as u64)) && ids.contains(&(SCRIPT | SCRIPT_MOST as u64)));
+        assert!(!ids.contains(&(MOST as u64 + 1)));
+    }
+
+    fn row(w: Want, now: Instant) -> Row {
+        Row { want: w, slot: 0, stage: Stage::Load, since: now, again: 0, tries: 0, object: true, leaving: None, put: None }
+    }
+
+    #[test]
+    fn a_failure_that_may_pass_is_tried_again_later_and_later() {
+        let waits: Vec<_> = (0..=RETRIES).map(|t| retry_after("create", t)).collect();
+        let s = Duration::from_secs;
+        assert_eq!(waits, [Some(s(2)), Some(s(4)), Some(s(8)), Some(s(16)), Some(s(32)), None]);
+        for why in ["load", "read", "find", "lost"] { assert!(retry_after(why, 0).is_some()); }
+        for why in ["model", "size", "bone", "fell"] { assert_eq!(retry_after(why, 0), None); }
+
+        let now = Instant::now();
+        let w = want(SCRIPT | 4, 1.0);
+        let mut r = row(w, now);
+        r.fail("load", now);
+        assert_eq!(r.stage, Stage::Wait(now + s(2)));
+        // Waiting, it takes no place; once due it does again.
+        assert!(r.failed(&w, now + s(1)));
+        assert!(!r.failed(&w, now + s(2)));
+        for _ in 1..RETRIES { r.fail("load", now); }
+        assert_eq!(r.stage, Stage::Wait(now + s(32)));
+        r.fail("load", now);
+        assert_eq!(r.stage, Stage::Rest("load"));
+        assert!(r.failed(&w, now + s(3600)));
+        // One that can't pass rests at once.
+        let mut r = row(w, now);
+        r.fail("size", now);
+        assert_eq!(r.stage, Stage::Rest("size"));
+    }
+
+    #[test]
+    fn another_body_starts_a_failed_one_afresh() {
+        let now = Instant::now();
+        let w = want(5, 1.0);
+        let mut r = row(w, now);
+        for _ in 0..=RETRIES { r.fail("create", now); }
+        r.again = 2;
+        assert_eq!(r.stage, Stage::Rest("create"));
+        // The same body: still given up.
+        r.renew(&w, now);
+        assert_eq!(r.stage, Stage::Rest("create"));
+        let other = Want { on: On::Body(Guid { low: 99, high: 1 }), ..w };
+        assert!(!r.failed(&other, now));
+        r.renew(&other, now);
+        assert_eq!((r.stage, r.tries, r.again), (Stage::Load, 0, 0));
+        // Dropped to the ground counts as a change too; one shown is left as it is.
+        let mut r = row(w, now);
+        r.fail("bone", now);
+        r.renew(&Want { on: On::World(Vector3::default()), ..w }, now);
+        assert_eq!(r.stage, Stage::Load);
+        let mut r = row(w, now);
+        r.stage = Stage::Hold(Guid { low: 7, high: 1 });
+        r.tries = 3;
+        r.renew(&other, now);
+        assert_eq!((r.stage, r.tries), (Stage::Hold(Guid { low: 7, high: 1 }), 0));
     }
 
     #[test]
@@ -738,10 +960,12 @@ mod tests {
     #[test]
     fn only_things_for_a_hand() {
         let o = Vector3::default();
-        assert!(small(Vector3::new(-0.1, -0.1, 0.0), Vector3::new(0.1, 0.1, 0.3)));
-        assert!(!small(o, Vector3::new(0.1, 0.1, 12.0)));
-        assert!(!small(o, o));
-        assert!(!small(Vector3::new(1.0, 0.0, 0.0), o));
-        assert!(!small(o, Vector3::new(f32::NAN, 0.1, 0.1)));
+        assert!(small(Vector3::new(-0.1, -0.1, 0.0), Vector3::new(0.1, 0.1, 0.3), LONGEST));
+        assert!(!small(o, Vector3::new(0.1, 0.1, 12.0), LONGEST));
+        assert!(!small(o, Vector3::new(0.1, 0.1, 2.0), LONGEST));
+        assert!(small(o, Vector3::new(0.1, 0.1, 2.0), SCRIPT_LONGEST));
+        assert!(!small(o, o, LONGEST));
+        assert!(!small(Vector3::new(1.0, 0.0, 0.0), o, LONGEST));
+        assert!(!small(o, Vector3::new(f32::NAN, 0.1, 0.1), LONGEST));
     }
 }

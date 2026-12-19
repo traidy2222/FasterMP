@@ -6091,6 +6091,7 @@ fn a_server_without_wanted_levels_leaves_shared_wanted_out() {
                 | crate::world::KEYED_MODELS
                 | crate::world::LARGE_MODEL_PACKS
                 | crate::world::CARRIED_WEAPONS
+                | crate::world::ATTACHED_PROPS
         )
     );
     assert_eq!(welcome_bits(Some(SHARED_WANTED), true, true), Some(SHARED_WANTED));

@@ -69,6 +69,9 @@ pub const WANTED: u32 = 1 << 24;
 /// Voice frames a server marks with how the listener hears them, over a radio or a phone
 /// channel ([`crate::proto::encode_voice_heard`]). Without it a game gets every frame plain.
 pub const VOICE_EFFECTS: u32 = 1 << 25;
+/// A game that hangs a script's props on players' bodies (`props.attach` on the server):
+/// it takes the server's `sixm:attach` event. A server sends it only to a game that offered this.
+pub const ATTACHED_PROPS: u32 = 1 << 17;
 /// Bits that work not yet on main has taken, so no feature here takes one too.
 /// `1 << 20` stream models (branch feat/stream-models), `1 << 30` law tags (#505).
 const CLAIMED: u32 = 1 << 20 | 1 << 30;
@@ -110,9 +113,10 @@ const ENABLED: u32 = SHOVE
     | STREAM_SOUNDS
     | GESTURES
     | GESTURE_READY
-    | WANTED | VOICE_EFFECTS | BIG_BUNDLES | KEYED_MODELS | LARGE_MODEL_PACKS | CARRIED_WEAPONS; // MAP stays off
+    | WANTED | VOICE_EFFECTS | BIG_BUNDLES | KEYED_MODELS | LARGE_MODEL_PACKS | CARRIED_WEAPONS | ATTACHED_PROPS; // MAP stays off
 /// Every feature, MAP too. A new one goes here as well.
-const FEATURES: [u32; 28] = [
+const FEATURES: [u32; 29] = [
+    ATTACHED_PROPS,
     CARRIED_WEAPONS,
     BIG_BUNDLES,
     KEYED_MODELS,
@@ -306,7 +310,7 @@ mod tests {
                     | STREAM_SOUNDS
                     | GESTURES
                     | GESTURE_READY
-                    | WANTED | VOICE_EFFECTS | BIG_BUNDLES | KEYED_MODELS | LARGE_MODEL_PACKS | CARRIED_WEAPONS
+                    | WANTED | VOICE_EFFECTS | BIG_BUNDLES | KEYED_MODELS | LARGE_MODEL_PACKS | CARRIED_WEAPONS | ATTACHED_PROPS
             )
         );
         assert_eq!(negotiate(ENABLED & !GRAPPLE, offer()), offer_without(GRAPPLE));
@@ -389,7 +393,7 @@ mod tests {
                     | STREAM_SOUNDS
                     | GESTURES
                     | GESTURE_READY
-                    | WANTED | VOICE_EFFECTS | BIG_BUNDLES | KEYED_MODELS | LARGE_MODEL_PACKS | CARRIED_WEAPONS
+                    | WANTED | VOICE_EFFECTS | BIG_BUNDLES | KEYED_MODELS | LARGE_MODEL_PACKS | CARRIED_WEAPONS | ATTACHED_PROPS
             )
         );
     }
@@ -491,6 +495,26 @@ mod tests {
         assert_eq!(negotiate(offer_without(PHONE_HELD).unwrap(), offer()).unwrap() & PHONE_HELD, 0);
         assert_eq!(accepted(offer()).unwrap() & PHONE_HELD, PHONE_HELD);
         assert_eq!(accepted(Some(PHONE_HELD)), Some(PHONE_HELD), "a bit of its own: it does not ride on another");
+    }
+    #[test]
+    fn attached_props_needs_both_sides() {
+        // A bit nothing else uses, not the large-pack bit it once shared (1 << 29).
+        assert_eq!(ATTACHED_PROPS.count_ones(), 1);
+        assert_eq!(FEATURES.iter().filter(|&&f| f & ATTACHED_PROPS != 0).count(), 1);
+        assert_eq!(ATTACHED_PROPS & (CLAIMED | LARGE_MODEL_PACKS | KEYED_MODELS | BIG_BUNDLES), 0);
+        // What a game or server from before props offers: everything else, large packs too.
+        let before = (MAP | ENABLED) & !ATTACHED_PROPS;
+        assert_ne!(before & LARGE_MODEL_PACKS, 0);
+        // An older game on a new server: the server never counts it as taking props.
+        let old_game = negotiate(ENABLED & !ATTACHED_PROPS, Some(ENABLED)).unwrap();
+        assert_ne!(old_game & LARGE_MODEL_PACKS, 0, "large packs still negotiate");
+        assert_eq!(accepted(Some(old_game)).unwrap() & ATTACHED_PROPS, 0);
+        // A new game on an older server: the welcome comes back without it.
+        let old_server = negotiate(before & ENABLED, offer()).unwrap();
+        assert_ne!(old_server & LARGE_MODEL_PACKS, 0, "large packs still negotiate");
+        assert_eq!(old_server & ATTACHED_PROPS, 0);
+        assert_eq!(accepted(offer()).unwrap() & ATTACHED_PROPS, ATTACHED_PROPS);
+        assert_eq!(accepted(Some(ATTACHED_PROPS)), Some(ATTACHED_PROPS), "a bit of its own: it does not ride on another");
     }
     #[test]
     fn stream_files_need_both_sides() {

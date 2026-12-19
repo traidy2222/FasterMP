@@ -2677,6 +2677,7 @@ fn stop_all(m: &Mod) {
             rt.stop(m, &n);
         }
         rt.shared.borrow_mut().player_data.clear();
+        crate::attached::clear();
         rt.player_blips.clear(m);
         rt.race_marks.clear(m);
         rt.map_marks.clear(m);
@@ -2956,6 +2957,7 @@ impl Runtime {
         // next server's resources must never read it. The old receiver's
         // disconnect event is dropped on a switch, so it can't do this.
         s.player_data.clear();
+        crate::attached::clear();
     }
 
     fn event(&mut self, m: &Mod, client: Option<&Client>, e: Event) {
@@ -2965,6 +2967,7 @@ impl Runtime {
                 self.check_intent(None);
                 self.server = None;
                 self.shared.borrow_mut().player_data.clear();
+                crate::attached::clear();
                 // An ended connection ends its resources.
                 let names: Vec<String> = self.running.keys().cloned().collect();
                 for n in names {
@@ -3015,6 +3018,13 @@ impl Runtime {
                 for (id, key, value) in changes {
                     self.fire_all(m, "player_data", &[Json::from(id), Json::from(key), value]);
                 }
+            }
+            // The server's own: props on players, made by `held`. Only when
+            // this connection negotiated them; else it's any resource's event.
+            Event::Script { name, args }
+                if crate::attached::ours(&name, client.map(|c| c.with_view(|v| v.mod_bits))) =>
+            {
+                crate::attached::apply(&args)
             }
             Event::Script { name, args } if name == "moderation:move" => {
                 if self.running.contains_key("moderation") { self.movement(args); }
