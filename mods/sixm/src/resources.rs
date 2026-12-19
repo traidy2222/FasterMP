@@ -36,6 +36,7 @@
 //!   own radio station in the car we drive (`server_radio`);
 //! - events `tick` (each frame), `player_joined(p)`, `player_left(p)`,
 //!   `player_died(p, death)`, `player_respawned(p)` (other players'),
+//!   `own_died(death)`, `own_respawned()` (our own player's),
 //!   `server_notice(text)`, `resource_started(name)`.
 //!
 //! What scripts can't do: run sixm's own commands (join, name, spawn...),
@@ -2116,6 +2117,10 @@ pub fn queue(e: &Event) {
 enum LocalWantedEvent {
     Changed { level: u8, previous: u8 },
     Busted { pos: [f32; 3], wanted: u8 },
+    /// Our own player died: killed by player `killer`, if one, where they lie.
+    Died { killer: Option<u32>, weapon: u64, pos: Option<[f32; 3]> },
+    /// Our own player is back on their feet.
+    Respawned,
 }
 
 const MAX_LOCAL_WANTED_EVENTS: usize = 64;
@@ -2143,6 +2148,17 @@ pub fn wanted_changed(level: u8, previous: u8) {
 /// running client resource scripts.
 pub fn player_busted(pos: [f32; 3], wanted: u8) {
     push_local_wanted(LocalWantedEvent::Busted { pos, wanted });
+}
+
+/// Queues a local `"own_died"` event for running client resource scripts:
+/// this player's own death, as their game tells the server.
+pub fn own_died(killer: Option<u32>, weapon: u64, pos: Option<[f32; 3]>) {
+    push_local_wanted(LocalWantedEvent::Died { killer, weapon, pos });
+}
+
+/// Queues a local `"own_respawned"` event: this player is back on their feet.
+pub fn own_respawned() {
+    push_local_wanted(LocalWantedEvent::Respawned);
 }
 
 fn cache_path(m: &Mod, hash: &str) -> std::path::PathBuf {
@@ -3028,6 +3044,19 @@ impl Runtime {
                     })],
                 );
             }
+            LocalWantedEvent::Died { killer, weapon, pos } => {
+                let mut death = serde_json::json!({ "weapon": weapon });
+                if let Some(k) = killer {
+                    death["killer"] = Json::from(k);
+                }
+                if let Some([x, y, z]) = pos {
+                    death["x"] = Json::from(x);
+                    death["y"] = Json::from(y);
+                    death["z"] = Json::from(z);
+                }
+                self.fire_all(m, "own_died", &[death]);
+            }
+            LocalWantedEvent::Respawned => self.fire_all(m, "own_respawned", &[]),
         }
     }
 
@@ -7723,6 +7752,33 @@ mod input_tests {
         assert_eq!(crate::combat::wanted_cap_of("wanted-stop-bus"), Some(3));
         rt.stop(&m, "wanted-stop-bus");
         assert_eq!(crate::combat::wanted_cap_of("wanted-stop-bus"), None);
+    }
+
+    /// The player's own death and respawn reach every client resource, with
+    /// the killer only when the game named one and the place when it was read.
+    #[test]
+    fn own_death_and_respawn_reach_client_scripts() {
+        let m = larp_mod_api::Mod::new(&bare_host::API, "own-death-test").unwrap();
+        use super::{Running, Runtime};
+        let mut rt = Runtime::default();
+        let vm = Vm::new("hud", Limits::CLIENT, |_| {}).unwrap();
+        vm.load("h", r#"
+            seen = {}
+            on("own_died", function(d) table.insert(seen, d) end)
+            on("own_respawned", function(...) table.insert(seen, select('#', ...)) end)
+        "#).unwrap();
+        rt.running.insert("hud".into(), Running { vm: Rc::new(vm), hash: "same".into() });
+        rt.fire_local_wanted(&m, LocalWantedEvent::Died { killer: Some(7), weapon: 0x1b06d571, pos: Some([1.5, -2.0, 30.0]) });
+        rt.fire_local_wanted(&m, LocalWantedEvent::Respawned);
+        rt.fire_local_wanted(&m, LocalWantedEvent::Died { killer: None, weapon: 0, pos: None });
+        assert_eq!(
+            rt.running["hud"].vm.eval("seen").unwrap(),
+            serde_json::json!([
+                {"killer": 7, "weapon": 0x1b06d571, "x": 1.5, "y": -2, "z": 30},
+                0,
+                {"weapon": 0},
+            ])
+        );
     }
 
     #[test]

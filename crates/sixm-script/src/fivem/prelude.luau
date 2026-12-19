@@ -1463,6 +1463,21 @@ if SIDE_SERVER then
         if now then run("baseevents:enteredVehicle", p.id, 0x40000000 + is, if now.driver then -1 else 0, "", is) end
     end)
 end
+-- baseevents' deaths in the player's own game, as FiveM's deathevents
+-- raise them there too (the server's come from `player_died`): killed by
+-- another player, or died with no player to blame (`killerType` -1).
+if not SIDE_SERVER then
+    sixm_on("own_died", function(death)
+        if raw_type(death) ~= "table" then return end
+        local killer = tonumber(death.killer)
+        if killer then
+            run("baseevents:onPlayerKilled", "", killer, { weaponhash = tonumber(death.weapon) or 0 })
+        else
+            local x, y, z = tonumber(death.x), tonumber(death.y), tonumber(death.z)
+            run("baseevents:onPlayerDied", "", -1, if x and y and z then { x, y, z } else { 0, 0, 0 })
+        end
+    end)
+end
 
 sixm_on("resource_started", function(name)
     run("onResourceStart", source, name)

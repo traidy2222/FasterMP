@@ -44,7 +44,7 @@ Before you start, some scripts won't work whatever you do:
 | Players | `GetPlayers`, `GetPlayerName`, `GetPlayerIdentifiers` (`license:`, and `fluxer:` for a player signed in with Fluxer), `DropPlayer`, `IsPlayerAceAllowed` (true for FasterMP admins) |
 | Routing buckets | `SetPlayerRoutingBucket`, `GetPlayerRoutingBucket`, their `Entity` kin for a player's ped, and `SetRoutingBucketPopulationEnabled`: FasterMP's zones |
 | Joining | `playerConnecting` with `setKickReason`, `CancelEvent` and deferrals (`defer`, `done`) for whitelists, bans and queues: `source` and `GetPlayerIdentifiers` work before they are in. The joining game shows no `deferrals.update` text or cards ([reference](reference.md#compatibility-events)) |
-| Deaths | `baseevents:onPlayerKilled` and `baseevents:onPlayerDied` on the server, from the player's own game (a claim, as `player_died`); `playerDropped` says why they went |
+| Deaths | `baseevents:onPlayerKilled` and `baseevents:onPlayerDied` on the server, from the player's own game (a claim, as `player_died`), and in that player's own game too, for their own death (`own_died`); `playerDropped` says why they went |
 | Cars | `baseevents:enteredVehicle` and `baseevents:leftVehicle` on the server, for shared cars, from the seat the player's game reports (`player_car`) |
 | Exports | `exports("name", fn)` and `exports.other:name(...)` between resources on the same side: server to server, and game to game. Never across the network. See `exports` in the [reference](reference.md) |
 | spawnmanager | `exports.spawnmanager:spawnPlayer`, `setAutoSpawn`, `setAutoSpawnCallback`, `forceRespawn`, `addSpawnPoint`, `removeSpawnPoint` and `loadSpawns` in the game, answered by FasterMP itself ([reference](reference.md#spawnmanager-exports)) |

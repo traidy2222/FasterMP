@@ -1669,9 +1669,12 @@ impl LifeIo for TickLife<'_> {
     }
     fn died(&mut self, killer: Option<u32>, weapon: u64) {
         self.client.died(killer, weapon);
+        let pos = game::coords(self.m, self.player).map(|at| [at.x, at.y, at.z]);
+        crate::resources::own_died(killer, weapon, pos);
     }
     fn respawned(&mut self) {
         self.client.respawned();
+        crate::resources::own_respawned();
     }
     fn log(&mut self, line: &str) {
         self.m.log(line);
@@ -1785,6 +1788,7 @@ pub fn tick(m: &Mod, client: &Client, view: &View, wanted: &mut crate::wanted::S
         if back {
             c.dead = None;
             client.respawned();
+            crate::resources::own_respawned();
             notify = true;
         } else {
             // Try again in a while.

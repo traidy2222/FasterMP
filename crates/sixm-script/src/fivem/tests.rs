@@ -1741,6 +1741,29 @@ fn lights_go_through_sixms_car_lights() {
     assert_eq!(vm.eval("return { IsVehicleSirenOn(22), GetVehicleLightsState(22) }").unwrap(), json!([false, false, false, false]));
 }
 
+/// The player's own death raises baseevents' client events, as FiveM's
+/// deathevents does: killed by a player, or died with no one to blame.
+#[test]
+fn own_deaths_raise_baseevents_on_the_client() {
+    let (vm, _) = game_vm();
+    vm.load_fivem(
+        "c.lua",
+        r#"
+        seen = {}
+        AddEventHandler("baseevents:onPlayerKilled", function(killer, data) table.insert(seen, { "killed", killer, data.weaponhash }) end)
+        AddEventHandler("baseevents:onPlayerDied", function(kind, at) table.insert(seen, { "died", kind, at }) end)
+        "#,
+    )
+    .unwrap();
+    assert!(vm.fire("own_died", &[json!({"killer": 4, "weapon": 0x1b06d571, "x": 1, "y": 2, "z": 3})]).is_empty());
+    assert!(vm.fire("own_died", &[json!({"weapon": 0, "x": 5.5, "y": 6, "z": 7})]).is_empty());
+    assert!(vm.fire("own_died", &[json!({"weapon": 0})]).is_empty());
+    assert_eq!(
+        vm.eval("return seen").unwrap(),
+        json!([["killed", 4, 0x1b06d571], ["died", -1, [5.5, 6, 7]], ["died", -1, [0, 0, 0]]])
+    );
+}
+
 /// What FiveM scripts change in the game goes through sixm's own functions,
 /// and only for the player's own character.
 #[test]
