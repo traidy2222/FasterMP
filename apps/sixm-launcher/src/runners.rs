@@ -405,6 +405,20 @@ pub fn push(out: &mut Vec<Found>, exe: PathBuf, from: &str, extra: Option<PathBu
     });
 }
 
+/// Where a runner found in the VODKA launcher's settings came from.
+pub const VODKA_LAUNCHER: &str = "the VODKA launcher";
+
+/// The VODKA launcher beside `vodka`, if it has Quick Play (`--play`, since
+/// VODKA 0.7.2): it starts the game with the player's saved settings.
+pub fn vodka_quick_play(vodka: &Path) -> Option<PathBuf> {
+    let launcher = vodka.parent()?.join("vodka-launcher.exe");
+    let mut bytes = Vec::new();
+    File::open(&launcher)
+        .and_then(|f| f.take(MARK_LIMIT).read_to_end(&mut bytes))
+        .ok()?;
+    (bytes.len() >= 64 * 1024 && memfind(&bytes, b"--play")).then_some(launcher)
+}
+
 /// The VODKA launcher's settings: `launcher-config.json` beside it (portable)
 /// or in its settings folder. Gives its vodka.exe and its extra mods folder.
 pub fn vodka_launcher(file: &Path, out: &mut Vec<Found>) {
@@ -430,7 +444,7 @@ pub fn vodka_launcher(file: &Path, out: &mut Vec<Found>) {
         let game = text("gameDir")
             .map(|d| d.join("game_scarlett_master.exe"))
             .filter(|p| p.is_file());
-        push(out, exe.clone(), "the VODKA launcher", extra);
+        push(out, exe.clone(), VODKA_LAUNCHER, extra);
         if let Some(f) = out.iter_mut().find(|f| f.exe == exe) {
             f.game = f.game.take().or(game);
         }
