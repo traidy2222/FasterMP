@@ -2696,6 +2696,26 @@ fn point_in_angled_area_checks_width_length_and_optional_z() {
 }
 
 #[test]
+fn vehicle_plate_text_set_and_get() {
+    let (vm, _) = vm_with("plt", false, &Info::default(), None, |vm, _| {
+        vm.load(
+            "mocks",
+            "__fivem.game = { PlayerPedId = function() return 1 end, GetVehicleNumberPlateText = function() return '' end }",
+        )
+        .unwrap();
+    });
+    vm.load_fivem(
+        "plt.lua",
+        r#"
+        local a = GetVehicleNumberPlateText(66)
+        SetVehicleNumberPlateText(66, "FASTERMP99")
+        local b = GetVehicleNumberPlateText(66)
+        GOT = { a, b }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!(["", ""]));
+
 fn flush_resource_kvp_is_callable_after_nosync_writes() {
     let store: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, String>>> = Default::default();
     let s1 = store.clone();
