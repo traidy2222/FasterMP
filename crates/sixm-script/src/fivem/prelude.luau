@@ -2387,15 +2387,17 @@ do
     end
 
     -- Screen effects by name (`screen.effect` hashes it; one it doesn't take
-    -- changes nothing). A timed one that doesn't loop stops after `ms`, unless
-    -- it was started again meanwhile.
+    -- changes nothing and isn't counted as running). A timed one that doesn't
+    -- loop stops after `ms`, unless it was started, stopped or started again
+    -- meanwhile: each start has its own number, never used again.
     if sixm_screen and sixm_screen.effect and sixm_screen.effect_stop then
-        local runs = {}
+        local runs, last = {}, 0
         local function play(name, ms, looped)
             if raw_type(name) ~= "string" or name == "" then return end
-            local run = (runs[name] or 0) + 1
+            if sixm_screen.effect(name) == false then return end
+            last += 1
+            local run = last
             runs[name] = run
-            sixm_screen.effect(name)
             ms = tonumber(ms) or 0
             if ms > 0 and not (looped == true or looped == 1) then
                 Citizen.SetTimeout(ms, function()
@@ -2424,24 +2426,24 @@ do
         function AnimpostfxIsRunning(name) return runs[name] ~= nil end
     end
     -- The colour filter by name (`screen.filter`; one it doesn't take changes
-    -- nothing). The strength set after it applies to it.
+    -- nothing, and the filter before it stays the one strength applies to).
     if sixm_screen and sixm_screen.filter then
         local current, strength = nil, 1
-        local function apply()
-            if current then sixm_screen.filter(current, { strength = strength }) else sixm_screen.filter(nil) end
-        end
         function SetTimecycleModifier(name)
             if raw_type(name) ~= "string" or name == "" then return end
-            current, strength = name, 1
-            apply()
+            if sixm_screen.filter(name, { strength = 1 }) ~= false then current, strength = name, 1 end
         end
         function SetTimecycleModifierStrength(s)
-            strength = math.clamp(tonumber(s) or 1, 0, 1)
-            if current then apply() end
+            local want = math.clamp(tonumber(s) or 1, 0, 1)
+            if not current then
+                strength = want
+                return
+            end
+            if sixm_screen.filter(current, { strength = want }) ~= false then strength = want end
         end
         function ClearTimecycleModifier()
             current = nil
-            apply()
+            sixm_screen.filter(nil)
         end
     end
 
