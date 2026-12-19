@@ -76,6 +76,7 @@ fn shared_drive_on_a_bad_link() {
     let car = *rider.view().objects.keys().next().unwrap();
     let origin = Instant::now();
     let mut samples = 0;
+    let mut unique_samples = 0;
     let mut age = 0;
     let mut err = 0.0_f32;
     let mut jumps = std::collections::BTreeMap::<u32, f32>::new();
@@ -98,6 +99,9 @@ fn shared_drive_on_a_bad_link() {
         if let Some((s, _)) = rider.view().object_states.get(&car) {
             if s.seq > 0 {
                 samples += 1;
+                if previous.is_none_or(|(prev_seq, _)| s.seq > prev_seq) {
+                    unique_samples += 1;
+                }
                 age = age.max(ms.saturating_sub(s.time));
                 err = err.max((x - s.pos[0]).abs());
                 if let Some((prev_seq, prev_x)) = previous {
@@ -113,13 +117,13 @@ fn shared_drive_on_a_bad_link() {
     }
     let jump = jumps.values().copied().fold(0f32, f32::max);
     println!(
-        "case samples max_age_ms max_raw_error_m peak_step_m/sec_bucket up/down UDP bytes per peer\nroad {samples} {age} {err:.1} {jump:.1} {:?} {:?}",
+        "case samples unique_samples max_age_ms max_raw_error_m peak_step_m/sec_bucket up/down UDP bytes per peer\nroad {samples} {unique_samples} {age} {err:.1} {jump:.1} {:?} {:?}",
         da.bytes(),
         db.bytes()
     );
     assert!(
-        samples >= 30 && age < 1800 && err < 65. && jump < 60.,
-        "stalled replication: {samples}/{age}/{err}/{jump}"
+        samples >= 30 && unique_samples >= 20 && age < 1800 && err < 65. && jump < 60.,
+        "stalled replication: {samples}/{unique_samples}/{age}/{err}/{jump}"
     );
     assert_eq!(seen_seats, [true, true]);
     // Go outside ordinary interest while seated: the cabin is still relevant.
@@ -138,6 +142,27 @@ fn shared_drive_on_a_bad_link() {
     });
     let (late, late_link) = join(&host, 3, &key(), p);
     eventually("late join sees one car", || late.view().objects.len() == 1);
+    let expected_owner = driver
+        .view()
+        .objects
+        .get(&car)
+        .map(|o| (o.owner, o.owner_epoch));
+    assert_eq!(expected_owner, Some((did, 0)));
+    assert_eq!(
+        rider
+            .view()
+            .objects
+            .get(&car)
+            .map(|o| (o.owner, o.owner_epoch)),
+        expected_owner
+    );
+    assert_eq!(
+        late.view()
+            .objects
+            .get(&car)
+            .map(|o| (o.owner, o.owner_epoch)),
+        expected_owner
+    );
     assert_eq!(late.view().objects[&car].owner, did);
     driver.close();
     eventually("owner leaving hands car to another peer", || {

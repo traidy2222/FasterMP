@@ -18,6 +18,9 @@ use crate::socket::Shared;
 use crate::proto::{Bundle, ClientMsg, DEFAULT_PORT, Datagram, EntityRef, Impact, NetObject, ObjectKind, PlayerInfo, PlayerState, ResourceRef, ServerMsg, VERSION, VehicleRadio, World, read_msg, write_msg};
 use crate::{Error, tls};
 #[path="ped_tag.rs"] mod ped_tag;
+#[cfg(test)]
+#[path = "client_replay.rs"]
+mod replica_replay;
 
 /// What happened, for the caller to show or act on.
 #[derive(Clone, Debug, PartialEq)]
@@ -237,12 +240,34 @@ impl View {
             (*pos, *seq) = (m.pos, m.seq);
         }
     }
+    #[cfg(test)]
     fn remember_departure(&mut self, id: u32) {
+        self.remember_departure_at(id, Instant::now());
+    }
+
+    fn remember_departure_at(&mut self, id: u32, now: Instant) {
         let Some(peer) = self.players.remove(&id) else { return };
         let recent = Arc::make_mut(&mut self.departed);
         recent.retain(|(p, _)| p.id != id);
         if recent.len() == 256 { recent.pop_front(); }
-        recent.push_back((peer, Instant::now()));
+        recent.push_back((peer, now));
+    }
+
+    fn apply_joined(&mut self, player: PlayerInfo) {
+        // A player who came back over a connection not yet timed out keeps their
+        // id with no `Left`, and counts from zero again: what we kept would refuse it all.
+        self.clear_peer_samples(player.id);
+        self.players.insert(player.id, player);
+    }
+
+    fn apply_left_at(&mut self, id: u32, now: Instant) {
+        if self.population_source == Some(id) {
+            self.population_source = None;
+            self.population_adjacent.clear();
+        }
+        self.population_adjacent.retain(|other| *other != id);
+        self.remember_departure_at(id, now);
+        self.clear_peer_samples(id);
     }
 
     /// What a game calls a player's ping: their own round trip to the
@@ -291,9 +316,9 @@ impl View {
         while self.voice.len() > 512 { self.voice.pop_front(); }
     }
 
-    fn save_pose(&mut self, npc: bool, id: u32, seq: u32, bytes: std::sync::Arc<[u8]>) {
+    fn save_pose_at(&mut self, npc: bool, id: u32, seq: u32, bytes: std::sync::Arc<[u8]>, now: Instant) {
         if bytes.len() > crate::proto::MAX_POSE { return }
-        let packet = (seq, bytes, Instant::now());
+        let packet = (seq, bytes, now);
         let q = std::sync::Arc::make_mut(self.pose_windows.entry((npc,id)).or_default());
         if q.len() == 12 { q.pop_front(); }
         q.push_back(packet.clone());
@@ -301,9 +326,22 @@ impl View {
         latest.insert(id, packet);
     }
 
+    #[cfg(test)]
     fn heard_pose(&mut self, id: u32, seq: u32, bytes: &[u8]) {
-        if self.players.contains_key(&id) && self.poses.get(&id).is_none_or(|p| in_order(p.0, seq, p.2)) {
-            self.save_pose(false,id,seq,bytes.into());
+        self.heard_pose_at(id, seq, bytes, Instant::now());
+    }
+
+    fn heard_pose_at(&mut self, id: u32, seq: u32, bytes: &[u8], now: Instant) {
+        if self.players.contains_key(&id) && self.poses.get(&id).is_none_or(|p| in_order_at(p.0, seq, p.2, now)) {
+            self.save_pose_at(false, id, seq, bytes.into(), now);
+        }
+    }
+
+    fn heard_object_pose_at(&mut self, id: u32, seq: u32, pose: &[u8], now: Instant) {
+        if self.objects.get(&id).is_some_and(|o| o.kind == ObjectKind::Ped)
+            && self.object_poses.get(&id).is_none_or(|p| in_order_at(p.0, seq, p.2, now))
+        {
+            self.save_pose_at(true, id, seq, pose.into(), now);
         }
     }
 
@@ -311,21 +349,26 @@ impl View {
     /// ownership period we know: a late packet from an earlier period, even of
     /// the same owner, never becomes the new period's baseline. Every server
     /// that relays radio stamps it, so an unstamped one is dropped.
+    #[cfg(test)]
     fn heard_radio(&mut self, target: EntityRef, seq: u32, radio: VehicleRadio, stamp: Option<(u32, u32)>) {
+        self.heard_radio_at(target, seq, radio, stamp, Instant::now());
+    }
+
+    fn heard_radio_at(&mut self, target: EntityRef, seq: u32, radio: VehicleRadio, stamp: Option<(u32, u32)>, now: Instant) {
         match target {
             EntityRef::Player(id) => {
                 let driving = self.states.get(&id).is_some_and(|(s, _)| is_player_driver(s));
                 if self.players.contains_key(&id)
                     && driving
-                    && self.player_radios.get(&id).is_none_or(|r| in_order(r.0, seq, r.2))
+                    && self.player_radios.get(&id).is_none_or(|r| in_order_at(r.0, seq, r.2, now))
                 {
-                    self.player_radios.insert(id, (seq, radio, Instant::now()));
+                    self.player_radios.insert(id, (seq, radio, now));
                 }
             }
             EntityRef::Object(id) => {
                 let known = self.objects.get(&id).is_some_and(|o| o.kind == ObjectKind::Vehicle && Some((o.owner, o.owner_epoch)) == stamp);
-                if known && self.object_radios.get(&id).is_none_or(|r| in_order(r.0, seq, r.2)) {
-                    self.object_radios.insert(id, (seq, radio, Instant::now()));
+                if known && self.object_radios.get(&id).is_none_or(|r| in_order_at(r.0, seq, r.2, now)) {
+                    self.object_radios.insert(id, (seq, radio, now));
                 }
             }
         }
@@ -335,7 +378,9 @@ impl View {
     /// are dropped, so a copy whose lights were just reset is not lit again from
     /// them (a new owner on an older build may never send lights to replace them).
     fn owner_changed(&mut self, id: u32, now: Instant) {
-        self.object_handoff.retain(|_, t| now.saturating_duration_since(*t) < HANDOFF_LIGHTS_QUIET);
+        // tp_target accepts samples under two seconds old. A parked damage sample
+        // received just before 500 ms can remain fresh for another 1.5 s.
+        self.object_handoff.retain(|_, t| now.saturating_duration_since(*t) < Duration::from_secs(2));
         self.object_handoff.insert(id, now);
         self.object_lights_unconfirmed.insert(id, None);
         if let Some((s, _)) = self.object_states.get_mut(&id) {
@@ -412,6 +457,30 @@ impl View {
         }
     }
 
+    fn apply_object_at(&mut self, mut object: NetObject, now: Instant) -> NetObject {
+        let old = self.objects.get(&object.id).map(|o| (o.owner, o.tag));
+        self.heard_object_owner(object.id, object.owner, object.owner_epoch);
+        // Keep the existing light-reset policy separate from this extraction.
+        if old.is_some_and(|(owner, _)| owner != object.owner) {
+            self.owner_changed(object.id, now);
+        }
+        object.tag = ped_tag::observed_tag(object.kind == ObjectKind::Ped, old, object.owner, object.tag);
+        self.objects.insert(object.id, object.clone());
+        object
+    }
+
+    fn remove_object(&mut self, id: u32) {
+        self.forget_patrol(id);
+        self.objects.remove(&id);
+        self.object_states.remove(&id);
+        self.object_poses.remove(&id);
+        self.pose_windows.remove(&(true, id));
+        self.object_radios.remove(&id);
+        self.object_history.remove(&id);
+        self.object_handoff.remove(&id);
+        self.object_lights_unconfirmed.remove(&id);
+    }
+
     fn heard_motion(&mut self, id: u32, state: PlayerState, object: bool) {
         self.heard_motion_at(id, state, object, Instant::now());
     }
@@ -424,7 +493,7 @@ impl View {
             if !self.players.contains_key(&id) { return; }
             (&mut self.states, &mut self.history)
         };
-        if states.get(&id).is_some_and(|(s, at)| !in_order(s.seq, state.seq, *at)) { return; }
+        if states.get(&id).is_some_and(|(s, at)| !in_order_at(s.seq, state.seq, *at, now)) { return; }
         let mut state = state;
         if object && self.object_handoff.get(&id).is_some_and(|t| now.saturating_duration_since(*t) < HANDOFF_LIGHTS_QUIET) {
             state.lights = None;
@@ -473,7 +542,11 @@ impl View {
 
     /// The server's world now: as last sent, its clock run on since.
     pub fn world_now(&self) -> Option<World> {
-        self.world.map(|(w, at)| w.advanced(at.elapsed()))
+        self.world_at(Instant::now())
+    }
+
+    fn world_at(&self, now: Instant) -> Option<World> {
+        self.world.map(|(w, at)| w.advanced(now.saturating_duration_since(at)))
     }
 }
 
@@ -1703,26 +1776,11 @@ async fn run(
                     if bits & crate::world::MAP != 0 { v.map_snapshot.accept(bits,page); }
                 }
                 Some(ServerMsg::Joined { player }) => {
-                    {
-                        // A player who came back over a connection not yet
-                        // timed out keeps their id with no `Left`, and counts
-                        // from zero again: what we kept would refuse it all.
-                        let mut v = lock(&view);
-                        v.clear_peer_samples(player.id);
-                        v.players.insert(player.id, player.clone());
-                    }
+                    lock(&view).apply_joined(player.clone());
                     let _ = events.send(Event::Joined(player));
                 }
                 Some(ServerMsg::Left { id }) => {
-                    let mut v = lock(&view);
-                    if v.population_source == Some(id) {
-                        v.population_source = None;
-                        v.population_adjacent.clear();
-                    }
-                    v.population_adjacent.retain(|other| *other != id);
-                    v.remember_departure(id);
-                    v.clear_peer_samples(id);
-                    drop(v);
+                    lock(&view).apply_left_at(id, Instant::now());
                     let _ = events.send(Event::Left(id));
                 }
                 Some(ServerMsg::Ping { from, nonce }) => {
@@ -1800,30 +1858,15 @@ async fn run(
                 Some(ServerMsg::StreetDenied{request}) => {lock(&view).street_denied=Some(request);}
                 Some(ServerMsg::PatrolReturn { officer, car }) => lock(&view).patrol_return(officer, car),
                 Some(ServerMsg::PatrolParked { officer, car }) => lock(&view).patrol_parked(officer, car),
-                Some(ServerMsg::Object { mut object }) => {
+                Some(ServerMsg::Object { object }) => {
                     let mut v=lock(&view);
-                    let old=v.objects.get(&object.id).map(|o|(o.owner,o.tag));
-                    v.heard_object_owner(object.id, object.owner, object.owner_epoch);
-                    // The old owner's lights are not the new owner's.
-                    if old.is_some_and(|(owner, _)| owner != object.owner) {
-                        v.owner_changed(object.id, Instant::now());
-                    }
-                    object.tag=ped_tag::observed_tag(object.kind==ObjectKind::Ped,old,object.owner,object.tag);
-                    v.objects.insert(object.id,object.clone());
+                    let object = v.apply_object_at(object, Instant::now());
                     drop(v);
                     let _ = events.send(Event::Object(object));
                 }
                 Some(ServerMsg::Removed { object }) => {
                     let mut v = lock(&view);
-                    v.forget_patrol(object);
-                    v.objects.remove(&object);
-                    v.object_states.remove(&object);
-                    v.object_poses.remove(&object);
-                    v.pose_windows.remove(&(true,object));
-                    v.object_radios.remove(&object);
-                    v.object_history.remove(&object);
-                    v.object_handoff.remove(&object);
-                    v.object_lights_unconfirmed.remove(&object);
+                    v.remove_object(object);
                     drop(v);
                     let _ = events.send(Event::Removed(object));
                 }
@@ -1872,28 +1915,22 @@ async fn run(
                 }
                 Ok(bytes) if compact_poses && bytes.first() == Some(&crate::compact_pose::TAG) => {
                     if let Some((from, seq, pose)) = crate::compact_pose::unpack(&bytes) {
-                        lock(&view).heard_pose(from, seq, &pose);
+                        lock(&view).heard_pose_at(from, seq, &pose, Instant::now());
                     }
                 }
                 Ok(bytes) if crate::proto::decode_pose(&bytes).is_some() => {
                     if let Some((from, seq, pose)) = crate::proto::decode_pose(&bytes) {
-                        lock(&view).heard_pose(from, seq, pose);
+                        lock(&view).heard_pose_at(from, seq, pose, Instant::now());
                     }
                 }
                 Ok(bytes) if crate::proto::decode_object_pose(&bytes).is_some() => {
                     if let Some((id, seq, pose)) = crate::proto::decode_object_pose(&bytes) {
-                        let mut v = lock(&view);
-                        // A datagram can arrive before registration or after removal.
-                        let known = v.objects.get(&id).is_some_and(|o| o.kind == ObjectKind::Ped);
-                        let newer = v.object_poses.get(&id).is_none_or(|p| in_order(p.0, seq, p.2));
-                        if known && newer {
-                            v.save_pose(true,id,seq,pose.into());
-                        }
+                        lock(&view).heard_object_pose_at(id, seq, pose, Instant::now());
                     }
                 }
                 Ok(bytes) if crate::proto::decode_radio(&bytes).is_some() => {
                     if let Some((target, seq, radio)) = crate::proto::decode_radio(&bytes) {
-                        lock(&view).heard_radio(target, seq, radio, crate::proto::radio_owner(&bytes));
+                        lock(&view).heard_radio_at(target, seq, radio, crate::proto::radio_owner(&bytes), Instant::now());
                     }
                 }
                 Ok(bytes) if crate::proto::decode_station_audio(&bytes).is_some() => {
@@ -1960,8 +1997,13 @@ fn is_player_driver(state: &PlayerState) -> bool {
 /// wrap. A sender that started counting again (a reload, a restart) sends
 /// numbers that look old: once nothing newer has come for a second, its
 /// next one is taken, or its puppet froze until it caught up (2026-12-12).
+#[cfg(test)]
 fn in_order(last: u32, seq: u32, at: Instant) -> bool {
-    seq.wrapping_sub(last).wrapping_sub(1) < u32::MAX / 2 || at.elapsed() >= RESTARTED_AFTER
+    in_order_at(last, seq, at, Instant::now())
+}
+
+fn in_order_at(last: u32, seq: u32, at: Instant, now: Instant) -> bool {
+    seq.wrapping_sub(last).wrapping_sub(1) < u32::MAX / 2 || now.saturating_duration_since(at) >= RESTARTED_AFTER
 }
 const RESTARTED_AFTER: Duration = Duration::from_secs(1);
 /// After a handoff, how long object samples' lights are taken as the old owner's.
