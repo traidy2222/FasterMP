@@ -811,6 +811,9 @@ fn clear_replicas(m: &Mod) {
     crate::damage::clear();
     npcs::release_population(m);
     npcs::clear();
+    crate::puppets::forget_requests();
+    crate::direct_car::forget_session();
+    crate::copy_budget::end_session(m);
     combat::reset();
     crate::things::stop();
     combat::disconnected(m);

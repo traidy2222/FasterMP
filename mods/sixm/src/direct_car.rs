@@ -347,7 +347,10 @@ impl Book {
     }
 }
 pub(crate) fn forget_session() {
-    answers(|a| a.book.leases.clear());
+    answers(|a| {
+        a.book.leases.clear();
+        a.asked.clear();
+    });
 }
 
 pub(crate) fn receipt(g: Guid) -> Option<(u64,u64)> {
@@ -610,11 +613,18 @@ pub(crate) fn take(
     Some(guid)
 }
 
+/// Request `id` was cancelled without timing out (disconnect, left view,
+/// forget_held, or test cancel): removes it from `asked` immediately so
+/// `in_flight_count()` never leaks, and never trips the circuit breaker.
+pub(crate) fn cancel_reason(id: u32, reason: &str) {
+    dropped(id, reason);
+    answers(|a| { a.asked.remove(&id); });
+}
+
 /// Request `id` was cancelled by disconnect or session reset (never trips the
 /// circuit breaker).
 pub(crate) fn cancel(id: u32) {
-    dropped(id,"session_cancel");
-    answers(|a| { a.asked.remove(&id); });
+    cancel_reason(id, "session_cancel");
 }
 
 /// Request `id` timed out waiting for the title's answer. Trips the circuit
@@ -631,6 +641,9 @@ fn stale_answers(a:&mut Answers, now:Instant) -> Vec<(u32,usize,(u64,u64))> {
         let gone: Vec<u32> = a.got.iter()
             .filter(|(id, (_, at, _))| !a.asked.contains_key(id) || now.saturating_duration_since(*at) > UNCLAIMED_FOR)
             .map(|(id, _)| *id).collect();
+        for &id in &gone {
+            a.asked.remove(&id);
+        }
         a.asked.retain(|_, at| now.saturating_duration_since(*at) < Duration::from_secs(120));
         gone.into_iter().filter_map(|id| a.got.remove(&id).map(|(car, _, stamp)| (id, car, stamp))).collect()
 }
@@ -696,7 +709,7 @@ pub(crate) fn test(m: &larp_mod_api::Mod) -> String {
     let id = submit(None, model, [at.x, at.y, at.z], 0.0);
     OFF.store(was, std::sync::atomic::Ordering::Relaxed);
     match id {
-        Some(id) => { if let Some((prev,_,_)) = TEST.lock().unwrap_or_else(|e| e.into_inner()).replace((id, Instant::now(), None)) { dropped(prev,"test_replaced"); } format!("asked: request {id}") }
+        Some(id) => { if let Some((prev,_,_)) = TEST.lock().unwrap_or_else(|e| e.into_inner()).replace((id, Instant::now(), None)) { cancel_reason(prev,"test_replaced"); } format!("asked: request {id}") }
         None => format!("not queued; {}", counts()),
     }
 }
@@ -713,7 +726,7 @@ fn test_tick(m: &larp_mod_api::Mod) {
                 *car = Some(g); *since = Instant::now();
             }
             Some(None) => { m.log(&format!("direct car test: request {id} failed")); *t = None; }
-            None if since.elapsed() > Duration::from_secs(10) => { dropped(*id,"test_timeout"); m.log(&format!("direct car test: request {id} no answer in 10 s")); *t = None; }
+            None if since.elapsed() > Duration::from_secs(10) => { cancel_reason(*id,"test_timeout"); m.log(&format!("direct car test: request {id} no answer in 10 s")); *t = None; }
             None => {}
         },
         Some(g) if since.elapsed() > Duration::from_secs(4) => {
@@ -730,6 +743,71 @@ fn test_tick(m: &larp_mod_api::Mod) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn every_request_ending_releases_in_flight_once() {
+        let mut a = Answers::default();
+        let t = Instant::now();
+        // 1. Arrived (take removes from got + asked)
+        a.asked.insert(1, t);
+        a.book.ask(1, 101, 0x11, false, t);
+        a.got.insert(1, (0, t, (101, 0x11)));
+        let _ = a.got.remove(&1);
+        assert!(a.asked.remove(&1).is_some());
+        assert!(!a.asked.contains_key(&1));
+        assert!(a.asked.remove(&1).is_none()); // exactly once
+
+        // 2. Stale unclaimed answer (stale_answers removes from got AND asked immediately)
+        a.asked.insert(2, t);
+        a.got.insert(2, (0, t, (102, 0x11)));
+        let retired = stale_answers(&mut a, t + UNCLAIMED_FOR + Duration::from_secs(1));
+        assert_eq!(retired.len(), 1);
+        assert!(!a.asked.contains_key(&2));
+        assert!(!a.got.contains_key(&2));
+
+        // 3. Never answered (120 s backstop removes from asked)
+        a.asked.insert(3, t);
+        let _ = stale_answers(&mut a, t + Duration::from_secs(119));
+        assert!(a.asked.contains_key(&3));
+        let _ = stale_answers(&mut a, t + Duration::from_secs(120));
+        assert!(!a.asked.contains_key(&3));
+
+        // 4. Cancelled (left_view / forget_held / test_timeout / test_replaced / session_cancel)
+        for (id, reason) in [(4, "left_view"), (5, "forget_held"), (6, "test_timeout"), (7, "test_replaced"), (8, "session_cancel")] {
+            answers(|st| {
+                st.asked.insert(id, t);
+                st.book.ask(id, u64::from(id), 0x11, false, t);
+            });
+            cancel_reason(id, reason);
+            answers(|st| {
+                assert!(!st.asked.contains_key(&id), "{reason} left id {id} in asked");
+                assert!(st.book.rows.get(&id).is_some_and(|r| r.dropped));
+                st.book.rows.remove(&id);
+            });
+        }
+
+        // 5. Timed out (abandon removes from asked)
+        answers(|st| {
+            st.asked.insert(9, t);
+            st.book.ask(9, 9, 0x11, false, t);
+        });
+        abandon(9);
+        answers(|st| {
+            assert!(!st.asked.contains_key(&9));
+            st.book.rows.remove(&9);
+        });
+
+        // 6. Session forgotten / disconnect / unload (forget_session clears asked)
+        answers(|st| {
+            st.asked.insert(10, t);
+            st.asked.insert(11, t);
+        });
+        forget_session();
+        answers(|st| {
+            assert!(!st.asked.contains_key(&10));
+            assert!(!st.asked.contains_key(&11));
+        });
+    }
+
     #[test]
     fn cancel_removes_request_without_tripping_breaker() {
         answers(|a| {

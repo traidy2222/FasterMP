@@ -680,6 +680,8 @@ struct Local {
     unreadable_streak: Option<UnreadableStreak>,
     /// Vanished-copy staggered existence checks and 5 s -> 30 s respawn cooldown.
     vanish: crate::copy_budget::VanishState,
+    /// True once retroactive mid-session `7 -> 6` conversion was attempted.
+    retro_tried: bool,
     owner_epoch: u32,
     // Samples before a handover belong to a different clock and pose.
     granted_at: Option<Instant>,
@@ -790,7 +792,7 @@ fn objects() -> std::sync::MutexGuard<'static, Objects> {
 #[cfg(test)]
 pub(crate) fn bind_for_test(net: &larp_net::NetObject, car: Guid) {
     let slot = Slot::Have { guid: car, model: net.model };
-    objects().by_id.insert(net.id, Local { settle: None, slot, last_sent: None, asked_take: None, owner: net.owner, doing: "test", parked: false, parked_native: false, street_native: false, away: false, room_until: None, unreadable_streak: None, vanish: Default::default(), owner_epoch: net.owner_epoch, granted_at: None, steered: None, copied: Default::default(),
+    objects().by_id.insert(net.id, Local { settle: None, slot, last_sent: None, asked_take: None, owner: net.owner, doing: "test", parked: false, parked_native: false, street_native: false, away: false, room_until: None, unreadable_streak: None, vanish: Default::default(), retro_tried: false, owner_epoch: net.owner_epoch, granted_at: None, steered: None, copied: Default::default(),
         received: Instant::now(), waited: false, unconfirmed: false, queue_notice: false, spot_notice: false, bound: true, blocked_until: None, next_paint_read: Instant::now(), paint_playback: Default::default(),
         looks_sender: Default::default(), looks_receiver: Default::default(), local_sync: Default::default() });
 }
@@ -897,12 +899,20 @@ pub(crate) fn forget_session() {
 }
 
 pub fn clear(m: &Mod) {
-    *street_book()=StreetBook::default(); crate::parked::clear(); crate::traffic_vehicles::clear(); crate::background_room::clear(); crate::copy_budget::forget_session();
+    *street_book()=StreetBook::default(); crate::parked::clear(); crate::traffic_vehicles::clear(); crate::background_room::clear();
     let all: Vec<Local> = std::mem::take(&mut objects().by_id).into_values().collect();
     for mut l in all {
         // A parked car we run is the game's own: it stays.
-        if let Some(g) = l.slot.guid() {
+        let (veh, expected_model) = match l.slot {
+            Slot::Have { guid, .. } => (Some(guid), None),
+            Slot::VerifyVehicle { guid, model, .. } => (Some(guid), Some(model)),
+            _ => (None, None),
+        };
+        if let Some(g) = veh {
             if !crate::story::free(m) && !puppets::story_car(m,g) { continue; }
+            if let Some(had) = expected_model && world::model_of(m, g) != Some(had) {
+                continue;
+            }
             l.copied.stop_horn_and_reset_lights(m, g);
             crate::vehicle_lights::forget_vehicle(g);
             if !l.street_native && !(l.parked_native && l.parked && l.doing == "ours") {
@@ -1789,6 +1799,11 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
     phases[1] = began.elapsed();
     let queued = queue.len();
     let (mut traffic_wait_budget, mut traffic_wait_create) = (0u64, 0u64);
+    let mut retro_budget = if crate::copy_budget::active() {
+        crate::copy_budget::RETRO_CONVERT_PER_TICK
+    } else {
+        0
+    };
     for (_, _, _, id, net, outer_parked_new, traffic_remote, outer_traffic_flag) in queue {
         let _lap = Lap { at: Instant::now(), id: *id, laps: &laps };
         if outer_parked_new {
@@ -1848,7 +1863,7 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
             let own = original.or(parked_original);
             let slot = promoted.unwrap_or_else(||own.map_or(Slot::None, |guid| Slot::Have { guid, model: net.model }));
             if manual(net) { spawn_event(m, *id, net.owner == me, 0, net.model); }
-            Local { settle: None, slot, last_sent: None, asked_take: None, owner: net.owner, doing: "new", parked: false, parked_native:parked_original.is_some(), street_native:original.is_some(), away: false, room_until: None, unreadable_streak: None, vanish: Default::default(), owner_epoch: net.owner_epoch, granted_at: None, steered: None, copied: Default::default(),
+            Local { settle: None, slot, last_sent: None, asked_take: None, owner: net.owner, doing: "new", parked: false, parked_native:parked_original.is_some(), street_native:original.is_some(), away: false, room_until: None, unreadable_streak: None, vanish: Default::default(), retro_tried: false, owner_epoch: net.owner_epoch, granted_at: None, steered: None, copied: Default::default(),
                 received: Instant::now(), waited: false, unconfirmed: false, queue_notice: false, spot_notice: false, bound: false, blocked_until: None, next_paint_read: Instant::now(), paint_playback: Default::default(),
                 looks_sender: Default::default(), looks_receiver: Default::default(), local_sync: Default::default() }
         });
@@ -2081,6 +2096,7 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
         }
         if !had_guid && l.slot.guid().is_some() {
             l.vanish.clear_after_recreate();
+            l.retro_tried = false;
         }
         let Some(veh) = l.slot.guid() else {
             l.settle = None;
@@ -2302,6 +2318,49 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
             // its owner's states.
             let driving = player.is_some_and(|p| crate::low_fps::span("car_vehicle", || world::vehicle_of(m, p)) == Some(veh) && crate::low_fps::span("car_seat", || world::seat_of(m, p, veh)) == Some(-1))
                 && !crate::ride::is_remotely_driven(m, view, veh, Some(*id));
+            // Gradually convert pre-existing eligible type-7 background copies
+            // when `copybudget on` is enabled mid-session (3 per tick, same
+            // ownership/kind/police/occupant guards as at creation).
+            if retro_budget > 0
+                && crate::copy_budget::active()
+                && !l.retro_tried
+                && remote_bg
+                && crate::direct_car::available()
+                && crate::direct_car::receipt(veh).is_some()
+                && l.asked_take.is_none()
+            {
+                let entering_state = if driving {
+                    Some(Some(veh))
+                } else if let Some(p) = player {
+                    if world::vehicle_of(m, p) == Some(veh) {
+                        Some(Some(veh))
+                    } else {
+                        crate::traffic_vehicles::player_entering_vehicle(m, p)
+                    }
+                } else {
+                    Some(None)
+                };
+                if let Some(entering) = entering_state {
+                    let local_in_or_entering = driving || entering == Some(veh);
+                    if local_in_or_entering {
+                        // Never auto-convert a car the local player is in or entering,
+                        // even if they later leave it.
+                        l.retro_tried = true;
+                    } else if crate::copy_budget::should_retro_convert(
+                        true,
+                        crate::copy_budget::is_converted(veh),
+                        l.retro_tried,
+                        remote_bg,
+                        crate::vehicle_looks::is_police_model(net.model),
+                        remote_occupant_alive(view, *id),
+                        local_in_or_entering,
+                    ) {
+                        retro_budget -= 1;
+                        l.retro_tried = true;
+                        let _ = crate::copy_budget::convert_existing_to_pop6(m, veh);
+                    }
+                }
+            }
             if driving {
                 crate::drive::release(m, veh, false);
                 l.copied.stop_horn_and_reset_lights(m, veh);

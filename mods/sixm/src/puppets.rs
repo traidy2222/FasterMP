@@ -844,7 +844,7 @@ pub fn on_its_way(model:u64, at:Vector3)->bool {
 /// Drops the request held for `key`'s `model`, so a new one may go out.
 fn forget_held(key:VehicleKey,model:u64){awaited().retain(|w|{
     let drop=w.key==key && w.model==model && w.before.is_none();
-    if drop && let Some(id)=w.direct { crate::direct_car::dropped(id,"forget_held"); }
+    if drop && let Some(id)=w.direct { crate::direct_car::cancel_reason(id,"forget_held"); }
     !drop
 });}
 fn hold_vehicle(key:VehicleKey,model:u64){if let Some(w)=awaited().iter_mut().find(|w|w.key==key && w.model==model){w.before=None;}}
@@ -2252,11 +2252,15 @@ pub(crate) fn bound_npc_guids() -> Vec<(u32, Guid, Option<Guid>)> {
 pub fn take_npc(m: &Mod, id: u32) -> (Option<Guid>, Option<Guid>) {
     let Some(mut p) = puppets().by_object.remove(&id) else { return (None, None) };
     let (ped, car) = (p.ped.guid(), p.vehicle.guid());
+    if let Slot::VerifyVehicle { guid, .. } = p.vehicle {
+        crate::copy_budget::forget_converted(guid);
+    }
     if let Some(g) = ped {
         crate::outfit::retire_look(g);
     }
     if let Some(g) = car {
         crate::far_cars::forget(m, g);
+        crate::copy_budget::forget_converted(g);
         p.lights.stop_horn_and_reset(m, g);
         crate::drive::release(m, g, false);
         crate::vehicle_lights::forget_vehicle(g);
@@ -2310,9 +2314,22 @@ pub(crate) fn purge_streamed_but(m: &Mod, car: Option<Guid>) {
 
 fn remove_object(m: &Mod, p: &mut Puppet) {
     if let Some(g) = p.ped.guid() { retire(m, g); }
-    if let Some(g) = p.vehicle.guid() && (crate::story::free(m) || story_car(m,g)) {
-        p.lights.stop_horn_and_reset(m, g);
-        retire_car(m, g);
+    match p.vehicle {
+        Slot::Have { guid: g, .. } if crate::story::free(m) || story_car(m, g) => {
+            p.lights.stop_horn_and_reset(m, g);
+            retire_car(m, g);
+        }
+        Slot::VerifyVehicle { guid: g, model: had, .. }
+            if crate::story::free(m) || story_car(m, g) =>
+        {
+            if world::model_of(m, g) == Some(had) {
+                p.lights.stop_horn_and_reset(m, g);
+                retire_car(m, g);
+            } else {
+                crate::copy_budget::forget_converted(g);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -3233,7 +3250,7 @@ pub fn fighting_tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Gu
     report_work(m,Instant::now());
     if view.id.is_some() { awaited().retain(|w| {
         let keep=w.key.live(view);
-        if !keep && let Some(id)=w.direct { crate::direct_car::dropped(id,"left_view"); }
+        if !keep && let Some(id)=w.direct { crate::direct_car::cancel_reason(id,"left_view"); }
         keep
     }); }
     let mut hits = Vec::new();

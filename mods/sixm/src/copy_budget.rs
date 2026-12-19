@@ -62,6 +62,9 @@ const VANISH_COORDS_EVERY: Duration = Duration::from_millis(250);
 pub(crate) const PROT_LOW_FREE_WARN: u32 = 32;
 const PROT_WARN_EVERY: Duration = Duration::from_secs(30);
 const PROMOTE_WARN_EVERY: Duration = Duration::from_secs(5);
+/// Max pre-existing eligible type-7 background copies converted per tick when
+/// `copybudget on` is enabled mid-session (converts ~60 cars/s at 20 fps).
+pub(crate) const RETRO_CONVERT_PER_TICK: usize = 3;
 
 // Lifted from origin/probe/script-car-live:mods/sixm/src/car_count.rs (build 1.0.2.1).
 const SET_POP_TYPE: usize = 0x00CB_6F80;
@@ -1004,28 +1007,26 @@ fn extract_raw_pop(flags: u32) -> u32 {
     (flags >> 18) & 0xF
 }
 
-fn can_set_raw_pop(entity_type: u8, flags: u32, expected: u32, target: u32) -> Result<(), &'static str> {
+fn can_set_raw_pop(entity_type: u8, flags: u32, expected: u32, target: u32) -> Result<(), String> {
     if !matches!(target, TARGET_RAW_POP | EXPECTED_RAW_POP) {
-        return Err("target raw_pop must be 6 or 7");
+        return Err("target raw_pop must be 6 or 7".to_string());
     }
     if expected == target {
-        return Err("expected and target raw_pop must differ");
+        return Err("expected and target raw_pop must differ".to_string());
     }
     if entity_type != ENTITY_TYPE_VEHICLE {
-        return Err("entity is not a vehicle (type != 2)");
+        return Err("entity is not a vehicle (type != 2)".to_string());
     }
     let raw_pop = extract_raw_pop(flags);
     if raw_pop != expected {
         return Err(if raw_pop == target {
             if target == TARGET_RAW_POP {
-                "already raw_pop 6"
+                "already raw_pop 6".to_string()
             } else {
-                "already raw_pop 7"
+                "already raw_pop 7".to_string()
             }
-        } else if expected == EXPECTED_RAW_POP {
-            "unexpected raw_pop (expected 7)"
         } else {
-            "unexpected raw_pop (expected 6)"
+            format!("unexpected raw_pop {raw_pop} (expected {expected})")
         });
     }
     Ok(())
@@ -1072,14 +1073,32 @@ pub(crate) fn background_may_admit(
     !s.degraded && s.admitting && s.budget_free > 0
 }
 
+/// Pure eligibility check for gradually converting pre-existing type-7
+/// background copies after `copybudget on` is toggled mid-session.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn should_retro_convert(
+    active: bool,
+    already_converted: bool,
+    retro_tried: bool,
+    remote_bg: bool,
+    is_police: bool,
+    remote_occupied: bool,
+    local_in_or_entering: bool,
+) -> bool {
+    active
+        && !already_converted
+        && !retro_tried
+        && remote_bg
+        && !is_police
+        && !remote_occupied
+        && !local_in_or_entering
+}
+
 /// Terminal `set_raw_pop` errors where retrying promotion can never succeed.
 pub(crate) fn is_terminal_promote_error(reason: &str) -> bool {
-    matches!(
-        reason,
-        "vehicle does not exist"
-            | "unexpected raw_pop (expected 6)"
-            | "entity is not a vehicle (type != 2)"
-    )
+    reason == "vehicle does not exist"
+        || reason == "entity is not a vehicle (type != 2)"
+        || reason.starts_with("unexpected raw_pop ")
 }
 
 /// Pure trigger for `objects::make_room` (player-car eviction).
@@ -1260,6 +1279,21 @@ fn format_breaker_trip(reason: &str, pause: Duration, trips: u64, tightest: Opti
         "ev=copy_budget_breaker reason={reason} pause_s={} trips={trips} tightest={}",
         pause.as_secs(),
         tightest.unwrap_or("none"),
+    )
+}
+
+fn format_session_end(
+    converted_left: usize,
+    in_flight_left: u32,
+    swept: usize,
+    counters: ScriptCarCounters,
+) -> String {
+    format!(
+        "ev=copy_budget_end converted_left={converted_left} in_flight_left={in_flight_left} swept={swept} pop6={} pop7={} prot={} prot_cap={}",
+        opt_u32(counters.pop6),
+        opt_u32(counters.pop7),
+        opt_u32(counters.prot_used),
+        opt_u32(counters.prot_cap),
     )
 }
 
@@ -1509,6 +1543,57 @@ pub(crate) fn forget_session() {
     BREAKER.lock().unwrap_or_else(|e| e.into_inner()).reset();
 }
 
+/// Last-resort session-end sweep called from `net::clear_replicas` after
+/// `puppets::purge_streamed`, `objects::clear`, and `npcs::clear`.
+/// Any vehicle still tracked as converted (and still live, `raw_pop == 6`, and
+/// belonging to our script) is retired through `puppets::retire_car` (normal
+/// delete path capped at `BURY_MOST = 3`/tick). Logs `ev=copy_budget_end`
+/// when the switch was active or any converted/in-flight/swept state existed.
+pub(crate) fn end_session(m: &Mod) {
+    let remaining: Vec<Guid> = {
+        let st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        st.converted
+            .as_ref()
+            .map_or_else(Vec::new, |s| s.iter().copied().collect())
+    };
+    let converted_left = remaining.len();
+    let mut swept = 0usize;
+    for g in remaining {
+        if crate::puppets::retired(g) {
+            continue;
+        }
+        if crate::world::existence(m, g) != Some(true) {
+            continue;
+        }
+        if read_raw_pop(m, g) != Some(TARGET_RAW_POP) {
+            continue;
+        }
+        let ours = m
+            .call(
+                larp_mod_api::natives::DOES_ENTITY_BELONG_TO_THIS_SCRIPT,
+                &larp_mod_api::Args::new().guid(g).bool(false),
+            )
+            .is_some_and(|r| r.bool());
+        if ours {
+            crate::puppets::retire_car(m, g);
+            swept += 1;
+        }
+    }
+    let in_flight_left = crate::direct_car::in_flight_count();
+    let was_active = active()
+        || converted_left > 0
+        || in_flight_left > 0
+        || swept > 0
+        || STATE.lock().unwrap_or_else(|e| e.into_inner()).ops.converted > 0;
+    if was_active {
+        let counters = verified().map_or_else(ScriptCarCounters::default, read_counters_live);
+        let line = format_session_end(converted_left, in_flight_left, swept, counters);
+        m.log(&line);
+        crate::stats::event(line);
+    }
+    forget_session();
+}
+
 pub(crate) fn is_converted(g: Guid) -> bool {
     if !HAS_CONVERTED.load(Ordering::Relaxed) {
         return false;
@@ -1743,7 +1828,7 @@ fn set_raw_pop(
             let entity_type = ((veh + ENTITY_TYPE_OFFSET) as *const u8).read();
             let flags = ((veh + ENTITY_POP_FLAGS_OFFSET) as *const u32).read();
             can_set_raw_pop(entity_type, flags, expected, target)
-                .map_err(|e| (e.to_string(), false))?;
+                .map_err(|e| (e, false))?;
             let vtable = (veh as *const usize).read();
             let slot_addr = vtable
                 .checked_add(VTABLE_SET_POP_TYPE_OFFSET)
@@ -1776,6 +1861,10 @@ fn set_raw_pop(
                     })
                     .flatten();
                 can_promote_pop7(pop7, mgr_pending).map_err(|e| (e.to_string(), false))?;
+            }
+            // Final guard against `copybudget off` racing with an in-flight conversion.
+            if target == TARGET_RAW_POP && !active() {
+                return Err(("copybudget turned off".to_string(), false));
             }
             let before = extract_raw_pop(flags);
             let set_pop: extern "system" fn(usize, u32) = std::mem::transmute(slot);
@@ -1822,6 +1911,27 @@ pub(crate) fn convert_to_pop6(m: &Mod, guid: Guid) -> ConvertResult {
             }
         }
     }
+}
+
+/// Converts a pre-existing eligible background vehicle from `raw_pop = 7` to
+/// `6` when `copybudget on` is enabled mid-session. Checks both `active()` and
+/// `DOES_ENTITY_BELONG_TO_THIS_SCRIPT(guid, false) == Some(true)` before
+/// converting. Does not trip the creation circuit breaker on refusal.
+pub(crate) fn convert_existing_to_pop6(m: &Mod, guid: Guid) -> ConvertResult {
+    if !active() {
+        return ConvertResult::Failed;
+    }
+    let ours = m
+        .call(
+            larp_mod_api::natives::DOES_ENTITY_BELONG_TO_THIS_SCRIPT,
+            &larp_mod_api::Args::new().guid(guid).bool(false),
+        )
+        .is_some_and(|r| r.bool());
+    if !ours {
+        note_convert_refused(ConvertRefusal::NotOurs);
+        return ConvertResult::Failed;
+    }
+    convert_to_pop6(m, guid)
 }
 
 fn note_promote_refused_and_should_log(now: Instant, forget: Option<Guid>) -> bool {
@@ -2532,6 +2642,7 @@ mod tests {
     #[test]
     fn terminal_promote_errors_and_rate_limit_clean_converted_set() {
         assert!(is_terminal_promote_error("vehicle does not exist"));
+        assert!(is_terminal_promote_error("unexpected raw_pop 5 (expected 6)"));
         assert!(is_terminal_promote_error("unexpected raw_pop (expected 6)"));
         assert!(is_terminal_promote_error("entity is not a vehicle (type != 2)"));
         assert!(!is_terminal_promote_error("pop_counts[7] too high to promote safely (>= 95)"));
@@ -2635,12 +2746,42 @@ mod tests {
         let ops = format_ops_stats(&max_ops);
         let van = format_vanished("traffic", Some(99999.9), Some(7));
         let brk = format_breaker_trip("unregistered", Duration::from_secs(60), u64::MAX, Some("aadb8"));
-        for line in [&ops, &van, &brk] {
+        let end = format_session_end(
+            usize::MAX,
+            u32::MAX,
+            usize::MAX,
+            ScriptCarCounters {
+                pop7: Some(u32::MAX),
+                mgr_pending: Some(u32::MAX),
+                pop6: Some(u32::MAX),
+                prot_used: Some(u32::MAX),
+                prot_cap: Some(u32::MAX),
+            },
+        );
+        for line in [&ops, &van, &brk, &end] {
             assert!(line.len() < 400, "too long ({}): {line}", line.len());
             assert!(
                 line.chars().all(|ch| ch.is_ascii_alphanumeric() || "_=. -".contains(ch)),
                 "bad chars in {line}"
             );
         }
+        assert!(end.starts_with("ev=copy_budget_end converted_left="));
+        assert!(end.contains("in_flight_left="));
+        assert!(end.contains("swept="));
+        assert!(end.contains("pop6="));
+        assert!(end.contains("pop7="));
+        assert!(end.contains("prot="));
+    }
+
+    #[test]
+    fn retro_convert_requires_all_guards() {
+        assert!(should_retro_convert(true, false, false, true, false, false, false));
+        assert!(!should_retro_convert(false, false, false, true, false, false, false));
+        assert!(!should_retro_convert(true, true, false, true, false, false, false));
+        assert!(!should_retro_convert(true, false, true, true, false, false, false));
+        assert!(!should_retro_convert(true, false, false, false, false, false, false));
+        assert!(!should_retro_convert(true, false, false, true, true, false, false));
+        assert!(!should_retro_convert(true, false, false, true, false, true, false));
+        assert!(!should_retro_convert(true, false, false, true, false, false, true));
     }
 }
