@@ -2390,28 +2390,34 @@ do
         end
     end
     do
-        local armour, max_armour = {}, {}
-        if not game.SetPlayerMaxArmour then
-            function SetPlayerMaxArmour(player, value)
-                if player ~= nil then
-                    max_armour[player] = math.clamp(math.floor(tonumber(value) or 100), 0, 100000)
-                end
+        local armour, max_armour, noted = {}, {}, false
+        local function note_once()
+            if not noted then
+                noted = true
+                sixm_print("SetPedArmour: sixm remembers armour per resource only; nothing changes in the game")
             end
         end
-        if not game.GetPlayerMaxArmour then
+        local function finite_int(v, fallback)
+            local n = tonumber(v)
+            return if n and n == n then math.floor(n) else fallback
+        end
+        if not game.SetPlayerMaxArmour and not game.GetPlayerMaxArmour and not game.SetPedArmour and not game.GetPedArmour then
+            function SetPlayerMaxArmour(player, value)
+                note_once()
+                if player ~= nil then
+                    max_armour[player] = math.clamp(finite_int(value, 100), 0, 100000)
+                end
+            end
             function GetPlayerMaxArmour(player)
                 return max_armour[player] or 100
             end
-        end
-        if not game.SetPedArmour then
             function SetPedArmour(ped, amount)
+                note_once()
                 if ped ~= nil and ped ~= 0 then
                     local cap = if player_ped and ped == player_ped() then GetPlayerMaxArmour(own_player()) else 100
-                    armour[ped] = math.clamp(math.floor(tonumber(amount) or 0), 0, cap)
+                    armour[ped] = math.clamp(finite_int(amount, 0), 0, cap)
                 end
             end
-        end
-        if not game.GetPedArmour then
             function GetPedArmour(ped)
                 return armour[ped] or 0
             end

@@ -2651,9 +2651,13 @@ fn ped_armour_and_max_armour_set_and_get() {
         local b = GetPedArmour(PlayerPedId())
         SetPedArmour(PlayerPedId(), 300)
         local c = GetPedArmour(PlayerPedId())
-        GOT = { a, b, c }
+        SetPlayerMaxArmour(PlayerId(), 0 / 0)
+        SetPedArmour(PlayerPedId(), 0 / 0)
+        local d = GetPlayerMaxArmour(PlayerId())
+        local e = GetPedArmour(PlayerPedId())
+        GOT = { a, b, c, d, e }
         "#,
     )
     .unwrap();
-    assert_eq!(vm.eval("return GOT").unwrap(), json!([100, 125, 150]));
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([100, 125, 150, 100, 0]));
 }
