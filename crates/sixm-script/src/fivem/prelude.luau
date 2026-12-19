@@ -614,6 +614,17 @@ function Vdist2(x1, y1, z1, x2, y2, z2)
     numbers("Vdist2", x1, y1, z1, x2, y2, z2)
     return (x2 - x1) ^ 2 + (y2 - y1) ^ 2 + (z2 - z1) ^ 2
 end
+function GetHeadingFromVector_2d(dx, dy)
+    numbers("GetHeadingFromVector_2d", dx, dy)
+    if dx == 0 and dy == 0 then return 0 end
+    return math.deg(math.atan2(-dx, dy)) % 360
+end
+function GetAngleBetween_2dVectors(x1, y1, x2, y2)
+    numbers("GetAngleBetween_2dVectors", x1, y1, x2, y2)
+    local m1, m2 = math.sqrt(x1 * x1 + y1 * y1), math.sqrt(x2 * x2 + y2 * y2)
+    if m1 == 0 or m2 == 0 then return 0 end
+    return math.deg(math.acos(math.clamp((x1 * x2 + y1 * y2) / (m1 * m2), -1, 1)))
+end
 -- An empty range (`b <= a`) gives `a`, not an error.
 function GetRandomIntInRange(a, b)
     numbers("GetRandomIntInRange", a, b)
