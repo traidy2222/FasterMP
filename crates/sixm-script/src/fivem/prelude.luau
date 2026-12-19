@@ -951,6 +951,21 @@ if SIDE_SERVER then
         return if p then p.key else nil
     end
     -- The weapon in a player's hand as their game said, as a number (0 for none known).
+    -- Which way a player's ped faces and how fast it moves, by their last
+    -- state: their vehicle's when in one.
+    function GetEntityHeading(e)
+        local p = raw_type(e) == "number" and e > 0x10000 and who(e - 0x10000)
+        return if p and p.heading then p.heading + 0.0 else 0.0
+    end
+    function GetEntityVelocity(e)
+        local p = raw_type(e) == "number" and e > 0x10000 and who(e - 0x10000)
+        local v = p and p.velocity
+        return if v then vector3(v.x, v.y, v.z) else vector3(0, 0, 0)
+    end
+    function GetEntitySpeed(e)
+        local v = GetEntityVelocity(e)
+        return math.sqrt(v.x * v.x + v.y * v.y + v.z * v.z)
+    end
     function GetSelectedPedWeapon(e)
         local p = raw_type(e) == "number" and who(e - 0x10000)
         local w = p and raw_type(p.weapon) == "string" and tonumber(p.weapon, 16)
