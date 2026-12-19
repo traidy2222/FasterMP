@@ -2348,6 +2348,21 @@ if game.GetModelDimensions then
         return vector3(a, b, c), vector3(x, y, z)
     end
 end
+do
+    local no_collision = {}
+    if not game.SetEntityCollision then
+        function SetEntityCollision(e, toggle)
+            if e ~= nil and e ~= 0 then
+                no_collision[e] = (toggle == false or toggle == 0) or nil
+            end
+        end
+    end
+    if not game.GetEntityCollisionDisabled then
+        function GetEntityCollisionDisabled(e)
+            return no_collision[e] == true
+        end
+    end
+end
 if game.StartShapeTestRay and not game.StartShapeTestLosProbe then
     function StartShapeTestLosProbe(x1, y1, z1, x2, y2, z2, radius, mask, e)
         return game.StartShapeTestRay(x1, y1, z1, x2, y2, z2, radius, mask, e)
