@@ -440,14 +440,14 @@ impl Vm {
                 provided.raw_set(name, f)
             })?,
         )?;
-        let (calls, deadline) = (self.calls.clone(), self.deadline.clone());
+        let (calls, deadline, caller) = (self.calls.clone(), self.deadline.clone(), self.name.clone());
         self.env.raw_set(
             "call",
             lua.create_function(
                 move |lua, (resource, name, args): (String, String, Variadic<Value>)| {
                     let hub = calls.borrow().clone();
                     Ok(
-                        match hub.call(lua, deadline.get(), &resource, &name, args) {
+                        match hub.call(lua, deadline.get(), &caller, &resource, &name, args) {
                             Ok(results) => results,
                             // Not an error in the caller: it asks what it has no say over.
                             Err(why) => MultiValue::from_iter([
@@ -835,6 +835,8 @@ struct CallsState {
     running: RefCell<std::collections::BTreeMap<String, std::rc::Weak<Vm>>>,
     /// Calls between resources now waiting for their answer.
     depth: Cell<u32>,
+    /// Active cross-resource `(caller, callee, callee_thread)` stack for `GetInvokingResource()`.
+    invokers: RefCell<Vec<(String, String, usize)>>,
 }
 
 /// One call's place in [`CallsState::depth`], given back however it ends.
@@ -843,6 +845,14 @@ struct InCall<'a>(&'a Cell<u32>);
 impl Drop for InCall<'_> {
     fn drop(&mut self) {
         self.0.set(self.0.get().saturating_sub(1));
+    }
+}
+
+struct InInvoker<'a>(&'a RefCell<Vec<(String, String, usize)>>);
+
+impl Drop for InInvoker<'_> {
+    fn drop(&mut self) {
+        self.0.borrow_mut().pop();
     }
 }
 
@@ -870,6 +880,16 @@ impl Calls {
             .is_some()
     }
 
+    /// The resource currently calling into `callee` on `thread` via an export,
+    /// and the current cross-resource call stack depth.
+    pub fn invoker_for(&self, callee: &str, thread: usize) -> (Option<String>, u32) {
+        let stack = self.0.invokers.borrow();
+        let caller = stack
+            .last()
+            .filter(|(_, target, target_thread)| target == callee && *target_thread == thread)
+            .map(|(from, _, _)| from.clone());
+        (caller, stack.len() as u32)
+    }
     /// `resource`'s function `name` called with `args` (the values of the
     /// caller's `lua`), for a caller whose time ends at `until`. The values
     /// cross as JSON. The answer, or why not.
@@ -877,6 +897,7 @@ impl Calls {
         &self,
         lua: &Lua,
         until: Option<Instant>,
+        caller: &str,
         resource: &str,
         name: &str,
         args: Variadic<Value>,
@@ -901,6 +922,12 @@ impl Calls {
         }
         depth.set(depth.get() + 1);
         let _in_call = InCall(depth);
+        let callee_thread = callee.lua.current_thread().to_pointer() as usize;
+        self.0
+            .invokers
+            .borrow_mut()
+            .push((caller.to_owned(), resource.to_owned(), callee_thread));
+        let _in_invoker = InInvoker(&self.0.invokers);
         let results = callee.call_provided(name, &args, until)?;
         let mut out = MultiValue::new();
         for r in &results {
