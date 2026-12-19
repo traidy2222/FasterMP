@@ -61,6 +61,7 @@ Before you start, some scripts won't work whatever you do:
 | Ground markers | `DrawMarker`, called every frame as in FiveM, as FasterMP's `marker.set`: arrows and chevrons stand as a chevron, the rest as a cylinder, in the nearest of red, blue, green, yellow and white. Up to 32 a resource ([reference](reference.md#client-pages-and-notices)) |
 | Controls | `IsControlJustPressed` and its kin: the key GTA V gives the control on a keyboard, so `38` is `E`. Mouse controls are never pressed. `DisableControlAction` for jump, enter, attack, aim, punches and the weapon wheel |
 | A shared car's ID | `VehToNet`, `NetworkGetNetworkIdFromEntity` and `NetToVeh`, `NetworkGetEntityFromNetworkId`: the object ID the server uses, and back. 0 for a street car or one not bound here |
+| Cars on the server | `NetworkGetEntityFromNetworkId` and back, `GetVehiclePedIsIn`, `GetPedInVehicleSeat(veh, -1)`, `NetworkGetEntityOwner`, `GetEntityCoords`, `GetAllVehicles`, `DeleteEntity`: shared cars, by the network ID the game's `VehToNet` gives ([reference](reference.md#server-players)) |
 
 Some answers are fixed: `GetPlayerEndpoint` is empty, a
 car's plate is empty. `DrawText` does nothing: use a page or a notice.
@@ -84,7 +85,7 @@ FiveM's don't have.
 | `CreateVehicle` + `TaskWarpPedIntoVehicle` | `spawn_car(player, model)` on the server: it comes in front of them, and everyone sees it |
 | `SetPedIntoVehicle(PlayerPedId(), vehicle, seat)` | `seat.put(car, seat)` in the game: seats are numbered as in FiveM (`-1` the driver), it waits for the car and tries for 20 s |
 | `TaskLeaveVehicle(PlayerPedId(), vehicle, 0)` | `seat.leave()` in the game: your own player, out of the car they sit in, the game's own way |
-| `DeleteEntity(vehicle)` | `remove_object(car)` on the server |
+| `DeleteEntity(vehicle)` | works on the server for a shared car; `remove_object(car)` is the same |
 | `RemoveWeaponFromPed(PlayerPedId(), weapon)` | `weapon.remove(hash)` in the game, for your own player, on foot; `take_weapon(id, hash)` on the server, for any player, with the bundled weapons resource |
 | `SetPlayerModel` | `skin.set(model)` in the game |
 | `SetPedAmmo`, `AddAmmoToPed` | `ammo.fill(amount)` in the game, for the weapon in the player's hands |

@@ -1242,11 +1242,65 @@ if SIDE_SERVER then
     function IsPrincipalAceAllowed() return false end
     -- A player's ped, as the server knows it: where they are.
     function GetPlayerPed(id) return if who(id) then 0x10000 + tonumber(id) else 0 end
-    function DoesEntityExist(e) return e ~= nil and e > 0x10000 and who(e - 0x10000) ~= nil end
-    function IsPedAPlayer(e) return DoesEntityExist(e) end
+
+    -- A shared car on the server is VEHICLE + its object id, and its network
+    -- ID is the object id: the one `NetToVeh` takes in the game.
+    local VEHICLE = 0x40000000
+    local sixm_object, sixm_objects, sixm_remove = object, objects, remove_object
+    local function car_of(e)
+        if raw_type(e) ~= "number" or e <= VEHICLE or not sixm_object then return nil end
+        local o = sixm_object(e - VEHICLE)
+        return if o and o.kind == "vehicle" then o else nil
+    end
+    local function ped_of(e)
+        return if raw_type(e) == "number" and e > 0x10000 and e < VEHICLE then who(e - 0x10000) else nil
+    end
+    function DoesEntityExist(e) return ped_of(e) ~= nil or car_of(e) ~= nil end
+    function IsPedAPlayer(e) return ped_of(e) ~= nil end
     function GetEntityCoords(e)
-        local p = who((e or 0) - 0x10000)
-        return if p and p.pos then vector3(p.pos.x, p.pos.y, p.pos.z) else vector3(0, 0, 0)
+        local at = (ped_of(e) or car_of(e) or {}).pos
+        return if at then vector3(at.x, at.y, at.z) else vector3(0, 0, 0)
+    end
+    function GetEntityType(e) return if ped_of(e) then 1 elseif car_of(e) then 2 else 0 end
+    function NetworkGetEntityFromNetworkId(net)
+        local n = tonumber(net)
+        return if n and n > 0 and car_of(VEHICLE + n) then VEHICLE + n else 0
+    end
+    function NetworkGetNetworkIdFromEntity(e) return if car_of(e) then e - VEHICLE else 0 end
+    -- Whose game runs it: a car's owner, a ped's own player.
+    function NetworkGetEntityOwner(e)
+        local p = ped_of(e)
+        if p then return p.id end
+        local o = car_of(e)
+        return if o then o.owner else -1
+    end
+    -- The shared car a player is in, by the seat their game last reported.
+    function GetVehiclePedIsIn(ped)
+        local p = ped_of(ped)
+        return if p and p.car then VEHICLE + p.car.object else 0
+    end
+    -- The driver only: the server keeps no other seat numbers.
+    function GetPedInVehicleSeat(veh, seat)
+        if tonumber(seat) ~= -1 or not car_of(veh) then return 0 end
+        for _, p in sixm_players() do
+            if p.car and p.car.driver and VEHICLE + p.car.object == veh then return 0x10000 + p.id end
+        end
+        return 0
+    end
+    function GetAllVehicles()
+        local out = {}
+        for _, o in (if sixm_objects then sixm_objects() else {}) do
+            if o.kind == "vehicle" then table.insert(out, VEHICLE + o.id) end
+        end
+        return out
+    end
+    function GetAllPeds()
+        local out = {}
+        for _, p in sixm_players() do table.insert(out, 0x10000 + p.id) end
+        return out
+    end
+    function DeleteEntity(e)
+        if car_of(e) and sixm_remove then sixm_remove(e - VEHICLE) end
     end
 
     -- Routing buckets are sixm's zones: players in one see and hear only each other.
@@ -1272,9 +1326,11 @@ if SIDE_SERVER then
     -- Only a player's ped is an entity the server has.
     function SetEntityRoutingBucket(e, n)
         local b = bucket(n, "SetEntityRoutingBucket")
-        if raw_type(e) == "number" and e > 0x10000 then SetPlayerRoutingBucket(e - 0x10000, b) end
+        if ped_of(e) then SetPlayerRoutingBucket(e - 0x10000, b) end
     end
     function GetEntityRoutingBucket(e)
+        local o = car_of(e)
+        if o then return o.zone or 0 end
         return if raw_type(e) == "number" and e > 0x10000 then GetPlayerRoutingBucket(e - 0x10000) else 0
     end
     if sixm_zone_ambient then

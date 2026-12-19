@@ -2177,6 +2177,11 @@ impl Host {
             sixm_script::to_lua(lua, &Json::Array(list))
         })?;
         let h = self.handle.clone();
+        vm.function("", "object", move |lua, id: u32| match h.object(id) {
+            Some(o) => sixm_script::to_lua(lua, &object_json(&o)),
+            None => Ok(Value::Nil),
+        })?;
+        let h = self.handle.clone();
         vm.function("", "set_zone", move |_, (id, zone): (u32, u32)| Ok(h.set_zone(id, zone)))?;
         let h = self.handle.clone();
         vm.function("", "set_join_zone", move |_, (zone, own): (u32, Option<bool>)| Ok(h.set_join_zone(&holder, zone, own.unwrap_or(false))))?;
