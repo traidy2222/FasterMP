@@ -2696,6 +2696,22 @@ fn point_in_angled_area_checks_width_length_and_optional_z() {
 }
 
 #[test]
+fn vehicle_xenon_lights_color_round_trip() {
+    let (vm, _) = vm_with("vxen", false, &Info::default(), None, |vm, _| {
+        vm.load("mocks", "__fivem.game = { PlayerPedId = function() return 1 end }").unwrap();
+    });
+    vm.load_fivem(
+        "vxen.lua",
+        r#"
+        local a = GetVehicleXenonLightsColor(44)
+        SetVehicleXenonLightsColor(44, 8)
+        local b = GetVehicleXenonLightsColor(44)
+        GOT = { a, b }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([255, 8]));
+
 fn flush_resource_kvp_is_callable_after_nosync_writes() {
     let store: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, String>>> = Default::default();
     let s1 = store.clone();
