@@ -855,6 +855,22 @@ const NPC_EVERY_MS: u128 = 100;
 const NPC_AUDIENCE_M: f32 = 60.0;
 /// The most NPC poses in one round (the nearest to someone first).
 const NPC_PER_ROUND: usize = 10;
+const NPC_POSE_LOG_EVERY: Duration = Duration::from_secs(10);
+
+fn npc_pose_log_line(
+    running: usize,
+    in_range: usize,
+    resting: usize,
+    sent_delta: u64,
+    no_sample_delta: u64,
+    no_model_delta: u64,
+    why: &str,
+) -> String {
+    let why_tok = if why.is_empty() { "ok" } else { why };
+    format!(
+        "ev=npc_pose_send running={running} near={in_range} resting={resting} sent={sent_delta} no_sample={no_sample_delta} no_model={no_model_delta} why={why_tok}"
+    )
+}
 
 #[derive(Default)]
 struct NpcSending {
@@ -872,6 +888,63 @@ struct NpcSending {
     last_refusal: Option<String>,
     /// Last round: NPCs we run, near another player, and why none went.
     last_round: (usize, usize, &'static str),
+    last_log: Option<Instant>,
+    last_logged: (u64, u64, u64),
+}
+
+impl NpcSending {
+    fn take_log_line(&mut self, now: Instant) -> Option<String> {
+        if self.last_log.is_some_and(|at| now.saturating_duration_since(at) < NPC_POSE_LOG_EVERY) {
+            return None;
+        }
+        let sent_d = self.sent.saturating_sub(self.last_logged.0);
+        let no_sample_d = self.no_sample.saturating_sub(self.last_logged.1);
+        let no_model_d = self.no_model.saturating_sub(self.last_logged.2);
+        let (running, in_range, why) = self.last_round;
+        if why == "no_other_player"
+            || (running == 0 && in_range == 0 && sent_d == 0 && no_sample_d == 0 && no_model_d == 0)
+        {
+            return None;
+        }
+        self.last_log = Some(now);
+        self.last_logged = (self.sent, self.no_sample, self.no_model);
+        Some(npc_pose_log_line(
+            running,
+            in_range,
+            self.resting.len(),
+            sent_d,
+            no_sample_d,
+            no_model_d,
+            why,
+        ))
+    }
+
+    fn maybe_log(&mut self, now: Instant) {
+        if let Some(line) = self.take_log_line(now) {
+            crate::stats::event(line);
+        }
+    }
+}
+
+#[test]
+fn npc_pose_log_line_is_safe_and_complete() {
+    let ok = npc_pose_log_line(50, 12, 4, 80, 3, 1, "");
+    assert_eq!(ok, "ev=npc_pose_send running=50 near=12 resting=4 sent=80 no_sample=3 no_model=1 why=ok");
+    assert!(crate::stats::is_safe_event_line(&ok));
+    let idle = npc_pose_log_line(48, 0, 0, 0, 0, 0, "no_other_player");
+    assert!(idle.contains("why=no_other_player") && crate::stats::is_safe_event_line(&idle));
+    // Solo roaming with local foot NPCs must not emit ev=npc_pose_send.
+    let mut s = NpcSending::default();
+    let t = Instant::now();
+    s.last_round = (25, 0, "no_other_player");
+    assert!(s.take_log_line(t).is_none());
+    // With another player present, emits once per 10 s window.
+    s.last_round = (25, 6, "");
+    s.sent = 12;
+    let first = s.take_log_line(t).unwrap();
+    assert!(first.contains("near=6") && first.contains("sent=12") && first.contains("why=ok"), "{first}");
+    assert!(s.take_log_line(t + Duration::from_secs(5)).is_none());
+    assert!(s.take_log_line(t + NPC_POSE_LOG_EVERY).is_some());
 }
 
 static NPC_SENDING: std::sync::LazyLock<std::sync::Mutex<NpcSending>> =
@@ -890,8 +963,9 @@ fn send_npcs(m: &Mod, client: &Client, view: &View, learning: &mut HashMap<usize
         .filter(|(id, (_, at))| Some(**id) != view.id && at.elapsed().as_secs() < 3)
         .map(|(_, (st, _))| st.pos).collect();
     let running = crate::npcs::running();
+    let now = Instant::now();
     s.rigs.retain(|id, _| running.iter().any(|(r, _)| r == id));
-    s.last_round = (running.len(), 0, "no other player");
+    s.last_round = (running.len(), 0, "no_other_player");
     if others.is_empty() {
         return;
     }
@@ -902,7 +976,6 @@ fn send_npcs(m: &Mod, client: &Client, view: &View, learning: &mut HashMap<usize
     }).collect();
     near.sort_by(|a, b| a.0.total_cmp(&b.0));
     s.last_round = (s.last_round.0, near.len(), "");
-    let now = Instant::now();
     s.resting.retain(|_, until| *until > now);
     let near: Vec<_> = near.into_iter().filter(|(_, id, _)| !s.resting.contains_key(id)).collect();
     for (_, id, g) in near.into_iter().take(NPC_PER_ROUND) {
@@ -928,6 +1001,7 @@ fn send_npcs(m: &Mod, client: &Client, view: &View, learning: &mut HashMap<usize
         client.send_object_pose(id, entry.2, packet);
         s.sent += 1;
     }
+    s.maybe_log(now);
 }
 
 fn player_body(view: &View, id: u32, at: Instant) -> Option<Guid> {

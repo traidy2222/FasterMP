@@ -1135,7 +1135,12 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
             if let Some(state) = crate::low_fps::span("npc_state", || state_of(m, g, seq, crate::net::sample_clock())) {
                 crate::low_fps::span("npc_send", || client.send_object_state(id, state));
             }
-            with(|s| s.mine.get_mut(&id).map(|x| x.last_sent = Some(now)));
+            let next_sent = if every == SEND_UNWATCHED_EVERY {
+                crate::objects::sent_at(last_sent, now, every)
+            } else {
+                now
+            };
+            with(|s| s.mine.get_mut(&id).map(|x| x.last_sent = Some(next_sent)));
         }
     }
 

@@ -715,17 +715,46 @@ pub(crate) fn forget_requests() {
     }
 }
 
+fn clear_puppet_carry_fields(replica: &mut Puppet) {
+    replica.owner_path.clear();
+    replica.last_reported_pos = None;
+    replica.carry_ended_at = None;
+    replica.carry_replaced_at = None;
+    replica.carry_drop_at = None;
+    replica.carry_blocked_at = None;
+    replica.entry_blocked_since = None;
+    replica.entry_unstick_cursor = 0;
+    replica.tp_refused_at = None;
+    replica.probe_deferred = false;
+}
+
+fn reset_carry_runtime(keep_car: Option<Guid>) {
+    let mut all = CARRYING.lock().unwrap_or_else(|e| e.into_inner());
+    match keep_car {
+        Some(car) => all.retain(|c| c.car == car),
+        None => all.clear(),
+    }
+    drop(all);
+    if keep_car.is_none() {
+        REMOTE_PLAYERS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+    CARRY_STATS.lock().unwrap_or_else(|e| e.into_inner()).frame_cap = CarryFrameCap::default();
+}
+
 pub(crate) fn forget_session() {
     let mut p = puppets();
     for replica in p.by_player.values_mut() {
         replica.vehicle = Slot::None;
         replica.riding = None;
+        clear_puppet_carry_fields(replica);
     }
     for replica in p.by_object.values_mut() {
         replica.vehicle = Slot::None;
         replica.riding = None;
+        clear_puppet_carry_fields(replica);
     }
     drop(p);
+    reset_carry_runtime(None);
     RETIRED.lock().unwrap_or_else(|e| e.into_inner()).retain(|r| !r.2);
     crate::direct_car::forget_session();
 }
@@ -1517,6 +1546,35 @@ struct Puppet {
     held_on: Option<(Guid, Guid)>,
     ambient_wake_at: Option<Instant>,
     ambient_burst: Option<TrafficBurst>,
+    /// Last time the 30-60 m stuck-copy fallback pushed or smoothly stepped.
+    close_fallback_at: Option<Instant>,
+    /// True once the 30-60 m smooth fallback engaged so its own step doesn't
+    /// reset `still_since` and cause 1 s stop-and-go pauses.
+    close_smooth_active: bool,
+    /// Recent owner target positions (newest at back) so smooth steps follow
+    /// the road curve instead of a straight chord.
+    owner_path: OwnerPath,
+    /// Newest raw received owner vehicle position (before 0.4 s extrapolation),
+    /// used for destination-only re-places and `OwnerPath::record`.
+    last_reported_pos: Option<[f32; 3]>,
+    /// Last time a traffic/NPC carry ended on this puppet (guards `parked_recover`).
+    carry_ended_at: Option<Instant>,
+    /// Last time a clean re-place fired for this vehicle (survives carry drops).
+    carry_replaced_at: Option<Instant>,
+    /// Last time a traffic/NPC carry dropped for `blocked` or `fell_behind`.
+    carry_drop_at: Option<Instant>,
+    /// Last time a new (`carried.is_none()`) traffic carry entry check was blocked.
+    carry_blocked_at: Option<Instant>,
+    /// Last time `vehicle_tp_safe` refused this traffic/NPC copy (backs off for
+    /// [`TP_GUARD_BACKOFF`] so refused cars never spin every frame).
+    tp_refused_at: Option<Instant>,
+    /// True if this copy was deferred by `MAX_TRAFFIC_PROBES_PER_FRAME` last tick
+    /// so it gets priority inside the deferred unstick/corridor slice.
+    probe_deferred: bool,
+    /// When a not-yet-carried traffic copy first became continuously blocked at entry.
+    entry_blocked_since: Option<Instant>,
+    /// Rotation cursor for bounded entry-unstick waypoint probes across ticks.
+    entry_unstick_cursor: usize,
     /// Ticks its vehicle stood still for someone in the way, since the last report.
     yields: u32,
     /// Take-off queue, air/climb state machine, and Euphoria ragdoll state.
@@ -1611,7 +1669,7 @@ impl Puppet {
     }
 
     fn new() -> Self {
-        Puppet { bullet_block: None, moves: Default::default(), move_refused_at: None, caught_since: None, fought_at: None, left_since: None, blow_at: None, felled: None, aim_kept: None, seat_deferred: false, player_spawn: Default::default(), npc_spawn: Default::default(), model_swap: model_swap::ModelSwapTracker::new(), pending_swap: None, ped: Slot::None, ped_missing_since: None, look: None, look_epoch: Default::default(), look_variants: Vec::new(), look_preset:None, dressed: Default::default(), vehicle: Slot::None, lights: Default::default(), walk: Default::default(), health: 0, weapon: 0, armed_at: None, phone: None, phone_at: None, phone_checked: None, phone_remade: 0, seated_check: None, copy_renewed: None, held_since: None, boat_freed: None, seat_fails: (None, 0), boat_born: None, road_born: None, road_woken: None, rotor_at: None, doors: 0, engine: None, doing: "new", wanted: None, asked: None, error: 0.0, ticks: 0, error_sum: 0.0, error_max: 0.0, snaps: 0, vehicle_tick: None, cabin_bias: (0.0, 0.0), cabin_track: None, cabin_probe: None, cabin_write_probe: None, cabin_travel: Default::default(), last_at: None, fresh_time: None, seat_miss: None, seat_said: None, prev_target_z: None, sunk_since: None, player_floor_attempt: None, player_hard_floor_since: None, last_rtt_ms: 0.0, still_since: None, freed_at: None, ambient_wake_at: None, ambient_burst: None, yields: 0, air: crate::takeoff::PuppetAirState::new(), jumps: 0, shot_at: None, shot_seen: None, shots: Vec::new(), died_at: None, ducked_at: None, riding: None, last_ride_seat: None, ride_status:"seat unverified", base: None, dead: false, hurt: 0, ped_since: None, held: 0, fights_stopped: 0, swung_at: None, swing_queued: None, local_frame: None, aim: None, fall: Default::default(), distant:true, action: None, firing: None, owner: None, swing_retried: 0, swing_dropped: 0, fight_cleared_at: None, swings: 0, hurt_by_vehicle: false, reaction_level: None, hit_visual: None, struck_at: None, melee_reaction: false, observed: false, eligible_fall: false, stale_knockdown: None, knockdown_repair_at: None, owner_walking_now: false, owner_grounded_now: false, handback: Handback::Idle, impact: None, impacts: 0, events_open: false, aiming: None, boarding: None, occupant_relation: None, friend_check: None, shake: (None, 0.0, 0.0, 0), clock: None, motion_lead: None, steering: None, yaw_track: None, far_since: None, glide: Glide::default(), held_on: None, window: Default::default(), carried_want: None, carried_done: None, carried_tries: 0, carried_at: None }
+        Puppet { bullet_block: None, moves: Default::default(), move_refused_at: None, caught_since: None, fought_at: None, left_since: None, blow_at: None, felled: None, aim_kept: None, seat_deferred: false, player_spawn: Default::default(), npc_spawn: Default::default(), model_swap: model_swap::ModelSwapTracker::new(), pending_swap: None, ped: Slot::None, ped_missing_since: None, look: None, look_epoch: Default::default(), look_variants: Vec::new(), look_preset:None, dressed: Default::default(), vehicle: Slot::None, lights: Default::default(), walk: Default::default(), health: 0, weapon: 0, armed_at: None, phone: None, phone_at: None, phone_checked: None, phone_remade: 0, seated_check: None, copy_renewed: None, held_since: None, boat_freed: None, seat_fails: (None, 0), boat_born: None, road_born: None, road_woken: None, rotor_at: None, doors: 0, engine: None, doing: "new", wanted: None, asked: None, error: 0.0, ticks: 0, error_sum: 0.0, error_max: 0.0, snaps: 0, vehicle_tick: None, cabin_bias: (0.0, 0.0), cabin_track: None, cabin_probe: None, cabin_write_probe: None, cabin_travel: Default::default(), last_at: None, fresh_time: None, seat_miss: None, seat_said: None, prev_target_z: None, sunk_since: None, player_floor_attempt: None, player_hard_floor_since: None, last_rtt_ms: 0.0, still_since: None, freed_at: None, ambient_wake_at: None, ambient_burst: None, close_fallback_at: None, close_smooth_active: false, owner_path: OwnerPath::default(), last_reported_pos: None, carry_ended_at: None, carry_replaced_at: None, carry_drop_at: None, carry_blocked_at: None, tp_refused_at: None, probe_deferred: false, entry_blocked_since: None, entry_unstick_cursor: 0, yields: 0, air: crate::takeoff::PuppetAirState::new(), jumps: 0, shot_at: None, shot_seen: None, shots: Vec::new(), died_at: None, ducked_at: None, riding: None, last_ride_seat: None, ride_status:"seat unverified", base: None, dead: false, hurt: 0, ped_since: None, held: 0, fights_stopped: 0, swung_at: None, swing_queued: None, local_frame: None, aim: None, fall: Default::default(), distant:true, action: None, firing: None, owner: None, swing_retried: 0, swing_dropped: 0, fight_cleared_at: None, swings: 0, hurt_by_vehicle: false, reaction_level: None, hit_visual: None, struck_at: None, melee_reaction: false, observed: false, eligible_fall: false, stale_knockdown: None, knockdown_repair_at: None, owner_walking_now: false, owner_grounded_now: false, handback: Handback::Idle, impact: None, impacts: 0, events_open: false, aiming: None, boarding: None, occupant_relation: None, friend_check: None, shake: (None, 0.0, 0.0, 0), clock: None, motion_lead: None, steering: None, yaw_track: None, far_since: None, glide: Glide::default(), held_on: None, window: Default::default(), carried_want: None, carried_done: None, carried_tries: 0, carried_at: None }
     }
 }
 
@@ -1855,7 +1913,9 @@ pub(crate) fn steer_copy(m: &Mod, veh: Guid, id:u32, history: &VecDeque<(PlayerS
             place = Some(&mut kept.stop.placed);
         }
     } else { kept.stop.run = None; }
-    steer_vehicle(m, place, &mut kept.puppet, veh, &s, confirmed_stationary(&history, now), owner_fresh(&history, now), close_timing, if ambient { "ambient_shared" } else { "shared" }, id, kept.far_tier.map(|(owner, tier)| (EntityRef::Object(id), owner, tier)), latest_motion(&history, &s, now));
+    let fresh_owner = if ambient { owner_fresh_traffic(&history, now) } else { owner_fresh(&history, now) };
+    kept.puppet.last_reported_pos = history.back().map(|(n, _)| n.pos);
+    steer_vehicle(m, place, &mut kept.puppet, veh, &s, confirmed_stationary(&history, now), fresh_owner, close_timing, if ambient { "ambient_shared" } else { "shared" }, id, kept.far_tier.map(|(owner, tier)| (EntityRef::Object(id), owner, tier)), latest_motion(&history, &s, now));
     Some(kept.puppet.doing)
 }
 
@@ -2207,6 +2267,7 @@ pub(crate) fn purge_streamed_but(m: &Mod, car: Option<Guid>) {
             || p.ped.guid().is_some_and(|ped| world::vehicle_of(m, ped) == Some(car)))
     });
     puppets().by_player.extend(aboard);
+    reset_carry_runtime(car);
     for (id, mut p) in players { remove_player(m, id, &mut p); }
     for mut p in objects.into_values() { remove_object(m, &mut p); }
 }
@@ -3161,6 +3222,7 @@ pub fn fighting_tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Gu
     };
     // As for spawns: nothing is made while the screen is faded out.
     if !puppets().on || !world::screen_faded_in(m) {
+        update_remote_players(view, None);
         unseen::sample(view, None, Instant::now());
         finish_contacts(&mut hits);
         return (hits, throws);
@@ -3182,6 +3244,10 @@ pub fn fighting_tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Gu
     };
     for (id, mut p) in gone {
         remove_player(m, id, &mut p);
+    }
+    {
+        let p = puppets();
+        update_remote_players(view, Some(&p.by_player));
     }
     let local_frame = game::player_ped(m);
     let pair_frame = local_frame.filter(|_| !crate::combat::dead());
@@ -3892,7 +3958,9 @@ pub fn tick_npcs(m: &Mod, view: &View) -> Vec<Impact> {
             crate::vehtrace::note(*id, crate::vehtrace::Role::Npc, car, history, cursor, at, s.pos, rtt, here);
         }
         p.air.ingest_history(history);
-        step(m, &mut p, &s, model, &[], o.owner, EntityRef::Object(*id), false, confirmed_stationary(history, now), owner_fresh(history, now), latest_motion(history, &s, now).filter(|_| view.players.contains_key(&o.owner)), world::OccupantRelation::Entry, None);
+        let fresh_npc = if s.vehicle != 0 { owner_fresh_traffic(history, now) } else { owner_fresh(history, now) };
+        p.last_reported_pos = history.back().map(|(n, _)| n.pos);
+        step(m, &mut p, &s, model, &[], o.owner, EntityRef::Object(*id), false, confirmed_stationary(history, now), fresh_npc, latest_motion(history, &s, now).filter(|_| view.players.contains_key(&o.owner)), world::OccupantRelation::Entry, None);
         if let Some(i) = p.impact.take() {
             hits.push(i);
         }
@@ -6144,8 +6212,107 @@ fn collision_motion_uses_the_fresh_packet_not_the_prediction() {
     }
 }
 
+const OWNER_FRESH_BASE: Duration = Duration::from_millis(250);
+const TRAFFIC_FRESH_MAX: Duration = Duration::from_millis(750);
+
 fn owner_fresh(history: &VecDeque<(PlayerState, Instant)>, now: Instant) -> bool {
-    history.back().is_some_and(|(_, rx)| now.saturating_duration_since(*rx) <= Duration::from_millis(250))
+    history.back().is_some_and(|(_, rx)| now.saturating_duration_since(*rx) <= OWNER_FRESH_BASE)
+}
+
+/// Sender's expected state interval estimated from up to the 32 newest
+/// timestamp gaps without heap allocation. Ignores slow 1 Hz stopped heartbeats
+/// (`>= 600 ms`) so a brief red-light stop does not pin the window at 750 ms
+/// once the car moves again.
+fn expected_send_interval(history: &VecDeque<(PlayerState, Instant)>) -> Duration {
+    const MAX_GAPS: usize = 32;
+    let mut gaps = [0u32; MAX_GAPS];
+    let mut count = 0usize;
+    let mut iter = history.iter().rev();
+    let Some((first, _)) = iter.next() else {
+        return Duration::from_millis(200);
+    };
+    let mut newer_time = first.time;
+    for (older, _) in iter {
+        let g = newer_time.saturating_sub(older.time);
+        newer_time = older.time;
+        if g > 0 && g < 600 {
+            gaps[count] = g;
+            count += 1;
+            if count == MAX_GAPS {
+                break;
+            }
+        }
+    }
+    if count < 3 {
+        return Duration::from_millis(200);
+    }
+    gaps[..count].sort_unstable();
+    Duration::from_millis(u64::from(gaps[count / 2]))
+}
+
+/// Freshness window for a given expected sender interval:
+/// player-driven cars keep [`OWNER_FRESH_BASE`] (250 ms), while traffic and
+/// NPC copies scale with `2.5 * expected` clamped to `[250 ms, 750 ms]`.
+fn fresh_window_for_interval(expected: Duration, traffic: bool) -> Duration {
+    if !traffic {
+        return OWNER_FRESH_BASE;
+    }
+    let scaled = Duration::from_secs_f64((expected.as_secs_f64() * 2.5).max(0.0));
+    scaled.clamp(OWNER_FRESH_BASE, TRAFFIC_FRESH_MAX)
+}
+
+fn owner_fresh_traffic(history: &VecDeque<(PlayerState, Instant)>, now: Instant) -> bool {
+    let window = fresh_window_for_interval(expected_send_interval(history), true);
+    history.back().is_some_and(|(_, rx)| now.saturating_duration_since(*rx) <= window)
+}
+
+#[test]
+fn freshness_window_scales_only_for_traffic_and_npc_copies() {
+    let ms = Duration::from_millis;
+    // Player-driven cars always keep 250 ms.
+    assert_eq!(fresh_window_for_interval(ms(50), false), ms(250));
+    assert_eq!(fresh_window_for_interval(ms(200), false), ms(250));
+    assert_eq!(fresh_window_for_interval(ms(500), false), ms(250));
+    // Traffic / NPC copies scale with expected interval and clamp to [250, 750] ms.
+    assert_eq!(fresh_window_for_interval(ms(50), true), ms(250));
+    assert_eq!(fresh_window_for_interval(ms(100), true), ms(250));
+    assert_eq!(fresh_window_for_interval(ms(200), true), ms(500));
+    assert_eq!(fresh_window_for_interval(ms(240), true), ms(600));
+    assert_eq!(fresh_window_for_interval(ms(1000), true), ms(750));
+    let t = Instant::now();
+    let h: VecDeque<_> = (0..5).map(|i| (PlayerState { time: i * 200, ..Default::default() }, t)).collect();
+    assert!(owner_fresh_traffic(&h, t + ms(499)));
+    assert!(!owner_fresh_traffic(&h, t + ms(501)));
+    assert!(!owner_fresh(&h, t + ms(251)));
+    // Sparse history for a new unwatched copy uses the 200 ms default (500 ms window).
+    let short = VecDeque::from([(PlayerState { time: 0, ..Default::default() }, t)]);
+    assert!(owner_fresh_traffic(&short, t + ms(400)));
+    assert!(!owner_fresh_traffic(&short, t + ms(501)));
+    // Old 1 Hz (1000 ms) gaps from a brief stop must not pin the window at 750 ms.
+    let mut resumed = VecDeque::new();
+    let mut ts = 0u32;
+    for _ in 0..5 {
+        resumed.push_back((PlayerState { time: ts, ..Default::default() }, t));
+        ts += 1000;
+    }
+    for _ in 0..4 {
+        resumed.push_back((PlayerState { time: ts, ..Default::default() }, t));
+        ts += 200;
+    }
+    assert_eq!(expected_send_interval(&resumed), ms(200));
+    assert_eq!(fresh_window_for_interval(expected_send_interval(&resumed), true), ms(500));
+    // More than 32 gaps keeps the newest 32 without overflowing or allocating.
+    let mut many = VecDeque::new();
+    ts = 0;
+    for _ in 0..20 {
+        many.push_back((PlayerState { time: ts, ..Default::default() }, t));
+        ts += 100;
+    }
+    for _ in 0..36 {
+        many.push_back((PlayerState { time: ts, ..Default::default() }, t));
+        ts += 200;
+    }
+    assert_eq!(expected_send_interval(&many), ms(200));
 }
 fn confirmed_stationary(history: &VecDeque<(PlayerState, Instant)>, now: Instant) -> bool {
     let mut last = history.iter().rev();
@@ -6420,6 +6587,25 @@ struct Carried {
     traffic: bool,
     /// When it was last put on its owner's place.
     placed: Option<Instant>,
+    /// When `fresh_owner` first turned false while carried (for stale hysteresis).
+    stale_since: Option<Instant>,
+    /// When placement first became continuously blocked while carried.
+    blocked_since: Option<Instant>,
+    /// Completed blocked-episode milliseconds during this carry (excludes any
+    /// active `blocked_since` episode; combine via [`current_blocked_ms`]).
+    blocked_ms: u64,
+    /// Rotation cursor for bounded unstick candidate probing across ticks.
+    unstick_cursor: usize,
+    /// Latest 3D error `at.distance(target)` (m) and distance from local player (m).
+    last_gap_m: f32,
+    away_m: f32,
+    /// Latest readback and owner horizontal speeds (m/s) for `why=evicted` logs.
+    last_read_mps: f32,
+    last_owner_mps: f32,
+    /// Network object id and kind (`true` = `npc_copy`, `false` = `ambient_shared`)
+    /// so slot eviction can log `src=` and `car=`.
+    car_id: u32,
+    source_npc: bool,
 }
 
 /// What is known of a car's carrying: whether it is carried now, when it
@@ -6433,27 +6619,86 @@ static CARRYING: Mutex<Vec<Carrying>> = Mutex::new(Vec::new());
 /// How near `target` nothing else may be for a car to be put there: a car's width.
 const PLACE_CLEAR: f32 = 2.5;
 
-/// Whether a car may be put at `target`: nothing is within a car's width of
-/// it but this car and who is in it. The game names only the nearest car and
-/// person: where that is this car or one in it, a second may stand beside
-/// it, so the game's lists are looked through without them. An unread
-/// answer is a no.
-fn place_clear(m: &Mod, veh: Guid, driver: Option<Guid>, target: Vector3) -> bool {
+/// Why a carry or close-range placement was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BlockReason {
+    Car,
+    Ped,
+    Unread,
+    Dist,
+}
+
+/// Whether a car may be put at `target` with `radius` clearance, returning the
+/// specific refusal reason. An unread answer is a fail-closed `Err(BlockReason::Unread)`.
+fn place_clear_radius_why(m: &Mod, veh: Guid, driver: Option<Guid>, target: Vector3, radius: f32) -> Result<(), BlockReason> {
     let rider = |g: Guid| Some(g) == driver || world::vehicle_of(m, g) == Some(veh);
-    clear_but(world::closest_vehicle_read(m, target, PLACE_CLEAR, 0), |g| g == veh,
-        || world::others_near(m, target, PLACE_CLEAR, false, |g| g == veh))
-        && clear_but(world::closest_ped_read(m, target, PLACE_CLEAR), rider,
-            || world::others_near(m, target, PLACE_CLEAR, true, rider))
+    clear_but_why(world::closest_vehicle_read(m, target, radius, 0), |g| g == veh,
+        || world::others_near(m, target, radius, false, |g| g == veh), BlockReason::Car)?;
+    clear_but_why(world::closest_ped_read(m, target, radius), rider,
+        || world::others_near(m, target, radius, true, rider), BlockReason::Ped)
+}
+
+/// Whether a car may be put at `target`, returning the specific refusal reason.
+/// Nothing may be within a car's width of `target` except this car and who is
+/// in it. An unread answer is a fail-closed `Err(BlockReason::Unread)`.
+fn place_clear_why(m: &Mod, veh: Guid, driver: Option<Guid>, target: Vector3) -> Result<(), BlockReason> {
+    place_clear_radius_why(m, veh, driver, target, PLACE_CLEAR)
+}
+
+fn block_reason_tok(reason: BlockReason) -> &'static str {
+    match reason {
+        BlockReason::Car => "car",
+        BlockReason::Ped => "ped",
+        BlockReason::Unread => "unread",
+        BlockReason::Dist => "dist",
+    }
+}
+
+/// Cheap on-screen query for `ev=vehicle_recover` / `ev=vehicle_carry_replace`
+/// visibility logging: `1` on screen, `0` off screen, `-1` unreadable.
+fn entity_on_screen_tok(m: &Mod, veh: Guid) -> i8 {
+    match m.call(larp_mod_api::natives::IS_ENTITY_ON_SCREEN, &larp_mod_api::Args::new().guid(veh)).map(|r| r.bool()) {
+        Some(true) => 1,
+        Some(false) => 0,
+        None => -1,
+    }
+}
+
+/// Local player distance (m) to the copy's old and new positions (`-1.0` if unread).
+fn player_dist_pair(old_pos: Vector3, new_pos: Vector3) -> (f32, f32) {
+    (
+        crate::far_cars::from_us(old_pos).unwrap_or(-1.0),
+        crate::far_cars::from_us(new_pos).unwrap_or(-1.0),
+    )
+}
+
+fn place_clear(m: &Mod, veh: Guid, driver: Option<Guid>, target: Vector3) -> bool {
+    place_clear_why(m, veh, driver, target).is_ok()
+}
+
+/// Clear of everything but what `ours` names, reporting why it failed.
+fn clear_but_why<G: Copy>(
+    nearest: Option<Option<G>>,
+    ours: impl Fn(G) -> bool,
+    others: impl FnOnce() -> Option<bool>,
+    reason: BlockReason,
+) -> Result<(), BlockReason> {
+    match nearest {
+        Some(None) => Ok(()),
+        Some(Some(g)) if ours(g) => match others() {
+            Some(false) => Ok(()),
+            Some(true) => Err(reason),
+            None => Err(BlockReason::Unread),
+        },
+        Some(Some(_)) => Err(reason),
+        None => Err(BlockReason::Unread),
+    }
 }
 
 /// Clear of everything but what `ours` names: nothing nearest; or the nearest
 /// ours and `others` (the rest looked through) none. Unread is not clear.
 fn clear_but<G: Copy>(nearest: Option<Option<G>>, ours: impl Fn(G) -> bool, others: impl FnOnce() -> Option<bool>) -> bool {
-    match nearest {
-        Some(None) => true,
-        Some(Some(g)) if ours(g) => others() == Some(false),
-        _ => false,
-    }
+    clear_but_why(nearest, ours, others, BlockReason::Car).is_ok()
 }
 
 #[test]
@@ -6519,7 +6764,10 @@ const CARRY_KEEP: f32 = 30.0;
 const CARRY_ASK: Duration = Duration::from_secs(1);
 
 /// How many street traffic copies are carried at once, at most.
-const TRAFFIC_CARRIED: usize = 8;
+/// At 4 Hz (`TRAFFIC_PLACE_EVERY = 250 ms`), 16 copies average 1.07 placements
+/// per frame at 60 fps (~2.1 proximity reads + 3.2 writes/frame), doubling the
+/// previous 8-slot cap without running `place_clear` every frame.
+const TRAFFIC_CARRIED: usize = 16;
 /// How often a carried street traffic copy is put in place: 4 times a
 /// second. Past 60 m that is a few metres a step, where it jumped 12 to 22 m
 /// every two or three seconds (192's public server: 9,762 `frozen_far` a
@@ -6570,6 +6818,1428 @@ enum Carry {
     /// Given its owner's velocity only this tick: the next tick's read of
     /// its velocity says whether the game moves it again.
     Ask,
+}
+
+/// Grace period before a carried traffic/NPC copy is dropped for a stale
+/// owner, so one late packet or brief gap never kicks it out of carrying.
+const CARRY_STALE_GRACE: Duration = Duration::from_millis(600);
+
+/// Whether a carried copy stays carried when `fresh_owner` is false.
+/// Player-driven copies drop immediately; traffic/NPC copies wait until
+/// `fresh_owner` has stayed false for [`CARRY_STALE_GRACE`].
+fn carry_stale_keeps(stale_since: &mut Option<Instant>, traffic: bool, fresh_owner: bool, now: Instant) -> bool {
+    if fresh_owner {
+        *stale_since = None;
+        return true;
+    }
+    if !traffic {
+        *stale_since = None;
+        return false;
+    }
+    let since = *stale_since.get_or_insert(now);
+    now.saturating_duration_since(since) < CARRY_STALE_GRACE
+}
+
+/// Whether a blocked carry placement keeps carrying (skipping this tick) instead
+/// of exiting carrying. Player-driven copies (`!traffic`) always leave carrying
+/// on a blocked placement to match pre-PR behavior.
+fn blocked_carry_keeps(traffic: bool, already_carried: bool) -> bool {
+    traffic && already_carried
+}
+
+/// Reason token for `ev=vehicle_carry_end why=...`.
+/// Checks `!fresh_owner` before `owner_mps <= 1.0` so a faded prediction after
+/// the sender went silent is counted as `stale_owner`, not `stopped`.
+fn carry_end_reason(
+    off: Option<f32>,
+    owner_mps: f32,
+    fresh_owner: bool,
+    may_without_fresh: bool,
+    read_mps: Option<f32>,
+) -> &'static str {
+    if off.is_none_or(|d| !d.is_finite()) {
+        "no_dist"
+    } else if off.is_some_and(|d| d < CARRY_KEEP) {
+        "near"
+    } else if !fresh_owner {
+        "stale_owner"
+    } else if !owner_mps.is_finite() || owner_mps.abs() <= 1.0 {
+        "stopped"
+    } else if !may_without_fresh {
+        "disallowed"
+    } else if read_mps.is_some_and(|v| v >= (owner_mps.abs() * 0.5).max(1.0)) {
+        "woke"
+    } else {
+        "other"
+    }
+}
+
+/// Extra catch-up speed (m/s) when smoothly moving a stuck traffic copy toward
+/// its owner, capped per placement at [`TRAFFIC_SMOOTH_CATCHUP_MAX_M`] so a
+/// lagging car closes gaps cleanly instead of jumping 15 m at once.
+const TRAFFIC_SMOOTH_CATCHUP_MPS: f32 = 12.0;
+const TRAFFIC_SMOOTH_CATCHUP_MAX_M: f32 = 4.0;
+
+/// Rate-bounded move from `at` toward `target` for a stuck traffic copy:
+/// travels up to `|owner_speed| * dt + min(12 * dt, 4.0)` metres (never past
+/// `target`). Invalid inputs leave `at` unchanged.
+fn smooth_traffic_step(at: [f32; 3], target: [f32; 3], owner_speed: f32, dt: f32) -> [f32; 3] {
+    if !at.iter().chain(target.iter()).all(|v| v.is_finite()) || !dt.is_finite() || dt <= 0.0 {
+        return at;
+    }
+    let dt = dt.clamp(0.0, 0.5);
+    let speed = if owner_speed.is_finite() { owner_speed.abs() } else { 0.0 };
+    let budget = speed * dt + (TRAFFIC_SMOOTH_CATCHUP_MPS * dt).min(TRAFFIC_SMOOTH_CATCHUP_MAX_M);
+    let (dx, dy, dz) = (target[0] - at[0], target[1] - at[1], target[2] - at[2]);
+    let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+    if dist <= budget || dist <= 1e-4 {
+        return target;
+    }
+    let t = budget / dist;
+    [at[0] + dx * t, at[1] + dy * t, at[2] + dz * t]
+}
+
+/// Bounded ring of recent owner target positions (newest at back, spaced >= 2 m)
+/// so smooth steps follow the road curve rather than cutting a straight chord.
+#[derive(Clone, Debug, Default)]
+struct OwnerPath {
+    points: VecDeque<[f32; 3]>,
+}
+
+const OWNER_PATH_MAX: usize = 16;
+const OWNER_PATH_MIN_SPACING_M: f32 = 2.0;
+/// Clear recorded waypoints if the owner jumps farther than this (teleport/respawn).
+const OWNER_PATH_RESET_JUMP_M: f32 = 50.0;
+
+fn dist3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let (dx, dy, dz) = (b[0] - a[0], b[1] - a[1], b[2] - a[2]);
+    (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
+impl OwnerPath {
+    fn clear(&mut self) {
+        self.points.clear();
+    }
+
+    /// Records `pos` if at least [`OWNER_PATH_MIN_SPACING_M`] past the last point.
+    /// Returns `true` if a jump larger than [`OWNER_PATH_RESET_JUMP_M`] cleared
+    /// the ring (so the caller can reset stale carry block timers).
+    fn record(&mut self, pos: [f32; 3]) -> bool {
+        if !pos.iter().all(|v| v.is_finite()) {
+            return false;
+        }
+        let mut reset = false;
+        if let Some(last) = self.points.back() {
+            let d = dist3(*last, pos);
+            if d > OWNER_PATH_RESET_JUMP_M {
+                self.points.clear();
+                reset = true;
+            } else if d < OWNER_PATH_MIN_SPACING_M {
+                return false;
+            }
+        }
+        if self.points.len() >= OWNER_PATH_MAX {
+            self.points.pop_front();
+        }
+        self.points.push_back(pos);
+        reset
+    }
+
+    /// Finds the index of the waypoint closest to `at`, or `None` if empty.
+    /// When a loop puts an earlier and a newer waypoint within 1 m of the
+    /// minimum distance, picks the newer index so stepping does not replay the loop.
+    fn nearest_index(&self, at: [f32; 3]) -> Option<usize> {
+        let min_d = self
+            .points
+            .iter()
+            .map(|p| dist3(at, *p))
+            .reduce(f32::min)?;
+        self.points
+            .iter()
+            .enumerate()
+            .rfind(|(_, p)| dist3(at, **p) <= min_d + 1.0)
+            .map(|(i, _)| i)
+    }
+
+    /// Steps from `at` toward `target` along recorded owner waypoints using the
+    /// same budget as [`smooth_traffic_step`]. Falls back to straight chord when
+    /// no waypoint lies ahead.
+    fn step_toward(&self, at: [f32; 3], target: [f32; 3], owner_speed: f32, dt: f32) -> [f32; 3] {
+        if !at.iter().chain(target.iter()).all(|v| v.is_finite()) || !dt.is_finite() || dt <= 0.0 {
+            return at;
+        }
+        let dt = dt.clamp(0.0, 0.5);
+        let speed = if owner_speed.is_finite() { owner_speed.abs() } else { 0.0 };
+        let mut remaining = speed * dt + (TRAFFIC_SMOOTH_CATCHUP_MPS * dt).min(TRAFFIC_SMOOTH_CATCHUP_MAX_M);
+        let Some(start) = self.nearest_index(at) else {
+            return smooth_traffic_step(at, target, owner_speed, dt);
+        };
+        let mut cur = at;
+        for &wp in self.points.iter().skip(start + 1).chain(std::iter::once(&target)) {
+            let d = dist3(cur, wp);
+            if d <= 1e-4 {
+                continue;
+            }
+            if d >= remaining {
+                let t = remaining / d;
+                return [cur[0] + (wp[0] - cur[0]) * t, cur[1] + (wp[1] - cur[1]) * t, cur[2] + (wp[2] - cur[2]) * t];
+            }
+            remaining -= d;
+            cur = wp;
+        }
+        target
+    }
+
+    /// Recorded waypoints ahead of `at` (excluding `target` itself so the
+    /// `may_replace_target` branch remains the sole path to `target`), filtered
+    /// to `(1.0, max_jump]` m from `at` and sorted closest-to-`target` first so
+    /// looping paths do not replay an old loop.
+    fn unstick_candidates(&self, at: [f32; 3], target: [f32; 3], max_jump: f32) -> Vec<[f32; 3]> {
+        if !at.iter().chain(target.iter()).all(|v| v.is_finite()) || !max_jump.is_finite() || max_jump <= 1.0 {
+            return Vec::new();
+        }
+        let skip = self.nearest_index(at).map_or(self.points.len(), |i| i + 1);
+        let mut out: Vec<[f32; 3]> = self
+            .points
+            .iter()
+            .skip(skip)
+            .copied()
+            .filter(|wp| {
+                let d = dist3(at, *wp);
+                d > 1.0 && d <= max_jump
+            })
+            .collect();
+        out.sort_by(|a, b| dist3(*a, target).total_cmp(&dist3(*b, target)));
+        out
+    }
+}
+
+/// Hard error bound (m) for a carried traffic/NPC copy. Beyond this, it is
+/// either cleanly re-placed at a clear `>= CARRY_FROM` target or dropped with
+/// `why=fell_behind`.
+const CARRY_MAX_GAP_M: f32 = 30.0;
+/// Wait this long while continuously blocked before trying an owner-path unstick.
+const CARRY_BLOCKED_UNSTICK: Duration = Duration::from_millis(1000);
+/// Wait this long while continuously blocked before releasing the carry slot.
+const CARRY_BLOCKED_DROP: Duration = Duration::from_millis(2000);
+/// Maximum distance (m) an unstick hop may jump past a local obstacle.
+const CARRY_UNSTICK_MAX_JUMP_M: f32 = 25.0;
+/// Maximum height difference (m) between copy and unstick waypoint (no public
+/// ground-Z probe exists in `world.rs`).
+const CARRY_UNSTICK_MAX_DZ_M: f32 = 3.0;
+/// Maximum unstick waypoint candidates scanned per blocked tick.
+const CARRY_UNSTICK_MAX_PROBES: usize = 3;
+/// Clearance radius (m) for destination-only far re-places (`>= CARRY_FROM`),
+/// matching `frozen_far` and `parked_recover`.
+const CARRY_REPLACE_CLEAR_M: f32 = 4.0;
+/// Maximum hop distance (m) checked with a full corridor sweep when `>= CARRY_FROM`;
+/// shorter hops and hops inside `< CARRY_FROM` always use `path_clear_for_car_budgeted`.
+const CARRY_PATH_CHECK_MAX_M: f32 = 15.0;
+/// Wait this long while continuously blocked at entry (`carried.is_none()`) before
+/// probing `OwnerPath` waypoints instead of retrying the stalled origin silently.
+const CARRY_ENTRY_UNSTICK: Duration = Duration::from_millis(1000);
+/// Minimum interval between clean re-places on the same carried traffic copy.
+const CARRY_REPLACE_COOLDOWN: Duration = Duration::from_secs(2);
+/// Cooldown before a car dropped for `blocked` or `fell_behind` may re-enter carrying
+/// while still within [`CARRY_MAX_GAP_M`]. Copies already beyond `CARRY_MAX_GAP_M`
+/// bypass this so they re-place promptly instead of looping.
+const CARRY_DROP_COOLDOWN: Duration = Duration::from_millis(750);
+/// Hysteresis margin (m) when evicting a farther carried copy for a nearer one.
+const CARRY_EVICT_MARGIN_M: f32 = 20.0;
+/// Grace period after a traffic carry ends before `parked_recover` may fire.
+const PARKED_RECOVER_AFTER_CARRY: Duration = Duration::from_secs(3);
+
+/// Total clearance sample points scanned per frame across ALL traffic/NPC
+/// copies (blocked retries, unstick candidates, destination re-places,
+/// `close_fallback`). At ~2 `closest_*_read` calls per point, worst case is 64
+/// proximity queries per frame across the whole street.
+const MAX_TRAFFIC_PROBES_PER_FRAME: usize = 32;
+/// Reserved 1-point destination checks (`should_dest_replace`, `stranded`,
+/// traffic `frozen_far`) that unstick/corridor sweeps cannot consume.
+const MAX_TRAFFIC_DEST_RESERVED_PROBES: usize = 8;
+/// Portion of the non-dest probe pool held for copies deferred last tick so
+/// high-ID cars cannot be starved indefinitely by earlier blocked copies.
+const MAX_TRAFFIC_DEFERRED_PROBES: usize = 8;
+/// Backoff after `vehicle_tp_safe` refuses a traffic/NPC copy so an attached,
+/// occupied, or unreadable car never re-runs the 12-28 native guard every frame.
+const TP_GUARD_BACKOFF: Duration = Duration::from_millis(500);
+
+/// Lock-order-safe snapshot of remote players updated once per frame in
+/// [`fighting_tick`] (before `tick_npcs` and `objects::tick`) so `steer_vehicle`
+/// never locks `puppets()` and can check remote player occupancy/entering
+/// inside [`vehicle_tp_safe`] without affecting near/far distance gating.
+#[derive(Clone, Copy, Debug)]
+struct RemotePlayerSnap {
+    ped: Option<Guid>,
+    veh: Option<Guid>,
+    pos: Option<Vector3>,
+    seat_parent: u32,
+    seat: i8,
+    flags: u16,
+}
+
+static REMOTE_PLAYERS: Mutex<Vec<RemotePlayerSnap>> = Mutex::new(Vec::new());
+
+fn update_remote_players(view: &View, by_player: Option<&BTreeMap<u32, Puppet>>) {
+    let me = view.id;
+    let mut out = Vec::with_capacity(view.states.len());
+    for (&id, (s, seen)) in &view.states {
+        if me == Some(id) || seen.elapsed() > PLAYER_STALE_RETIRE {
+            continue;
+        }
+        let puppet = by_player.and_then(|m| m.get(&id));
+        let pos = s.pos.iter().all(|v| v.is_finite()).then(|| v3(s.pos));
+        out.push(RemotePlayerSnap {
+            ped: puppet.and_then(|p| p.ped.guid()),
+            veh: puppet.and_then(|p| p.vehicle.guid()),
+            pos,
+            seat_parent: s.seat_parent,
+            seat: s.seat,
+            flags: s.flags,
+        });
+    }
+    *REMOTE_PLAYERS.lock().unwrap_or_else(|e| e.into_inner()) = out;
+}
+
+/// Specific refusal reason from the shared traffic/NPC teleport safety guard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TpRefReason {
+    Occ,
+    Ent,
+    Att,
+    Trl,
+    Unk,
+}
+
+/// Outcome of the shared traffic/NPC teleport safety guard.
+/// `trailer_unk` is `true` when `GET_VEHICLE_TRAILER_VEHICLE` returned `None`
+/// (unverified native: counted via `tp_unk=` and **never** refused on).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TpGuardOutcome {
+    refusal: Option<TpRefReason>,
+    trailer_unk: bool,
+}
+
+impl TpGuardOutcome {
+    fn allowed(self) -> bool {
+        self.refusal.is_none()
+    }
+}
+
+/// Pure safety predicate for all traffic/NPC copy position-write paths.
+/// Refuses any car with a player (local or remote) in any seat, any player
+/// entering, any attachment, or a confirmed trailer (`has_trailer == Some(true)`).
+/// Fails closed on unread `entering`, `attached`, or `seats_clear`.
+/// An unread `has_trailer == None` does **not** refuse: it sets `trailer_unk: true`
+/// (matching `traffic_vehicles.rs` / `objects.rs` "counted, never refused").
+fn teleport_guard_ok(
+    protect: bool,
+    remote_seat_occ: bool,
+    entering: Option<bool>,
+    attached: Option<bool>,
+    has_trailer: Option<bool>,
+    seats_clear: Option<bool>,
+) -> TpGuardOutcome {
+    let trailer_unk = has_trailer.is_none();
+    let refusal = if protect || remote_seat_occ || seats_clear == Some(false) {
+        Some(TpRefReason::Occ)
+    } else if entering == Some(true) {
+        Some(TpRefReason::Ent)
+    } else if attached == Some(true) {
+        Some(TpRefReason::Att)
+    } else if has_trailer == Some(true) {
+        Some(TpRefReason::Trl)
+    } else if entering.is_none() || attached.is_none() || seats_clear.is_none() {
+        Some(TpRefReason::Unk)
+    } else {
+        None
+    };
+    TpGuardOutcome { refusal, trailer_unk }
+}
+
+fn tp_guard_retry_due(refused_at: Option<Instant>, now: Instant) -> bool {
+    refused_at.is_none_or(|t| now.saturating_duration_since(t) >= TP_GUARD_BACKOFF)
+}
+
+/// Evaluates the memoized + backed-off shared teleport guard, calling `probe`
+/// at most once per car-tick and at most once per [`TP_GUARD_BACKOFF`] on refusal.
+fn eval_tp_safe_with(
+    traffic: bool,
+    protect: bool,
+    now: Instant,
+    cache: &mut Option<bool>,
+    refused_at: &mut Option<Instant>,
+    mut probe: impl FnMut() -> TpGuardOutcome,
+    mut on_outcome: impl FnMut(TpGuardOutcome),
+) -> bool {
+    if let Some(ok) = *cache {
+        return ok;
+    }
+    let ok = if !traffic {
+        !protect
+    } else if !tp_guard_retry_due(*refused_at, now) {
+        false
+    } else {
+        let outcome = probe();
+        on_outcome(outcome);
+        if outcome.allowed() {
+            *refused_at = None;
+            true
+        } else {
+            *refused_at = Some(now);
+            false
+        }
+    };
+    *cache = Some(ok);
+    ok
+}
+
+fn ped_entering_vehicle(m: &Mod, ped: Guid, veh: Guid) -> Option<bool> {
+    let getting_in = m
+        .call(larp_mod_api::natives::IS_PED_GETTING_INTO_A_VEHICLE, &larp_mod_api::Args::new().guid(ped))
+        .map(|r| r.bool())?;
+    let try_seat = m
+        .call(larp_mod_api::natives::GET_SEAT_PED_IS_TRYING_TO_ENTER, &larp_mod_api::Args::new().guid(ped))
+        .map(|r| r.int())?;
+    if !getting_in && !(-1..world::MAX_PASSENGERS).contains(&try_seat) {
+        return Some(false);
+    }
+    let into = m
+        .call(larp_mod_api::natives::GET_VEHICLE_PED_IS_ENTERING, &larp_mod_api::Args::new().guid(ped).int(0))
+        .map(|r| r.guid())?;
+    if into == Guid::NONE {
+        return None;
+    }
+    Some(into == veh)
+}
+
+/// Single shared guard checked by every traffic/NPC position-write path
+/// (`should_dest_replace`, `entry_unstick`, `unstick`, normal `Carry::Place`,
+/// `stranded`, `frozen_far`, `parked_recover`, and `close_fallback`).
+fn vehicle_tp_safe(m: &Mod, veh: Guid, car_id: u32, protect: bool, observed_at: Vector3) -> TpGuardOutcome {
+    if protect {
+        return TpGuardOutcome { refusal: Some(TpRefReason::Occ), trailer_unk: false };
+    }
+    let remote_snaps = REMOTE_PLAYERS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let remote_seat_occ = remote_snaps.iter().any(|r| {
+        (car_id != 0
+            && r.seat_parent == car_id
+            && (r.flags & (flags::IN_VEHICLE | flags::DRIVER) != 0 || r.seat != larp_net::NO_SEAT))
+            || r.veh == Some(veh)
+    });
+    if remote_seat_occ {
+        return TpGuardOutcome { refusal: Some(TpRefReason::Occ), trailer_unk: false };
+    }
+    let local_ped = game::player_ped(m);
+    let entering = (|| -> Option<bool> {
+        let me = local_ped?;
+        if ped_entering_vehicle(m, me, veh)? {
+            return Some(true);
+        }
+        for r in &remote_snaps {
+            if let Some(rped) = r.ped
+                && r.pos.is_some_and(|rp| rp.distance(observed_at) <= 10.0)
+                && ped_entering_vehicle(m, rped, veh)?
+            {
+                return Some(true);
+            }
+        }
+        Some(false)
+    })();
+    let attached = crate::traffic_vehicles::is_attached(m, veh);
+    let has_trailer = crate::traffic_vehicles::has_trailer(m, veh);
+    let seats_clear = (|| -> Option<bool> {
+        let raw_pass = m
+            .call(larp_mod_api::natives::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS, &larp_mod_api::Args::new().guid(veh))
+            .map(|r| r.int())?;
+        let max_pass = match raw_pass {
+            -1 => world::MAX_PASSENGERS,
+            n => world::capped_passengers(n)?,
+        };
+        for seat in -1..max_pass {
+            let occ = world::seat_occupant(m, veh, seat)?;
+            if let Some(ped) = occ
+                && (Some(ped) == local_ped || remote_snaps.iter().any(|r| r.ped == Some(ped)))
+            {
+                return Some(false);
+            }
+        }
+        Some(true)
+    })();
+    teleport_guard_ok(protect, remote_seat_occ, entering, attached, has_trailer, seats_clear)
+}
+
+/// Whether `frozen_far` may fire for a copy. Non-traffic copies are unchanged;
+/// traffic/NPC copies must not snap on the same tick as a `blocked`/`fell_behind`
+/// drop, must respect `CARRY_REPLACE_COOLDOWN`, `CARRY_DROP_COOLDOWN` (when
+/// `error <= CARRY_MAX_GAP_M`), `replace_z_ok`, and the per-frame placement cap.
+fn frozen_far_traffic_allowed(
+    traffic: bool,
+    dropped_this_tick: bool,
+    cooled_replace: bool,
+    drop_readmit_ok: bool,
+    z_ok: bool,
+    frame_open: bool,
+) -> bool {
+    if !traffic {
+        return true;
+    }
+    !dropped_this_tick && cooled_replace && drop_readmit_ok && z_ok && frame_open
+}
+
+/// Whether to clear `entry_blocked_since` / `entry_unstick_cursor` on an
+/// uncarried `Carry::Leave` tick (avoids stale 30 s `blk_ms` on a later stall).
+/// Never clears when the entry is throttled or refused by the teleport guard.
+fn should_clear_entry_block(
+    traffic: bool,
+    is_uncarried: bool,
+    entry_throttled: bool,
+    block_ok: bool,
+    since_entry_block: Option<Duration>,
+) -> bool {
+    if !traffic || !is_uncarried || entry_throttled {
+        return false;
+    }
+    block_ok || since_entry_block.is_some_and(|d| d > TRAFFIC_PLACE_EVERY.saturating_mul(2))
+}
+
+/// Advances an unstick probe cursor only by the number of candidates actually
+/// checked (so a probe-cap stop never skips unchecked waypoints).
+fn advance_unstick_cursor(cursor: usize, len: usize, checked: usize) -> usize {
+    if len == 0 {
+        0
+    } else {
+        (cursor % len + checked) % len
+    }
+}
+
+/// Whether a failed far destination-only check on an uncarried entry
+/// (`carried.is_none()`) must stay out of carry instead of falling through to a
+/// doomed 3 m step + `fell_behind secs=0.3` loop.
+fn uncarried_far_replace_blocks(carried_is_some: bool, dest_check_ok: bool) -> bool {
+    !carried_is_some && !dest_check_ok
+}
+
+#[derive(Clone, Copy)]
+struct ProbeTurn {
+    tick: u64,
+    dest_only: bool,
+    deferred_prev: bool,
+}
+
+fn place_clear_budgeted(
+    m: &Mod,
+    veh: Guid,
+    driver: Option<Guid>,
+    target: Vector3,
+    radius: f32,
+    turn: ProbeTurn,
+) -> Option<Result<(), BlockReason>> {
+    if !carry_probes_take_for(turn.tick, 1, turn.dest_only, turn.deferred_prev) {
+        note_carry_stat(|st| st.note_probe_cap());
+        return None;
+    }
+    Some(place_clear_radius_why(m, veh, driver, target, radius))
+}
+
+/// Atomically reserves all `points.len()` probes before running any native so a
+/// corridor check never burns partial budget and discards the work.
+fn path_clear_for_car_budgeted(
+    m: &Mod,
+    veh: Guid,
+    driver: Option<Guid>,
+    from: Vector3,
+    to: Vector3,
+    tick: u64,
+    deferred_prev: bool,
+) -> Option<Result<(), BlockReason>> {
+    let Some(points) = clear_sample_points([from.x, from.y, from.z], [to.x, to.y, to.z], PLACE_CLEAR) else {
+        return Some(Err(BlockReason::Dist));
+    };
+    if !carry_probes_take_for(tick, points.len(), false, deferred_prev) {
+        note_carry_stat(|st| st.note_probe_cap());
+        return None;
+    }
+    for p in points {
+        match place_clear_radius_why(m, veh, driver, Vector3::new(p[0], p[1], p[2]), PLACE_CLEAR) {
+            Ok(()) => {}
+            Err(r) => return Some(Err(r)),
+        }
+    }
+    Some(Ok(()))
+}
+
+/// Single definition of `blk_ms=` across all carry logs: completed past block
+/// episodes plus any currently active `blocked_since` episode.
+fn current_blocked_ms(completed_ms: u64, blocked_since: Option<Instant>, now: Instant) -> u64 {
+    completed_ms.saturating_add(blocked_since.map_or(0, |t| now.saturating_duration_since(t).as_millis() as u64))
+}
+
+/// Rejects airborne/ramp waypoints when no ground-Z probe is available.
+fn waypoint_z_ok(at_z: f32, wp_z: f32) -> bool {
+    at_z.is_finite() && wp_z.is_finite() && (wp_z - at_z).abs() <= CARRY_UNSTICK_MAX_DZ_M
+}
+
+/// Height guard for far destination-only re-places: allows gentle road grades
+/// over long distances (`0.15 * dist`, clamped to `[3.0, 15.0]` m) while still
+/// rejecting airborne or wildly mismatched targets.
+fn replace_z_ok(at_z: f32, target_z: f32, dist_m: f32) -> bool {
+    if !at_z.is_finite() || !target_z.is_finite() || !dist_m.is_finite() || dist_m < 0.0 {
+        return false;
+    }
+    let allow = (dist_m * 0.15).clamp(CARRY_UNSTICK_MAX_DZ_M, 15.0);
+    (target_z - at_z).abs() <= allow
+}
+
+/// Whether a hop from `at` to `dest` requires the full gapless corridor sweep
+/// (`true` for short hops `<= 15 m` or whenever inside `< CARRY_FROM` where
+/// jumping through an obstacle would be visible).
+fn hop_needs_corridor(hop_m: f32, dest_from_us: Option<f32>) -> bool {
+    if !hop_m.is_finite() || dest_from_us.is_none_or(|d| !d.is_finite() || d < CARRY_FROM) {
+        return true;
+    }
+    hop_m <= CARRY_PATH_CHECK_MAX_M
+}
+
+/// Whether a far-behind traffic/NPC copy should take a destination-only `4.0 m`
+/// re-place at `target` (applies on entry `carried.is_none()` as well as while
+/// carried, eliminating the one-step-then-`fell_behind` loop).
+fn should_dest_replace(traffic: bool, error: f32, off: Option<f32>, cooled: bool) -> bool {
+    traffic
+        && error.is_finite()
+        && error > CARRY_MAX_GAP_M
+        && off.is_some_and(|d| d.is_finite() && d >= CARRY_FROM)
+        && cooled
+}
+
+/// Whether an uncarried traffic/NPC copy (e.g., evicted or `cap_full`) should
+/// be re-placed directly at `target` instead of sitting stranded far behind.
+fn stranded_replace_due(traffic: bool, error: f32, off: Option<f32>, owner_mps: f32, cooled: bool) -> bool {
+    owner_mps.is_finite()
+        && owner_mps.abs() > 1.0
+        && should_dest_replace(traffic, error, off, cooled)
+}
+
+/// Selects up to `max_probes` candidates starting at `cursor % len`, returning
+/// them and the advanced cursor for the next blocked tick.
+fn unstick_probe_slice(cands: &[[f32; 3]], cursor: usize, max_probes: usize) -> (Vec<[f32; 3]>, usize) {
+    if cands.is_empty() || max_probes == 0 {
+        return (Vec::new(), 0);
+    }
+    let take = cands.len().min(max_probes);
+    let start = cursor % cands.len();
+    let out = (0..take).map(|k| cands[(start + k) % cands.len()]).collect();
+    (out, (start + take) % cands.len())
+}
+
+/// Whether a traffic/NPC copy may re-enter carrying after a `blocked`/`fell_behind` drop.
+/// Only applies while `error <= CARRY_MAX_GAP_M`; copies already beyond the gap
+/// are re-placed promptly rather than held out by the cooldown.
+fn carry_readmit_allowed(traffic: bool, since_drop: Option<Duration>, error: f32) -> bool {
+    if !traffic || (error.is_finite() && error > CARRY_MAX_GAP_M) {
+        return true;
+    }
+    since_drop.is_none_or(|d| d >= CARRY_DROP_COOLDOWN)
+}
+
+/// Whether a blocked `carried.is_none()` entry has waited long enough to try an
+/// `OwnerPath` unstick hop instead of silently failing on the stalled origin.
+fn entry_unstick_due(blocked_for: Duration) -> bool {
+    blocked_for >= CARRY_ENTRY_UNSTICK
+}
+
+/// Throttles blocked re-entry placement checks (`carried.is_none()`) to the
+/// normal traffic placement interval instead of spinning every frame.
+fn carry_entry_check_due(traffic: bool, is_new: bool, since_blocked_entry: Option<Duration>) -> bool {
+    !traffic || !is_new || since_blocked_entry.is_none_or(|d| d >= TRAFFIC_PLACE_EVERY)
+}
+
+/// Eviction only commits once the newcomer has passed placement checks and
+/// claimed a frame placement slot.
+fn should_commit_eviction(pending: Option<usize>, frame_taken: bool) -> Option<usize> {
+    if frame_taken { pending } else { None }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BlockedAction {
+    Wait,
+    TryUnstick { may_replace_target: bool },
+    Drop,
+}
+
+fn carry_blocked_action(blocked_for: Duration, gap: f32, off: Option<f32>) -> BlockedAction {
+    let fell = gap.is_finite() && gap > CARRY_MAX_GAP_M;
+    let may_replace_target = fell && off.is_some_and(|d| d.is_finite() && d >= CARRY_FROM);
+    if blocked_for >= CARRY_BLOCKED_DROP {
+        BlockedAction::Drop
+    } else if blocked_for >= CARRY_BLOCKED_UNSTICK || fell {
+        BlockedAction::TryUnstick { may_replace_target }
+    } else {
+        BlockedAction::Wait
+    }
+}
+
+/// Picks a traffic carry slot to evict when all [`TRAFFIC_CARRIED`] slots are
+/// full: first a car blocked for at least [`CARRY_BLOCKED_UNSTICK`] (longest
+/// blocked first), otherwise the farthest car if it is more than
+/// [`CARRY_EVICT_MARGIN_M`] farther from us than the newcomer.
+fn pick_eviction_victim(entries: &[Carrying], new_away_m: f32, now: Instant) -> Option<usize> {
+    if !new_away_m.is_finite() {
+        return None;
+    }
+    let blocked_victim = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| {
+            let c = e.carried.filter(|c| c.traffic)?;
+            let since = c.blocked_since?;
+            let dur = now.saturating_duration_since(since);
+            (dur >= CARRY_BLOCKED_UNSTICK).then_some((i, dur))
+        })
+        .max_by_key(|(_, dur)| *dur)
+        .map(|(i, _)| i);
+    if blocked_victim.is_some() {
+        return blocked_victim;
+    }
+    entries
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| {
+            let c = e.carried.filter(|c| c.traffic)?;
+            (c.away_m.is_finite() && c.away_m > new_away_m + CARRY_EVICT_MARGIN_M).then_some((i, c.away_m))
+        })
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(i, _)| i)
+}
+
+/// Zero-allocation gap percentiles `(p50, p90, max)` across carried traffic copies.
+fn carry_gap_percentiles(entries: &[Carrying]) -> (f32, f32, f32) {
+    let mut buf = [0.0f32; TRAFFIC_CARRIED];
+    let mut n = 0usize;
+    for e in entries {
+        if let Some(c) = e.carried.filter(|c| c.traffic)
+            && c.last_gap_m.is_finite()
+            && c.last_gap_m >= 0.0
+            && n < buf.len()
+        {
+            buf[n] = c.last_gap_m;
+            n += 1;
+        }
+    }
+    if n == 0 {
+        return (0.0, 0.0, 0.0);
+    }
+    buf[..n].sort_by(f32::total_cmp);
+    let p50 = buf[n / 2];
+    let p90 = buf[(n * 9) / 10];
+    let max = buf[n - 1];
+    (p50, p90, max)
+}
+
+/// Guard for `parked_recover`: non-traffic keeps existing behavior; traffic/NPC
+/// copies must be out of near range (`>= CARRY_FROM`) at both copy and target
+/// and past [`PARKED_RECOVER_AFTER_CARRY`] since the last carry ended.
+fn parked_recover_allowed(
+    traffic: bool,
+    copy_from_us: Option<f32>,
+    target_from_us: Option<f32>,
+    since_carry_end: Option<Duration>,
+) -> bool {
+    if !traffic {
+        return true;
+    }
+    let far = copy_from_us.is_some_and(|d| d.is_finite() && d >= CARRY_FROM)
+        && target_from_us.is_some_and(|d| d.is_finite() && d >= CARRY_FROM);
+    let cooled = since_carry_end.is_none_or(|d| d >= PARKED_RECOVER_AFTER_CARRY);
+    far && cooled
+}
+
+const CARRY_STATS_EVERY: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CarryCounters {
+    cap_full: u64,
+    stale_drop: u64,
+    blocked: u64,
+    blk_car: u64,
+    blk_ped: u64,
+    blk_unk: u64,
+    blk_dist: u64,
+    blk_close: u64,
+    fell_behind: u64,
+    replaces: u64,
+    evicted: u64,
+    blk_max_ms: u64,
+    ent_blk: u64,
+    pr_held: u64,
+    pr_max_m: u64,
+    tp_ref: u64,
+    tp_occ: u64,
+    tp_ent: u64,
+    tp_att: u64,
+    tp_trl: u64,
+    tp_read_unk: u64,
+    tp_unk: u64,
+    probe_cap: u64,
+    close_push: u64,
+    close_smooth: u64,
+}
+
+impl CarryCounters {
+    const fn zero() -> Self {
+        Self {
+            cap_full: 0,
+            stale_drop: 0,
+            blocked: 0,
+            blk_car: 0,
+            blk_ped: 0,
+            blk_unk: 0,
+            blk_dist: 0,
+            blk_close: 0,
+            fell_behind: 0,
+            replaces: 0,
+            evicted: 0,
+            blk_max_ms: 0,
+            ent_blk: 0,
+            pr_held: 0,
+            pr_max_m: 0,
+            tp_ref: 0,
+            tp_occ: 0,
+            tp_ent: 0,
+            tp_att: 0,
+            tp_trl: 0,
+            tp_read_unk: 0,
+            tp_unk: 0,
+            probe_cap: 0,
+            close_push: 0,
+            close_smooth: 0,
+        }
+    }
+
+    fn note_block(&mut self, reason: BlockReason, close: bool) {
+        self.blocked = self.blocked.saturating_add(1);
+        if close {
+            self.blk_close = self.blk_close.saturating_add(1);
+        }
+        match reason {
+            BlockReason::Car => self.blk_car = self.blk_car.saturating_add(1),
+            BlockReason::Ped => self.blk_ped = self.blk_ped.saturating_add(1),
+            BlockReason::Unread => self.blk_unk = self.blk_unk.saturating_add(1),
+            BlockReason::Dist => self.blk_dist = self.blk_dist.saturating_add(1),
+        }
+    }
+
+    fn note_blocked_ms(&mut self, ms: u64) {
+        if ms > self.blk_max_ms {
+            self.blk_max_ms = ms;
+        }
+    }
+
+    fn note_entry_block(&mut self) {
+        self.ent_blk = self.ent_blk.saturating_add(1);
+    }
+
+    fn note_tp_ref(&mut self, reason: TpRefReason) {
+        self.tp_ref = self.tp_ref.saturating_add(1);
+        match reason {
+            TpRefReason::Occ => self.tp_occ = self.tp_occ.saturating_add(1),
+            TpRefReason::Ent => self.tp_ent = self.tp_ent.saturating_add(1),
+            TpRefReason::Att => self.tp_att = self.tp_att.saturating_add(1),
+            TpRefReason::Trl => self.tp_trl = self.tp_trl.saturating_add(1),
+            TpRefReason::Unk => self.tp_read_unk = self.tp_read_unk.saturating_add(1),
+        }
+    }
+
+    fn note_tp_trailer_unk(&mut self) {
+        self.tp_unk = self.tp_unk.saturating_add(1);
+    }
+
+    fn note_probe_cap(&mut self) {
+        self.probe_cap = self.probe_cap.saturating_add(1);
+    }
+
+    fn note_parked_held(&mut self, err_m: f32) {
+        self.pr_held = self.pr_held.saturating_add(1);
+        if err_m.is_finite() && err_m > 0.0 {
+            let m = err_m.round() as u64;
+            if m > self.pr_max_m {
+                self.pr_max_m = m;
+            }
+        }
+    }
+
+    fn summary(self, carried_traffic: usize, gaps: (f32, f32, f32)) -> String {
+        let (g50, g90, gmax) = gaps;
+        format!(
+            "ev=carry_stats cap_full={} stale_drop={} blocked={} bc={} bp={} bu={} bd={} bcl={} eb={} fb={} rep={} evi={} bms={} carried={} gp50={:.1} gp90={:.1} gmax={:.1} prh={} prm={} tp_ref={} tpo={} tpe={} tpa={} tpt={} tpu={} tp_unk={} pc={} close_push={} close_smooth={}",
+            self.cap_full, self.stale_drop, self.blocked,
+            self.blk_car, self.blk_ped, self.blk_unk, self.blk_dist, self.blk_close,
+            self.ent_blk, self.fell_behind, self.replaces, self.evicted, self.blk_max_ms,
+            carried_traffic, g50, g90, gmax, self.pr_held, self.pr_max_m,
+            self.tp_ref, self.tp_occ, self.tp_ent, self.tp_att, self.tp_trl, self.tp_read_unk,
+            self.tp_unk, self.probe_cap, self.close_push, self.close_smooth
+        )
+    }
+}
+
+const MAX_TRAFFIC_PLACES_PER_FRAME: usize = 4;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CarryFrameCap {
+    tick: Option<u64>,
+    used: usize,
+    probes_used: usize,
+}
+
+impl CarryFrameCap {
+    fn open(&self, tick: u64) -> bool {
+        self.tick != Some(tick) || self.used < MAX_TRAFFIC_PLACES_PER_FRAME
+    }
+
+    fn take(&mut self, tick: u64) -> bool {
+        if self.tick != Some(tick) {
+            self.tick = Some(tick);
+            self.used = 0;
+            self.probes_used = 0;
+        }
+        if self.used >= MAX_TRAFFIC_PLACES_PER_FRAME {
+            return false;
+        }
+        self.used += 1;
+        true
+    }
+
+    /// Reserves `n` clearance sample points atomically:
+    /// - `dest_only` (1-point far re-place checks) may use all [`MAX_TRAFFIC_PROBES_PER_FRAME`].
+    /// - Normal/unstick/corridor checks leave [`MAX_TRAFFIC_DEST_RESERVED_PROBES`] for
+    ///   far destination checks, and hold [`MAX_TRAFFIC_DEFERRED_PROBES`] of their pool
+    ///   for copies deferred on a prior tick.
+    fn take_probes_for(&mut self, tick: u64, n: usize, dest_only: bool, deferred_prev: bool) -> bool {
+        if self.tick != Some(tick) {
+            self.tick = Some(tick);
+            self.used = 0;
+            self.probes_used = 0;
+        }
+        let limit = if dest_only {
+            MAX_TRAFFIC_PROBES_PER_FRAME
+        } else if deferred_prev {
+            MAX_TRAFFIC_PROBES_PER_FRAME - MAX_TRAFFIC_DEST_RESERVED_PROBES
+        } else {
+            MAX_TRAFFIC_PROBES_PER_FRAME - MAX_TRAFFIC_DEST_RESERVED_PROBES - MAX_TRAFFIC_DEFERRED_PROBES
+        };
+        if self.probes_used.saturating_add(n) > limit {
+            return false;
+        }
+        self.probes_used += n;
+        true
+    }
+}
+
+#[derive(Default)]
+struct CarryStats {
+    counters: CarryCounters,
+    last_logged: CarryCounters,
+    last_log: Option<Instant>,
+    frame_cap: CarryFrameCap,
+}
+
+static CARRY_STATS: Mutex<CarryStats> = Mutex::new(CarryStats {
+    counters: CarryCounters::zero(),
+    last_logged: CarryCounters::zero(),
+    last_log: None,
+    frame_cap: CarryFrameCap { tick: None, used: 0, probes_used: 0 },
+});
+
+fn carry_frame_open(tick: u64) -> bool {
+    CARRY_STATS.lock().unwrap_or_else(|e| e.into_inner()).frame_cap.open(tick)
+}
+
+fn carry_frame_take(tick: u64) -> bool {
+    CARRY_STATS.lock().unwrap_or_else(|e| e.into_inner()).frame_cap.take(tick)
+}
+
+fn carry_probes_take_for(tick: u64, n: usize, dest_only: bool, deferred_prev: bool) -> bool {
+    CARRY_STATS.lock().unwrap_or_else(|e| e.into_inner()).frame_cap.take_probes_for(tick, n, dest_only, deferred_prev)
+}
+
+fn note_carry_stat(update: impl FnOnce(&mut CarryCounters)) {
+    let mut s = CARRY_STATS.lock().unwrap_or_else(|e| e.into_inner());
+    update(&mut s.counters);
+}
+
+fn maybe_log_carry_stats(now: Instant, carried_traffic: usize, gaps: (f32, f32, f32)) {
+    let line = {
+        let mut s = CARRY_STATS.lock().unwrap_or_else(|e| e.into_inner());
+        if s.counters == s.last_logged
+            || s.last_log.is_some_and(|at| now.saturating_duration_since(at) < CARRY_STATS_EVERY)
+        {
+            None
+        } else {
+            s.last_log = Some(now);
+            s.last_logged = s.counters;
+            Some(s.counters.summary(carried_traffic, gaps))
+        }
+    };
+    if let Some(line) = line {
+        crate::stats::event(line);
+    }
+}
+
+#[test]
+fn carry_hysteresis_reason_smooth_step_and_counters() {
+    let t = Instant::now();
+    let ms = |n| t + Duration::from_millis(n);
+    // Carry stale hysteresis keeps traffic copies across brief stale ticks.
+    let mut stale = None;
+    assert!(carry_stale_keeps(&mut stale, true, true, t));
+    assert!(carry_stale_keeps(&mut stale, true, false, t));
+    assert!(carry_stale_keeps(&mut stale, true, false, ms(599)));
+    assert!(!carry_stale_keeps(&mut stale, true, false, ms(600)));
+    assert!(carry_stale_keeps(&mut stale, true, true, ms(610)));
+    assert!(stale.is_none());
+    // Player-driven copies drop immediately on a stale tick.
+    assert!(!carry_stale_keeps(&mut stale, false, false, t));
+    // Blocked carry placement only stays carried for traffic/NPC copies.
+    assert!(blocked_carry_keeps(true, true));
+    assert!(!blocked_carry_keeps(false, true));
+    assert!(!blocked_carry_keeps(true, false));
+    // Carry-end reasons cover every exit path, checking stale_owner before stopped.
+    assert_eq!(carry_end_reason(None, 10.0, true, true, Some(0.0)), "no_dist");
+    assert_eq!(carry_end_reason(Some(20.0), 10.0, true, true, Some(0.0)), "near");
+    assert_eq!(carry_end_reason(Some(80.0), 0.0, false, true, Some(0.0)), "stale_owner");
+    assert_eq!(carry_end_reason(Some(80.0), 0.5, true, true, Some(0.0)), "stopped");
+    assert_eq!(carry_end_reason(Some(80.0), 10.0, false, true, Some(0.0)), "stale_owner");
+    assert_eq!(carry_end_reason(Some(80.0), 10.0, true, false, Some(0.0)), "disallowed");
+    assert_eq!(carry_end_reason(Some(80.0), 10.0, true, true, Some(6.0)), "woke");
+    assert_eq!(carry_end_reason(Some(80.0), 10.0, true, true, Some(0.0)), "other");
+    // Per-frame placement cap limits bursts to 4 and resets on the next tick.
+    let mut cap = CarryFrameCap::default();
+    for _ in 0..MAX_TRAFFIC_PLACES_PER_FRAME {
+        assert!(cap.open(10) && cap.take(10));
+    }
+    assert!(!cap.open(10) && !cap.take(10));
+    assert!(cap.open(11) && cap.take(11));
+    // Smooth step bounds catch-up so a 15 m gap closes in multiple steps.
+    let stepped = smooth_traffic_step([0.0, 0.0, 0.0], [15.0, 0.0, 0.0], 12.0, 0.25);
+    assert!((stepped[0] - 6.0).abs() < 1e-4 && stepped[1] == 0.0 && stepped[2] == 0.0);
+    // Normal step never overshoots target.
+    assert_eq!(smooth_traffic_step([0.0, 0.0, 0.0], [2.0, 0.0, 0.0], 12.0, 0.25), [2.0, 0.0, 0.0]);
+    // Highway speed keeps up without getting capped below owner_speed * dt.
+    let hwy = smooth_traffic_step([0.0, 0.0, 0.0], [20.0, 0.0, 0.0], 25.0, 0.25);
+    assert!((hwy[0] - 9.25).abs() < 1e-4);
+    // Invalid input leaves position unchanged.
+    assert_eq!(smooth_traffic_step([1.0, 2.0, 3.0], [9.0, 0.0, 0.0], 10.0, f32::NAN), [1.0, 2.0, 3.0]);
+    // Counter summary matches allowed log character set and stays well under 400 chars.
+    let mut c = CarryCounters {
+        cap_full: 3, stale_drop: 2, blocked: 5, blk_car: 3, blk_ped: 1, blk_unk: 1,
+        blk_dist: 0, blk_close: 2, ent_blk: 4, fell_behind: 4, replaces: 1, evicted: 2,
+        blk_max_ms: 1500, pr_held: 6, pr_max_m: 85, tp_ref: 7, tp_occ: 2, tp_ent: 1,
+        tp_att: 2, tp_trl: 1, tp_read_unk: 1, tp_unk: 3, probe_cap: 9, close_push: 1, close_smooth: 4,
+    };
+    let line = c.summary(12, (2.5, 11.3, 24.8));
+    assert_eq!(
+        line,
+        "ev=carry_stats cap_full=3 stale_drop=2 blocked=5 bc=3 bp=1 bu=1 bd=0 bcl=2 eb=4 fb=4 rep=1 evi=2 bms=1500 carried=12 gp50=2.5 gp90=11.3 gmax=24.8 prh=6 prm=85 tp_ref=7 tpo=2 tpe=1 tpa=2 tpt=1 tpu=1 tp_unk=3 pc=9 close_push=1 close_smooth=4"
+    );
+    assert!(crate::stats::is_safe_event_line(&line));
+    c.note_block(BlockReason::Car, false);
+    c.note_block(BlockReason::Ped, true);
+    c.note_block(BlockReason::Unread, false);
+    c.note_block(BlockReason::Dist, true);
+    c.note_blocked_ms(2200);
+    c.note_entry_block();
+    c.note_parked_held(120.4);
+    c.note_tp_ref(TpRefReason::Trl);
+    c.note_tp_trailer_unk();
+    c.note_probe_cap();
+    assert_eq!((c.blocked, c.blk_car, c.blk_ped, c.blk_unk, c.blk_dist, c.blk_close, c.ent_blk, c.blk_max_ms, c.pr_held, c.pr_max_m), (9, 4, 2, 2, 1, 4, 5, 2200, 7, 120));
+    assert_eq!((c.tp_ref, c.tp_trl, c.tp_unk, c.probe_cap), (8, 2, 4, 10));
+    // Realistic 7-digit counters (nearly 10M per field) stay untruncated under 400 bytes.
+    let huge = CarryCounters {
+        cap_full: 9_999_999, stale_drop: 9_999_999, blocked: 9_999_999,
+        blk_car: 9_999_999, blk_ped: 9_999_999, blk_unk: 9_999_999,
+        blk_dist: 9_999_999, blk_close: 9_999_999, ent_blk: 9_999_999,
+        fell_behind: 9_999_999, replaces: 9_999_999, evicted: 9_999_999,
+        blk_max_ms: 9_999_999, pr_held: 9_999_999, pr_max_m: 9_999_999,
+        tp_ref: 9_999_999, tp_occ: 9_999_999, tp_ent: 9_999_999,
+        tp_att: 9_999_999, tp_trl: 9_999_999, tp_read_unk: 9_999_999,
+        tp_unk: 9_999_999, probe_cap: 9_999_999, close_push: 9_999_999, close_smooth: 9_999_999,
+    };
+    let huge_line = huge.summary(TRAFFIC_CARRIED, (999.9, 999.9, 999.9));
+    assert!(huge_line.len() < 400 && crate::stats::is_safe_event_line(&huge_line), "len={} {huge_line}", huge_line.len());
+    // True u64::MAX counters exceed 400 bytes raw and rely on stats::cap_event_line.
+    let umax = CarryCounters {
+        cap_full: u64::MAX, stale_drop: u64::MAX, blocked: u64::MAX,
+        blk_car: u64::MAX, blk_ped: u64::MAX, blk_unk: u64::MAX,
+        blk_dist: u64::MAX, blk_close: u64::MAX, ent_blk: u64::MAX,
+        fell_behind: u64::MAX, replaces: u64::MAX, evicted: u64::MAX,
+        blk_max_ms: u64::MAX, pr_held: u64::MAX, pr_max_m: u64::MAX,
+        tp_ref: u64::MAX, tp_occ: u64::MAX, tp_ent: u64::MAX,
+        tp_att: u64::MAX, tp_trl: u64::MAX, tp_read_unk: u64::MAX,
+        tp_unk: u64::MAX, probe_cap: u64::MAX, close_push: u64::MAX, close_smooth: u64::MAX,
+    };
+    let raw_max = umax.summary(TRAFFIC_CARRIED, (999.9, 999.9, 999.9));
+    let capped_max = crate::stats::cap_event_line(raw_max, crate::stats::EVENT_LINE_MAX);
+    assert!(capped_max.len() <= crate::stats::EVENT_LINE_MAX && capped_max.len() < 400 && crate::stats::is_safe_event_line(&capped_max));
+}
+
+#[test]
+fn carry_unstick_path_follow_eviction_and_parked_recover_guards() {
+    let t = Instant::now();
+    let ms = |n| t + Duration::from_millis(n);
+    // OwnerPath follows an L-shaped corner instead of cutting the chord.
+    let mut path = OwnerPath::default();
+    for x in [0.0, 3.0, 6.0, 9.0] {
+        path.record([x, 0.0, 0.0]);
+    }
+    path.record([9.0, 3.0, 0.0]);
+    path.record([9.0, 6.0, 0.0]);
+    let s1 = path.step_toward([0.0, 0.0, 0.0], [9.0, 9.0, 0.0], 12.0, 0.25);
+    assert!((s1[0] - 6.0).abs() < 1e-3 && s1[1].abs() < 1e-3, "should follow road x axis: {s1:?}");
+    let s2 = path.step_toward([6.0, 0.0, 0.0], [9.0, 9.0, 0.0], 12.0, 0.25);
+    assert!((s2[0] - 9.0).abs() < 1e-3 && (s2[1] - 3.0).abs() < 1e-3, "should turn corner: {s2:?}");
+    // Unstick candidates exclude `target`, cap at max_jump (25.0 inclusive, >1.0),
+    // and are ordered closest-to-`target` first.
+    let target = [9.0, 9.0, 0.0];
+    let cands = path.unstick_candidates([0.0, 0.0, 0.0], target, 10.0);
+    assert!(!cands.contains(&target));
+    assert_eq!(cands[0], [9.0, 3.0, 0.0]);
+    assert!(cands.iter().all(|p| { let d = dist3([0.0, 0.0, 0.0], *p); d > 1.0 && d <= 10.0 }));
+    let mut edge_path = OwnerPath::default();
+    edge_path.record([0.0, 0.0, 0.0]);
+    edge_path.record([1.0, 0.0, 0.0]); // spaced < 2.0 m: ignored
+    assert_eq!(edge_path.points.len(), 1);
+    edge_path.record([2.0, 0.0, 0.0]); // exact 2.0 m spacing: kept
+    assert_eq!(edge_path.points.len(), 2);
+    // 25.0 m exact boundary included, >25.0 m excluded, <=1.0 m excluded.
+    let mut jmp = OwnerPath::default();
+    jmp.record([0.0, 0.0, 0.0]);
+    jmp.record([25.0, 0.0, 0.0]);
+    jmp.record([27.0, 0.0, 0.0]);
+    let jc = jmp.unstick_candidates([0.0, 0.0, 0.0], [50.0, 0.0, 0.0], CARRY_UNSTICK_MAX_JUMP_M);
+    assert_eq!(jc, vec![[25.0, 0.0, 0.0]]);
+    assert!(jmp.unstick_candidates([24.0, 0.0, 0.0], [50.0, 0.0, 0.0], CARRY_UNSTICK_MAX_JUMP_M).iter().all(|p| dist3([24.0, 0.0, 0.0], *p) > 1.0));
+    // Fewer than 2 points falls back to chord cleanly.
+    let mut tiny = OwnerPath::default();
+    let ch0 = tiny.step_toward([0.0, 0.0, 0.0], [10.0, 0.0, 0.0], 12.0, 0.25);
+    assert!((ch0[0] - 6.0).abs() < 1e-3);
+    tiny.record([0.0, 0.0, 0.0]);
+    let ch1 = tiny.step_toward([0.0, 0.0, 0.0], [10.0, 0.0, 0.0], 12.0, 0.25);
+    assert!((ch1[0] - 6.0).abs() < 1e-3);
+    // Ring wraps at OWNER_PATH_MAX (16) and resets on large owner jump (>50 m).
+    let mut ring = OwnerPath::default();
+    for i in 0..20 {
+        ring.record([i as f32 * 3.0, 0.0, 0.0]);
+    }
+    assert_eq!(ring.points.len(), OWNER_PATH_MAX);
+    assert_eq!(ring.points.front().copied(), Some([12.0, 0.0, 0.0]));
+    ring.record([200.0, 0.0, 0.0]);
+    assert_eq!(ring.points.len(), 1);
+    assert_eq!(ring.points.front().copied(), Some([200.0, 0.0, 0.0]));
+    // Looping path prefers newer pass near `at` and closest-to-`target` candidates.
+    let mut lp = OwnerPath::default();
+    lp.record([0.0, 0.0, 0.0]);
+    lp.record([10.0, 0.0, 0.0]);
+    lp.record([10.0, 10.0, 0.0]);
+    lp.record([0.0, 10.0, 0.0]);
+    lp.record([0.0, 0.5, 0.0]);
+    lp.record([5.0, 0.5, 0.0]);
+    assert_eq!(lp.nearest_index([0.0, 0.0, 0.0]), Some(4));
+    let lstep = lp.step_toward([0.0, 0.0, 0.0], [8.0, 0.5, 0.0], 12.0, 0.25);
+    assert!((lstep[0] - 5.975).abs() < 0.05 && (lstep[1] - 0.5).abs() < 0.05, "loop step: {lstep:?}");
+    // Waypoint Z check bounds hops without a ground-Z probe.
+    assert!(waypoint_z_ok(10.0, 13.0));
+    assert!(!waypoint_z_ok(10.0, 13.1));
+    assert!(!waypoint_z_ok(10.0, f32::NAN));
+    // Unstick probe slice bounds scans per tick and advances cursor.
+    let all_c = [[1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [3.0, 0.0, 0.0], [4.0, 0.0, 0.0]];
+    let (p1, c1) = unstick_probe_slice(&all_c, 0, CARRY_UNSTICK_MAX_PROBES);
+    assert_eq!(p1.len(), 3);
+    assert_eq!(p1[0], [1.0, 0.0, 0.0]);
+    assert_eq!(c1, 3);
+    let (p2, c2) = unstick_probe_slice(&all_c, c1, CARRY_UNSTICK_MAX_PROBES);
+    assert_eq!(p2[0], [4.0, 0.0, 0.0]);
+    assert_eq!(c2, 2);
+    // Exact boundaries for blocked_for (999/1000, 1999/2000), gap (30.0/30.1), off (59.9/60.0).
+    assert_eq!(carry_blocked_action(Duration::from_millis(999), 30.0, Some(60.0)), BlockedAction::Wait);
+    assert_eq!(carry_blocked_action(Duration::from_millis(1000), 30.0, Some(60.0)), BlockedAction::TryUnstick { may_replace_target: false });
+    assert_eq!(carry_blocked_action(Duration::from_millis(1999), 30.0, Some(60.0)), BlockedAction::TryUnstick { may_replace_target: false });
+    assert_eq!(carry_blocked_action(Duration::from_millis(2000), 30.0, Some(60.0)), BlockedAction::Drop);
+    assert_eq!(carry_blocked_action(Duration::from_millis(0), 30.1, Some(59.9)), BlockedAction::TryUnstick { may_replace_target: false });
+    assert_eq!(carry_blocked_action(Duration::from_millis(0), 30.1, Some(60.0)), BlockedAction::TryUnstick { may_replace_target: true });
+    // Wiring helpers: blk_ms (no first-tick inflation), re-admit cooldown, entry throttle, eviction gate.
+    assert_eq!(current_blocked_ms(400, None, ms(500)), 400);
+    assert_eq!(current_blocked_ms(400, Some(t), ms(1250)), 1650);
+    // CARRY_DROP_COOLDOWN is 750 ms and only applies when error <= CARRY_MAX_GAP_M (30.0 m).
+    assert!(carry_readmit_allowed(false, Some(Duration::ZERO), 10.0));
+    assert!(!carry_readmit_allowed(true, Some(Duration::from_millis(749)), 30.0));
+    assert!(carry_readmit_allowed(true, Some(Duration::from_millis(750)), 30.0));
+    assert!(carry_readmit_allowed(true, Some(Duration::ZERO), 30.1));
+    assert!(carry_entry_check_due(false, true, Some(Duration::ZERO)));
+    assert!(carry_entry_check_due(true, false, Some(Duration::ZERO)));
+    assert!(!carry_entry_check_due(true, true, Some(Duration::from_millis(249))));
+    assert!(carry_entry_check_due(true, true, Some(Duration::from_millis(250))));
+    assert_eq!(should_commit_eviction(Some(2), false), None);
+    assert_eq!(should_commit_eviction(Some(2), true), Some(2));
+    assert_eq!(should_commit_eviction(None, true), None);
+    // Round 3 boundary tests: corridor threshold, dest-replace (entry + carried),
+    // stranded fallback, entry unstick, and road-grade Z guard.
+    assert!(hop_needs_corridor(15.0, Some(80.0)));
+    assert!(!hop_needs_corridor(15.1, Some(60.0)));
+    assert!(hop_needs_corridor(15.1, Some(59.9)));
+    assert!(hop_needs_corridor(20.0, None));
+    assert!(!should_dest_replace(false, 80.0, Some(100.0), true));
+    assert!(!should_dest_replace(true, 30.0, Some(60.0), true));
+    assert!(!should_dest_replace(true, 30.1, Some(59.9), true));
+    assert!(!should_dest_replace(true, 30.1, Some(60.0), false));
+    assert!(should_dest_replace(true, 30.1, Some(60.0), true));
+    assert!(!stranded_replace_due(true, 80.0, Some(100.0), 1.0, true));
+    assert!(stranded_replace_due(true, 80.0, Some(100.0), 1.1, true));
+    assert!(!entry_unstick_due(Duration::from_millis(999)));
+    assert!(entry_unstick_due(Duration::from_millis(1000)));
+    assert!(replace_z_ok(10.0, 13.0, 20.0));
+    assert!(!replace_z_ok(10.0, 13.1, 20.0));
+    assert!(replace_z_ok(10.0, 20.0, 100.0));
+    assert!(replace_z_ok(10.0, 25.0, 200.0));
+    assert!(!replace_z_ok(10.0, 25.1, 200.0));
+    assert!(!replace_z_ok(10.0, f32::NAN, 100.0));
+    assert_eq!(CARRY_REPLACE_CLEAR_M, 4.0);
+    assert_eq!(block_reason_tok(BlockReason::Car), "car");
+    assert_eq!(block_reason_tok(BlockReason::Ped), "ped");
+    assert_eq!(block_reason_tok(BlockReason::Unread), "unread");
+    assert_eq!(block_reason_tok(BlockReason::Dist), "dist");
+    // Eviction prefers longest-blocked car (>=1000 ms, not 999 ms), else farthest beyond margin (>20.0, not ==20.0).
+    let mk = |id: u32, away_m: f32, blocked_since: Option<Instant>, gap: f32, npc: bool| Carrying {
+        car: Guid { low: id.into(), high: 0 },
+        carried: Some(Carried {
+            since: t, asked: t, hold: None, traffic: true, placed: Some(t),
+            stale_since: None, blocked_since, blocked_ms: 0, unstick_cursor: 0,
+            last_gap_m: gap, away_m, last_read_mps: 0.0, last_owner_mps: 5.0,
+            car_id: id, source_npc: npc,
+        }),
+        ended: None,
+        seen: t,
+    };
+    let entries = vec![
+        mk(1, 200.0, None, 4.0, false),
+        mk(2, 90.0, Some(t), 12.0, true),
+        mk(3, 120.0, Some(ms(500)), 8.0, false),
+    ];
+    assert_eq!(pick_eviction_victim(&entries, 150.0, ms(999)), Some(0)); // blocked only 999 ms -> farthest wins
+    assert_eq!(pick_eviction_victim(&entries, 150.0, ms(1000)), Some(1)); // blocked 1000 ms -> blocked wins
+    assert_eq!(pick_eviction_victim(&entries, f32::NAN, ms(1000)), None);
+    assert_eq!(carry_gap_percentiles(&entries), (8.0, 12.0, 12.0));
+    assert_eq!(carry_gap_percentiles(&[]), (0.0, 0.0, 0.0));
+    assert_eq!(carry_gap_percentiles(&[mk(9, 100.0, None, 5.5, true)]), (5.5, 5.5, 5.5));
+    let mut bad_gaps: Vec<_> = (0..18).map(|i| mk(i, 100.0, None, i as f32, true)).collect();
+    bad_gaps.push(mk(99, 100.0, None, f32::NAN, true));
+    bad_gaps.push(mk(100, 100.0, None, -1.0, true));
+    assert_eq!(carry_gap_percentiles(&bad_gaps), (8.0, 14.0, 15.0));
+    let unblocked = vec![mk(10, 100.0, None, 2.0, false), mk(11, 180.0, None, 5.0, true)];
+    assert_eq!(pick_eviction_victim(&unblocked, 150.0, ms(1000)), Some(1));
+    assert_eq!(pick_eviction_victim(&unblocked, 160.0, ms(1000)), None); // exact 20.0 m margin does not evict
+    assert_eq!(pick_eviction_victim(&unblocked, 165.0, ms(1000)), None);
+    // parked_recover guards traffic copies only (near range, post-carry cooldown, None/NaN).
+    assert!(parked_recover_allowed(false, Some(10.0), Some(10.0), Some(Duration::ZERO)));
+    assert!(!parked_recover_allowed(true, Some(59.9), Some(80.0), None));
+    assert!(!parked_recover_allowed(true, Some(80.0), Some(59.9), None));
+    assert!(!parked_recover_allowed(true, None, Some(80.0), None));
+    assert!(!parked_recover_allowed(true, Some(f32::NAN), Some(80.0), None));
+    assert!(!parked_recover_allowed(true, Some(80.0), Some(80.0), Some(Duration::from_millis(2999))));
+    assert!(parked_recover_allowed(true, Some(60.0), Some(60.0), Some(Duration::from_millis(3000))));
+}
+
+/// Contract tests for the four Round 3 (`combined2`) stranding helpers:
+/// 1. Silent entry starvation (`ent_blk` + `entry_unstick_due` after 1000 ms).
+/// 2. One-step-then-`fell_behind` loop (`should_dest_replace` on entry and
+///    `CARRY_DROP_COOLDOWN = 750 ms` bypassed when `error > CARRY_MAX_GAP_M`).
+/// 3. Evicted victim stranded (`stranded_replace_due` when uncarried & far).
+/// 4. Re-admit after `why=stopped` (prompt when owner moves; `why=stopped` does
+///    not set `carry_drop_at`, matching pre-Round-3 behavior).
+#[test]
+fn round3_four_causes_entry_loop_evict_and_stopped() {
+    let ms = Duration::from_millis;
+    // Cause 1: Entry starvation is counted and escalates to unstick at 1000 ms.
+    let mut cnt = CarryCounters::zero();
+    cnt.note_entry_block();
+    assert_eq!(cnt.ent_blk, 1);
+    assert!(cnt.summary(0, (0.0, 0.0, 0.0)).contains("eb=1"));
+    assert!(!entry_unstick_due(ms(999)));
+    assert!(entry_unstick_due(ms(1000)));
+    // Cause 2: Far copy (`error > 30 m`, `off >= 60 m`) uses dest-only 4.0 m replace
+    // without corridor check or 2 s drop-cooldown ban.
+    assert_eq!(CARRY_DROP_COOLDOWN, ms(750));
+    assert!(should_dest_replace(true, 115.5, Some(104.0), true));
+    assert!(!hop_needs_corridor(115.5, Some(104.0)));
+    assert!(carry_readmit_allowed(true, Some(ms(0)), 115.5));
+    assert!(!carry_readmit_allowed(true, Some(ms(749)), 30.0));
+    assert!(carry_readmit_allowed(true, Some(ms(750)), 30.0));
+    // Cause 3: Evicted/uncarried victim stranded far behind re-places directly.
+    assert!(stranded_replace_due(true, 105.2, Some(94.0), 8.4, true));
+    assert!(!stranded_replace_due(true, 105.2, Some(59.9), 8.4, true));
+    assert!(!stranded_replace_due(true, 105.2, Some(94.0), 0.5, true));
+    // Cause 4: After `why=stopped`, no drop cooldown is recorded so re-admit is immediate.
+    assert!(carry_readmit_allowed(true, None, 5.0));
+    assert_eq!(carry_next(None, true, Some(101.0), 5.1, 18.4, ms(250), Some(0.0)), Carry::Place);
+}
+
+/// Round 4 Finding 1 (must fix): exact sequences that fell through into
+/// `frozen_far` on `d6ee3c53` must now wait.
+#[test]
+fn round4_finding1_frozen_far_waits_after_drop_cooldown_z_and_frame_cap() {
+    let ms = Duration::from_millis;
+    // Exact overpass scenario: `error=40 m`, `dz=10 m` fails `replace_z_ok` (max 6.0 m).
+    assert!(!replace_z_ok(0.0, 10.0, 40.0));
+    assert!(!frozen_far_traffic_allowed(true, true, true, true, false, true));
+    assert!(!frozen_far_traffic_allowed(true, false, true, true, false, true));
+    // Re-placed at t=0, dropped `why=fell_behind` at t=250 ms: blocked by same-tick AND cooled_replace.
+    assert!(!frozen_far_traffic_allowed(true, true, false, true, true, true));
+    assert!(!frozen_far_traffic_allowed(true, false, false, true, true, true));
+    // `why=blocked` drop at 2.0 s with `error=20 m` (12 < error <= 30): blocked same tick and within 750 ms.
+    assert!(!carry_readmit_allowed(true, Some(ms(250)), 20.0));
+    assert!(!frozen_far_traffic_allowed(true, true, true, false, true, true));
+    assert!(!frozen_far_traffic_allowed(true, false, true, false, true, true));
+    // Frame placement cap exhausted.
+    assert!(!frozen_far_traffic_allowed(true, false, true, true, true, false));
+    // Once all guards pass, traffic `frozen_far` is allowed.
+    assert!(frozen_far_traffic_allowed(true, false, true, true, true, true));
+    // Non-traffic copies stay unchanged.
+    assert!(frozen_far_traffic_allowed(false, true, false, false, false, false));
+}
+
+/// Round 4/5 Finding 2 (must fix): shared teleport guard refuses any player
+/// in any seat, entering player, attachment, confirmed trailer, or unread
+/// seat/entering/attach read; an unreadable `has_trailer == None` does NOT
+/// refuse and sets `trailer_unk = true` (counted in `tp_unk=`).
+#[test]
+fn round4_finding2_shared_teleport_guard_fails_closed() {
+    assert_eq!(
+        teleport_guard_ok(false, false, Some(false), Some(false), Some(false), Some(true)),
+        TpGuardOutcome { refusal: None, trailer_unk: false }
+    );
+    // Unread trailer read: allowed, flagged for `tp_unk=`, still checks attach/occ/ent.
+    assert_eq!(
+        teleport_guard_ok(false, false, Some(false), Some(false), None, Some(true)),
+        TpGuardOutcome { refusal: None, trailer_unk: true }
+    );
+    assert_eq!(
+        teleport_guard_ok(false, false, Some(false), Some(true), None, Some(true)),
+        TpGuardOutcome { refusal: Some(TpRefReason::Att), trailer_unk: true }
+    );
+    // Local player riding or occupied read failed.
+    assert_eq!(teleport_guard_ok(true, false, Some(false), Some(false), Some(false), Some(true)).refusal, Some(TpRefReason::Occ));
+    // Remote player in any seat (including passenger in PARKED_TAG car).
+    assert_eq!(teleport_guard_ok(false, true, Some(false), Some(false), Some(false), Some(true)).refusal, Some(TpRefReason::Occ));
+    // Entering: true or unread.
+    assert_eq!(teleport_guard_ok(false, false, Some(true), Some(false), Some(false), Some(true)).refusal, Some(TpRefReason::Ent));
+    assert_eq!(teleport_guard_ok(false, false, None, Some(false), Some(false), Some(true)).refusal, Some(TpRefReason::Unk));
+    // Attached / towed: true or unread.
+    assert_eq!(teleport_guard_ok(false, false, Some(false), Some(true), Some(false), Some(true)).refusal, Some(TpRefReason::Att));
+    assert_eq!(teleport_guard_ok(false, false, Some(false), None, Some(false), Some(true)).refusal, Some(TpRefReason::Unk));
+    // Confirmed trailer refuses.
+    assert_eq!(teleport_guard_ok(false, false, Some(false), Some(false), Some(true), Some(true)).refusal, Some(TpRefReason::Trl));
+    // Seat check: player found or unread.
+    assert_eq!(teleport_guard_ok(false, false, Some(false), Some(false), Some(false), Some(false)).refusal, Some(TpRefReason::Occ));
+    assert_eq!(teleport_guard_ok(false, false, Some(false), Some(false), Some(false), None).refusal, Some(TpRefReason::Unk));
+}
+
+/// Round 4/5 tests: Findings 6, 7, 8 (Round 4), plus Round 5 must-fix #3
+/// (guard refusal backoff: at most 1 evaluation per `TP_GUARD_BACKOFF`) and
+/// Finding #5 (atomic corridor reservation, dest-only reserved pool, deferred slice).
+#[test]
+fn round4_entry_block_clear_far_fallback_probe_cap_and_remote_dist() {
+    let t0 = Instant::now();
+    let ms = Duration::from_millis;
+    // Finding 6: clear `entry_blocked_since` when uncarried copy unblocks, not while throttled.
+    assert!(should_clear_entry_block(true, true, false, true, Some(ms(250))));
+    assert!(should_clear_entry_block(true, true, false, false, Some(ms(501))));
+    assert!(!should_clear_entry_block(true, true, false, false, Some(ms(500))));
+    assert!(!should_clear_entry_block(true, true, true, true, Some(ms(1000))));
+    assert!(!should_clear_entry_block(true, false, false, true, Some(ms(1000))));
+    assert!(!should_clear_entry_block(false, true, false, true, Some(ms(1000))));
+    // Finding 7: failed dest-only check on uncarried far copy blocks entry instead
+    // of falling through to a doomed 3 m step + `fell_behind secs=0.3` loop.
+    assert!(uncarried_far_replace_blocks(false, false));
+    assert!(!uncarried_far_replace_blocks(false, true));
+    assert!(!uncarried_far_replace_blocks(true, false));
+    // Round 5 must-fix #3: refused car triggers at most 1 guard eval per TP_GUARD_BACKOFF.
+    let mut refused_at = None;
+    let mut evals = 0usize;
+    let mut cache1 = None;
+    assert!(!eval_tp_safe_with(true, false, t0, &mut cache1, &mut refused_at, || {
+        evals += 1;
+        TpGuardOutcome { refusal: Some(TpRefReason::Att), trailer_unk: false }
+    }, |_| {}));
+    // Calling again in same tick uses cache.
+    assert!(!eval_tp_safe_with(true, false, t0, &mut cache1, &mut refused_at, || {
+        evals += 1;
+        TpGuardOutcome { refusal: None, trailer_unk: false }
+    }, |_| {}));
+    // Calling 1 ms before backoff expires skips probe completely.
+    let mut cache2 = None;
+    assert!(!eval_tp_safe_with(true, false, t0 + TP_GUARD_BACKOFF - ms(1), &mut cache2, &mut refused_at, || {
+        evals += 1;
+        TpGuardOutcome { refusal: None, trailer_unk: false }
+    }, |_| {}));
+    assert_eq!(evals, 1);
+    // At exactly TP_GUARD_BACKOFF it re-evaluates and clears `refused_at` on allow.
+    let mut cache3 = None;
+    assert!(eval_tp_safe_with(true, false, t0 + TP_GUARD_BACKOFF, &mut cache3, &mut refused_at, || {
+        evals += 1;
+        TpGuardOutcome { refusal: None, trailer_unk: false }
+    }, |_| {}));
+    assert_eq!(evals, 2);
+    assert!(refused_at.is_none());
+    // Finding 5: atomic reservation, reserved dest pool, and deferred priority slice.
+    let mut cap = CarryFrameCap::default();
+    let non_dest_fresh = MAX_TRAFFIC_PROBES_PER_FRAME - MAX_TRAFFIC_DEST_RESERVED_PROBES - MAX_TRAFFIC_DEFERRED_PROBES;
+    assert!(cap.take_probes_for(5, non_dest_fresh - 4, false, false));
+    // A 6-point corridor needing 6 probes does NOT burn the remaining 4 probes.
+    assert!(!cap.take_probes_for(5, 6, false, false));
+    assert_eq!(cap.probes_used, non_dest_fresh - 4);
+    // Fresh non-dest can still use its remaining 4; deferred copy gets the deferred slice.
+    assert!(cap.take_probes_for(5, 4, false, false));
+    assert!(!cap.take_probes_for(5, 1, false, false));
+    assert!(cap.take_probes_for(5, MAX_TRAFFIC_DEFERRED_PROBES, false, true));
+    assert!(!cap.take_probes_for(5, 1, false, true));
+    // Far destination checks keep their reserved 8 probes even when non-dest is full.
+    assert!(cap.take_probes_for(5, MAX_TRAFFIC_DEST_RESERVED_PROBES, true, false));
+    assert!(!cap.take_probes_for(5, 1, true, false));
+    assert!(cap.take_probes_for(6, 1, false, false));
+    // Finding 8: cursor advances only by probes actually checked.
+    assert_eq!(advance_unstick_cursor(2, 5, 0), 2);
+    assert_eq!(advance_unstick_cursor(2, 5, 2), 4);
+    assert_eq!(advance_unstick_cursor(4, 5, 2), 1);
+    assert_eq!(advance_unstick_cursor(3, 0, 2), 0);
+    // Finding 8 (OwnerPath): record reports true when a jump > 50 m resets the ring.
+    let mut path = OwnerPath::default();
+    assert!(!path.record([0.0, 0.0, 0.0]));
+    assert!(!path.record([10.0, 0.0, 0.0]));
+    assert!(path.record([100.0, 0.0, 0.0]));
+    assert!(!path.record([105.0, 0.0, 0.0]));
+}
+
+/// Round 5 must-fix #1: local-only distance gating matches Round 3 (`d6ee3c53`)
+/// even when the traffic owner stands 150 m away right beside their own traffic.
+#[test]
+fn round5_local_only_distance_and_trailer_unread_keep_round3_behavior() {
+    let ms = Duration::from_millis;
+    // Local player is 150 m away from copy & target; owner (remote) would be 5 m away
+    // if included, which must NOT block carrying, dest replace, stranded, or parked_recover.
+    let local_off = Some(150.0f32);
+    assert_eq!(carry_next(None, true, local_off, 12.0, 20.0, ms(300), Some(0.0)), Carry::Place);
+    assert!(should_dest_replace(true, 45.0, local_off, true));
+    assert!(stranded_replace_due(true, 45.0, local_off, 12.0, true));
+    assert!(parked_recover_allowed(true, local_off, local_off, None));
+    // Trailer unread (`None`) must NOT refuse normal unattached traffic copies.
+    let out = teleport_guard_ok(false, false, Some(false), Some(false), None, Some(true));
+    assert!(out.allowed() && out.trailer_unk);
+    // Refusal sets `entry_throttled || tp_refused_now = true` -> keeps entry block timers.
+    assert!(!should_clear_entry_block(true, true, true, true, Some(ms(1000))));
+    // `carry_stats` line stays safe & untruncated for realistic 7-digit counters.
+    let c = CarryCounters { tp_ref: 12, tp_occ: 3, tp_ent: 2, tp_att: 4, tp_trl: 1, tp_read_unk: 2, tp_unk: 5, probe_cap: 8, ..CarryCounters::zero() };
+    let line = c.summary(10, (2.4, 9.0, 20.5));
+    assert!(line.contains("tp_ref=12 tpo=3 tpe=2 tpa=4 tpt=1 tpu=2 tp_unk=5 pc=8") && line.len() < 400);
 }
 
 /// Whether `car` is being carried now (see [`carry_next`]).
@@ -6742,6 +8412,188 @@ fn npc_wake_due(fresh: bool, grounded: bool, gap: f32, speed: f32, local_speed: 
         && still >= Duration::from_millis(300) && cooldown
 }
 
+/// Edge-tracked handbrake command for traffic and NPC copies:
+/// releases when moving (`> 1.0 m/s`), re-engages when stopped (`< 0.3 m/s`)
+/// so copies hold on slopes, and leaves the deadband (`0.3..=1.0`) unchanged.
+/// Player-driven copies and explicit owner braking return `None`.
+fn ambient_handbrake(
+    source: &str,
+    driver_present: bool,
+    protect: bool,
+    fresh_owner: bool,
+    speed: f32,
+    braking: Option<bool>,
+) -> Option<bool> {
+    let kind_ok = (source == "ambient_shared" && !driver_present) || source == "npc_copy";
+    if !kind_ok || protect || !fresh_owner || !speed.is_finite() || braking == Some(true) {
+        return None;
+    }
+    if speed > 1.0 {
+        Some(false)
+    } else if speed.abs() < 0.3 {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+const CLOSE_FALLBACK_MIN_M: f32 = 30.0;
+const CLOSE_FALLBACK_KEEP_M: f32 = 28.0;
+const CLOSE_FALLBACK_MAX_M: f32 = CARRY_FROM;
+const CLOSE_FALLBACK_STILL: Duration = Duration::from_millis(500);
+const CLOSE_FALLBACK_GAP_M: f32 = 3.0;
+const CLOSE_FALLBACK_OWNER_MPS: f32 = 3.0;
+const CLOSE_FALLBACK_READ_MPS: f32 = 0.5;
+const CLOSE_FALLBACK_EVERY: Duration = Duration::from_millis(500);
+/// Tighter step limits inside the loaded-collision 30..60 m zone so a stuck
+/// copy never jumps 11-24 m toward a player in a single frame.
+const CLOSE_FALLBACK_STEP_MAX_DT: f32 = 0.25;
+const CLOSE_FALLBACK_MAX_STEP_M: f32 = 6.0;
+
+fn close_dest_allowed(dest_from_us: Option<f32>) -> bool {
+    dest_from_us.is_some_and(|d| d.is_finite() && d >= CLOSE_FALLBACK_MIN_M)
+}
+
+/// Rate- and distance-bounded smooth step for the 30..60 m fallback:
+/// clamps `dt <= 0.25 s` and total displacement `<= 6.0 m` per step.
+fn close_fallback_step(at: [f32; 3], target: [f32; 3], owner_speed: f32, dt: f32) -> [f32; 3] {
+    if !at.iter().chain(target.iter()).all(|v| v.is_finite()) || !dt.is_finite() || dt <= 0.0 {
+        return at;
+    }
+    let dt = dt.clamp(0.0, CLOSE_FALLBACK_STEP_MAX_DT);
+    let next = smooth_traffic_step(at, target, owner_speed, dt);
+    let (dx, dy, dz) = (next[0] - at[0], next[1] - at[1], next[2] - at[2]);
+    let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+    if dist <= CLOSE_FALLBACK_MAX_STEP_M || dist <= 1e-4 {
+        return next;
+    }
+    let t = CLOSE_FALLBACK_MAX_STEP_M / dist;
+    [at[0] + dx * t, at[1] + dy * t, at[2] + dz * t]
+}
+
+/// Close-range (30..60 m) fallback eligibility for stuck moving traffic/NPC copies.
+/// Uses `min(copy_dist, target_dist)` so a copy driving closer than 30 m is
+/// excluded and the `copy >= 60 && target < 60` dead zone is closed cleanly.
+/// Hysteresis allows `already_active` down to [`CLOSE_FALLBACK_KEEP_M`] (28 m),
+/// while [`close_dest_allowed`] still enforces `dest >= 30 m`.
+#[allow(clippy::too_many_arguments)]
+fn close_fallback_due(
+    ambient: bool,
+    protect: bool,
+    fresh_owner: bool,
+    grounded: bool,
+    copy_from_us: Option<f32>,
+    target_from_us: Option<f32>,
+    gap: f32,
+    owner_mps: f32,
+    read_mps: Option<f32>,
+    still_for: Duration,
+    cooldown_ok: bool,
+    braking: Option<bool>,
+    already_active: bool,
+) -> bool {
+    let Some(off) = copy_from_us.zip(target_from_us)
+        .filter(|(a, b)| a.is_finite() && b.is_finite())
+        .map(|(a, b)| a.min(b)) else { return false; };
+    let min_floor = if already_active { CLOSE_FALLBACK_KEEP_M } else { CLOSE_FALLBACK_MIN_M };
+    ambient && !protect && fresh_owner && grounded
+        && (min_floor..CLOSE_FALLBACK_MAX_M).contains(&off)
+        && gap.is_finite() && gap >= CLOSE_FALLBACK_GAP_M
+        && owner_mps.is_finite() && owner_mps.abs() >= CLOSE_FALLBACK_OWNER_MPS
+        && read_mps.is_some_and(|r| r.is_finite() && r < CLOSE_FALLBACK_READ_MPS)
+        && (already_active || still_for >= CLOSE_FALLBACK_STILL)
+        && cooldown_ok
+        && braking.is_none_or(|b| !b)
+}
+
+/// Generates clearance sample points along `from..=to` with spacing `<= radius`
+/// (no step cap), ordered destination-first so blocked targets fail fast.
+fn clear_sample_points(from: [f32; 3], to: [f32; 3], radius: f32) -> Option<Vec<[f32; 3]>> {
+    if !from.iter().chain(to.iter()).all(|v| v.is_finite()) || !radius.is_finite() || radius <= 0.0 {
+        return None;
+    }
+    let (dx, dy, dz) = (to[0] - from[0], to[1] - from[1], to[2] - from[2]);
+    let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+    let steps = (dist / radius).ceil().max(1.0) as u32;
+    let mut out = Vec::with_capacity(steps as usize);
+    out.push(to);
+    for i in (1..steps).rev() {
+        let t = i as f32 / steps as f32;
+        out.push([from[0] + dx * t, from[1] + dy * t, from[2] + dz * t]);
+    }
+    Some(out)
+}
+
+/// True if any ped (local player, remote puppet, or NPC) other than `veh`'s
+/// driver/riders is within `radius` of `point`, or if the query cannot be read.
+fn ped_blocking_at(m: &Mod, veh: Guid, driver: Option<Guid>, point: Vector3, radius: f32) -> bool {
+    let rider = |g: Guid| Some(g) == driver || world::vehicle_of(m, g) == Some(veh);
+    !clear_but(world::closest_ped_read(m, point, radius), rider,
+        || world::others_near(m, point, radius, true, rider))
+}
+
+/// Forward ray check for any pedestrian (local, remote puppet, or NPC) in the
+/// path of a vehicle at `at` about to move along `v`. Fails closed on unread.
+fn any_ped_ahead(m: &Mod, veh: Guid, v: Vector3, at: Vector3, driver: Option<Guid>) -> bool {
+    let speed = (v.x * v.x + v.y * v.y).sqrt();
+    if !speed.is_finite() || speed < 0.5 {
+        return false;
+    }
+    let (dx, dy) = (v.x / speed, v.y / speed);
+    let reach = (speed * 0.8).clamp(2.0, 12.0);
+    let steps = (reach / 2.0).ceil() as i32;
+    (0..=steps).any(|i| {
+        let d = 3.5 + reach * i as f32 / steps as f32;
+        ped_blocking_at(m, veh, driver, Vector3::new(at.x + dx * d, at.y + dy * d, at.z), 2.0)
+    })
+}
+
+#[test]
+fn handbrake_release_and_close_fallback_cover_npc_and_30_to_60m() {
+    assert_eq!(ambient_handbrake("ambient_shared", false, false, true, 5.0, None), Some(false));
+    assert_eq!(ambient_handbrake("ambient_shared", true, false, true, 5.0, None), None);
+    assert_eq!(ambient_handbrake("npc_copy", true, false, true, 5.0, Some(false)), Some(false));
+    assert_eq!(ambient_handbrake("npc_copy", true, false, true, 0.2, None), Some(true));
+    assert_eq!(ambient_handbrake("npc_copy", true, false, true, 0.6, None), None);
+    assert_eq!(ambient_handbrake("npc_copy", true, false, true, 5.0, Some(true)), None);
+    assert_eq!(ambient_handbrake("player_copy", true, false, true, 5.0, Some(false)), None);
+    assert_eq!(ambient_handbrake("npc_copy", true, true, true, 5.0, Some(false)), None);
+
+    let ms = Duration::from_millis;
+    // Basic eligibility uses min(copy, target).
+    assert!(close_fallback_due(true, false, true, true, Some(33.9), Some(38.0), 4.6, 10.0, Some(0.0), ms(500), true, Some(false), false));
+    assert!(!close_fallback_due(true, false, true, true, Some(30.5), Some(16.5), 14.0, 20.0, Some(0.0), ms(500), true, Some(false), false));
+    // Dead zone copy >= 60 && target < 60 is now covered.
+    assert!(close_fallback_due(true, false, true, true, Some(61.0), Some(57.0), 4.0, 10.0, Some(0.0), ms(500), true, Some(false), false));
+    // Hysteresis keeps active down to 28 m, while destination floor stays >= 30 m.
+    assert!(!close_fallback_due(true, false, true, true, Some(29.0), Some(32.0), 4.6, 10.0, Some(0.0), ms(500), true, Some(false), false));
+    assert!(close_fallback_due(true, false, true, true, Some(29.0), Some(32.0), 4.6, 10.0, Some(0.0), ms(0), true, Some(false), true));
+    assert!(!close_fallback_due(true, false, true, true, Some(27.9), Some(32.0), 4.6, 10.0, Some(0.0), ms(0), true, Some(false), true));
+    assert!(!close_dest_allowed(Some(29.9)));
+    assert!(close_dest_allowed(Some(30.0)));
+    assert!(!close_dest_allowed(None));
+    assert!(!close_fallback_due(true, false, true, true, Some(60.0), Some(62.0), 4.6, 10.0, Some(0.0), ms(500), true, Some(false), false));
+    assert!(!close_fallback_due(false, false, true, true, Some(40.0), Some(42.0), 4.6, 10.0, Some(0.0), ms(500), true, Some(false), false));
+    assert!(!close_fallback_due(true, false, true, true, Some(40.0), Some(42.0), 4.6, 10.0, Some(1.0), ms(500), true, Some(false), false));
+    assert!(!close_fallback_due(true, false, true, true, Some(40.0), Some(42.0), 4.6, 10.0, Some(0.0), ms(499), true, Some(false), false));
+    assert!(!close_fallback_due(true, false, true, true, Some(40.0), Some(42.0), 4.6, 10.0, Some(0.0), ms(500), true, Some(true), false));
+    // Close step clamps dt to 0.25 s and total step to 6.0 m.
+    let c = close_fallback_step([0.0, 0.0, 0.0], [20.0, 0.0, 0.0], 40.0, 0.5);
+    assert!((c[0] - CLOSE_FALLBACK_MAX_STEP_M).abs() < 1e-4);
+    assert_eq!(close_fallback_step([1.0, 2.0, 3.0], [9.0, 0.0, 0.0], 10.0, f32::NAN), [1.0, 2.0, 3.0]);
+    // path_clear_for_car samples have no 6-step cap and check destination first.
+    let pts = clear_sample_points([0.0, 0.0, 0.0], [24.0, 0.0, 0.0], PLACE_CLEAR).unwrap();
+    assert_eq!(pts.len(), 10);
+    assert_eq!(pts[0], [24.0, 0.0, 0.0]);
+    let mut xs: Vec<f32> = pts.iter().map(|p| p[0]).collect();
+    xs.push(0.0);
+    xs.sort_by(f32::total_cmp);
+    for w in xs.windows(2) {
+        assert!(w[1] - w[0] <= PLACE_CLEAR + 1e-4, "gap {}..{}", w[0], w[1]);
+    }
+    assert!(clear_sample_points([f32::NAN, 0.0, 0.0], [1.0, 0.0, 0.0], PLACE_CLEAR).is_none());
+}
+
 // Vehicle-native longitudinal recovery on the same stretch of road.
 // Use real source speed rather than a slow kick that guarantees a growing gap.
 fn traffic_forward_nudge(delta: Vector3, velocity: [f32; 3], heading: f32, readback: f32) -> Result<(Vector3, f32), &'static str> {
@@ -6837,7 +8689,7 @@ fn traffic_push(m: &Mod, veh: Guid, driver: Option<Guid>, at: Vector3, target: V
     for i in 0..checks {
         let d = 3.5 + i as f32 * 2.5;
         let point = Vector3::new(at.x + dir.x*d, at.y + dir.y*d, at.z);
-        if someone_at(m, point, 2.5, driver) { return Err("path_person"); }
+        if ped_blocking_at(m, veh, driver, point, 2.5) { return Err("path_person"); }
         match world::closest_vehicle_read(m, point, 2.5, 0) {
             Some(None) => (),
             Some(Some(_)) => return Err("path_car"),
@@ -7076,7 +8928,9 @@ fn steer_vehicle(m: &Mod, place: Option<&mut bool>, p: &mut Puppet, veh: Guid, s
         if step.snap {
             p.snaps += 1;
             p.window.snapped();
-            crate::stats::event(format!("ev=vehicle_recover src={source} car={car_id} why=flight err_m={error:.1} rtt_ms={:.0}", p.last_rtt_ms));
+            let (pd_old, pd_new) = player_dist_pair(at, target);
+            let vis = entity_on_screen_tok(m, veh);
+            crate::stats::event(format!("ev=vehicle_recover src={source} car={car_id} why=flight err_m={error:.1} pd_old={pd_old:.0} pd_new={pd_new:.0} vis={vis} rtt_ms={:.0}", p.last_rtt_ms));
             world::set_coords(m, veh, target);
         }
         // Rotation first: writing it can zero the velocity in the same frame.
@@ -7227,7 +9081,9 @@ fn steer_vehicle(m: &Mod, place: Option<&mut bool>, p: &mut Puppet, veh: Guid, s
         p.freed_at = Some(now);
         p.snaps += 1;
         p.window.snapped();
-        crate::stats::event(format!("ev=vehicle_recover src={source} car={car_id} why=fell_under err_m={error:.1} below_m={:.1} vz={:.1} rtt_ms={:.0}", target.z - at.z, moving.z, p.last_rtt_ms));
+        let (pd_old, pd_new) = player_dist_pair(at, target);
+        let vis = entity_on_screen_tok(m, veh);
+        crate::stats::event(format!("ev=vehicle_recover src={source} car={car_id} why=fell_under err_m={error:.1} below_m={:.1} vz={:.1} pd_old={pd_old:.0} pd_new={pd_new:.0} vis={vis} rtt_ms={:.0}", target.z - at.z, moving.z, p.last_rtt_ms));
         world::set_coords(m, veh, target);
         world::set_velocity(m, veh, Vector3::new(s.velocity[0], s.velocity[1], s.velocity[2]));
         p.doing = "put back on the road";
@@ -7287,7 +9143,9 @@ fn steer_vehicle(m: &Mod, place: Option<&mut bool>, p: &mut Puppet, veh: Guid, s
         p.far_since = None;
         p.snaps += 1;
         p.window.snapped();
-        crate::stats::event(format!("ev=vehicle_recover src={source} car={car_id} why=desync err_m={error:.1} rider={} rtt_ms={:.0}", u8::from(local_rider), p.last_rtt_ms));
+        let (pd_old, pd_new) = player_dist_pair(at, target);
+        let vis = entity_on_screen_tok(m, veh);
+        crate::stats::event(format!("ev=vehicle_recover src={source} car={car_id} why=desync err_m={error:.1} rider={} pd_old={pd_old:.0} pd_new={pd_new:.0} vis={vis} rtt_ms={:.0}", u8::from(local_rider), p.last_rtt_ms));
         world::set_coords(m, veh, target);
         world::set_rotation(m, veh, Vector3::new(s.pitch, s.roll, s.heading));
         world::set_velocity(m, veh, Vector3::new(s.velocity[0], s.velocity[1], s.velocity[2]));
@@ -7296,11 +9154,92 @@ fn steer_vehicle(m: &Mod, place: Option<&mut bool>, p: &mut Puppet, veh: Guid, s
     }
     let distance = crate::far_cars::from_us(observed_at);
     // A copy the game is not moving is carried (see `carry_next`).
-    if p.road_born.is_none_or(|(g, _)| g != veh) { p.road_born = Some((veh, now)); }
+    let is_traffic_src = matches!(source, "ambient_shared" | "npc_copy");
+    if p.road_born.is_none_or(|(g, _)| g != veh) {
+        p.road_born = Some((veh, now));
+        p.owner_path.clear();
+        p.carry_ended_at = None;
+        p.carry_replaced_at = None;
+        p.carry_drop_at = None;
+        p.carry_blocked_at = None;
+        p.tp_refused_at = None;
+        p.probe_deferred = false;
+        p.entry_blocked_since = None;
+        p.entry_unstick_cursor = 0;
+    }
+    // Use the newest raw received owner position (not 0.4 s extrapolated `target`)
+    // for destination-only re-places and `OwnerPath::record` so lag/loss cannot
+    // overshoot a turn into a wall or water.
+    let replace_target = if is_traffic_src {
+        p.last_reported_pos.map(v3).unwrap_or(target)
+    } else {
+        target
+    };
+    let replace_error = observed_at.distance(replace_target);
+    if fresh_owner && is_traffic_src && p.owner_path.record([replace_target.x, replace_target.y, replace_target.z]) {
+        // Owner jumped past `OWNER_PATH_RESET_JUMP_M`: reset stale block timers.
+        p.entry_blocked_since = None;
+        p.entry_unstick_cursor = 0;
+        p.carry_blocked_at = None;
+    }
+    // Memoized + backed-off shared teleport safety guard (Round 4 Finding 2 &
+    // Round 5 Must-fix #2/#3/#4): checked on ALL traffic/NPC position-write
+    // paths (including normal `Carry::Place` and `close_fallback`), at most once
+    // per car-tick and at most once per `TP_GUARD_BACKOFF` when refused.
+    let mut tp_safe_cache: Option<bool> = None;
+    let mut tp_refused_now = false;
+    let mut tp_safe_ok = |refused_at: &mut Option<Instant>, refused_now: &mut bool| -> bool {
+        let ok = eval_tp_safe_with(
+            is_traffic_src,
+            protect,
+            now,
+            &mut tp_safe_cache,
+            refused_at,
+            || vehicle_tp_safe(m, veh, car_id, protect, observed_at),
+            |outcome| {
+                if outcome.trailer_unk {
+                    note_carry_stat(|st| st.note_tp_trailer_unk());
+                }
+                if let Some(reason) = outcome.refusal {
+                    note_carry_stat(|st| st.note_tp_ref(reason));
+                }
+            },
+        );
+        if !ok && is_traffic_src {
+            *refused_now = true;
+        }
+        ok
+    };
+    // Cache destination-only 4.0 m clearance for `replace_target` across
+    // `should_dest_replace`, `unstick` fallback, `stranded`, and traffic `frozen_far`
+    // so the same destination is never queried twice in one tick.
+    let tick_no = m.tick_count();
+    let probe_deferred_prev = p.probe_deferred;
+    let mut target_clear_cache: Option<Result<(), BlockReason>> = None;
+    let mut check_replace_dest = |probe_budget: bool| -> Option<Result<(), BlockReason>> {
+        if let Some(res) = target_clear_cache {
+            return Some(res);
+        }
+        let res = if !replace_z_ok(observed_at.z, replace_target.z, replace_error) {
+            Err(BlockReason::Dist)
+        } else if probe_budget {
+            place_clear_budgeted(m, veh, driver, replace_target, CARRY_REPLACE_CLEAR_M, ProbeTurn { tick: tick_no, dest_only: true, deferred_prev: probe_deferred_prev })?
+        } else {
+            place_clear_radius_why(m, veh, driver, replace_target, CARRY_REPLACE_CLEAR_M)
+        };
+        target_clear_cache = Some(res);
+        Some(res)
+    };
+    // Local observer distance ONLY for near/far gating (matching Round 3 `d6ee3c53`):
+    // remote players (including the traffic car's own owner) matter only inside
+    // `vehicle_tp_safe` (occupants/entering), never for deciding whether a copy on
+    // our screen may be carried or re-placed.
+    let local_off = distance.zip(crate::far_cars::from_us(target)).map(|(a, b)| a.min(b));
+    let mut carry_dropped_this_tick = false;
     {
         // Street traffic too, since 194: a few at once, placed less often.
-        let traffic = source == "npc_copy" || source == "ambient_shared";
-        let may = !protect && fresh_owner && (source == "player_copy" || watched || traffic)
+        let traffic = is_traffic_src;
+        let may_without_fresh = !protect && (source == "player_copy" || watched || traffic)
             && !crate::flight::floats(m, s.vehicle)
             && p.road_born.is_some_and(|(_, t)| now.saturating_duration_since(t) >= Duration::from_secs(1))
             && !retired(veh) && !crate::tp::busy();
@@ -7308,56 +9247,541 @@ fn steer_vehicle(m: &Mod, place: Option<&mut bool>, p: &mut Puppet, veh: Guid, s
         let read_mps = measured.map(|r| r.x.hypot(r.y));
         let mut all = CARRYING.lock().unwrap_or_else(|e| e.into_inner());
         all.retain(|c| c.car == veh || now.saturating_duration_since(c.seen) < Duration::from_secs(10));
+        let mut carried_traffic = all.iter().filter(|c| c.carried.is_some_and(|c| c.traffic)).count();
         let known = all.iter().position(|c| c.car == veh);
-        let (carried, ended) = known.map_or((None, None), |i| (all[i].carried, all[i].ended));
+        let (mut carried, ended) = known.map_or((None, None), |i| (all[i].carried, all[i].ended));
+        // Sync victim's carry_ended_at from CARRYING so an evicted car inherits
+        // the 3 s `parked_recover` guard.
+        if traffic && let Some(end_t) = ended
+            && p.carry_ended_at.is_none_or(|prev| end_t > prev)
+        {
+            p.carry_ended_at = Some(end_t);
+        }
+        let mut stale_since = carried.and_then(|c| c.stale_since);
+        let keep_stale = carried.is_some() && carry_stale_keeps(&mut stale_since, traffic, fresh_owner, now);
+        let may = may_without_fresh && (fresh_owner || keep_stale);
         let state = carried.map(|c| (now.saturating_duration_since(c.asked), c.hold.is_some_and(|until| now < until)));
         // The nearer of the copy and where it goes: neither is to be near us.
-        let off = distance.zip(crate::far_cars::from_us(target)).map(|(a, b)| a.min(b));
+        let off = local_off;
+        let off_m = off.unwrap_or(-1.0);
+        // Keep live distance, gap, and speeds fresh for eviction priority,
+        // `why=evicted` logs, and gap percentiles.
+        if let (Some(i), Some(mut c)) = (known, carried)
+            && traffic
+        {
+            c.last_gap_m = error;
+            c.last_read_mps = read_mps.unwrap_or(-1.0);
+            c.last_owner_mps = owner_mps;
+            if off.is_some_and(f32::is_finite) { c.away_m = off_m; }
+            all[i].carried = Some(c);
+        }
         let mut step = carry_next(state, may, off, owner_mps, far, still_for, read_mps);
+        // Re-admit cooldown after `blocked`/`fell_behind` drop (only while
+        // `error <= CARRY_MAX_GAP_M`) and 4 Hz throttle on blocked entry checks.
+        let mut entry_throttled = false;
+        if traffic && carried.is_none() && step == Carry::Place {
+            let readmit = carry_readmit_allowed(true, p.carry_drop_at.map(|t| now.saturating_duration_since(t)), error);
+            let entry_due = carry_entry_check_due(true, true, p.carry_blocked_at.map(|t| now.saturating_duration_since(t)));
+            if !entry_due {
+                entry_throttled = true;
+            }
+            if !readmit || !entry_due {
+                step = Carry::Leave;
+            }
+        }
+        let mut step_dt = TRAFFIC_PLACE_EVERY.as_secs_f32();
+        let mut pending_evict: Option<usize> = None;
+        let mut evicted_log: Option<String> = None;
+        let mut end_why_override: Option<&'static str> = None;
         if traffic && step == Carry::Place {
-            let carried_traffic = all.iter().filter(|c| c.carried.is_some_and(|c| c.traffic)).count();
             let since = carried.and_then(|c| c.placed).map(|t| now.saturating_duration_since(t));
+            if let Some(d) = since { step_dt = d.as_secs_f32().clamp(0.01, 0.5); }
             match traffic_turn(carried.is_none(), carried_traffic, since) {
-                TrafficTurn::Place => {}
-                TrafficTurn::No => step = Carry::Leave,
-                TrafficTurn::Wait => {
-                    if let Some(i) = known { all[i].seen = now; }
+                TrafficTurn::Place if carry_frame_open(tick_no) => {}
+                TrafficTurn::No if !carry_frame_open(tick_no) => {
+                    // Frame cap full: wait without evicting or placing.
+                    let gaps = carry_gap_percentiles(&all);
                     drop(all);
+                    maybe_log_carry_stats(now, carried_traffic, gaps);
+                    p.far_since = None;
+                    p.ambient_burst = None;
+                    p.doing = "carried: frame cap waiting";
+                    return;
+                }
+                TrafficTurn::Place | TrafficTurn::Wait => {
+                    if let (Some(i), Some(mut c)) = (known, carried) {
+                        c.stale_since = stale_since;
+                        all[i].carried = Some(c);
+                        all[i].seen = now;
+                    }
+                    let gaps = carry_gap_percentiles(&all);
+                    drop(all);
+                    maybe_log_carry_stats(now, carried_traffic, gaps);
                     p.far_since = None;
                     p.ambient_burst = None;
                     p.doing = "carried: the game is not moving it";
                     return;
                 }
+                TrafficTurn::No => {
+                    if let Some(v) = pick_eviction_victim(&all, off.unwrap_or(f32::INFINITY), now) {
+                        pending_evict = Some(v);
+                    } else {
+                        note_carry_stat(|st| st.cap_full = st.cap_full.saturating_add(1));
+                        step = Carry::Leave;
+                    }
+                }
             }
         }
-        // Never onto another car or someone: what is within a car's width of
-        // the place but this car and who is in it.
-        if step == Carry::Place && !place_clear(m, veh, driver, target) { step = Carry::Leave; }
+        let mut place_dest = if traffic && step == Carry::Place {
+            let pos = p.owner_path.step_toward(
+                [observed_at.x, observed_at.y, observed_at.z],
+                [target.x, target.y, target.z],
+                owner_mps,
+                step_dt,
+            );
+            Vector3::new(pos[0], pos[1], pos[2])
+        } else {
+            target
+        };
+        let mut replace_log: Option<String> = None;
+        let mut entry_block_log: Option<String> = None;
+        // Far-behind traffic/NPC copies (`error > CARRY_MAX_GAP_M && off >= CARRY_FROM`):
+        // check shared teleport guard + destination-only 4.0 m + Z guard and re-place
+        // directly at `replace_target` (raw newest owner pos, both on entry AND while carried).
+        let cooled_replace = p.carry_replaced_at
+            .is_none_or(|t| now.saturating_duration_since(t) >= CARRY_REPLACE_COOLDOWN);
+        let mut dest_replace_blocked: Option<BlockReason> = None;
+        let mut probe_budget_hit = false;
+        if step == Carry::Place && should_dest_replace(traffic, error, off, cooled_replace) {
+            if !tp_safe_ok(&mut p.tp_refused_at, &mut tp_refused_now) {
+                if carried.is_some() {
+                    end_why_override = Some("tp_guard");
+                } else {
+                    p.carry_blocked_at = Some(now);
+                    entry_throttled = true;
+                }
+                step = Carry::Leave;
+            } else {
+                match check_replace_dest(true) {
+                    None => {
+                        probe_budget_hit = true;
+                    }
+                    Some(Ok(())) => {
+                        p.probe_deferred = false;
+                        place_dest = replace_target;
+                        let blk_ms = carried.map_or(0, |c| current_blocked_ms(c.blocked_ms, c.blocked_since, now));
+                        let (pd_old, pd_new) = player_dist_pair(observed_at, replace_target);
+                        let vis = entity_on_screen_tok(m, veh);
+                        replace_log = Some(format!(
+                            "ev=vehicle_carry_replace src={source} car={car_id} why=fell_behind err_m={error:.1} blk_ms={blk_ms} pd_old={pd_old:.0} pd_new={pd_new:.0} vis={vis}"
+                        ));
+                        note_carry_stat(|st| st.replaces = st.replaces.saturating_add(1));
+                    }
+                    Some(Err(reason)) => {
+                        p.probe_deferred = false;
+                        if uncarried_far_replace_blocks(carried.is_some(), false) {
+                            dest_replace_blocked = Some(reason);
+                        } else if carried.is_some() {
+                            note_carry_stat(|st| st.fell_behind = st.fell_behind.saturating_add(1));
+                            end_why_override = Some("fell_behind");
+                            step = Carry::Leave;
+                        }
+                    }
+                }
+            }
+        } else if traffic && step == Carry::Place && carried.is_some() && error > CARRY_MAX_GAP_M {
+            let target_far = off.is_some_and(|d| d.is_finite() && d >= CARRY_FROM);
+            if !target_far {
+                note_carry_stat(|st| st.fell_behind = st.fell_behind.saturating_add(1));
+                end_why_override = Some("fell_behind");
+                step = Carry::Leave;
+            }
+        }
+        // Keep full gapless corridor sweep for short hops (`<= 15 m`) and inside
+        // `< CARRY_FROM`; destination-only `4.0 m` re-place was handled above.
+        let mut placed_by_replace = replace_log.is_some();
+        // Guard normal traffic `Carry::Place` steps before running probes or
+        // claiming a frame placement slot (uses memoized `tp_safe_cache`).
+        if step == Carry::Place && traffic && !placed_by_replace && !tp_safe_ok(&mut p.tp_refused_at, &mut tp_refused_now) {
+            if carried.is_some() {
+                end_why_override = Some("tp_guard");
+            } else {
+                p.carry_blocked_at = Some(now);
+                entry_throttled = true;
+            }
+            step = Carry::Leave;
+        }
+        let block_res = if probe_budget_hit {
+            p.probe_deferred = true;
+            if let (Some(i), Some(mut c)) = (known, carried) {
+                c.stale_since = stale_since;
+                all[i].carried = Some(c);
+                all[i].seen = now;
+            }
+            let gaps = carry_gap_percentiles(&all);
+            drop(all);
+            maybe_log_carry_stats(now, carried_traffic, gaps);
+            p.far_since = None;
+            p.ambient_burst = None;
+            p.doing = "carried: probe cap waiting";
+            return;
+        } else if let Some(reason) = dest_replace_blocked {
+            Err(reason)
+        } else if step == Carry::Place && !placed_by_replace {
+            if traffic {
+                let hop_m = observed_at.distance(place_dest);
+                let hop_dest_d = crate::far_cars::from_us(place_dest);
+                let checked = if hop_needs_corridor(hop_m, hop_dest_d) {
+                    path_clear_for_car_budgeted(m, veh, driver, observed_at, place_dest, tick_no, probe_deferred_prev)
+                } else if !replace_z_ok(observed_at.z, place_dest.z, hop_m) {
+                    Some(Err(BlockReason::Dist))
+                } else {
+                    place_clear_budgeted(m, veh, driver, place_dest, CARRY_REPLACE_CLEAR_M, ProbeTurn { tick: tick_no, dest_only: false, deferred_prev: probe_deferred_prev })
+                };
+                match checked {
+                    Some(r) => {
+                        p.probe_deferred = false;
+                        r
+                    }
+                    None => {
+                        p.probe_deferred = true;
+                        if let (Some(i), Some(mut c)) = (known, carried) {
+                            c.stale_since = stale_since;
+                            all[i].carried = Some(c);
+                            all[i].seen = now;
+                        }
+                        let gaps = carry_gap_percentiles(&all);
+                        drop(all);
+                        maybe_log_carry_stats(now, carried_traffic, gaps);
+                        p.far_since = None;
+                        p.ambient_burst = None;
+                        p.doing = "carried: probe cap waiting";
+                        return;
+                    }
+                }
+            } else {
+                place_clear_why(m, veh, driver, place_dest)
+            }
+        } else {
+            Ok(())
+        };
+        if let Err(reason) = block_res {
+            if traffic {
+                note_carry_stat(|st| st.note_block(reason, false));
+                if carried.is_none() {
+                    note_carry_stat(|st| st.note_entry_block());
+                    p.carry_blocked_at = Some(now);
+                    let ent_start = *p.entry_blocked_since.get_or_insert(now);
+                    let ent_for = now.saturating_duration_since(ent_start);
+                    if ent_for.is_zero() {
+                        let pd_old = crate::far_cars::from_us(observed_at).unwrap_or(-1.0);
+                        entry_block_log = Some(format!(
+                            "ev=vehicle_carry_entry_blocked src={source} car={car_id} why={} err_m={error:.1} away_m={off_m:.0} pd_old={pd_old:.0}",
+                            block_reason_tok(reason)
+                        ));
+                    }
+                    // After 1 s blocked at entry (and cooled), probe OwnerPath waypoints
+                    // instead of silently retrying the stalled origin forever.
+                    if entry_unstick_due(ent_for) && cooled_replace && tp_safe_ok(&mut p.tp_refused_at, &mut tp_refused_now) {
+                        let cands = p.owner_path.unstick_candidates(
+                            [observed_at.x, observed_at.y, observed_at.z],
+                            [replace_target.x, replace_target.y, replace_target.z],
+                            CARRY_UNSTICK_MAX_JUMP_M,
+                        );
+                        let (probes, _) = unstick_probe_slice(&cands, p.entry_unstick_cursor, CARRY_UNSTICK_MAX_PROBES);
+                        let mut probes_checked = 0usize;
+                        for pt in probes {
+                            let v = Vector3::new(pt[0], pt[1], pt[2]);
+                            let hop_m = observed_at.distance(v);
+                            let dest_d = crate::far_cars::from_us(v);
+                            if !waypoint_z_ok(observed_at.z, pt[2]) || !dest_d.is_some_and(|d| d >= CARRY_KEEP) {
+                                probes_checked += 1;
+                                continue;
+                            }
+                            let checked = if hop_needs_corridor(hop_m, dest_d) {
+                                path_clear_for_car_budgeted(m, veh, driver, observed_at, v, tick_no, probe_deferred_prev)
+                            } else {
+                                place_clear_budgeted(m, veh, driver, v, CARRY_REPLACE_CLEAR_M, ProbeTurn { tick: tick_no, dest_only: false, deferred_prev: probe_deferred_prev })
+                            };
+                            match checked {
+                                None => {
+                                    p.probe_deferred = true;
+                                    break;
+                                }
+                                Some(Ok(())) => {
+                                    probes_checked += 1;
+                                    p.probe_deferred = false;
+                                    place_dest = v;
+                                    placed_by_replace = true;
+                                    let (pd_old, pd_new) = player_dist_pair(observed_at, v);
+                                    let vis = entity_on_screen_tok(m, veh);
+                                    replace_log = Some(format!(
+                                        "ev=vehicle_carry_replace src={source} car={car_id} why=entry_unstick err_m={error:.1} blk_ms={} pd_old={pd_old:.0} pd_new={pd_new:.0} vis={vis}",
+                                        ent_for.as_millis()
+                                    ));
+                                    note_carry_stat(|st| st.replaces = st.replaces.saturating_add(1));
+                                    break;
+                                }
+                                Some(Err(_)) => {
+                                    probes_checked += 1;
+                                    p.probe_deferred = false;
+                                }
+                            }
+                        }
+                        p.entry_unstick_cursor = advance_unstick_cursor(p.entry_unstick_cursor, cands.len(), probes_checked);
+                    }
+                }
+            }
+            if placed_by_replace {
+                // Entry unstick found a clear waypoint; proceed to Carry::Place.
+            } else if blocked_carry_keeps(traffic, carried.is_some())
+                && let (Some(i), Some(mut c)) = (known, carried)
+            {
+                let blk_start = c.blocked_since.unwrap_or(now);
+                let blk_for = now.saturating_duration_since(blk_start);
+                // Do not fold normal driving time (`now - prev_placed`) into `blocked_ms`.
+                c.blocked_since = Some(blk_start);
+                let total_blk_ms = current_blocked_ms(c.blocked_ms, c.blocked_since, now);
+                note_carry_stat(|st| st.note_blocked_ms(blk_for.as_millis() as u64));
+                match carry_blocked_action(blk_for, error, off) {
+                    BlockedAction::Wait => {
+                        c.stale_since = stale_since;
+                        c.placed = Some(now);
+                        all[i].carried = Some(c);
+                        all[i].seen = now;
+                        let gaps = carry_gap_percentiles(&all);
+                        drop(all);
+                        maybe_log_carry_stats(now, carried_traffic, gaps);
+                        p.far_since = None;
+                        p.ambient_burst = None;
+                        p.doing = "carried: placement blocked, waiting";
+                        return;
+                    }
+                    BlockedAction::TryUnstick { may_replace_target } => {
+                        let mut found = None;
+                        let mut unstick_probe_cap = false;
+                        if cooled_replace && tp_safe_ok(&mut p.tp_refused_at, &mut tp_refused_now) {
+                            let cands = p.owner_path.unstick_candidates(
+                                [observed_at.x, observed_at.y, observed_at.z],
+                                [replace_target.x, replace_target.y, replace_target.z],
+                                CARRY_UNSTICK_MAX_JUMP_M,
+                            );
+                            let (probes, _) = unstick_probe_slice(&cands, c.unstick_cursor, CARRY_UNSTICK_MAX_PROBES);
+                            let mut probes_checked = 0usize;
+                            for pt in probes {
+                                let v = Vector3::new(pt[0], pt[1], pt[2]);
+                                let hop_m = observed_at.distance(v);
+                                let dest_d = crate::far_cars::from_us(v);
+                                if !waypoint_z_ok(observed_at.z, pt[2]) || !dest_d.is_some_and(|d| d >= CARRY_KEEP) {
+                                    probes_checked += 1;
+                                    continue;
+                                }
+                                let checked = if hop_needs_corridor(hop_m, dest_d) {
+                                    path_clear_for_car_budgeted(m, veh, driver, observed_at, v, tick_no, probe_deferred_prev)
+                                } else {
+                                    place_clear_budgeted(m, veh, driver, v, CARRY_REPLACE_CLEAR_M, ProbeTurn { tick: tick_no, dest_only: false, deferred_prev: probe_deferred_prev })
+                                };
+                                match checked {
+                                    None => {
+                                        unstick_probe_cap = true;
+                                        p.probe_deferred = true;
+                                        break;
+                                    }
+                                    Some(Ok(())) => {
+                                        probes_checked += 1;
+                                        p.probe_deferred = false;
+                                        found = Some(v);
+                                        break;
+                                    }
+                                    Some(Err(_)) => {
+                                        probes_checked += 1;
+                                        p.probe_deferred = false;
+                                    }
+                                }
+                            }
+                            c.unstick_cursor = advance_unstick_cursor(c.unstick_cursor, cands.len(), probes_checked);
+                            if found.is_none() && !unstick_probe_cap && may_replace_target {
+                                match check_replace_dest(true) {
+                                    None => {
+                                        unstick_probe_cap = true;
+                                        p.probe_deferred = true;
+                                    }
+                                    Some(Ok(())) => {
+                                        p.probe_deferred = false;
+                                        found = Some(replace_target);
+                                    }
+                                    Some(Err(_)) => {
+                                        p.probe_deferred = false;
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(dest) = found {
+                            place_dest = dest;
+                            placed_by_replace = true;
+                            carried = Some(c);
+                            let (pd_old, pd_new) = player_dist_pair(observed_at, dest);
+                            let vis = entity_on_screen_tok(m, veh);
+                            replace_log = Some(format!(
+                                "ev=vehicle_carry_replace src={source} car={car_id} why=unstick err_m={error:.1} blk_ms={total_blk_ms} pd_old={pd_old:.0} pd_new={pd_new:.0} vis={vis}"
+                            ));
+                            note_carry_stat(|st| st.replaces = st.replaces.saturating_add(1));
+                        } else if !unstick_probe_cap && error > CARRY_MAX_GAP_M {
+                            note_carry_stat(|st| st.fell_behind = st.fell_behind.saturating_add(1));
+                            end_why_override = Some("fell_behind");
+                            all[i].carried = Some(c);
+                            step = Carry::Leave;
+                        } else {
+                            c.stale_since = stale_since;
+                            c.placed = Some(now);
+                            all[i].carried = Some(c);
+                            all[i].seen = now;
+                            let gaps = carry_gap_percentiles(&all);
+                            drop(all);
+                            maybe_log_carry_stats(now, carried_traffic, gaps);
+                            p.far_since = None;
+                            p.ambient_burst = None;
+                            p.doing = "carried: placement blocked, waiting";
+                            return;
+                        }
+                    }
+                    BlockedAction::Drop => {
+                        end_why_override = Some(if error > CARRY_MAX_GAP_M {
+                            note_carry_stat(|st| st.fell_behind = st.fell_behind.saturating_add(1));
+                            "fell_behind"
+                        } else {
+                            "blocked"
+                        });
+                        all[i].carried = Some(c);
+                        step = Carry::Leave;
+                    }
+                }
+            } else {
+                step = Carry::Leave;
+            }
+        }
+        if let Some(line) = entry_block_log {
+            crate::stats::event(line);
+        }
         match step {
             Carry::Leave => {
                 if let (Some(i), Some(c)) = (known, carried) {
+                    let why = end_why_override
+                        .unwrap_or_else(|| carry_end_reason(off, owner_mps, fresh_owner, may_without_fresh, read_mps));
+                    if why == "stale_owner" {
+                        note_carry_stat(|st| st.stale_drop = st.stale_drop.saturating_add(1));
+                    }
+                    let blk_ms = all[i].carried.map_or(
+                        current_blocked_ms(c.blocked_ms, c.blocked_since, now),
+                        |x| current_blocked_ms(x.blocked_ms, x.blocked_since, now),
+                    );
                     all[i] = Carrying { car: veh, carried: None, ended: Some(now), seen: now };
-                    crate::stats::event(format!("ev=vehicle_carry_end src={source} car={car_id} secs={:.1} read_mps={:.1} owner_mps={owner_mps:.1} away_m={:.0}",
+                    let remaining = carried_traffic.saturating_sub(usize::from(c.traffic));
+                    let gaps = carry_gap_percentiles(&all);
+                    drop(all);
+                    if traffic {
+                        p.carry_ended_at = Some(now);
+                        if matches!(why, "blocked" | "fell_behind") {
+                            p.carry_drop_at = Some(now);
+                            carry_dropped_this_tick = true;
+                        }
+                    }
+                    maybe_log_carry_stats(now, remaining, gaps);
+                    crate::stats::event(format!("ev=vehicle_carry_end src={source} car={car_id} why={why} secs={:.1} blk_ms={blk_ms} read_mps={:.1} owner_mps={owner_mps:.1} away_m={:.0}",
                         now.saturating_duration_since(c.since).as_secs_f32(), read_mps.unwrap_or(-1.0), off.unwrap_or(-1.0)));
-                } else if let Some(i) = known {
-                    all[i].seen = now;
+                } else {
+                    if let Some(i) = known { all[i].seen = now; }
+                    let gaps = carry_gap_percentiles(&all);
+                    drop(all);
+                    let since_entry_blk = p.carry_blocked_at.map(|t| now.saturating_duration_since(t));
+                    if should_clear_entry_block(traffic, carried.is_none(), entry_throttled || tp_refused_now, block_res.is_ok(), since_entry_blk) {
+                        p.entry_blocked_since = None;
+                        p.entry_unstick_cursor = 0;
+                        p.carry_blocked_at = None;
+                    }
+                    maybe_log_carry_stats(now, carried_traffic, gaps);
                 }
             }
             Carry::Place | Carry::Ask => {
+                // Claim frame placement slot BEFORE committing any eviction or
+                // moving the vehicle.
+                let frame_taken = !(step == Carry::Place && traffic) || carry_frame_take(tick_no);
+                if !frame_taken {
+                    if let (Some(i), Some(mut c)) = (known, carried) {
+                        c.stale_since = stale_since;
+                        all[i].carried = Some(c);
+                        all[i].seen = now;
+                    }
+                    let gaps = carry_gap_percentiles(&all);
+                    drop(all);
+                    maybe_log_carry_stats(now, carried_traffic, gaps);
+                    p.far_since = None;
+                    p.ambient_burst = None;
+                    p.doing = "carried: frame cap waiting";
+                    return;
+                }
+                if let Some(v) = should_commit_eviction(pending_evict, frame_taken)
+                    && let Some(vc) = all.get(v).and_then(|e| e.carried.filter(|c| c.traffic))
+                {
+                    let v_src = if vc.source_npc { "npc_copy" } else { "ambient_shared" };
+                    let v_blk_ms = current_blocked_ms(vc.blocked_ms, vc.blocked_since, now);
+                    evicted_log = Some(format!(
+                        "ev=vehicle_carry_end src={v_src} car={} why=evicted secs={:.1} blk_ms={v_blk_ms} read_mps={:.1} owner_mps={:.1} away_m={:.0}",
+                        vc.car_id, now.saturating_duration_since(vc.since).as_secs_f32(), vc.last_read_mps, vc.last_owner_mps, vc.away_m
+                    ));
+                    all[v] = Carrying { car: all[v].car, carried: None, ended: Some(now), seen: now };
+                    carried_traffic = carried_traffic.saturating_sub(1);
+                    note_carry_stat(|st| st.evicted = st.evicted.saturating_add(1));
+                }
                 let mut c = carried.unwrap_or_else(|| {
                     // Let go a moment ago and standing again: the game's
                     // velocity for it said more than the game did.
                     let again = ended.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(1500));
                     crate::stats::event(format!("ev=vehicle_carry src={source} car={car_id} err_m={error:.1} owner_mps={owner_mps:.1} away_m={:.0} held={}",
                         off.unwrap_or(-1.0), u8::from(again)));
-                    Carried { since: now, asked: now, hold: again.then(|| now + Duration::from_secs(3)), traffic, placed: None }
+                    Carried {
+                        since: now, asked: now, hold: again.then(|| now + Duration::from_secs(3)),
+                        traffic, placed: None, stale_since: None, blocked_since: None,
+                        blocked_ms: 0, unstick_cursor: 0, last_gap_m: error, away_m: off_m,
+                        last_read_mps: read_mps.unwrap_or(-1.0), last_owner_mps: owner_mps,
+                        car_id, source_npc: source == "npc_copy",
+                    }
                 });
-                if step == Carry::Ask { c.asked = now; } else { c.placed = Some(now); }
+                c.stale_since = stale_since;
+                c.last_gap_m = error;
+                c.last_read_mps = read_mps.unwrap_or(-1.0);
+                c.last_owner_mps = owner_mps;
+                if off.is_some_and(f32::is_finite) { c.away_m = off_m; }
+                if step == Carry::Ask {
+                    c.asked = now;
+                } else {
+                    if let Some(blk_start) = c.blocked_since.take() {
+                        c.blocked_ms = c.blocked_ms.saturating_add(now.saturating_duration_since(blk_start).as_millis() as u64);
+                    }
+                    c.placed = Some(now);
+                    p.carry_blocked_at = None;
+                    p.entry_blocked_since = None;
+                    p.entry_unstick_cursor = 0;
+                    if placed_by_replace { p.carry_replaced_at = Some(now); }
+                }
+                let next_count = carried_traffic + usize::from(carried.is_none() && traffic);
                 let entry = Carrying { car: veh, carried: Some(c), ended, seen: now };
                 match known { Some(i) => all[i] = entry, None => all.push(entry) }
+                let gaps = carry_gap_percentiles(&all);
                 drop(all);
+                if let Some(line) = evicted_log {
+                    crate::stats::event(line);
+                }
+                if let Some(line) = replace_log {
+                    crate::stats::event(line);
+                }
+                maybe_log_carry_stats(now, next_count, gaps);
                 if step == Carry::Place {
-                    world::set_coords(m, veh, target);
+                    if traffic {
+                        world::set_coords_no_offset(m, veh, place_dest);
+                    } else {
+                        world::set_coords(m, veh, place_dest);
+                    }
                     // Rotation before velocity: writing it can zero the velocity.
                     world::set_rotation(m, veh, Vector3::new(s.pitch, s.roll, s.heading));
                 }
@@ -7369,11 +9793,99 @@ fn steer_vehicle(m: &Mod, place: Option<&mut bool>, p: &mut Puppet, veh: Guid, s
             }
         }
     }
+    // Stranded-copy safety net: if an uncarried traffic/NPC copy (e.g., evicted,
+    // `cap_full`, or entry-blocked) is far behind and far from us while moving,
+    // re-place directly at `replace_target` (shared guard + 4.0 m dest clear
+    // + Z guard + 2 s cooldown + frame cap).
+    if !protect
+        && is_traffic_src
+        && fresh_owner
+        && !crate::flight::floats(m, s.vehicle)
+        && !retired(veh)
+        && !crate::tp::busy()
+    {
+        let owner_mps = s.velocity[0].hypot(s.velocity[1]).max(s.speed.abs());
+        let cooled = p.carry_replaced_at
+            .is_none_or(|t| now.saturating_duration_since(t) >= CARRY_REPLACE_COOLDOWN);
+        if stranded_replace_due(true, error, local_off, owner_mps, cooled)
+            && carry_frame_open(tick_no)
+            && tp_safe_ok(&mut p.tp_refused_at, &mut tp_refused_now)
+        {
+            match check_replace_dest(true) {
+                None => p.probe_deferred = true,
+                Some(Ok(())) if carry_frame_take(tick_no) => {
+                    p.probe_deferred = false;
+                    p.carry_replaced_at = Some(now);
+                    p.entry_blocked_since = None;
+                    p.entry_unstick_cursor = 0;
+                    p.carry_blocked_at = None;
+                    p.far_since = None;
+                    p.ambient_burst = None;
+                    p.still_since = None;
+                    let (pd_old, pd_new) = player_dist_pair(observed_at, replace_target);
+                    let vis = entity_on_screen_tok(m, veh);
+                    note_carry_stat(|st| st.replaces = st.replaces.saturating_add(1));
+                    crate::stats::event(format!(
+                        "ev=vehicle_carry_replace src={source} car={car_id} why=stranded err_m={error:.1} blk_ms=0 pd_old={pd_old:.0} pd_new={pd_new:.0} vis={vis}"
+                    ));
+                    world::set_coords_no_offset(m, veh, replace_target);
+                    // Rotation before velocity: writing it can zero the velocity.
+                    world::set_rotation(m, veh, Vector3::new(s.pitch, s.roll, s.heading));
+                    world::set_velocity(m, veh, Vector3::new(s.velocity[0], s.velocity[1], s.velocity[2]));
+                    p.doing = "stranded far copy re-placed at target";
+                    return;
+                }
+                Some(_) => p.probe_deferred = false,
+            }
+        }
+    }
     let cooled = p.freed_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(2));
     let standing = place.is_some() && authority_parked && fresh_owner && cooled && s.speed.abs() < 0.3
         && far > DESYNC_M && error <= 35.0 && still_for >= Duration::from_secs(2)
         && distance.is_some_and(|d| d.is_finite() && d > 4.0);
     if !protect && (standing || frozen_far_due(distance, far, s.speed, still_for, fresh_owner, cooled)) {
+        if is_traffic_src {
+            let cooled_replace = p.carry_replaced_at
+                .is_none_or(|t| now.saturating_duration_since(t) >= CARRY_REPLACE_COOLDOWN);
+            let drop_readmit_ok = carry_readmit_allowed(true, p.carry_drop_at.map(|t| now.saturating_duration_since(t)), error);
+            let z_ok = replace_z_ok(observed_at.z, replace_target.z, replace_error);
+            let frame_open = carry_frame_open(tick_no);
+            let safe = frozen_far_traffic_allowed(true, carry_dropped_this_tick, cooled_replace, drop_readmit_ok, z_ok, frame_open)
+                && tp_safe_ok(&mut p.tp_refused_at, &mut tp_refused_now);
+            if !safe {
+                // Keep `freed_at` untouched when refused by carry/safety guards so
+                // `stranded` can still recover once clear and cooled.
+                return;
+            }
+            match check_replace_dest(true) {
+                None => {
+                    p.probe_deferred = true;
+                    return;
+                }
+                Some(Ok(())) if carry_frame_take(tick_no) => {
+                    p.probe_deferred = false;
+                }
+                Some(_) => {
+                    p.probe_deferred = false;
+                    return;
+                }
+            }
+            p.freed_at = Some(now);
+            p.carry_replaced_at = Some(now);
+            if standing && let Some(placed) = place { *placed = true; }
+            p.still_since = None;
+            p.snaps += 1;
+            p.window.snapped();
+            let (pd_old, pd_new) = player_dist_pair(observed_at, replace_target);
+            let vis = entity_on_screen_tok(m, veh);
+            crate::stats::event(format!("ev=vehicle_recover src={source} car={car_id} why=frozen_far err_m={error:.1} pd_old={pd_old:.0} pd_new={pd_new:.0} vis={vis} rtt_ms={:.0}", p.last_rtt_ms));
+            world::set_coords(m, veh, replace_target);
+            // Rotation before velocity: writing it can zero the velocity.
+            world::set_rotation(m, veh, Vector3::new(s.pitch, s.roll, s.heading));
+            world::set_velocity(m, veh, Vector3::new(s.velocity[0], s.velocity[1], s.velocity[2]));
+            p.doing = "frozen far away, put in place";
+            return;
+        }
         // Taken or not to be read: looked at again at the next turn.
         p.freed_at = Some(now);
         if !known_clear(crate::far_cars::from_us(target), || world::closest_vehicle_read(m, target, 4.0, 0),
@@ -7382,8 +9894,11 @@ fn steer_vehicle(m: &Mod, place: Option<&mut bool>, p: &mut Puppet, veh: Guid, s
         p.still_since = None;
         p.snaps += 1;
         p.window.snapped();
-        crate::stats::event(format!("ev=vehicle_recover src={source} car={car_id} why=frozen_far err_m={error:.1} rtt_ms={:.0}", p.last_rtt_ms));
+        let (pd_old, pd_new) = player_dist_pair(observed_at, target);
+        let vis = entity_on_screen_tok(m, veh);
+        crate::stats::event(format!("ev=vehicle_recover src={source} car={car_id} why=frozen_far err_m={error:.1} pd_old={pd_old:.0} pd_new={pd_new:.0} vis={vis} rtt_ms={:.0}", p.last_rtt_ms));
         world::set_coords(m, veh, target);
+        // Rotation before velocity: writing it can zero the velocity.
         world::set_rotation(m, veh, Vector3::new(s.pitch, s.roll, s.heading));
         p.doing = "frozen far away, put in place";
         return;
@@ -7397,28 +9912,43 @@ fn steer_vehicle(m: &Mod, place: Option<&mut bool>, p: &mut Puppet, veh: Guid, s
         if p.yields == 0 { m.log(&format!("puppet: vehicle {why}")); }
         p.yields += 1;
         p.ambient_burst = None;
+        p.close_smooth_active = false;
         crate::drive::release(m, veh, crate::drive::may_leave_parked(local_driver));
         world::set_velocity(m, veh, Vector3::new(0.0, 0.0, 0.0));
         p.doing = why;
         return;
     }
+    let traffic_copy = is_traffic_src;
     if !protect && authority_parked
         && m.call(larp_mod_api::natives::GET_ENTITY_SPEED, &larp_mod_api::Args::new().guid(veh))
             .is_some_and(|r| r.float().abs() < 1.0)
         && vehicle_recovery_due(error, s.speed, still_for,
-        p.freed_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(5))) {
-        p.freed_at = Some(now);
-        let clear = !someone_at(m, target, 4.0, driver)
-            && world::closest_vehicle_read(m, target, 4.0, 0) == Some(None);
-        if clear {
-            p.snaps += 1;
-            p.window.snapped();
-            p.still_since = None;
-            crate::stats::event(format!("ev=vehicle_recover src={source} car={car_id} err_m={error:.1} rtt_ms={:.0}", p.last_rtt_ms));
-            world::set_coords(m, veh, target);
-            world::set_heading(m, veh, s.heading);
-            p.doing = "stationary vehicle recovered";
-            return;
+        p.freed_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)))
+    {
+        if !parked_recover_allowed(
+            traffic_copy,
+            distance,
+            crate::far_cars::from_us(target),
+            p.carry_ended_at.map(|t| now.saturating_duration_since(t)),
+        ) {
+            note_carry_stat(|st| st.note_parked_held(error));
+        } else if traffic_copy && !tp_safe_ok(&mut p.tp_refused_at, &mut tp_refused_now) {
+        } else {
+            p.freed_at = Some(now);
+            let clear = !someone_at(m, target, 4.0, driver)
+                && world::closest_vehicle_read(m, target, 4.0, 0) == Some(None);
+            if clear {
+                p.snaps += 1;
+                p.window.snapped();
+                p.still_since = None;
+                let (pd_old, pd_new) = player_dist_pair(observed_at, target);
+                let vis = entity_on_screen_tok(m, veh);
+                crate::stats::event(format!("ev=vehicle_recover src={source} car={car_id} why=parked_recover err_m={error:.1} pd_old={pd_old:.0} pd_new={pd_new:.0} vis={vis} rtt_ms={:.0}", p.last_rtt_ms));
+                world::set_coords(m, veh, target);
+                world::set_heading(m, veh, s.heading);
+                p.doing = "stationary vehicle recovered";
+                return;
+            }
         }
     }
     // A road copy parked some 20 m or more from the camera sleeps as a
@@ -7440,16 +9970,112 @@ fn steer_vehicle(m: &Mod, place: Option<&mut bool>, p: &mut Puppet, veh: Guid, s
         p.road_woken = Some(now);
         m.call(larp_mod_api::natives::SET_VEHICLE_FORWARD_SPEED, &larp_mod_api::Args::new().guid(veh).float(push));
     }
+    // Close-range (30..60 m) fallback for stuck moving traffic/NPC copies:
+    // runs after the `someone_ahead` stop check above so a player ahead always
+    // stops the copy. Tries a clear-path forward push first, then a bounded
+    // smooth move if still stuck past 1 s.
+    let close_ambient = matches!(source, "ambient_shared" | "npc_copy");
+    let close_owner_mps = s.speed.abs().max(s.velocity[0].hypot(s.velocity[1]));
+    let close_read_mps = measured.map(|r| r.x.hypot(r.y));
+    let target_from_us = crate::far_cars::from_us(target);
+    let close_off = distance.zip(target_from_us)
+        .filter(|(a, b)| a.is_finite() && b.is_finite())
+        .map(|(a, b)| a.min(b));
+    let close_every = if p.close_smooth_active { TRAFFIC_PLACE_EVERY } else { CLOSE_FALLBACK_EVERY };
+    let close_cooldown = p.close_fallback_at.is_none_or(|t| now.saturating_duration_since(t) >= close_every);
+    if !close_ambient || protect || !grounded || close_owner_mps < 1.5
+        || close_read_mps.is_some_and(|r| r >= CLOSE_FALLBACK_READ_MPS)
+        || close_off.is_none_or(|d| !(CLOSE_FALLBACK_KEEP_M..CLOSE_FALLBACK_MAX_M).contains(&d))
+        || far < 1.5
+        || crate::drive::braking(s) == Some(true)
+    {
+        p.close_smooth_active = false;
+    }
+    if close_fallback_due(
+        close_ambient,
+        protect,
+        fresh_owner,
+        grounded,
+        distance,
+        target_from_us,
+        far,
+        close_owner_mps,
+        close_read_mps,
+        still_for,
+        close_cooldown,
+        crate::drive::braking(s),
+        p.close_smooth_active,
+    ) && !retired(veh) && !crate::tp::busy()
+        && p.road_born.is_some_and(|(_, t)| now.saturating_duration_since(t) >= Duration::from_secs(1))
+    {
+        let step_dt = p.close_fallback_at
+            .map_or(TRAFFIC_PLACE_EVERY.as_secs_f32(), |t| now.saturating_duration_since(t).as_secs_f32().clamp(0.1, CLOSE_FALLBACK_STEP_MAX_DT));
+        p.close_fallback_at = Some(now);
+        if let Some(on) = ambient_handbrake(source, driver.is_some(), protect, fresh_owner, s.speed, crate::drive::braking(s)) {
+            crate::drive::apply_brake(m, veh, Some(on));
+        }
+        let read_mps = measured.map_or(-1.0, |r| r.x.hypot(r.y));
+        if p.ambient_burst.is_none()
+            && !p.close_smooth_active
+            && !any_ped_ahead(m, veh, v, observed_at, driver)
+            && traffic_push(m, veh, driver, observed_at, target, s, read_mps).is_ok()
+        {
+            p.ambient_burst = Some(TrafficBurst { guid: veh, start: now, last: now, origin: observed_at, gap: error, attempts: 1 });
+            note_carry_stat(|st| st.close_push = st.close_push.saturating_add(1));
+        } else if p.close_smooth_active || still_for >= Duration::from_secs(1) {
+            let dt = step_dt.clamp(0.0, CLOSE_FALLBACK_STEP_MAX_DT);
+            let pos = p.owner_path.step_toward(
+                [observed_at.x, observed_at.y, observed_at.z],
+                [target.x, target.y, target.z],
+                close_owner_mps,
+                dt,
+            );
+            let pos = close_fallback_step([observed_at.x, observed_at.y, observed_at.z], pos, close_owner_mps, dt);
+            let dest = Vector3::new(pos[0], pos[1], pos[2]);
+            let close_check = if !close_dest_allowed(crate::far_cars::from_us(dest)) {
+                Some(Err(BlockReason::Dist))
+            } else if any_ped_ahead(m, veh, v, observed_at, driver) {
+                Some(Err(BlockReason::Ped))
+            } else if !tp_safe_ok(&mut p.tp_refused_at, &mut tp_refused_now) {
+                p.close_smooth_active = false;
+                None
+            } else {
+                match path_clear_for_car_budgeted(m, veh, driver, observed_at, dest, tick_no, probe_deferred_prev) {
+                    None => {
+                        p.probe_deferred = true;
+                        None
+                    }
+                    Some(res) => {
+                        p.probe_deferred = false;
+                        Some(res)
+                    }
+                }
+            };
+            if let Some(Ok(())) = close_check {
+                p.close_smooth_active = true;
+                world::set_coords_no_offset(m, veh, dest);
+                world::set_rotation(m, veh, Vector3::new(s.pitch, s.roll, s.heading));
+                world::set_velocity(m, veh, Vector3::new(s.velocity[0], s.velocity[1], s.velocity[2]));
+                note_carry_stat(|st| st.close_smooth = st.close_smooth.saturating_add(1));
+                p.far_since = None;
+                p.ambient_burst = None;
+                p.doing = "close stuck copy nudged smoothly";
+                return;
+            }
+            if let Some(Err(reason)) = close_check {
+                note_carry_stat(|st| st.note_block(reason, true));
+                p.close_smooth_active = false;
+            }
+        }
+    }
     // Real control-component inputs on Road/Bike copies when sent; else steer bias + handbrake.
     let guessed = wheel_angle(&mut p.steering, s, Instant::now());
     crate::drive::apply_controls(m, veh, s, guessed, HEADING_DEAD_BAND, fresh_owner, local_driver);
-    // An empty moving ambient copy carries no driver inputs; explicitly release
-    // the handbrake once (edge-tracked) so the engine's unoccupied parking brake
-    // does not hold it back.
-    if source == "ambient_shared" && driver.is_none() && !protect && fresh_owner && s.speed > 1.0
-        && crate::drive::braking(s).is_none_or(|braking| !braking)
-    {
-        crate::drive::apply_brake(m, veh, Some(false));
+    // Moving ambient and NPC copies carry no player inputs; release the
+    // handbrake when moving and re-engage it when stopped (edge-tracked) so
+    // copies do not stay stuck when starting or roll on slopes when stopped.
+    if let Some(on) = ambient_handbrake(source, driver.is_some(), protect, fresh_owner, s.speed, crate::drive::braking(s)) {
+        crate::drive::apply_brake(m, veh, Some(on));
     }
     // A parked car that is where it should be is left alone.
     let parked = s.speed < 0.3 && grounded && (target.x - at.x).hypot(target.y - at.y) < 0.35;
@@ -7508,7 +10134,7 @@ fn steer_vehicle(m: &Mod, place: Option<&mut bool>, p: &mut Puppet, veh: Guid, s
             if active & 2 != 0 && m.call(n::SET_ENTITY_DYNAMIC, &Args::new().guid(veh).bool(true)).is_some() { released |= 2; }
             if active & 4 != 0 && crate::drive::braking(s).is_none_or(|braking| !braking)
                 && m.call(n::STOP_BRINGING_VEHICLE_TO_HALT, &args).is_some() { released |= 4; }
-            if driver.is_none() && crate::drive::braking(s).is_none_or(|braking| !braking) {
+            if (driver.is_none() || npc_copy) && crate::drive::braking(s).is_none_or(|braking| !braking) {
                 crate::drive::forget_brake(veh);
                 if m.call(n::SET_VEHICLE_HANDBRAKE, &Args::new().guid(veh).bool(false)).is_some() { released |= 8; }
             }
@@ -7613,7 +10239,7 @@ fn steer_vehicle(m: &Mod, place: Option<&mut bool>, p: &mut Puppet, veh: Guid, s
             }
             p.ambient_burst = Some(burst);
         } else if burst.guid == veh {
-            crate::stats::event(format!("ev=traffic_burst_end car={car_id} pulses={} travel_m={:.1} gap_before_m={:.1} gap_after_m={error:.1}",
+            crate::stats::event(format!("ev=traffic_burst_end src={source} car={car_id} pulses={} travel_m={:.1} gap_before_m={:.1} gap_after_m={error:.1}",
                 burst.attempts, burst.origin.distance(observed_at), burst.gap));
         }
     }

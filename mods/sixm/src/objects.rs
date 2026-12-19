@@ -30,7 +30,7 @@ const SEND_EVERY: Duration = Duration::from_millis(50);
 /// fifteen a second, of which the server passes on half or a third to
 /// those farther off (as players' own states are sent, `takeoff`'s
 /// `SenderThrottle`). From `now` after a gap of two turns or more.
-fn sent_at(last: Option<Instant>, now: Instant, every: Duration) -> Instant {
+pub(crate) fn sent_at(last: Option<Instant>, now: Instant, every: Duration) -> Instant {
     match last {
         Some(last) if now.saturating_duration_since(last) < every * 2 => last + every,
         _ => now,
@@ -52,6 +52,69 @@ const TRAFFIC_EVICT_PROTECT_NEAR: f32 = 20.0;
 /// Send intervals for owned driverless traffic cars: 10 Hz watched, 5 Hz unwatched.
 const SEND_TRAFFIC_WATCHED: Duration = Duration::from_millis(100);
 const SEND_TRAFFIC_UNWATCHED: Duration = Duration::from_millis(200);
+/// Hold the moving traffic send rate this long after speed drops below `0.3 m/s`
+/// so a brief stop or red light does not immediately drop to 1 Hz.
+const TRAFFIC_SLOW_HOLD: Duration = Duration::from_millis(1500);
+
+/// Whether a parked/traffic car may drop to the 1 Hz stopped send interval.
+/// Non-traffic parked cars slow immediately when `speed < 0.3`; driverless
+/// shared traffic cars keep their moving interval for [`TRAFFIC_SLOW_HOLD`].
+fn traffic_may_slow(
+    slow_since: &mut Option<Instant>,
+    parked: bool,
+    traffic: bool,
+    driving_here: bool,
+    speed: f32,
+    now: Instant,
+) -> bool {
+    if driving_here || !parked || !speed.is_finite() || speed >= 0.3 {
+        *slow_since = None;
+        return false;
+    }
+    if !traffic {
+        *slow_since = None;
+        return true;
+    }
+    let since = *slow_since.get_or_insert(now);
+    now.saturating_duration_since(since) >= TRAFFIC_SLOW_HOLD
+}
+
+#[test]
+fn traffic_slow_hold_keeps_moving_rate_through_brief_stops() {
+    let t = Instant::now();
+    let ms = |n| t + Duration::from_millis(n);
+    let mut slow = None;
+    // Moving resets any timer.
+    assert!(!traffic_may_slow(&mut slow, true, true, false, 10.0, t));
+    assert!(slow.is_none());
+    // Dropping below 0.3 m/s holds the moving rate for TRAFFIC_SLOW_HOLD.
+    assert!(!traffic_may_slow(&mut slow, true, true, false, 0.0, ms(100)));
+    assert!(!traffic_may_slow(&mut slow, true, true, false, 0.29, ms(1599)));
+    assert_eq!(send_interval(false, true, false, false, 0.0), SEND_TRAFFIC_UNWATCHED);
+    assert!(traffic_may_slow(&mut slow, true, true, false, 0.0, ms(1600)));
+    assert_eq!(send_interval(true, true, false, false, 0.0), Duration::from_secs(1));
+    // Resuming speed clears the timer immediately.
+    assert!(!traffic_may_slow(&mut slow, true, true, false, 0.3, ms(1700)));
+    assert!(slow.is_none());
+    assert!(!traffic_may_slow(&mut slow, true, true, false, 0.0, ms(1800)));
+    // Non-traffic parked cars slow immediately.
+    let mut parked_slow = None;
+    assert!(traffic_may_slow(&mut parked_slow, true, false, false, 0.0, t));
+    // Locally driven or NaN never slows.
+    assert!(!traffic_may_slow(&mut parked_slow, true, true, true, 0.0, t));
+    assert!(!traffic_may_slow(&mut parked_slow, true, true, false, f32::NAN, t));
+}
+
+#[test]
+fn sent_at_paces_unwatched_200ms_interval_on_deadline() {
+    let t = Instant::now();
+    let ms = |n| t + Duration::from_millis(n);
+    // Sending 35 ms late on a 200 ms interval still schedules from last + 200 ms.
+    assert_eq!(sent_at(Some(t), ms(235), SEND_TRAFFIC_UNWATCHED), ms(200));
+    // After a gap of two intervals or more, resets to now.
+    assert_eq!(sent_at(Some(t), ms(400), SEND_TRAFFIC_UNWATCHED), ms(400));
+    assert_eq!(sent_at(None, ms(50), SEND_TRAFFIC_UNWATCHED), ms(50));
+}
 
 /// Whether a slot currently holds or is actively creating/verifying a vehicle
 /// (excludes `None`, `Failed`, `NotQueued`, and `HeldVehicle` so non-existent
@@ -661,6 +724,8 @@ struct Local {
     settle: Option<Settle>,
     slot: Slot,
     last_sent: Option<Instant>,
+    /// When a driverless shared traffic car's speed first dropped below `0.3 m/s`.
+    slow_since: Option<Instant>,
     asked_take: Option<Instant>,
     /// Whose it was last tick, to log a change of hands.
     owner: u32,
@@ -788,7 +853,7 @@ fn objects() -> std::sync::MutexGuard<'static, Objects> {
 #[cfg(test)]
 pub(crate) fn bind_for_test(net: &larp_net::NetObject, car: Guid) {
     let slot = Slot::Have { guid: car, model: net.model };
-    objects().by_id.insert(net.id, Local { settle: None, slot, last_sent: None, asked_take: None, owner: net.owner, doing: "test", parked: false, parked_native: false, street_native: false, away: false, room_until: None, unreadable_streak: None, owner_epoch: net.owner_epoch, granted_at: None, steered: None, copied: Default::default(),
+    objects().by_id.insert(net.id, Local { settle: None, slot, last_sent: None, slow_since: None, asked_take: None, owner: net.owner, doing: "test", parked: false, parked_native: false, street_native: false, away: false, room_until: None, unreadable_streak: None, owner_epoch: net.owner_epoch, granted_at: None, steered: None, copied: Default::default(),
         received: Instant::now(), waited: false, unconfirmed: false, queue_notice: false, spot_notice: false, bound: true, blocked_until: None, next_paint_read: Instant::now(), paint_playback: Default::default(),
         looks_sender: Default::default(), looks_receiver: Default::default(), local_sync: Default::default() });
 }
@@ -1092,6 +1157,10 @@ fn at_the_wheel(s: &PlayerState, age: Duration, id: u32) -> bool {
         && s.flags & larp_net::flags::DRIVER != 0
 }
 
+fn parked_counts_as_traffic(parked: bool, owner_driving: bool, remote_occupant: bool) -> bool {
+    parked && !owner_driving && !remote_occupant
+}
+
 #[test]
 fn only_the_owner_at_the_wheel_makes_a_parked_car_a_driven_one() {
     let driver = PlayerState { seat_parent: 7, seat: -1, flags: larp_net::flags::DRIVER, ..Default::default() };
@@ -1101,6 +1170,13 @@ fn only_the_owner_at_the_wheel_makes_a_parked_car_a_driven_one() {
     assert!(!at_the_wheel(&driver, Duration::from_secs(3), 7), "not heard of for a while");
     assert!(!at_the_wheel(&PlayerState { seat: 0, flags: 0, ..driver }, now, 7), "a passenger");
     assert!(!at_the_wheel(&PlayerState::default(), now, 0), "on foot beside it");
+    // A parked-tag car with any remote player in a passenger seat must NOT stay ambient_shared.
+    let passenger = PlayerState { seat_parent: 7, seat: 0, flags: larp_net::flags::IN_VEHICLE, ..Default::default() };
+    assert!(remote_occupant_in(&passenger, now, 7));
+    assert!(!parked_counts_as_traffic(true, false, true));
+    assert!(parked_counts_as_traffic(true, false, false));
+    assert!(!parked_counts_as_traffic(true, true, false));
+    assert!(!parked_counts_as_traffic(false, false, false));
 }
 
 /// Whether a car's copy here is of one that is elsewhere by now: nobody has
@@ -1841,7 +1917,7 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
             let own = original.or(parked_original);
             let slot = promoted.unwrap_or_else(||own.map_or(Slot::None, |guid| Slot::Have { guid, model: net.model }));
             if manual(net) { spawn_event(m, *id, net.owner == me, 0, net.model); }
-            Local { settle: None, slot, last_sent: None, asked_take: None, owner: net.owner, doing: "new", parked: false, parked_native:parked_original.is_some(), street_native:original.is_some(), away: false, room_until: None, unreadable_streak: None, owner_epoch: net.owner_epoch, granted_at: None, steered: None, copied: Default::default(),
+            Local { settle: None, slot, last_sent: None, slow_since: None, asked_take: None, owner: net.owner, doing: "new", parked: false, parked_native:parked_original.is_some(), street_native:original.is_some(), away: false, room_until: None, unreadable_streak: None, owner_epoch: net.owner_epoch, granted_at: None, steered: None, copied: Default::default(),
                 received: Instant::now(), waited: false, unconfirmed: false, queue_notice: false, spot_notice: false, bound: false, blocked_until: None, next_paint_read: Instant::now(), paint_playback: Default::default(),
                 looks_sender: Default::default(), looks_receiver: Default::default(), local_sync: Default::default() }
         });
@@ -2113,9 +2189,11 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
                     *pid != me && c.distance(Vector3::new(s.pos[0], s.pos[1], s.pos[2])) <= 100.0
                 }));
             let speed = if l.parked && !driving_here { world::speed(m, veh) } else { 1.0 };
-            let every = send_interval(l.parked, net.is_traffic_vehicle(), driving_here, watched, speed);
+            let slow_ok = traffic_may_slow(&mut l.slow_since, l.parked, net.is_traffic_vehicle(), driving_here, speed, now);
+            let every = send_interval(l.parked && slow_ok, net.is_traffic_vehicle(), driving_here, watched, speed);
             let send_due = post_exit_sample.is_some() || l.last_sent.is_none_or(|t| t.elapsed() >= every);
-            let on_time = post_exit_sample.is_none() && (every == SEND_EVERY || every == SEND_TRAFFIC_WATCHED);
+            let on_time = post_exit_sample.is_none()
+                && (every == SEND_EVERY || every == SEND_TRAFFIC_WATCHED || every == SEND_TRAFFIC_UNWATCHED);
             // A remote rider can be announced before their ped appears here.
             if net.owner_epoch != 0 { l.settle = None; }
             let remote = l.settle.is_some() && view.states.values().any(|(s, seen)| {
@@ -2236,9 +2314,9 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
                 l.doing = "far off: moved by its driver's state";
                 l.steered = Some(Instant::now());
             } else if let Some(s) = state {
-                // Marked as parked, but its owner sits at the wheel: a player's
-                // car like any other, not street traffic.
-                let standing = l.parked && !owner_driving;
+                // Marked as parked, but its owner sits at the wheel or any remote
+                // player rides in any seat: not street traffic.
+                let standing = parked_counts_as_traffic(l.parked, owner_driving, remote_occupant_alive(view, *id));
                 let slow_window = standing && l.steered.is_some_and(|t| t.elapsed() < Duration::from_millis(500));
                 let settled = slow_window && s.speed < 0.3 && l.copied.switches_match(veh, &s) && parked_copy_settled(
                     s.speed, game::coords(m, veh).map(|c| c.distance(at)),
