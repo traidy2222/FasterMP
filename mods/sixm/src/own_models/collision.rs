@@ -103,16 +103,28 @@ pub(super) fn thick(mut p: Piece) -> Piece {
 }
 
 /// Cells the triangles touch, merged greedily into boxes (along x, then y, then z).
-/// The boxes of `tris` on a grid of `cell`, or `None` once `budget` (points sampled) runs out.
+/// The boxes of `tris` on a grid of about `cell`, or `None` once `budget` (points sampled) runs out.
+/// Each axis has its own cell size, its side split into whole cells, so the boxes end on the
+/// shape's own faces: one cell size for all axes left the last cell of a side past the shape
+/// (a 0.5 m thick tile was solid 0.125 m above its top).
 fn grid(tris: &[[[f32; 3]; 3]], lo: [f32; 3], hi: [f32; 3], cell: f32, budget: &mut u64) -> Option<Vec<Piece>> {
-    let n = [0, 1, 2].map(|a| (((hi[a] - lo[a]) / cell).ceil() as usize).clamp(1, 512));
+    let n = [0, 1, 2].map(|a| {
+        // A side a hair over whole cells (float error) gets no extra cell; none below SMALLEST_CELL.
+        let most = ((hi[a] - lo[a]) / SMALLEST_CELL).floor().max(1.);
+        (((hi[a] - lo[a]) / cell - 1e-3).ceil().clamp(1., most) as usize).min(512)
+    });
+    let side = [0, 1, 2].map(|a| (hi[a] - lo[a]) / n[a] as f32);
     let at = |x: usize, y: usize, z: usize| (z * n[1] + y) * n[0] + x;
     let mut full = vec![false; n[0] * n[1] * n[2]];
-    let index = |v: f32, a: usize| (((v - lo[a]) / cell) as usize).min(n[a] - 1);
+    let index = |v: f32, a: usize| if n[a] == 1 { 0 } else { (((v - lo[a]) / side[a]) as usize).min(n[a] - 1) };
+    // Points are sampled at half the finest split axis's cell, so none of its cells is skipped.
+    let finest = (0..3).filter(|&a| n[a] > 1).map(|a| side[a]).fold(cell, f32::min);
+    // A cell's face along axis `a`: the last one is the shape's own face, exactly.
+    let face = |a: usize, v: usize| if v == n[a] { hi[a] } else { lo[a] + v as f32 * side[a] };
     for [a, b, c] in tris {
         let edge = |p: &[f32; 3], q: &[f32; 3]| ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2)).sqrt();
         let longest = edge(a, b).max(edge(b, c)).max(edge(c, a));
-        let steps = ((longest / (cell * 0.5)).ceil() as usize).clamp(1, 1024);
+        let steps = ((longest / (finest * 0.5)).ceil() as usize).clamp(1, 1024);
         *budget = budget.checked_sub(((steps + 1) * (steps + 2) / 2) as u64)?;
         for i in 0..=steps {
             for j in 0..=steps - i {
@@ -150,11 +162,10 @@ fn grid(tris: &[[[f32; 3]; 3]], lo: [f32; 3], hi: [f32; 3], cell: f32, budget: &
                         }
                     }
                 }
-                let low = [x, y, z].iter().enumerate().map(|(a, &v)| lo[a] + v as f32 * cell).collect::<Vec<_>>();
-                let size = [dx, dy, dz];
+                let (start, size) = ([x, y, z], [dx, dy, dz]);
                 out.push(thick(Piece {
-                    low: [low[0], low[1], low[2]],
-                    high: [0, 1, 2].map(|a| low[a] + size[a] as f32 * cell),
+                    low: [0, 1, 2].map(|a| face(a, start[a])),
+                    high: [0, 1, 2].map(|a| face(a, start[a] + size[a])),
                 }));
             }
         }
@@ -553,6 +564,27 @@ mod tests {
         assert_eq!(p.len(), 1, "a full grid merges into one box");
         assert!((p[0].high[2] - p[0].low[2]) >= 2. * THINNEST - 1e-6);
         assert!(inside(&p, [2., 2., 1.]));
+    }
+
+    #[test]
+    fn a_tile_is_solid_up_to_its_drawn_top() {
+        // A 5 x 5 x 0.5 m box (the floor-drop tile): 0.5 m is not a whole number of 5 m / 24
+        // cells, and a car must rest on the drawn top, not a cell above it.
+        let (lo, hi) = ([0f32; 3], [5., 5., 0.5]);
+        let mut t = Vec::new();
+        // Corner i has bit 0 for x, bit 1 for y and bit 2 for z; each face is two triangles.
+        let c = |i: usize| [[lo[0], hi[0]][i & 1], [lo[1], hi[1]][(i >> 1) & 1], [lo[2], hi[2]][i >> 2]];
+        for [a, b, d, e] in [[0, 1, 3, 2], [4, 5, 7, 6], [0, 1, 5, 4], [2, 3, 7, 6], [0, 2, 6, 4], [1, 3, 7, 5]] {
+            t.push([c(a), c(b), c(d)]);
+            t.push([c(a), c(d), c(e)]);
+        }
+        let p = pieces(&t);
+        assert!(!p.is_empty() && p.len() <= MOST_PIECES);
+        for b in &p {
+            assert!(b.high[2] <= hi[2] + 1e-4, "a box tops out at {} over a 0.5 m top", b.high[2]);
+            assert!((0..3).all(|a| b.low[a] >= lo[a] - 1e-4 && b.high[a] <= hi[a] + 1e-4), "{b:?} leaves the shape");
+        }
+        assert!(inside(&p, [2.5, 2.5, 0.5]) && inside(&p, [0.1, 4.9, 0.]), "the top and the bottom are solid");
     }
 
     #[test]

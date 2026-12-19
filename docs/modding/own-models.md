@@ -29,7 +29,8 @@ Tested in the game: six kiosks along the shore showed a diamond instead, from th
   have), so FasterMP makes one from your model's finest detail level before its first object is
   placed: your triangles in a grid of small cells, merged into at most 384 boxes. Holes and gaps
   in your shape stay open (cells of about a 24th of the shape's longest side, at least 8 cm).
-  Objects placed before that keep none. `models collision off` stops it for models not done yet;
+  Each side of the shape is split into whole cells, so the boxes end on its outer faces: a 0.5 m
+  thick floor is solid to its top, not a cell above it. Objects placed before that keep none. `models collision off` stops it for models not done yet;
   `models` shows how many models have it. A model that already has collision of its own keeps it.
 - **Can't yet:** pictures. A grown part with texture planes takes each corner's from the stock
   corner nearest it (your shape shows, with the stock texture stretched over it); parts with
