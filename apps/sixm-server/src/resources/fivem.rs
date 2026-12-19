@@ -116,6 +116,31 @@ pub(super) fn load_for_check(dir: &Path, name: &str) -> Result<(Manifest, Fx), S
     load_mode(dir, name, true)
 }
 
+pub(super) fn local_declared_contains(
+    dir: &Path,
+    name: &str,
+    rel: &str,
+    public_only: bool,
+) -> Result<bool, String> {
+    let said = fivem::Manifest::read(&read(dir, name)?).map_err(|e| format!("{name}: {e}"))?;
+    let mut files = Vec::new();
+    walk(dir, "", 0, &mut files)?;
+    let mut x = Expand { dir, files: &files, notes: Vec::new() };
+    let local_only = |list: &[String]| -> Vec<String> {
+        list.iter().filter(|p| !p.starts_with('@')).cloned().collect()
+    };
+    if x.all(&local_only(&said.scripts("client")), None).iter().any(|p| p == rel) {
+        return Ok(true);
+    }
+    if x.all(&local_only(said.list("file")), None).iter().any(|p| p == rel) {
+        return Ok(true);
+    }
+    if !public_only && x.all(&local_only(&said.scripts("server")), None).iter().any(|p| p == rel) {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 fn load_mode(dir: &Path, name: &str, checking: bool) -> Result<(Manifest, Fx), String> {
     let said = fivem::Manifest::read(&read(dir, name)?).map_err(|e| format!("{name}: {e}"))?;
     let mut files = Vec::new();

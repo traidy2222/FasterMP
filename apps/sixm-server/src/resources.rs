@@ -1111,11 +1111,7 @@ pub(super) fn supplier_declared_file(
         return Err("invalid cross-resource file path".into());
     }
     let allowed = if let Some(fx_file) = fivem::file(supplier_dir) {
-        let (m, fx) = fivem::load_for_check(supplier_dir, fx_file)?;
-        m.client_scripts.iter().any(|p| p == norm)
-            || m.files.iter().any(|p| p == norm)
-            || fx.texts.iter().any(|p| p == norm)
-            || (!public_only && m.server_scripts.iter().any(|p| p == norm))
+        fivem::local_declared_contains(supplier_dir, fx_file, norm, public_only)?
     } else if supplier_dir.join("resource.toml").is_file() {
         let text = std::fs::read_to_string(checked_asset(supplier_dir, "resource.toml")?)
             .map_err(|e| e.to_string())?;

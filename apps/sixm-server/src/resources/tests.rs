@@ -3054,7 +3054,7 @@ fn fivem_loads_cross_resource_scripts_and_reads_running_resource_files() {
     std::fs::create_dir_all(&lib).unwrap();
     std::fs::write(
         lib.join("fxmanifest.lua"),
-        "fx_version 'cerulean'\ngame 'gta5'\nshared_script 'shared.lua'\nclient_script 'client_helper.lua'\nserver_script 's.lua'\nfile 'data.json'\n",
+        "fx_version 'cerulean'\ngame 'gta5'\nshared_script 'shared.lua'\nclient_scripts { '@app/c.lua', 'client_helper.lua' }\nserver_script 's.lua'\nfile 'data.json'\n",
     )
     .unwrap();
     std::fs::write(lib.join("s.lua"), "-- lib server-only").unwrap();
