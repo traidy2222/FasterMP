@@ -2636,3 +2636,23 @@ fn point_in_angled_area_checks_width_length_and_optional_z() {
     .unwrap();
     assert_eq!(vm.eval("return GOT").unwrap(), json!([true, true, false, true, false, false]));
 }
+
+#[test]
+fn set_vehicle_number_plate_text_index_is_a_noop_matching_host_getter() {
+    let (vm, _) = vm_with("plti", false, &Info::default(), None, |vm, _| {
+        vm.load(
+            "mocks",
+            "__fivem.game = { PlayerPedId = function() return 1 end, GetVehicleNumberPlateTextIndex = function() return 0 end }",
+        )
+        .unwrap();
+    });
+    vm.load_fivem(
+        "plti.lua",
+        r#"
+        SetVehicleNumberPlateTextIndex(66, 3)
+        GOT = GetVehicleNumberPlateTextIndex(66)
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!(0));
+}
