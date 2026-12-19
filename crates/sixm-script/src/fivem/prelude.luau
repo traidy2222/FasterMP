@@ -2531,6 +2531,22 @@ do
             return if h then h.body * 1000 else 1000.0
         end
     end
+    do
+        local extra_colours = {}
+        if not game.SetVehicleExtraColours then
+            function SetVehicleExtraColours(veh, pearl, wheel)
+                if veh ~= nil and veh ~= 0 then
+                    extra_colours[veh] = { math.floor(tonumber(pearl) or 0), math.floor(tonumber(wheel) or 0) }
+                end
+            end
+        end
+        if not game.GetVehicleExtraColours then
+            function GetVehicleExtraColours(veh)
+                local c = extra_colours[veh]
+                return if c then c[1] else 0, if c then c[2] else 0
+            end
+        end
+    end
 
     -- Doors: FiveM numbers them front left, front right, rear left, rear
     -- right, hood, boot; sixm names them. The car you are in, or a shared
