@@ -21,12 +21,16 @@ Needs a jailbroken PS5 with an ELF loader on port 9021, ps5debug-NG loaded, and 
    # the server: address[:port]
    203.0.113.5:30120
    # pin the server's certificate (the fingerprint is in the server list)
-   --fp 0123abcd...64 hex characters...
-   --name PS5 Player
+   --fp
+   0123abcd...64 hex characters...
+   --name
+   PS5 Player
    # your identity on the server, made on first run in /data/sixm-bridge
-   --key ps5.key
+   --key
+   ps5.key
    # leave the server by itself after this many seconds
-   --exit-after 1800
+   --exit-after
+   1800
    ```
 2. Start the game and load into the world.
 3. Send `sixm-bridge-ps5.elf` (check it against `sixm-bridge-ps5.elf.sha256`) to port 9021. It puts the game side in, and a few seconds later it joins. (Sent before GTA is up, it tries again every 30 s.)
