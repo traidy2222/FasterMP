@@ -901,6 +901,7 @@ fn make_room(m: &Mod, view: &View, me: u32, here: Option<Vector3>) {
     drop(o);
     for &g in &taken {
         crate::vehicle_lights::forget_vehicle(g);
+        puppets::retire_npcs_in_car(m, g);
         puppets::retire_car(m, g);
     }
     if !taken.is_empty() {
@@ -939,6 +940,7 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
             l.copied.stop_horn_and_reset_lights(m, g);
             crate::vehicle_lights::forget_vehicle(g);
             if !l.street_native && !(l.parked_native && l.parked && l.owner == me) {
+                crate::puppets::retire_npcs_in_car(m, g);
                 crate::puppets::retire_car(m, g);
             }
         }
@@ -1097,6 +1099,7 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
                 && puppets::car_is_clear(m, g)
             {
                 l.copied.stop_horn_and_reset_lights(m, g);
+                puppets::retire_npcs_in_car(m, g);
                 puppets::retire_car(m, g);
                 l.slot = Slot::None;
                 // The next one is a new car, made for us: nothing is on it yet.

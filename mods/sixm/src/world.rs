@@ -720,18 +720,385 @@ pub fn health(m: &Mod, entity: Guid) -> Option<i32> {
     game::health(m, entity)
 }
 
-/// Detach occupants before starting the retirement grace. None means a native
-/// could not establish the state; true means detachment was needed this tick.
-pub(crate) fn detach_for_retirement(m: &Mod, entity: Guid, vehicle: bool) -> Option<bool> {
-    if vehicle {
-        empty_vehicle(m, entity)
-    } else if game::in_any_vehicle(m, entity)? {
-        let at = game::coords(m, entity)?;
-        moved(entity);
-        game::teleport(m, entity, Vector3::new(at.x + 2.5, at.y, at.z + 0.5))?;
-        Some(true)
+/// Why an unseat teleport was refused (or could not complete).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UnseatReason {
+    PedMissing,
+    PedUnreadable,
+    OccupancyUnreadable,
+    VehicleMissing,
+    VehicleGone,
+    VehicleUnreadable,
+    VehicleRetired,
+    VehicleDeletePending,
+    LocalPlayerSeated,
+    NoCoords,
+    LimpHeld,
+    TeleportFailed,
+}
+
+impl UnseatReason {
+    pub(crate) const COUNT: usize = 12;
+
+    pub(crate) const fn idx(self) -> usize {
+        self as usize
+    }
+
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::PedMissing => "ped_miss",
+            Self::PedUnreadable => "ped_unread",
+            Self::OccupancyUnreadable => "occ_unread",
+            Self::VehicleMissing => "veh_miss",
+            Self::VehicleGone => "veh_gone",
+            Self::VehicleUnreadable => "veh_unread",
+            Self::VehicleRetired => "veh_ret",
+            Self::VehicleDeletePending => "veh_del",
+            Self::LocalPlayerSeated => "local_seated",
+            Self::NoCoords => "no_pos",
+            Self::LimpHeld => "limp",
+            Self::TeleportFailed => "tp_fail",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UnseatCheck {
+    NotSeated,
+    Allow,
+    Refuse(UnseatReason),
+}
+
+/// Pure decision for whether an unseat `SET_ENTITY_COORDS` call on a ped is allowed.
+///
+/// Refuses whenever the ped's own existence or occupancy cannot be confirmed, or when
+/// the vehicle it reports is missing, gone, unreadable, already retired, or already
+/// handed to `DELETE_VEHICLE` by us.
+pub(crate) fn check_unseat(
+    ped_exists: Option<bool>,
+    in_vehicle: Option<bool>,
+    has_vehicle_handle: bool,
+    vehicle_exists: Option<bool>,
+    vehicle_retired: bool,
+    vehicle_delete_pending: bool,
+) -> UnseatCheck {
+    match ped_exists {
+        Some(false) => return UnseatCheck::Refuse(UnseatReason::PedMissing),
+        None => return UnseatCheck::Refuse(UnseatReason::PedUnreadable),
+        Some(true) => {}
+    }
+    match in_vehicle {
+        None => return UnseatCheck::Refuse(UnseatReason::OccupancyUnreadable),
+        Some(false) => return UnseatCheck::NotSeated,
+        Some(true) => {}
+    }
+    if !has_vehicle_handle {
+        return UnseatCheck::Refuse(UnseatReason::VehicleMissing);
+    }
+    if vehicle_retired {
+        return UnseatCheck::Refuse(UnseatReason::VehicleRetired);
+    }
+    if vehicle_delete_pending {
+        return UnseatCheck::Refuse(UnseatReason::VehicleDeletePending);
+    }
+    match vehicle_exists {
+        Some(false) => UnseatCheck::Refuse(UnseatReason::VehicleGone),
+        None => UnseatCheck::Refuse(UnseatReason::VehicleUnreadable),
+        Some(true) => UnseatCheck::Allow,
+    }
+}
+
+/// Bounded number of refusal retries in `bury` before ending retirement safely.
+pub(crate) const MAX_UNSEAT_TRIES: u8 = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UnseatEnding {
+    Retry,
+    DropGone,
+    Release,
+}
+
+/// Pure bounded-retry policy after an unseat guard refusal.
+///
+/// When `tries` reaches [`MAX_UNSEAT_TRIES`], release the entity back to the engine
+/// (`SET_ENTITY_AS_NO_LONGER_NEEDED`) instead of looping forever or forcing `DELETE_PED`
+/// on a ped whose seat link may be inconsistent.
+pub(crate) fn unseat_ending(reason: UnseatReason, tries: u8) -> UnseatEnding {
+    match reason {
+        UnseatReason::PedMissing => UnseatEnding::DropGone,
+        UnseatReason::LocalPlayerSeated => UnseatEnding::Retry,
+        _ if tries < MAX_UNSEAT_TRIES => UnseatEnding::Retry,
+        _ => UnseatEnding::Release,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DetachOutcome {
+    NotSeated,
+    Unseated,
+    Refused(UnseatReason),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PedDetachReport {
+    pub vehicle: Option<Guid>,
+    pub vehicle_exists: Option<bool>,
+    pub vehicle_retired: bool,
+    pub vehicle_delete_pending: bool,
+    pub ped_pos: Option<Vector3>,
+    pub outcome: DetachOutcome,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DeleteAttempt {
+    Deleted,
+    Declined,
+    AlreadyAsked,
+    NeedGrace,
+    Refused(UnseatReason),
+}
+
+mod unseat_stats {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use super::UnseatReason;
+
+    static REFUSALS: [AtomicU32; UnseatReason::COUNT] =
+        [const { AtomicU32::new(0) }; UnseatReason::COUNT];
+    static UNSEATED: AtomicU32 = AtomicU32::new(0);
+    static GAVE_UP: AtomicU32 = AtomicU32::new(0);
+    static DELETED: AtomicU32 = AtomicU32::new(0);
+    static DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    pub(super) fn note_refusal(r: UnseatReason) {
+        REFUSALS[r.idx()].fetch_add(1, Ordering::Relaxed);
+        DIRTY.store(true, Ordering::Relaxed);
+    }
+    pub(super) fn note_unseated() {
+        UNSEATED.fetch_add(1, Ordering::Relaxed);
+        DIRTY.store(true, Ordering::Relaxed);
+    }
+    pub(super) fn note_gave_up() {
+        GAVE_UP.fetch_add(1, Ordering::Relaxed);
+        DIRTY.store(true, Ordering::Relaxed);
+    }
+    pub(super) fn note_deleted() {
+        DELETED.fetch_add(1, Ordering::Relaxed);
+        DIRTY.store(true, Ordering::Relaxed);
+    }
+    pub(super) fn take_line() -> Option<String> {
+        if !DIRTY.swap(false, Ordering::Relaxed) {
+            return None;
+        }
+        let mut s = String::from("ev=retire_unseat_counts");
+        for (i, reason) in [
+            UnseatReason::PedMissing,
+            UnseatReason::PedUnreadable,
+            UnseatReason::OccupancyUnreadable,
+            UnseatReason::VehicleMissing,
+            UnseatReason::VehicleGone,
+            UnseatReason::VehicleUnreadable,
+            UnseatReason::VehicleRetired,
+            UnseatReason::VehicleDeletePending,
+            UnseatReason::LocalPlayerSeated,
+            UnseatReason::NoCoords,
+            UnseatReason::LimpHeld,
+            UnseatReason::TeleportFailed,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            s.push(' ');
+            s.push_str(reason.as_str());
+            s.push('=');
+            s.push_str(&REFUSALS[i].load(Ordering::Relaxed).to_string());
+        }
+        s.push_str(&format!(
+            " unseated={} gave_up={} deleted={}",
+            UNSEATED.load(Ordering::Relaxed),
+            GAVE_UP.load(Ordering::Relaxed),
+            DELETED.load(Ordering::Relaxed),
+        ));
+        Some(s)
+    }
+}
+
+pub(crate) fn note_unseat_gave_up() {
+    unseat_stats::note_gave_up();
+}
+
+pub(crate) fn note_seated_deleted() {
+    unseat_stats::note_deleted();
+}
+
+pub(crate) fn flush_unseat_counts(m: &Mod) {
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let line = {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(10)) {
+            return;
+        }
+        let Some(line) = unseat_stats::take_line() else {
+            return;
+        };
+        *last = Some(std::time::Instant::now());
+        line
+    };
+    m.log(&line);
+    crate::stats::event(line);
+}
+
+fn teleport_ped_held(m: &Mod, ped: Guid, to: Vector3) -> Result<(), UnseatReason> {
+    moved(ped);
+    let mut answered = None;
+    let held = crate::limp_guard::held(n::SET_ENTITY_COORDS, ped, || {
+        answered = game::teleport(m, ped, to);
+    });
+    if held {
+        Err(UnseatReason::LimpHeld)
+    } else if answered.is_some() {
+        Ok(())
     } else {
-        Some(false)
+        Err(UnseatReason::TeleportFailed)
+    }
+}
+
+struct UnseatProbe {
+    ped_exists: Option<bool>,
+    vehicle: Option<Guid>,
+    vehicle_exists: Option<bool>,
+    vehicle_retired: bool,
+    vehicle_delete_pending: bool,
+    check: UnseatCheck,
+}
+
+fn probe_unseat(
+    m: &Mod,
+    ped: Guid,
+    is_vehicle_retired: impl Fn(Guid) -> bool,
+) -> UnseatProbe {
+    let ped_exists = existence(m, ped);
+    let in_vehicle = (ped_exists == Some(true)).then(|| game::in_any_vehicle(m, ped)).flatten();
+    let (vehicle, vehicle_exists, vehicle_retired, vehicle_delete_pending) =
+        if in_vehicle == Some(true) {
+            let veh = m
+                .call(n::GET_VEHICLE_PED_IS_USING, &Args::new().guid(ped).int(0))
+                .map(|r| r.guid())
+                .filter(|g| g.is_some());
+            match veh {
+                Some(v) => {
+                    let retired = is_vehicle_retired(v);
+                    let del_pending = delete_requested(v);
+                    let exists = existence(m, v);
+                    (Some(v), exists, retired, del_pending)
+                }
+                None => (None, None, false, false),
+            }
+        } else {
+            (None, None, false, false)
+        };
+    let check = check_unseat(
+        ped_exists,
+        in_vehicle,
+        vehicle.is_some(),
+        vehicle_exists,
+        vehicle_retired,
+        vehicle_delete_pending,
+    );
+    UnseatProbe { ped_exists, vehicle, vehicle_exists, vehicle_retired, vehicle_delete_pending, check }
+}
+
+/// Checks `ped` and its reported vehicle before calling `SET_ENTITY_COORDS` to unseat it.
+pub(crate) fn detach_ped(
+    m: &Mod,
+    ped: Guid,
+    is_vehicle_retired: impl Fn(Guid) -> bool,
+) -> PedDetachReport {
+    let probe = probe_unseat(m, ped, is_vehicle_retired);
+    match probe.check {
+        UnseatCheck::NotSeated => PedDetachReport {
+            vehicle: probe.vehicle,
+            vehicle_exists: probe.vehicle_exists,
+            vehicle_retired: probe.vehicle_retired,
+            vehicle_delete_pending: probe.vehicle_delete_pending,
+            ped_pos: None,
+            outcome: DetachOutcome::NotSeated,
+        },
+        UnseatCheck::Refuse(reason) => {
+            unseat_stats::note_refusal(reason);
+            PedDetachReport {
+                vehicle: probe.vehicle,
+                vehicle_exists: probe.vehicle_exists,
+                vehicle_retired: probe.vehicle_retired,
+                vehicle_delete_pending: probe.vehicle_delete_pending,
+                ped_pos: if probe.ped_exists == Some(true) { game::coords(m, ped) } else { None },
+                outcome: DetachOutcome::Refused(reason),
+            }
+        }
+        UnseatCheck::Allow => {
+            let Some(at) = game::coords(m, ped) else {
+                unseat_stats::note_refusal(UnseatReason::NoCoords);
+                return PedDetachReport {
+                    vehicle: probe.vehicle,
+                    vehicle_exists: probe.vehicle_exists,
+                    vehicle_retired: probe.vehicle_retired,
+                    vehicle_delete_pending: probe.vehicle_delete_pending,
+                    ped_pos: None,
+                    outcome: DetachOutcome::Refused(UnseatReason::NoCoords),
+                };
+            };
+            let outcome = match teleport_ped_held(m, ped, Vector3::new(at.x + 2.5, at.y, at.z + 0.5))
+            {
+                Ok(()) => {
+                    unseat_stats::note_unseated();
+                    DetachOutcome::Unseated
+                }
+                Err(reason) => {
+                    unseat_stats::note_refusal(reason);
+                    DetachOutcome::Refused(reason)
+                }
+            };
+            PedDetachReport {
+                vehicle: probe.vehicle,
+                vehicle_exists: probe.vehicle_exists,
+                vehicle_retired: probe.vehicle_retired,
+                vehicle_delete_pending: probe.vehicle_delete_pending,
+                ped_pos: Some(at),
+                outcome,
+            }
+        }
+    }
+}
+
+/// Moves a potentially seated ped to `to`, refusing when its reported vehicle is
+/// missing, gone, unreadable, retired, or already handed to `DELETE_VEHICLE`.
+pub(crate) fn guarded_unseat_to(
+    m: &Mod,
+    ped: Guid,
+    to: Vector3,
+    is_vehicle_retired: impl Fn(Guid) -> bool,
+) -> Result<(), UnseatReason> {
+    match probe_unseat(m, ped, is_vehicle_retired).check {
+        UnseatCheck::NotSeated | UnseatCheck::Allow => teleport_ped_held(m, ped, to),
+        UnseatCheck::Refuse(reason) => {
+            unseat_stats::note_refusal(reason);
+            Err(reason)
+        }
+    }
+}
+
+/// Detach occupants before starting the retirement grace. None means a native
+/// could not establish the state or the unseat guard refused; true means
+/// detachment was needed this tick.
+pub(crate) fn detach_for_retirement(m: &Mod, entity: Guid, vehicle: bool) -> Option<bool> {
+    let outcome = if vehicle {
+        empty_vehicle_checked(m, entity)
+    } else {
+        detach_ped(m, entity, crate::puppets::retired).outcome
+    };
+    match outcome {
+        DetachOutcome::NotSeated => Some(false),
+        DetachOutcome::Unseated => Some(true),
+        DetachOutcome::Refused(_) => None,
     }
 }
 
@@ -745,11 +1112,34 @@ pub fn delete(m: &Mod, entity: Guid, vehicle: bool) -> bool {
 
 /// None when no delete was attempted: leave the collector's budget for others.
 pub(crate) fn try_delete(m: &Mod, entity: Guid, vehicle: bool) -> Option<bool> {
-    if detach_for_retirement(m, entity, vehicle) != Some(false) { return None; }
-    if !DELETES.lock().unwrap_or_else(|e| e.into_inner()).may_ask(entity, std::time::Instant::now()) { return None; }
+    match try_delete_detail(m, entity, vehicle) {
+        DeleteAttempt::Deleted => Some(true),
+        DeleteAttempt::Declined => Some(false),
+        DeleteAttempt::AlreadyAsked | DeleteAttempt::NeedGrace | DeleteAttempt::Refused(_) => None,
+    }
+}
+
+pub(crate) fn try_delete_detail(m: &Mod, entity: Guid, vehicle: bool) -> DeleteAttempt {
+    let outcome = if vehicle {
+        empty_vehicle_checked(m, entity)
+    } else {
+        detach_ped(m, entity, crate::puppets::retired).outcome
+    };
+    match outcome {
+        DetachOutcome::NotSeated => {}
+        DetachOutcome::Unseated => return DeleteAttempt::NeedGrace,
+        DetachOutcome::Refused(reason) => return DeleteAttempt::Refused(reason),
+    }
+    if !DELETES.lock().unwrap_or_else(|e| e.into_inner()).may_ask(entity, std::time::Instant::now()) {
+        return DeleteAttempt::AlreadyAsked;
+    }
     let mut var = entity;
     let native = if vehicle { n::DELETE_VEHICLE } else { n::DELETE_PED };
-    Some(m.call(native, &Args::new().ptr(&raw mut var)).is_some() && var == Guid::NONE)
+    if m.call(native, &Args::new().ptr(&raw mut var)).is_some() && var == Guid::NONE {
+        DeleteAttempt::Deleted
+    } else {
+        DeleteAttempt::Declined
+    }
 }
 
 /// Asks for an object of ours to go; DELETE_OBJECT takes the id's address.
@@ -782,6 +1172,10 @@ pub(crate) fn request_object_delete(m: &Mod, entity: Guid) -> ObjectDeleteReques
 /// nothing is asked twice within [`DeleteLedger::AGAIN_AFTER`].
 static DELETES: std::sync::Mutex<DeleteLedger> = std::sync::Mutex::new(DeleteLedger::new());
 
+pub(crate) fn delete_requested(entity: Guid) -> bool {
+    DELETES.lock().unwrap_or_else(|e| e.into_inner()).has(entity, std::time::Instant::now())
+}
+
 pub(crate) struct DeleteLedger { asked: Vec<(Guid, std::time::Instant)> }
 impl DeleteLedger {
     /// Long enough for the game to finish; a refused request is tried again after.
@@ -789,10 +1183,14 @@ impl DeleteLedger {
     /// Bounded: the oldest request is forgotten first.
     const MAX: usize = 512;
     pub(crate) const fn new() -> Self { Self { asked: Vec::new() } }
+    /// Whether `entity` has an active delete request within [`Self::AGAIN_AFTER`].
+    pub(crate) fn has(&mut self, entity: Guid, now: std::time::Instant) -> bool {
+        self.asked.retain(|(_, at)| now.saturating_duration_since(*at) < Self::AGAIN_AFTER);
+        self.asked.iter().any(|(g, _)| *g == entity)
+    }
     /// Whether `entity` may be asked for now, noting it if so.
     pub(crate) fn may_ask(&mut self, entity: Guid, now: std::time::Instant) -> bool {
-        self.asked.retain(|(_, at)| now.saturating_duration_since(*at) < Self::AGAIN_AFTER);
-        if self.asked.iter().any(|(g, _)| *g == entity) { return false; }
+        if self.has(entity, now) { return false; }
         if self.asked.len() >= Self::MAX { self.asked.remove(0); }
         self.asked.push((entity, now));
         true
@@ -1478,31 +1876,82 @@ pub fn go_to_facing(m: &Mod, ped: Guid, to: Vector3, speed: f32, heading: f32) -
 
 /// Puts occupants beside the vehicle. Inspect every reported passenger seat;
 /// an unavailable seat read is not evidence that the vehicle is empty.
-pub fn empty_vehicle(m: &Mod, vehicle: Guid) -> Option<bool> {
-    let count = m.call(n::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS, &Args::new().guid(vehicle))?.int();
-    let count = capped_passengers(count)?;
+pub(crate) fn empty_vehicle_checked(m: &Mod, vehicle: Guid) -> DetachOutcome {
+    if delete_requested(vehicle) {
+        unseat_stats::note_refusal(UnseatReason::VehicleDeletePending);
+        return DetachOutcome::Refused(UnseatReason::VehicleDeletePending);
+    }
+    match existence(m, vehicle) {
+        Some(false) => {
+            unseat_stats::note_refusal(UnseatReason::VehicleGone);
+            return DetachOutcome::Refused(UnseatReason::VehicleGone);
+        }
+        None => {
+            unseat_stats::note_refusal(UnseatReason::VehicleUnreadable);
+            return DetachOutcome::Refused(UnseatReason::VehicleUnreadable);
+        }
+        Some(true) => {}
+    }
+    let Some(count) = m.call(n::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS, &Args::new().guid(vehicle)).map(|r| r.int()) else {
+        unseat_stats::note_refusal(UnseatReason::OccupancyUnreadable);
+        return DetachOutcome::Refused(UnseatReason::OccupancyUnreadable);
+    };
+    let Some(count) = capped_passengers(count) else {
+        unseat_stats::note_refusal(UnseatReason::OccupancyUnreadable);
+        return DetachOutcome::Refused(UnseatReason::OccupancyUnreadable);
+    };
     let mut occupants = Vec::new();
     for seat in -1..count {
-        let ped = m.call(n::GET_PED_IN_VEHICLE_SEAT, &Args::new().guid(vehicle).int(seat))?.guid();
+        let Some(ped) = m.call(n::GET_PED_IN_VEHICLE_SEAT, &Args::new().guid(vehicle).int(seat)).map(|r| r.guid()) else {
+            unseat_stats::note_refusal(UnseatReason::OccupancyUnreadable);
+            return DetachOutcome::Refused(UnseatReason::OccupancyUnreadable);
+        };
         if ped.is_some() { occupants.push(ped); }
     }
-    if occupants.is_empty() { return Some(false); }
+    if occupants.is_empty() { return DetachOutcome::NotSeated; }
     // Seat ownership can change after the collector's earlier snapshot.
     // Never eject the local player to make a pending deletion proceed.
-    let player = game::player_ped(m)?;
-    if occupants.contains(&player) { return None; }
-    let at = game::coords(m, vehicle)?;
+    let Some(player) = game::player_ped(m) else {
+        unseat_stats::note_refusal(UnseatReason::PedUnreadable);
+        return DetachOutcome::Refused(UnseatReason::PedUnreadable);
+    };
+    if occupants.contains(&player) {
+        unseat_stats::note_refusal(UnseatReason::LocalPlayerSeated);
+        return DetachOutcome::Refused(UnseatReason::LocalPlayerSeated);
+    }
+    let Some(at) = game::coords(m, vehicle) else {
+        unseat_stats::note_refusal(UnseatReason::NoCoords);
+        return DetachOutcome::Refused(UnseatReason::NoCoords);
+    };
     let heading = heading(m, vehicle).unwrap_or(0.0).to_radians();
     // Two and a half metres to the vehicle's left.
     let beside = Vector3::new(at.x - heading.cos() * 2.5, at.y - heading.sin() * 2.5, at.z + 0.5);
     // A held driver must not strand passengers. Never infer an empty car
     // from this pass, even when all the moves were accepted.
-    let mut detached = Some(true);
+    let mut refused = None;
     for ped in occupants {
-        moved(ped);
-        if game::teleport(m, ped, beside).is_none() { detached = None; }
+        match existence(m, ped) {
+            Some(true) => match teleport_ped_held(m, ped, beside) {
+                Ok(()) => unseat_stats::note_unseated(),
+                Err(reason) => {
+                    unseat_stats::note_refusal(reason);
+                    refused = Some(reason);
+                }
+            },
+            Some(false) => {
+                unseat_stats::note_refusal(UnseatReason::PedMissing);
+                refused = Some(UnseatReason::PedMissing);
+            }
+            None => {
+                unseat_stats::note_refusal(UnseatReason::PedUnreadable);
+                refused = Some(UnseatReason::PedUnreadable);
+            }
+        }
     }
-    detached
+    match refused {
+        Some(reason) => DetachOutcome::Refused(reason),
+        None => DetachOutcome::Unseated,
+    }
 }
 
 // ---- the rest of phase 2's state: rotation, seats, jumps
