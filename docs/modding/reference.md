@@ -875,7 +875,6 @@ Only with the [client game bindings](../../mods/sixm/src/fivem.rs). Use returned
 | `GetEntityRoll` | `e` | Rotation y in degrees. | `GetEntityRoll(e)` |
 | `GetEntitySpeed` | `e` | Scalar game speed. | `GetEntitySpeed(e)` |
 | `GetEntityVelocity` | `e` | Velocity vector3. | `GetEntityVelocity(e)` |
-| `GetEntityModel` | `e` | Client. Entity model hash (`0` if unavailable). | `GetEntityModel(e)` |
 | `GetEntityForwardVector` | `e` | Forward vector3. | `GetEntityForwardVector(e)` |
 | `GetEntityHealth` | `e` | Integer health. | `GetEntityHealth(e)` |
 | `GetEntityMaxHealth` | `e` | Integer maximum health the game gives the entity; 0 for no entity. | `GetEntityHealth(e) / GetEntityMaxHealth(e)` |
