@@ -309,6 +309,13 @@ impl Vm {
             },
         );
         host.raw_set("call", call.map_err(err)?).map_err(err)?;
+        // The resources running on this side: `GetResourceState` and friends.
+        let calls = self.calls.clone();
+        let running = lua.create_function(move |lua, ()| {
+            let names = calls.borrow().running();
+            lua.create_sequence_from(names)
+        });
+        host.raw_set("running", running.map_err(err)?).map_err(err)?;
         self.load("sixm-fivem", PRELUDE)
     }
 

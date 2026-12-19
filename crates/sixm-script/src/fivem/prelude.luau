@@ -479,7 +479,26 @@ function GetNumResourceMetadata(res, key)
     local list = res == me_name and host.meta[key]
     return if list then #list else 0
 end
-function GetResourceState(res) return if res == me_name then "started" else "missing" end
+-- The resources running on this side, this one among them, by name.
+local function running()
+    local list = host.running()
+    if not table.find(list, me_name) then
+        table.insert(list, me_name)
+        table.sort(list)
+    end
+    return list
+end
+-- "started" for a resource running on this side (this one too, while it
+-- loads), else "missing": a resource with scripts on the other side only
+-- is not seen.
+function GetResourceState(res)
+    return if raw_type(res) == "string" and table.find(running(), res) then "started" else "missing"
+end
+function GetNumResources() return #running() end
+function GetResourceByFindIndex(i)
+    local n = tonumber(i)
+    return if n then running()[n + 1] else nil
+end
 function GetResourcePath(res) return res end
 function LoadResourceFile(res, path)
     if res ~= me_name then return nil end

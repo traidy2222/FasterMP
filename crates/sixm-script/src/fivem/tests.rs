@@ -926,6 +926,27 @@ fn running(calls: &crate::Calls, name: &str, exports: &[&str], script: &str) -> 
 }
 
 #[test]
+fn other_resources_are_seen_started() {
+    let calls = crate::Calls::default();
+    let _lib = running(&calls, "ox_lib", &[], "");
+    let radar = running(
+        &calls,
+        "radar",
+        &[],
+        r#"
+        early = { GetResourceState("radar"), GetResourceState("ox_lib"), GetResourceState("es_extended"), GetResourceState(nil) }
+        "#,
+    );
+    assert_eq!(radar.eval("return early").unwrap(), json!(["started", "started", "missing", "missing"]));
+    assert_eq!(
+        radar.eval("local t = {} for i = 0, GetNumResources() - 1 do t[#t + 1] = GetResourceByFindIndex(i) end return t").unwrap(),
+        json!(["ox_lib", "radar"])
+    );
+    calls.withdraw("ox_lib");
+    assert_eq!(radar.eval("return GetResourceState('ox_lib')").unwrap(), json!("missing"));
+}
+
+#[test]
 fn exports_reach_the_other_resources_of_the_side() {
     let calls = crate::Calls::default();
     let garage = running(

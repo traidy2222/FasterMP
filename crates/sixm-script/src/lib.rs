@@ -860,6 +860,17 @@ impl Calls {
         self.0.running.borrow_mut().remove(name);
     }
 
+    /// The resources running on this side now, by name, in order.
+    pub fn running(&self) -> Vec<String> {
+        self.0
+            .running
+            .borrow()
+            .iter()
+            .filter(|(_, vm)| vm.strong_count() > 0)
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
     /// `resource`'s function `name` called with `args` (the values of the
     /// caller's `lua`), for a caller whose time ends at `until`. The values
     /// cross as JSON. The answer, or why not.
