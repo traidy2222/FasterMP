@@ -3644,13 +3644,13 @@ fn resources_decide_who_comes_in() {
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
-    let own = (0u32..)
-        .find_map(|n| {
-            let path = std::env::temp_dir().join(format!("sixm-connecting-{}-{n}", std::process::id()));
-            // `create_dir` fails on a folder that is there: that one isn't ours.
-            std::fs::create_dir(&path).ok().map(|()| Own(path))
-        })
-        .unwrap();
+    let own = {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let path = std::env::temp_dir().join(format!("sixm-connecting-{}-{nanos}", std::process::id()));
+        // `create_dir` fails on a folder that is there: that one isn't ours.
+        std::fs::create_dir(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        Own(path)
+    };
     let dir = own.0.clone();
     for d in ["gate", "fxgate"] {
         std::fs::create_dir_all(dir.join(d)).unwrap();
