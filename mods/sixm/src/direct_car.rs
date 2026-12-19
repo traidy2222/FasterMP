@@ -141,12 +141,20 @@ fn leaves_room(script_cars: Option<u32>) -> bool {
 /// Whether a copy of a street or parked car may still be made. Read a few
 /// times a second: every waiting copy asks every tick.
 pub(crate) fn room_for_street_cars() -> bool {
+    if crate::copy_budget::active() {
+        return crate::copy_budget::room_for_background();
+    }
     static LAST: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     match *last {
         Some((at, room)) if at.elapsed() < Duration::from_millis(100) => room,
         _ => { let room = leaves_room(script_cars()); *last = Some((Instant::now(), room)); room }
     }
+}
+
+/// Requests currently submitted to the direct queue and not yet taken or abandoned.
+pub(crate) fn in_flight_count() -> u32 {
+    answers(|a| a.asked.len() as u32)
 }
 
 #[test]
@@ -339,7 +347,10 @@ impl Book {
     }
 }
 pub(crate) fn forget_session() {
-    answers(|a| a.book.leases.clear());
+    answers(|a| {
+        a.book.leases.clear();
+        a.asked.clear();
+    });
 }
 
 pub(crate) fn receipt(g: Guid) -> Option<(u64,u64)> {
@@ -348,6 +359,14 @@ pub(crate) fn receipt(g: Guid) -> Option<(u64,u64)> {
 
 pub(crate) fn for_slot(g: Guid, key: crate::puppets::VehicleKey) -> bool {
     answers(|a| a.book.leases.get(&g).is_some_and(|r| r.2 == key))
+}
+
+/// True if `g` was delivered by `direct_car` (in either free roam or story mode).
+/// Unlike [`receipt`], this does not require a story-mode `pin()` lease, so
+/// mid-session retro-conversion can identify pre-existing free-roam `direct_car`
+/// copies without ever touching `world::request_vehicle` fallback cars.
+pub(crate) fn was_created(g: Guid) -> bool {
+    answers(|a| a.book.proven(g).is_some() || a.book.leases.contains_key(&g))
 }
 
 pub(crate) fn pin(g: Guid, key: crate::puppets::VehicleKey, id: u32, model: u64) -> bool {
@@ -484,7 +503,12 @@ pub(crate) fn submit(key: Option<crate::puppets::VehicleKey>, model: u64, at: [f
     count(0); if queued { count(1); } else { STATUS[(status as usize).min(6)].fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
     let full = if status == REFUSED { script_cars().map_or(String::new(), |n| format!(" script_cars={n}")) } else { String::new() };
     crate::stats::event(format!("ev=direct_car phase=submit model={model:016x} status={status} queued={}{full}", u8::from(queued)));
-    if !queued { trace(seq,&format!("refused status={status}")); }
+    if !queued {
+        trace(seq,&format!("refused status={status}"));
+        if status == REFUSED && crate::copy_budget::active() {
+            crate::copy_budget::note_creation_failure(None, "refused");
+        }
+    }
     queued.then(|| { answers(|a| {
         let now = Instant::now();
         a.book.ask(id,seq,model,a.got.contains_key(&id),now);
@@ -517,7 +541,19 @@ fn drain() {
 
 /// What request `id` got: `None` still on its way, `Some(None)` no car,
 /// `Some(Some(guid))` the car, live in the pool. Taken once.
-pub(crate) fn take(id: u32, story: bool, accept: impl FnOnce(Guid) -> bool) -> Option<Option<Guid>> {
+///
+/// When `convert_bg` is true (and `!story` and `copy_budget::active()`),
+/// verifies both `register(car) == true` and
+/// `DOES_ENTITY_BELONG_TO_THIS_SCRIPT(g, false) == Some(true)` before
+/// converting the new car to `raw_pop = 6`. If registration fails, leaves the
+/// car at `raw_pop = 7` and trips the circuit breaker.
+pub(crate) fn take(
+    id: u32,
+    story: bool,
+    convert_bg: bool,
+    m: &larp_mod_api::Mod,
+    accept: impl FnOnce(Guid) -> bool,
+) -> Option<Option<Guid>> {
     drain();
     let (car, _, stamp) = answers(|a| { let got = a.got.remove(&id); if got.is_some() { a.asked.remove(&id); } got })?;
     if story && !answers(|a| a.book.rows.get(&id).is_some_and(|row|
@@ -528,6 +564,9 @@ pub(crate) fn take(id: u32, story: bool, accept: impl FnOnce(Guid) -> bool) -> O
         trace(stamp.0,"refused reason=no_car");
         count(3);
         crate::stats::event("ev=direct_car phase=failed".to_string());
+        if crate::copy_budget::active() {
+            crate::copy_budget::note_creation_failure(Some(m), "no_car");
+        }
         return Some(None);
     }
     // SAFETY: the game thread, outside the native lock; the car was just
@@ -539,21 +578,80 @@ pub(crate) fn take(id: u32, story: bool, accept: impl FnOnce(Guid) -> bool) -> O
     if let Some(g) = guid {
         count(2);
         if story && !accept(g) { return Some(None); }
-        if register(car) { count(6); }
+        let registered = register(car);
+        if registered { count(6); }
+        if convert_bg && !story && crate::copy_budget::active() {
+            let belongs = if registered {
+                m.call(
+                    larp_mod_api::natives::DOES_ENTITY_BELONG_TO_THIS_SCRIPT,
+                    &larp_mod_api::Args::new().guid(g).bool(false),
+                )
+                .map(|r| r.bool())
+            } else {
+                None
+            };
+            match crate::copy_budget::registration_allows_convert(registered, belongs) {
+                Ok(()) => match crate::copy_budget::convert_to_pop6(m, g) {
+                    crate::copy_budget::ConvertResult::Converted => {
+                        crate::copy_budget::note_creation_success();
+                    }
+                    crate::copy_budget::ConvertResult::Failed => {
+                        crate::copy_budget::note_creation_failure(Some(m), "convert_failed");
+                    }
+                    // Signature/vtable mismatch already latched CONVERSION_DISABLED
+                    // and fell back to the fixed 80 rule.
+                    crate::copy_budget::ConvertResult::DisabledBySig => {}
+                },
+                Err(reason) => {
+                    crate::copy_budget::note_convert_refused(reason);
+                    let tag = match reason {
+                        crate::copy_budget::ConvertRefusal::NotRegistered => "unregistered",
+                        crate::copy_budget::ConvertRefusal::NotOurs => "not_ours",
+                        crate::copy_budget::ConvertRefusal::Signature => "sig",
+                        crate::copy_budget::ConvertRefusal::Other => "other",
+                    };
+                    m.log(&format!("copybudget: leaving {g} at raw_pop=7 ({tag}); pausing background creation"));
+                    crate::copy_budget::note_creation_failure(Some(m), tag);
+                }
+            }
+        } else if crate::copy_budget::active() {
+            crate::copy_budget::note_creation_success();
+        }
     } else { count(4); crate::stats::event("ev=direct_car phase=unresolved".to_string()); }
     Some(guid)
 }
 
-/// Request `id` is no longer wanted (its copy went or gave up waiting).
+/// Request `id` was cancelled without timing out (disconnect, left view,
+/// forget_held, or test cancel): removes it from `asked` immediately so
+/// `in_flight_count()` never leaks, and never trips the circuit breaker.
+pub(crate) fn cancel_reason(id: u32, reason: &str) {
+    dropped(id, reason);
+    answers(|a| { a.asked.remove(&id); });
+}
+
+/// Request `id` was cancelled by disconnect or session reset (never trips the
+/// circuit breaker).
+pub(crate) fn cancel(id: u32) {
+    cancel_reason(id, "session_cancel");
+}
+
+/// Request `id` timed out waiting for the title's answer. Trips the circuit
+/// breaker when `copybudget` is active (coalesced per stall window).
 pub(crate) fn abandon(id: u32) {
     dropped(id,"bind_timeout");
     answers(|a| { a.asked.remove(&id); });
+    if crate::copy_budget::active() {
+        crate::copy_budget::note_creation_failure(None, "timeout");
+    }
 }
 
 fn stale_answers(a:&mut Answers, now:Instant) -> Vec<(u32,usize,(u64,u64))> {
         let gone: Vec<u32> = a.got.iter()
             .filter(|(id, (_, at, _))| !a.asked.contains_key(id) || now.saturating_duration_since(*at) > UNCLAIMED_FOR)
             .map(|(id, _)| *id).collect();
+        for &id in &gone {
+            a.asked.remove(&id);
+        }
         a.asked.retain(|_, at| now.saturating_duration_since(*at) < Duration::from_secs(120));
         gone.into_iter().filter_map(|id| a.got.remove(&id).map(|(car, _, stamp)| (id, car, stamp))).collect()
 }
@@ -619,7 +717,7 @@ pub(crate) fn test(m: &larp_mod_api::Mod) -> String {
     let id = submit(None, model, [at.x, at.y, at.z], 0.0);
     OFF.store(was, std::sync::atomic::Ordering::Relaxed);
     match id {
-        Some(id) => { if let Some((prev,_,_)) = TEST.lock().unwrap_or_else(|e| e.into_inner()).replace((id, Instant::now(), None)) { dropped(prev,"test_replaced"); } format!("asked: request {id}") }
+        Some(id) => { if let Some((prev,_,_)) = TEST.lock().unwrap_or_else(|e| e.into_inner()).replace((id, Instant::now(), None)) { cancel_reason(prev,"test_replaced"); } format!("asked: request {id}") }
         None => format!("not queued; {}", counts()),
     }
 }
@@ -629,14 +727,14 @@ fn test_tick(m: &larp_mod_api::Mod) {
     let Some((id, since, car)) = t.as_mut() else { return };
     if !crate::story::free(m) { *t = None; return; }
     match car {
-        None => match take(*id, !crate::story::free(m), |_| false) {
+        None => match take(*id, !crate::story::free(m), false, m, |_| false) {
             Some(Some(g)) => {
                 let ours = m.call(larp_mod_api::natives::DOES_ENTITY_BELONG_TO_THIS_SCRIPT, &larp_mod_api::Args::new().guid(g).bool(false)).is_some_and(|r| r.bool());
                 m.log(&format!("direct car test: request {id} made {g}; belongs to our script: {ours}"));
                 *car = Some(g); *since = Instant::now();
             }
             Some(None) => { m.log(&format!("direct car test: request {id} failed")); *t = None; }
-            None if since.elapsed() > Duration::from_secs(10) => { dropped(*id,"test_timeout"); m.log(&format!("direct car test: request {id} no answer in 10 s")); *t = None; }
+            None if since.elapsed() > Duration::from_secs(10) => { cancel_reason(*id,"test_timeout"); m.log(&format!("direct car test: request {id} no answer in 10 s")); *t = None; }
             None => {}
         },
         Some(g) if since.elapsed() > Duration::from_secs(4) => {
@@ -651,8 +749,111 @@ fn test_tick(m: &larp_mod_api::Mod) {
 }
 
 #[cfg(test)]
+pub(crate) fn seed_asked_for_test(id: u32) {
+    answers(|a| {
+        a.asked.insert(id, Instant::now());
+    });
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn every_request_ending_releases_in_flight_once() {
+        let mut a = Answers::default();
+        let t = Instant::now();
+        // 1. Arrived (take removes from got + asked)
+        a.asked.insert(1, t);
+        a.book.ask(1, 101, 0x11, false, t);
+        a.got.insert(1, (0, t, (101, 0x11)));
+        let _ = a.got.remove(&1);
+        assert!(a.asked.remove(&1).is_some());
+        assert!(!a.asked.contains_key(&1));
+        assert!(a.asked.remove(&1).is_none()); // exactly once
+
+        // 2. Stale unclaimed answer (stale_answers removes from got AND asked immediately)
+        a.asked.insert(2, t);
+        a.got.insert(2, (0, t, (102, 0x11)));
+        let retired = stale_answers(&mut a, t + UNCLAIMED_FOR + Duration::from_secs(1));
+        assert_eq!(retired.len(), 1);
+        assert!(!a.asked.contains_key(&2));
+        assert!(!a.got.contains_key(&2));
+
+        // 3. Never answered (120 s backstop removes from asked)
+        a.asked.insert(3, t);
+        let _ = stale_answers(&mut a, t + Duration::from_secs(119));
+        assert!(a.asked.contains_key(&3));
+        let _ = stale_answers(&mut a, t + Duration::from_secs(120));
+        assert!(!a.asked.contains_key(&3));
+
+        // 4. Cancelled (left_view / forget_held / test_timeout / test_replaced / session_cancel)
+        for (id, reason) in [(4, "left_view"), (5, "forget_held"), (6, "test_timeout"), (7, "test_replaced"), (8, "session_cancel")] {
+            answers(|st| {
+                st.asked.insert(id, t);
+                st.book.ask(id, u64::from(id), 0x11, false, t);
+            });
+            cancel_reason(id, reason);
+            answers(|st| {
+                assert!(!st.asked.contains_key(&id), "{reason} left id {id} in asked");
+                assert!(st.book.rows.get(&id).is_some_and(|r| r.dropped));
+                st.book.rows.remove(&id);
+            });
+        }
+
+        // 5. Timed out (abandon removes from asked)
+        answers(|st| {
+            st.asked.insert(9, t);
+            st.book.ask(9, 9, 0x11, false, t);
+        });
+        abandon(9);
+        answers(|st| {
+            assert!(!st.asked.contains_key(&9));
+            st.book.rows.remove(&9);
+        });
+
+        // 6. Session forgotten / disconnect / unload (forget_session clears asked)
+        answers(|st| {
+            st.asked.insert(10, t);
+            st.asked.insert(11, t);
+        });
+        forget_session();
+        answers(|st| {
+            assert!(!st.asked.contains_key(&10));
+            assert!(!st.asked.contains_key(&11));
+        });
+    }
+
+    #[test]
+    fn was_created_matches_free_roam_direct_car_without_story_lease() {
+        let g_free = Guid { low: 0xDEAD_0001, high: 0xBEEF_0001 };
+        let g_fallback = Guid { low: 0xDEAD_0002, high: 0xBEEF_0002 };
+        answers(|a| {
+            a.book.delivered((99_001, 0xABCD), Some(g_free));
+        });
+        assert!(receipt(g_free).is_none());
+        assert!(was_created(g_free));
+        assert!(!was_created(g_fallback));
+        answers(|a| {
+            a.book.cars.retain(|r| r.0 != g_free);
+        });
+    }
+
+    #[test]
+    fn cancel_removes_request_without_tripping_breaker() {
+        answers(|a| {
+            let now = Instant::now();
+            a.asked.insert(777_001, now);
+            a.book.ask(777_001, 777_001, 0x1234, false, now);
+        });
+        cancel(777_001);
+        answers(|a| {
+            assert!(!a.asked.contains_key(&777_001));
+            assert!(a.book.rows.get(&777_001).is_some_and(|r| r.dropped));
+            a.book.rows.remove(&777_001);
+        });
+        assert!(!crate::copy_budget::breaker_paused());
+    }
+
     #[test]
     fn the_request_has_the_queues_layout() {
         let r = Request::new(0x1122334455667788, [1.0, 2.0, -500.0], 0.5);
