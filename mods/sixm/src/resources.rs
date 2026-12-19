@@ -2679,6 +2679,9 @@ fn stop_all(m: &Mod) {
         for n in names {
             rt.stop(m, &n);
         }
+        // No tick comes after this: the routes of the resources just
+        // stopped go now, with the same checks.
+        take_off_ended_routes(m);
         rt.shared.borrow_mut().player_data.clear();
         rt.player_blips.clear(m);
         rt.race_marks.clear(m);
@@ -4942,16 +4945,24 @@ fn end_route(owner: &str) {
 /// Takes off the routes of resources that stopped, each only while it is
 /// still the waypoint that resource set.
 fn take_off_ended_routes(m: &Mod) {
+    take_off_ended_routes_with(|| current_waypoint(m).map(|p| [p.x, p.y]), || {
+        larp_mod_api::script::map::set_waypoint_off(m);
+    });
+}
+
+/// `take_off_ended_routes` with the game's waypoint read by `now` and
+/// taken off by `off`.
+fn take_off_ended_routes_with(now: impl Fn() -> Option<[f32; 2]>, off: impl Fn()) {
     let ended = std::mem::take(&mut *ROUTES_ENDED.lock().unwrap_or_else(|e| e.into_inner()));
     for token in ended {
-        let now = current_waypoint(m).map(|p| [p.x, p.y]);
+        let now = now();
         let mut set = waypoint_set();
         let Some(owner) = set.as_ref().filter(|w| w.token == token).map(|w| w.owner.clone()) else { continue };
         let still = waypoint_still_mine(set.as_ref(), &owner, Some(token), now);
         *set = None;
         drop(set);
         if still {
-            larp_mod_api::script::map::set_waypoint_off(m);
+            off();
         }
     }
 }
@@ -4967,6 +4978,7 @@ fn next_waypoint_token() -> u64 {
 /// waypoint; a waypoint set with `map.waypoint` stays.
 #[test]
 fn a_stopped_resources_route_is_marked_to_go_only_while_it_is_its_own() {
+    let _one = WAYPOINT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
     let ended = || std::mem::take(&mut *ROUTES_ENDED.lock().unwrap_or_else(|e| e.into_inner()));
     ended();
     *waypoint_set() = Some(Waypoint { owner: "routes-a".into(), at: [1.0, 2.0], token: 900, route: true });
@@ -4980,8 +4992,37 @@ fn a_stopped_resources_route_is_marked_to_go_only_while_it_is_its_own() {
     *waypoint_set() = None;
 }
 
+/// The waypoint tests share the one waypoint record: one at a time.
+#[cfg_attr(not(test), allow(dead_code))]
+static WAYPOINT_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// An ended route goes at once when asked: the final stop asks right
+/// after stopping every resource, with no tick to come. A waypoint set
+/// between the stop and that call stays.
+#[test]
+fn ended_routes_go_when_taken_off_and_a_newer_waypoint_stays() {
+    use std::cell::Cell;
+    let _one = WAYPOINT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = std::mem::take(&mut *ROUTES_ENDED.lock().unwrap_or_else(|e| e.into_inner()));
+    let offs = Cell::new(0);
+    *waypoint_set() = Some(Waypoint { owner: "routes-c".into(), at: [5.0, 6.0], token: 950, route: true });
+    end_route("routes-c");
+    take_off_ended_routes_with(|| Some([5.0, 6.0]), || offs.set(offs.get() + 1));
+    assert_eq!(offs.get(), 1);
+    assert!(waypoint_set().is_none());
+    // Stopped, then another waypoint set before the route was taken off.
+    *waypoint_set() = Some(Waypoint { owner: "routes-c".into(), at: [5.0, 6.0], token: 951, route: true });
+    end_route("routes-c");
+    *waypoint_set() = Some(Waypoint { owner: "routes-d".into(), at: [9.0, 9.0], token: 952, route: false });
+    take_off_ended_routes_with(|| Some([9.0, 9.0]), || offs.set(offs.get() + 1));
+    assert_eq!(offs.get(), 1, "the newer one stays");
+    assert!(waypoint_set().is_some());
+    *waypoint_set() = None;
+}
+
 #[test]
 fn a_waypoint_number_is_never_given_twice() {
+    let _one = WAYPOINT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
     let a = next_waypoint_token();
     // A clear in between changes nothing: the next is still newer.
     *waypoint_set() = None;
