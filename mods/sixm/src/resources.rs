@@ -4874,19 +4874,22 @@ fn map_api(vm: &Vm, m: &Mod) -> Result<(), String> {
             Some((x, y, z)) => larp_mod_api::script::map::set_new_waypoint_at_coord(&mm, x, y, z, 0).is_some(),
             None => larp_mod_api::script::map::set_waypoint_off(&mm).is_some(),
         };
-        if ok {
-            *waypoint_set() = place.map(|(x, y, _)| (owner.clone(), [x, y]));
+        if !ok {
+            return (false, None);
         }
-        ok
+        let mut set = waypoint_set();
+        let token = set.as_ref().map_or(0, |w| w.token) + 1;
+        *set = place.map(|(x, y, _)| Waypoint { owner: owner.clone(), at: [x, y], token });
+        (true, place.map(|_| token))
     }))?;
     // Takes off the waypoint this resource set, only while it is still the
     // one the player has: not one the player or another resource set since.
     let (mm, owner) = (m.clone(), vm.name().to_owned());
-    vm.function("map", "waypoint_release", move |_, ()| {
+    vm.function("map", "waypoint_release", move |_, token: Option<u64>| {
         let now = current_waypoint(&mm).map(|p| [p.x, p.y]);
         let mut set = waypoint_set();
-        let mine = waypoint_still_mine(set.as_ref(), &owner, now);
-        if set.as_ref().is_some_and(|(o, _)| *o == owner) {
+        let mine = waypoint_still_mine(set.as_ref(), &owner, token, now);
+        if set.as_ref().is_some_and(|w| w.owner == owner && token.is_none_or(|t| t == w.token)) {
             *set = None;
         }
         drop(set);
@@ -4895,10 +4898,17 @@ fn map_api(vm: &Vm, m: &Mod) -> Result<(), String> {
     Ok(())
 }
 
-/// The waypoint a resource set last with `map.waypoint`, and where: which
-/// resource may take it off again with `map.waypoint_release`.
-fn waypoint_set() -> std::sync::MutexGuard<'static, Option<(String, [f32; 2])>> {
-    static SET: std::sync::Mutex<Option<(String, [f32; 2])>> = std::sync::Mutex::new(None);
+/// The waypoint a resource set last with `map.waypoint`, where, and the
+/// number that call returned: which resource, and which of its calls, may
+/// take it off again with `map.waypoint_release`.
+struct Waypoint {
+    owner: String,
+    at: [f32; 2],
+    token: u64,
+}
+
+fn waypoint_set() -> std::sync::MutexGuard<'static, Option<Waypoint>> {
+    static SET: std::sync::Mutex<Option<Waypoint>> = std::sync::Mutex::new(None);
     SET.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -4911,30 +4921,37 @@ fn current_waypoint(m: &Mod) -> Option<larp_mod_api::Vector3> {
 /// Whether the player's waypoint `now` is still the one `owner` set: no
 /// other resource set one since, and it is where they put it (within a
 /// metre; the game may move its height). Taken off or moved by the player:
-/// not theirs any more.
-fn waypoint_still_mine(set: Option<&(String, [f32; 2])>, owner: &str, now: Option<[f32; 2]>) -> bool {
+/// not theirs any more. With `token`, only the waypoint of the call that
+/// returned it: not a later one the same resource set.
+fn waypoint_still_mine(set: Option<&Waypoint>, owner: &str, token: Option<u64>, now: Option<[f32; 2]>) -> bool {
     match (set, now) {
-        (Some((o, at)), Some(now)) => o == owner && (at[0] - now[0]).hypot(at[1] - now[1]) <= 1.0,
+        (Some(w), Some(now)) => {
+            w.owner == owner && token.is_none_or(|t| t == w.token) && (w.at[0] - now[0]).hypot(w.at[1] - now[1]) <= 1.0
+        }
         _ => false,
     }
 }
 
 #[test]
 fn a_resource_takes_off_only_the_waypoint_it_still_has() {
-    let mine = Some(("police".to_string(), [100.0, -50.0]));
-    assert!(waypoint_still_mine(mine.as_ref(), "police", Some([100.4, -50.2])));
+    let mine = Some(Waypoint { owner: "police".to_string(), at: [100.0, -50.0], token: 7 });
+    assert!(waypoint_still_mine(mine.as_ref(), "police", None, Some([100.4, -50.2])));
+    assert!(waypoint_still_mine(mine.as_ref(), "police", Some(7), Some([100.0, -50.0])));
+    // An older call's number: the resource set this one since (a blip's
+    // route, then a waypoint of its own), and the old route leaves it.
+    assert!(!waypoint_still_mine(mine.as_ref(), "police", Some(6), Some([100.0, -50.0])));
     // Another resource set the last one, or none was set.
-    assert!(!waypoint_still_mine(mine.as_ref(), "taxi", Some([100.0, -50.0])));
-    assert!(!waypoint_still_mine(None, "police", Some([100.0, -50.0])));
+    assert!(!waypoint_still_mine(mine.as_ref(), "taxi", None, Some([100.0, -50.0])));
+    assert!(!waypoint_still_mine(None, "police", None, Some([100.0, -50.0])));
     // The player moved it or took it off.
-    assert!(!waypoint_still_mine(mine.as_ref(), "police", Some([300.0, 20.0])));
-    assert!(!waypoint_still_mine(mine.as_ref(), "police", None));
+    assert!(!waypoint_still_mine(mine.as_ref(), "police", None, Some([300.0, 20.0])));
+    assert!(!waypoint_still_mine(mine.as_ref(), "police", None, None));
 }
 
 /// `map.waypoint` as Lua calls it: the arguments are checked as they came,
 /// before `set` touches the waypoint, so a stray nil or extra argument
 /// raises instead of clearing or moving the player's waypoint.
-fn waypoint_fn(set: impl Fn(Option<(f32, f32, f32)>) -> bool) -> impl Fn(&Lua, Variadic<Value>) -> mlua::Result<bool> {
+fn waypoint_fn(set: impl Fn(Option<(f32, f32, f32)>) -> (bool, Option<u64>)) -> impl Fn(&Lua, Variadic<Value>) -> mlua::Result<(bool, Option<u64>)> {
     move |_, args| Ok(set(waypoint_place(&args).map_err(mlua::Error::runtime)?))
 }
 
@@ -4964,7 +4981,7 @@ fn map_waypoint_leaves_the_waypoint_alone_on_a_bad_call() {
     let lua = Lua::new();
     let waypoint = Rc::new(RefCell::new(Some((1., 2., 3.))));
     let w = waypoint.clone();
-    let f = lua.create_function(waypoint_fn(move |place| { *w.borrow_mut() = place; true })).unwrap();
+    let f = lua.create_function(waypoint_fn(move |place| { *w.borrow_mut() = place; (true, None) })).unwrap();
     lua.globals().set("waypoint", f).unwrap();
     let call = |src: &str| lua.load(src).eval::<bool>();
     assert_eq!(call("return waypoint(-1731, -3975.8, 0.4)").unwrap(), true);

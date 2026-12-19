@@ -2590,7 +2590,8 @@ do
     local sixm_wp = if map and map.waypoint_release then map.waypoint else nil
     local wp_release = if sixm_wp then map.waypoint_release else nil
     if add_blip then
-        local places, routed = {}, nil
+        -- The routed blip, and the number `map.waypoint` gave its waypoint.
+        local places, routed, route_token = {}, nil, nil
         function AddBlipForCoord(x, y, z)
             local b = add_blip(x, y, z)
             if b and b ~= 0 then places[b] = { tonumber(x) or 0, tonumber(y) or 0, tonumber(z) or 0 } end
@@ -2604,17 +2605,19 @@ do
             return vector3(0, 0, 0)
         end
         -- A route's waypoint is taken off again only while it is still the
-        -- one this resource set (`map.waypoint_release`): never one the
-        -- player or another resource set since.
+        -- one this route set (`map.waypoint_release` with the number its
+        -- `map.waypoint` gave): never one the player, another resource or
+        -- this resource's own `map.waypoint` set since.
         if sixm_wp then
             function SetBlipRoute(blip, on)
                 local at = places[blip]
                 if not at then return end
                 if on == true or on == 1 then
-                    if sixm_wp(at[1], at[2], at[3]) then routed = blip end
+                    local ok, token = sixm_wp(at[1], at[2], at[3])
+                    if ok then routed, route_token = blip, token end
                 elseif routed == blip then
                     routed = nil
-                    wp_release()
+                    wp_release(route_token)
                 end
             end
         end
@@ -2625,7 +2628,7 @@ do
                     places[blip] = nil
                     if routed == blip then
                         routed = nil
-                        wp_release()
+                        wp_release(route_token)
                     end
                 end
                 return remove(blip)
