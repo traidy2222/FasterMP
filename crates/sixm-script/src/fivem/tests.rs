@@ -2650,11 +2650,15 @@ fn entity_alpha_set_get_and_reset() {
         local b = GetEntityAlpha(9)
         SetEntityAlpha(9, 999, false)
         local c = GetEntityAlpha(9)
-        ResetEntityAlpha(9)
+        SetEntityAlpha(9, -10, false)
         local d = GetEntityAlpha(9)
-        GOT = { a, b, c, d }
+        SetEntityAlpha(9, "nan", false)
+        local e = GetEntityAlpha(9)
+        ResetEntityAlpha(9)
+        local f = GetEntityAlpha(9)
+        GOT = { a, b, c, d, e, f }
         "#,
     )
     .unwrap();
-    assert_eq!(vm.eval("return GOT").unwrap(), json!([255, 128, 255, 255]));
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([255, 128, 255, 0, 255, 255]));
 }

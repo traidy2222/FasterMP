@@ -874,9 +874,9 @@ Only with the [client game bindings](../../mods/sixm/src/fivem.rs). Use returned
 | `GetEntityRoll` | `e` | Rotation y in degrees. | `GetEntityRoll(e)` |
 | `GetEntitySpeed` | `e` | Scalar game speed. | `GetEntitySpeed(e)` |
 | `GetEntityVelocity` | `e` | Velocity vector3. | `GetEntityVelocity(e)` |
-| `GetEntityAlpha` | `e` | Client. Entity alpha `0..255` (defaults to `255` if unset). | `GetEntityAlpha(e)` |
-| `SetEntityAlpha` | `e, alpha, skin?` | Client. Sets entity alpha clamped to `0..255`. | `SetEntityAlpha(e,128,false)` |
-| `ResetEntityAlpha` | `e` | Client. Resets entity alpha to `255`. | `ResetEntityAlpha(e)` |
+| `GetEntityAlpha` | `e` | Client. Returns alpha `0..255` remembered for `e` by this resource (`255` if unset), not the game's drawing state. | `GetEntityAlpha(e)` |
+| `SetEntityAlpha` | `e, alpha, skin?` | Client. Does nothing in the game (said once in the console); only remembers `0..255` for this resource's own `GetEntityAlpha`. | `SetEntityAlpha(e,128,false)` |
+| `ResetEntityAlpha` | `e` | Client. Does nothing in the game; clears the alpha remembered for `e` in this resource back to `255`. | `ResetEntityAlpha(e)` |
 | `GetEntityForwardVector` | `e` | Forward vector3. | `GetEntityForwardVector(e)` |
 | `GetEntityHealth` | `e` | Integer health. | `GetEntityHealth(e)` |
 | `GetEntityMaxHealth` | `e` | Integer maximum health the game gives the entity; 0 for no entity. | `GetEntityHealth(e) / GetEntityMaxHealth(e)` |

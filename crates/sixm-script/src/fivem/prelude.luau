@@ -2305,19 +2305,27 @@ if game.GetModelDimensions then
     end
 end
 do
-    local alphas = {}
-    if not game.SetEntityAlpha then
-        function SetEntityAlpha(e, alpha)
-            if e ~= nil then alphas[e] = math.clamp(math.floor(tonumber(alpha) or 255), 0, 255) end
+    local alphas, noted = {}, false
+    local function note_once()
+        if not noted then
+            noted = true
+            sixm_print("SetEntityAlpha: sixm remembers alpha per resource only; nothing changes in the game")
         end
     end
-    if not game.GetEntityAlpha then
+    if not game.SetEntityAlpha and not game.GetEntityAlpha and not game.ResetEntityAlpha then
+        function SetEntityAlpha(e, alpha)
+            note_once()
+            if e ~= nil and e ~= 0 then
+                local n = tonumber(alpha)
+                n = if n and n == n then n else 255
+                alphas[e] = math.clamp(math.floor(n), 0, 255)
+            end
+        end
         function GetEntityAlpha(e)
             return alphas[e] or 255
         end
-    end
-    if not game.ResetEntityAlpha then
         function ResetEntityAlpha(e)
+            note_once()
             if e ~= nil then alphas[e] = nil end
         end
     end
