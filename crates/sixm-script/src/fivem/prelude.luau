@@ -31,6 +31,42 @@ function math.type(v)
     if raw_type(v) ~= "number" then return nil end
     return if v % 1 == 0 then "integer" else "float"
 end
+function table.wipe(t)
+    if raw_type(t) ~= "table" then error("table.wipe: expected a table", 2) end
+    table.clear(t)
+    return t
+end
+function string.strsplit(sep, s, max)
+    if raw_type(sep) ~= "string" then error("string.strsplit: expected a string separator", 2) end
+    if raw_type(s) ~= "string" then error("string.strsplit: expected a string", 2) end
+    if max ~= nil then
+        max = math.floor(tonumber(max) or 0)
+        if max < 1 then return s end
+    end
+    if sep == "" then
+        local out = {}
+        local limit = if max then math.min(max - 1, #s) else #s
+        for i = 1, limit do out[i] = string.sub(s, i, i) end
+        if max and #s >= max then out[max] = string.sub(s, max) end
+        return table.unpack(out)
+    end
+    local out, pos, count = {}, 1, 0
+    while true do
+        if max and count + 1 >= max then
+            table.insert(out, string.sub(s, pos))
+            break
+        end
+        local i, j = string.find(s, sep, pos, true)
+        if not i then
+            table.insert(out, string.sub(s, pos))
+            break
+        end
+        table.insert(out, string.sub(s, pos, i - 1))
+        count += 1
+        pos = j + 1
+    end
+    return table.unpack(out)
+end
 debug = {
     traceback = function(m) return if m == nil then "" else tostring(m) end,
     getinfo = function() return { short_src = me_name, source = "@" .. me_name, currentline = 0, what = "Lua" } end,
