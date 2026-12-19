@@ -2531,6 +2531,23 @@ do
             return if h then h.body * 1000 else 1000.0
         end
     end
+    do
+        local smoke = {}
+        if not game.SetVehicleTyreSmokeColor then
+            function SetVehicleTyreSmokeColor(veh, r, g, b)
+                if veh ~= nil and veh ~= 0 then
+                    local clamp255 = function(v) return math.clamp(math.floor(tonumber(v) or 255), 0, 255) end
+                    smoke[veh] = { clamp255(r), clamp255(g), clamp255(b) }
+                end
+            end
+        end
+        if not game.GetVehicleTyreSmokeColor then
+            function GetVehicleTyreSmokeColor(veh)
+                local c = smoke[veh]
+                return if c then c[1] else 255, if c then c[2] else 255, if c then c[3] else 255
+            end
+        end
+    end
 
     -- Doors: FiveM numbers them front left, front right, rear left, rear
     -- right, hood, boot; sixm names them. The car you are in, or a shared

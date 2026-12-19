@@ -2696,6 +2696,22 @@ fn point_in_angled_area_checks_width_length_and_optional_z() {
 }
 
 #[test]
+fn vehicle_tyre_smoke_color_round_trip() {
+    let (vm, _) = vm_with("vsmk", false, &Info::default(), None, |vm, _| {
+        vm.load("mocks", "__fivem.game = { PlayerPedId = function() return 1 end }").unwrap();
+    });
+    vm.load_fivem(
+        "vsmk.lua",
+        r#"
+        local r0, g0, b0 = GetVehicleTyreSmokeColor(44)
+        SetVehicleTyreSmokeColor(44, 255, 64, 0)
+        local r1, g1, b1 = GetVehicleTyreSmokeColor(44)
+        GOT = { r0, g0, b0, r1, g1, b1 }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([255, 255, 255, 255, 64, 0]));
+
 fn flush_resource_kvp_is_callable_after_nosync_writes() {
     let store: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, String>>> = Default::default();
     let s1 = store.clone();
