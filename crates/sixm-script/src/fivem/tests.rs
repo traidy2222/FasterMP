@@ -1492,6 +1492,7 @@ waypoint = function() if wp then return 10, 20, 30 end return nil end
 weapon = { current = function() return "362c337e" end, remove = log("weapon.remove") }
 ammo = { count = function() return 12, 250 end, fill = log("ammo.fill") }
 health = { set = log("health.set"), revive = function(...) __log("health.revive", ...) return false end }
+car = { engine = log("car.engine"), repair = log("car.repair"), health = function() return if car_body then { body = car_body, parts = 0 } else nil end }
 anim = { play = function(dict, ...) if dict == "" then error("bad dictionary") end __log("anim.play", dict, ...) end,
     stop = log("anim.stop"), playing = function() return true end,
     is = function(dict, clip) return (anim_state or {})[dict .. "/" .. clip] end }
@@ -1502,6 +1503,8 @@ input.block = log("input.block")
 __fivem.game = {
     PlayerPedId = function() return 11 end,
     VehToNet = function(v) return if v == 22 then 900 else 0 end,
+    GetVehiclePedIsIn = function(p) return if p == 11 and in_car then in_car else 0 end,
+    GetPedInVehicleSeat = function(v, s) return if v == in_car and s == -1 and driver then 11 else 0 end,
     DoesBlipExist = function(b) return b == 5 end,
     RemoveBlip = log("RemoveBlip"),
 }
@@ -1523,6 +1526,41 @@ fn game_vm() -> (Vm, Said) {
 /// Only the calls the mocks wrote down, in order.
 fn logged(said: &Said) -> Vec<(String, Vec<Json>)> {
     said.borrow().iter().filter(|(name, _)| !name.contains(' ') && name != "notice").cloned().collect()
+}
+
+/// FiveM's engine, repair and body health go through sixm's car functions,
+/// for the car the player drives (or is in, to read) only.
+#[test]
+fn car_calls_go_through_sixms_car_functions() {
+    let (vm, said) = game_vm();
+    vm.load_fivem(
+        "c.lua",
+        r#"
+        in_car, driver, car_body = 22, true, 0.75
+        SetVehicleEngineOn(22, false, true, true)
+        SetVehicleEngineOn(22, true, false)
+        SetVehicleFixed(22)
+        SetVehicleEngineOn(33, false, true, true)
+        SetVehicleFixed(33)
+        got = { GetVehicleBodyHealth(22), GetVehicleBodyHealth(33) }
+        driver = false
+        SetVehicleEngineOn(22, false, true, true)
+        SetVehicleFixed(22)
+        table.insert(got, GetVehicleBodyHealth(22))
+        in_car = nil
+        table.insert(got, GetVehicleBodyHealth(22))
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return got").unwrap(), json!([750, 1000, 750, 1000]));
+    assert_eq!(
+        logged(&said),
+        vec![
+            ("car.engine".into(), vec![json!(false)]),
+            ("car.engine".into(), vec![json!(true)]),
+            ("car.repair".into(), vec![]),
+        ]
+    );
 }
 
 /// What FiveM scripts change in the game goes through sixm's own functions,
@@ -1732,6 +1770,29 @@ fn controls_are_their_keyboard_keys() {
 }
 
 #[test]
+fn cloud_posix_utc_and_local_time_return_valid_components() {
+    let (vm, _) = vm(true, &Info::default());
+    assert_eq!(
+        vm.eval(
+            r#"
+            local ts = GetCloudTimeAsInt()
+            local py, pm, pd, ph, pmin, ps = GetPosixTime()
+            local uy, um, ud, uh, umin, us = GetUtcTime()
+            local ly, lm, ld, lh, lmin, ls = GetLocalTime()
+            return {
+                type(ts) == "number" and ts > 1700000000,
+                py >= 2024 and pm >= 1 and pm <= 12 and pd >= 1 and pd <= 31 and ph >= 0 and ph <= 23 and pmin >= 0 and pmin <= 59 and ps >= 0 and ps <= 60,
+                uy == py and um == pm and ud == pd,
+                ly >= 2024 and lm >= 1 and lm <= 12 and ld >= 1 and ld <= 31 and lh >= 0 and lh <= 23 and lmin >= 0 and lmin <= 59 and ls >= 0 and ls <= 60,
+            }
+            "#
+        )
+        .unwrap(),
+        json!([true, true, true, true])
+    );
+}
+
+#[test]
 fn promise_all_catch_and_json_encode_options() {
     let (vm, _) = vm(true, &Info::default());
     vm.load_fivem(
@@ -1756,6 +1817,13 @@ fn promise_all_catch_and_json_encode_options() {
             Wait(25)
             local pretty = json.encode({ b = 2, a = { 1, 2 } }, { indent = true, sort_keys = true })
             local sorted = json.encode({ b = 2, a = 1 }, { sort_keys = true })
+            local empty_same = json.encode({}, { indent = true }) == json.encode({})
+            local nan_fmt = json.encode({ x = 0/0 }, { indent = true }) == "{\n  \"x\": null\n}"
+            local deep = {}
+            local cur = deep
+            for _ = 1, 33 do cur.n = {}; cur = cur.n end
+            local plain_ok = pcall(json.encode, deep)
+            local fmt_ok = pcall(json.encode, deep, { indent = true, sort_keys = true })
             RESULT = {
                 all_res[1],
                 all_res[2],
@@ -1765,6 +1833,10 @@ fn promise_all_catch_and_json_encode_options() {
                 reject_err,
                 pretty == "{\n  \"a\": [\n    1,\n    2\n  ],\n  \"b\": 2\n}",
                 sorted == "{\"a\":1,\"b\":2}",
+                empty_same,
+                nan_fmt,
+                plain_ok,
+                fmt_ok,
             }
         end)
         "#,
@@ -1773,6 +1845,6 @@ fn promise_all_catch_and_json_encode_options() {
     run_for(&vm, 60);
     assert_eq!(
         vm.eval("return RESULT").unwrap(),
-        json!(["a", "b", "c", "boom", true, "bad", true, true])
+        json!(["a", "b", "c", "boom", true, "bad", true, true, true, true, false, false])
     );
 }
