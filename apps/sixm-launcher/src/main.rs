@@ -1235,56 +1235,6 @@ mod tests {
             b"keep"
         );
     }
-    /// "Couldn't install because the old file was still in use" (general
-    /// chat 12-19): a held file waits as .new and goes in at the next start.
-    #[test]
-    fn a_held_file_waits_beside_it_and_goes_in_next_start() {
-        let t = tempfile::tempdir().unwrap();
-        let dll = t.path().join("sixm.dll");
-        assert_eq!(put(&dll, b"MZ one").unwrap(), Put::Now);
-        assert_eq!(fs::read(&dll).unwrap(), b"MZ one");
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            // Held open without delete sharing: not even a rename works.
-            let held = OpenOptions::new().read(true).share_mode(1).open(&dll).unwrap();
-            assert_eq!(put(&dll, b"MZ two").unwrap(), Put::NextStart);
-            assert_eq!(fs::read(&dll).unwrap(), b"MZ one");
-            assert!(!finish_pending(&dll, &sha256_hex(b"MZ two")));
-            drop(held);
-            // Only the build verified then goes in.
-            assert!(!finish_pending(&dll, &sha256_hex(b"MZ other")));
-            assert!(finish_pending(&dll, &sha256_hex(b"MZ two")));
-            assert_eq!(fs::read(&dll).unwrap(), b"MZ two");
-            assert!(!side(&dll, "new").exists());
-        }
-        // Old copies moved aside are cleared at the next swap.
-        fs::write(side(&dll, "old"), b"old").unwrap();
-        fs::write(side(&dll, "old3"), b"old").unwrap();
-        assert_eq!(put(&dll, b"MZ three").unwrap(), Put::Now);
-        assert!(!side(&dll, "old").exists() && !side(&dll, "old3").exists());
-    }
-
-    /// A DLL the game has loaded moves aside; the new one takes its name.
-    #[cfg(windows)]
-    #[test]
-    fn a_loaded_dll_makes_way_for_the_new_one() {
-        use windows_sys::Win32::{Foundation::FreeLibrary, System::LibraryLoader::LoadLibraryW};
-        let t = tempfile::tempdir().unwrap();
-        let dll = t.path().join("sixm.dll");
-        let system = PathBuf::from(env::var_os("SystemRoot").unwrap()).join("System32/version.dll");
-        fs::copy(system, &dll).unwrap();
-        let wide: Vec<u16> = dll.to_string_lossy().encode_utf16().chain([0]).collect();
-        // SAFETY: a copy of a system library, freed below.
-        let module = unsafe { LoadLibraryW(wide.as_ptr()) };
-        assert!(!module.is_null());
-        assert_eq!(put(&dll, b"MZ new").unwrap(), Put::Now);
-        assert_eq!(fs::read(&dll).unwrap(), b"MZ new");
-        assert!(side(&dll, "old").exists());
-        // SAFETY: loaded above.
-        unsafe { FreeLibrary(module) };
-    }
-
     #[test]
     fn the_build_of_the_server_played_on_is_left_in_place() {
         let root = tempfile::tempdir().unwrap();
@@ -1338,5 +1288,55 @@ mod tests {
         assert_eq!(fs::read(save).unwrap(), b"Existing save");
         assert_eq!(fs::read(shader).unwrap(), b"Existing shader cache");
         assert_eq!(fs::read(other).unwrap(), b"Separate mod");
+    }
+
+    /// "Couldn't install because the old file was still in use" (general
+    /// chat 12-19): a held file waits as .new and goes in at the next start.
+    #[test]
+    fn a_held_file_waits_beside_it_and_goes_in_next_start() {
+        let t = tempfile::tempdir().unwrap();
+        let dll = t.path().join("sixm.dll");
+        assert_eq!(put(&dll, b"MZ one").unwrap(), Put::Now);
+        assert_eq!(fs::read(&dll).unwrap(), b"MZ one");
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // Held open without delete sharing: not even a rename works.
+            let held = OpenOptions::new().read(true).share_mode(1).open(&dll).unwrap();
+            assert_eq!(put(&dll, b"MZ two").unwrap(), Put::NextStart);
+            assert_eq!(fs::read(&dll).unwrap(), b"MZ one");
+            assert!(!finish_pending(&dll, &sha256_hex(b"MZ two")));
+            drop(held);
+            // Only the build verified then goes in.
+            assert!(!finish_pending(&dll, &sha256_hex(b"MZ other")));
+            assert!(finish_pending(&dll, &sha256_hex(b"MZ two")));
+            assert_eq!(fs::read(&dll).unwrap(), b"MZ two");
+            assert!(!side(&dll, "new").exists());
+        }
+        // Old copies moved aside are cleared at the next swap.
+        fs::write(side(&dll, "old"), b"old").unwrap();
+        fs::write(side(&dll, "old3"), b"old").unwrap();
+        assert_eq!(put(&dll, b"MZ three").unwrap(), Put::Now);
+        assert!(!side(&dll, "old").exists() && !side(&dll, "old3").exists());
+    }
+
+    /// A DLL the game has loaded moves aside; the new one takes its name.
+    #[cfg(windows)]
+    #[test]
+    fn a_loaded_dll_makes_way_for_the_new_one() {
+        use windows_sys::Win32::{Foundation::FreeLibrary, System::LibraryLoader::LoadLibraryW};
+        let t = tempfile::tempdir().unwrap();
+        let dll = t.path().join("sixm.dll");
+        let system = PathBuf::from(env::var_os("SystemRoot").unwrap()).join("System32/version.dll");
+        fs::copy(system, &dll).unwrap();
+        let wide: Vec<u16> = dll.to_string_lossy().encode_utf16().chain([0]).collect();
+        // SAFETY: a copy of a system library, freed below.
+        let module = unsafe { LoadLibraryW(wide.as_ptr()) };
+        assert!(!module.is_null());
+        assert_eq!(put(&dll, b"MZ new").unwrap(), Put::Now);
+        assert_eq!(fs::read(&dll).unwrap(), b"MZ new");
+        assert!(side(&dll, "old").exists());
+        // SAFETY: loaded above.
+        unsafe { FreeLibrary(module) };
     }
 }
