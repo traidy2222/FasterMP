@@ -2531,6 +2531,25 @@ do
             return if h then h.body * 1000 else 1000.0
         end
     end
+    do
+        local toggles = {}
+        if not game.ToggleVehicleMod then
+            function ToggleVehicleMod(veh, mod_type, toggle)
+                if veh ~= nil and veh ~= 0 then
+                    local slot = math.floor(tonumber(mod_type) or 0)
+                    toggles[veh] = toggles[veh] or {}
+                    toggles[veh][slot] = (toggle == true or toggle == 1)
+                end
+            end
+        end
+        if not game.IsToggleModOn then
+            function IsToggleModOn(veh, mod_type)
+                local t = toggles[veh]
+                local slot = math.floor(tonumber(mod_type) or 0)
+                return t ~= nil and t[slot] == true
+            end
+        end
+    end
 
     -- Doors: FiveM numbers them front left, front right, rear left, rear
     -- right, hood, boot; sixm names them. The car you are in, or a shared
