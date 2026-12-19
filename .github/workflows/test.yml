@@ -20,18 +20,18 @@ jobs:
   # scripts keep looking for `test`. Half the wait of one runner doing it all in a row.
   test:
     if: always()
-    needs: [changes, build, unit, long-lines]
+    needs: [changes, build, unit]
     runs-on: ubuntu-latest
     steps:
       - name: Every blocking job passed
         run: |
-          echo 'rust=${{ needs.changes.outputs.rust }} build=${{ needs.build.result }} unit=${{ needs.unit.result }} long-lines=${{ needs.long-lines.result }}'
+          echo 'rust=${{ needs.changes.outputs.rust }} build=${{ needs.build.result }} unit=${{ needs.unit.result }}'
           [ '${{ needs.changes.result }}' = success ] || exit 1
           # A draft is never green untested: marking it ready for review starts the full run.
           if [ '${{ github.event.pull_request.draft }}' = true ]; then echo 'Draft: not tested yet.'; exit 1; fi
           # A docs-only change has nothing for the Rust jobs to test; the linux job still checks the docs.
           [ '${{ needs.changes.outputs.rust }}' = false ] && exit 0
-          [ '${{ needs.build.result }}' = success ] && [ '${{ needs.unit.result }}' = success ] && [ '${{ needs.long-lines.result }}' = success ]
+          [ '${{ needs.build.result }}' = success ] && [ '${{ needs.unit.result }}' = success ]
 
   # Decides what a run has to do. The Windows runners are the queue: a draft waits for
   # ready_for_review, and a change that only touches docs skips the Rust jobs.
@@ -69,7 +69,11 @@ jobs:
       - uses: actions/checkout@v4
       - name: Rust toolchain (from rust-toolchain.toml)
         run: rustup show
+      # Saved from main only, so pull requests restore a warm cache instead of each writing their own.
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-release
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # A pull request's build is also its test build: tagged with its number and commit (the game
       # shows it and never updates itself), zipped for testers and kept a week. Nobody gets it until a
       # maintainer puts the `test-build` label on (test-build.yml, docs/dev/test-builds.md).
@@ -118,6 +122,7 @@ jobs:
           # Already a zip.
           compression-level: 0
 
+  # Unit and long-line tests in one job: they share one debug compile of the workspace.
   unit:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
@@ -127,22 +132,15 @@ jobs:
       - name: Rust toolchain (from rust-toolchain.toml)
         run: rustup show
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-debug
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Test
         # Tests with a hard time limit (a 7 s deadline, a 200 ms script budget) are too tight for a shared
-        # runner, so they run in their own jobs. --no-fail-fast shows every failure at once.
+        # runner, so they run in their own steps below or in `timing`. --no-fail-fast shows every failure at once.
         run: cargo test --no-fail-fast -p larp-net -p sixm-script -p sixm-server -p sixm -p solo-gpu -- --skip shared_drive_on_a_bad_link --skip memory_is_limited --skip a_line_too_small_drops_old_places_not_messages --skip a_crowd_far_away_stays_fresh_and_recovers
       - name: Launcher host policy (synthetic local files)
         run: cargo test --locked -p sixm-launcher portable_host::tests::two_pinned_plays
-
-  long-lines:
-    needs: changes
-    if: needs.changes.outputs.rust == 'true'
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Rust toolchain (from rust-toolchain.toml)
-        run: rustup show
-      - uses: Swatinem/rust-cache@v2
       - name: Test (long lines, up to three tries each)
         # They measure real waits for 40 s; a busy shared runner now and then goes just over a limit. One that
         # fails three times in a row still blocks.
@@ -168,6 +166,9 @@ jobs:
       - name: Rust toolchain (from rust-toolchain.toml)
         run: rustup show
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-debug
+          save-if: false
       - name: Timing-sensitive tests (informational, do not block)
         run: |
           cargo test -p larp-net --test net_sim
