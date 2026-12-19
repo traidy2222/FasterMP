@@ -150,6 +150,8 @@ mod win {
     static GATE: Mutex<Option<Gate>> = Mutex::new(None);
     /// A line for sixm's log, once.
     static NOTE: Mutex<Option<String>> = Mutex::new(None);
+    /// The base of an SDL3 found unreadable.
+    static REFUSED: AtomicUsize = AtomicUsize::new(0);
 
     /// The runner's SDL_GetGamepadButton, seeing nothing pressed while sixm
     /// holds the input.
@@ -231,6 +233,11 @@ mod win {
         {
             return Some(sdl);
         }
+        // An SDL3 that could not be read is not read again: its table does
+        // not change, and each try was a log line (556 in 95 s, build 195).
+        if REFUSED.load(Ordering::Relaxed) == base {
+            return None;
+        }
         // SAFETY: the module is loaded; each export is looked up by name.
         let found = unsafe { find(base) };
         match found {
@@ -240,6 +247,7 @@ mod win {
             }
             Err(e) => {
                 note(format!("pad: SDL3 is loaded but cannot be read: {e}"));
+                REFUSED.store(base, Ordering::Relaxed);
                 *held = None;
                 None
             }
