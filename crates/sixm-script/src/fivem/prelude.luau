@@ -2532,6 +2532,25 @@ do
             return if h then h.body * 1000 else 1000.0
         end
     end
+    do
+        local locks, noted = {}, false
+        if not game.SetVehicleDoorsLocked and not game.GetVehicleDoorLockStatus then
+            function SetVehicleDoorsLocked(veh, status)
+                if not noted then
+                    noted = true
+                    sixm_print("SetVehicleDoorsLocked: sixm remembers this per resource only; it does not lock the car in the game")
+                end
+                if veh ~= nil and veh ~= 0 then
+                    local n = tonumber(status)
+                    n = if n and n == n then n else 1
+                    locks[veh] = math.clamp(math.floor(n), 0, 10)
+                end
+            end
+            function GetVehicleDoorLockStatus(veh)
+                return locks[veh] or 1
+            end
+        end
+    end
 
     -- Doors: FiveM numbers them front left, front right, rear left, rear
     -- right, hood, boot; sixm names them. The car you are in, or a shared

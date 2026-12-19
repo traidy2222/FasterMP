@@ -2696,6 +2696,24 @@ fn point_in_angled_area_checks_width_length_and_optional_z() {
 }
 
 #[test]
+fn vehicle_door_lock_status_set_and_get() {
+    let (vm, _) = vm_with("lock", false, &Info::default(), None, |vm, _| {
+        vm.load("mocks", "__fivem.game = { PlayerPedId = function() return 1 end }").unwrap();
+    });
+    vm.load_fivem(
+        "lock.lua",
+        r#"
+        local a = GetVehicleDoorLockStatus(44)
+        SetVehicleDoorsLocked(44, 2)
+        local b = GetVehicleDoorLockStatus(44)
+        SetVehicleDoorsLocked(44, 1)
+        local c = GetVehicleDoorLockStatus(44)
+        GOT = { a, b, c }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([1, 2, 1]));
+
 fn flush_resource_kvp_is_callable_after_nosync_writes() {
     let store: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, String>>> = Default::default();
     let s1 = store.clone();
