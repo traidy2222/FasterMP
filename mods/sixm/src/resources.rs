@@ -2601,7 +2601,7 @@ pub fn stop_all(m: &Mod) {
     with_rt(|rt| {
         let names: Vec<String> = rt.running.keys().cloned().collect();
         for n in names {
-            rt.stop(m, &n);
+            rt.stop_one(m, &n, false);
         }
         rt.shared.borrow_mut().player_data.clear();
         rt.player_blips.clear(m);
@@ -3040,6 +3040,10 @@ impl Runtime {
     }
 
     fn stop(&mut self, m: &Mod, name: &str) {
+        self.stop_one(m, name, true);
+    }
+
+    fn stop_one(&mut self, m: &Mod, name: &str, broadcast: bool) {
         // Its map objects and hides go at the next looks, even for a resource with only map files.
         crate::map_objects::release(name);
         crate::stream_sounds::release(name);
@@ -3057,10 +3061,12 @@ impl Runtime {
         for e in end_scripts(&r.vm, name) {
             say(m, &format!("[{name}] {e}"), Tone::Warn);
         }
-        let stopped = [Json::from(name)];
-        for (other, r) in &self.running {
-            for e in r.vm.fire("other_resource_stopping", &stopped) {
-                say(m, &format!("[{other}] {e}"), Tone::Warn);
+        if broadcast {
+            let stopped = [Json::from(name)];
+            for (other, r) in &self.running {
+                for e in r.vm.fire("other_resource_stopping", &stopped) {
+                    say(m, &format!("[{other}] {e}"), Tone::Warn);
+                }
             }
         }
         // Its Discord words go with it (after its last handlers ran).

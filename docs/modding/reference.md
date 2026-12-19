@@ -534,7 +534,7 @@ Use `AddEventHandler`. No return expected. Start events fire in the order below,
 | `onServerResourceStart` | `name` | Server only, own and other resources' starts. | `AddEventHandler("onServerResourceStart", print)` |
 | `onClientResourceStart` | `name` | Client only, own and other resources' starts. | `AddEventHandler("onClientResourceStart", print)` |
 | `playerSpawned` | `data` | Client start, empty table, not an actual respawn detector. | `AddEventHandler("playerSpawned", fn)` |
-| `onResourceStop` | `name` | Both, own and other resources' stops/restarts (whole-server shutdown notifies only the stopping resource). | `AddEventHandler("onResourceStop", print)` |
+| `onResourceStop` | `name` | Both, own and other resources' stops/restarts (bulk server shutdown or client disconnect notifies only each stopping resource). | `AddEventHandler("onResourceStop", print)` |
 | `onServerResourceStop` | `name` | Server stop/restart. | `AddEventHandler("onServerResourceStop", print)` |
 | `onClientResourceStop` | `name` | Client stop/restart. | `AddEventHandler("onClientResourceStop", print)` |
 | `playerJoining` | `idText` | Server, numeric `source` and ID as text. | `AddEventHandler("playerJoining", fn)` |
