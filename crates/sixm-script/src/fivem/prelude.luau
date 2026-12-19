@@ -2166,6 +2166,24 @@ if game.GetModelDimensions then
         return vector3(a, b, c), vector3(x, y, z)
     end
 end
+do
+    local alphas = {}
+    if not game.SetEntityAlpha then
+        function SetEntityAlpha(e, alpha)
+            if e ~= nil then alphas[e] = math.clamp(math.floor(tonumber(alpha) or 255), 0, 255) end
+        end
+    end
+    if not game.GetEntityAlpha then
+        function GetEntityAlpha(e)
+            return alphas[e] or 255
+        end
+    end
+    if not game.ResetEntityAlpha then
+        function ResetEntityAlpha(e)
+            if e ~= nil then alphas[e] = nil end
+        end
+    end
+end
 if game.StartShapeTestRay and not game.StartShapeTestLosProbe then
     function StartShapeTestLosProbe(x1, y1, z1, x2, y2, z2, radius, mask, e)
         return game.StartShapeTestRay(x1, y1, z1, x2, y2, z2, radius, mask, e)
