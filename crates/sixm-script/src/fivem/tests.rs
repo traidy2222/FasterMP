@@ -2636,3 +2636,23 @@ fn point_in_angled_area_checks_width_length_and_optional_z() {
     .unwrap();
     assert_eq!(vm.eval("return GOT").unwrap(), json!([true, true, false, true, false, false]));
 }
+
+#[test]
+fn toggle_vehicle_mod_and_is_toggle_mod_on_round_trip() {
+    let (vm, _) = vm_with("vtog", false, &Info::default(), None, |vm, _| {
+        vm.load("mocks", "__fivem.game = { PlayerPedId = function() return 1 end }").unwrap();
+    });
+    vm.load_fivem(
+        "vtog.lua",
+        r#"
+        local a = IsToggleModOn(44, 18)
+        ToggleVehicleMod(44, 18, true)
+        local b = IsToggleModOn(44, 18)
+        ToggleVehicleMod(44, 18, false)
+        local c = IsToggleModOn(44, 18)
+        GOT = { a, b, c }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([false, true, false]));
+}
