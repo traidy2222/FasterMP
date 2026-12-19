@@ -2391,18 +2391,21 @@ do
     -- loop stops after `ms`, unless it was started, stopped or started again
     -- meanwhile: each start has its own number, never used again.
     if sixm_screen and sixm_screen.effect and sixm_screen.effect_stop then
+        -- Kept by the name as the host hashes it (case doesn't count), so
+        -- "Rampage" and "rampage" are the one effect here as on the screen.
         local runs, last = {}, 0
+        local function key(name) return if raw_type(name) == "string" then string.lower(name) else nil end
         local function play(name, ms, looped)
             if raw_type(name) ~= "string" or name == "" then return end
             if sixm_screen.effect(name) == false then return end
             last += 1
-            local run = last
-            runs[name] = run
+            local run, k = last, key(name)
+            runs[k] = run
             ms = tonumber(ms) or 0
             if ms > 0 and not (looped == true or looped == 1) then
                 Citizen.SetTimeout(ms, function()
-                    if runs[name] == run then
-                        runs[name] = nil
+                    if runs[k] == run then
+                        runs[k] = nil
                         sixm_screen.effect_stop(name)
                     end
                 end)
@@ -2410,7 +2413,7 @@ do
         end
         local function stop(name)
             if raw_type(name) ~= "string" then return end
-            runs[name] = nil
+            runs[key(name)] = nil
             sixm_screen.effect_stop(name)
         end
         local function stop_all()
@@ -2423,7 +2426,10 @@ do
         function AnimpostfxStop(name) stop(name) end
         function StopAllScreenEffects() stop_all() end
         function AnimpostfxStopAll() stop_all() end
-        function AnimpostfxIsRunning(name) return runs[name] ~= nil end
+        function AnimpostfxIsRunning(name)
+            local k = key(name)
+            return k ~= nil and runs[k] ~= nil
+        end
     end
     -- The colour filter by name (`screen.filter`; one it doesn't take changes
     -- nothing, and the filter before it stays the one strength applies to).

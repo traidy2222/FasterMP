@@ -981,7 +981,7 @@ Made from FasterMP's own client functions, with their limits. The ones that chan
 | `AnimpostfxStop` | `name` | Client. As `StopScreenEffect`. | `AnimpostfxStop("Rampage")` |
 | `StopAllScreenEffects` | none | Client. Stops all of this resource's effects (`screen.effect_stop()`). | `StopAllScreenEffects()` |
 | `AnimpostfxStopAll` | none | Client. As `StopAllScreenEffects`. | `AnimpostfxStopAll()` |
-| `AnimpostfxIsRunning` | `name` | Client. Boolean: this resource started that effect, `screen.effect` took it, and it has not stopped. A timer from an earlier start never stops a newer one. | `AnimpostfxIsRunning("Rampage")` |
+| `AnimpostfxIsRunning` | `name` | Client. Boolean: this resource started that effect, `screen.effect` took it, and it has not stopped. A timer from an earlier start never stops a newer one. Case doesn't count, as in `screen.effect`'s hash: `"Rampage"` and `"rampage"` are one effect. | `AnimpostfxIsRunning("Rampage")` |
 | `SetTimecycleModifier` | `name` | Client. `screen.filter(name)` at full strength: only the filters `screen.filter` takes show, any other name changes nothing. | `SetTimecycleModifier("spectator5")` |
 | `SetTimecycleModifierStrength` | `strength` | Client. 0 to 1, for the last filter `screen.filter` took (a refused name leaves the one before). | `SetTimecycleModifierStrength(0.5)` |
 | `ClearTimecycleModifier` | none | Client. Lets this resource's filter go (`screen.filter(nil)`). | `ClearTimecycleModifier()` |

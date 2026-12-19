@@ -1862,6 +1862,17 @@ fn screen_effects_and_filters_go_through_sixms_screen() {
     assert_eq!(vm.eval("return AnimpostfxIsRunning('Dont')").unwrap(), json!(true));
     assert!(!said_after_last_play(&said, "Rampage") && !said_after_last_play(&said, "Dont"), "no old timer stopped them");
 
+    // Case doesn't count, as in the host's hash: a timed "Glow" restarted
+    // as looping "glow" is the same effect, and its old timer leaves it be;
+    // stopped as "GLOW", it is stopped.
+    said.borrow_mut().clear();
+    vm.load("t", "AnimpostfxPlay('Glow', 5, false) AnimpostfxPlay('glow', 0, true)").unwrap();
+    assert!(run_for(&vm, 40).is_empty());
+    assert!(!said_after_last_play(&said, "Glow") && !said_after_last_play(&said, "glow"), "no old timer stopped it");
+    assert_eq!(vm.eval("return { AnimpostfxIsRunning('GLOW'), AnimpostfxIsRunning('Glow') }").unwrap(), json!([true, true]));
+    vm.load("t", "AnimpostfxStop('GLOW')").unwrap();
+    assert_eq!(vm.eval("return { AnimpostfxIsRunning('glow'), AnimpostfxIsRunning('Glow') }").unwrap(), json!([false, false]));
+
     // One the host doesn't take isn't running, and a refused filter leaves
     // the strength on the one before it.
     said.borrow_mut().clear();
