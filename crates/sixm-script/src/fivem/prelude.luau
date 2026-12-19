@@ -2487,6 +2487,11 @@ do
             return if h then h.body * 1000 else 1000.0
         end
     end
+    if not game.GetVehicleDashboardSpeed then
+        function GetVehicleDashboardSpeed(veh)
+            return if host.env.GetEntitySpeed then host.env.GetEntitySpeed(veh) else 0.0
+        end
+    end
 
     -- Doors: FiveM numbers them front left, front right, rear left, rear
     -- right, hood, boot; sixm names them. The car you are in, or a shared

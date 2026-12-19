@@ -2636,3 +2636,16 @@ fn point_in_angled_area_checks_width_length_and_optional_z() {
     .unwrap();
     assert_eq!(vm.eval("return GOT").unwrap(), json!([true, true, false, true, false, false]));
 }
+
+#[test]
+fn vehicle_dashboard_speed_forwards_entity_speed() {
+    let (vm, _) = vm_with("dspd", false, &Info::default(), None, |vm, _| {
+        vm.load(
+            "mocks",
+            "__fivem.game = { PlayerPedId = function() return 1 end, GetEntitySpeed = function(v) return v == 44 and 22.5 or 0 end }",
+        )
+        .unwrap();
+    });
+    vm.load_fivem("dspd.lua", "GOT = { GetVehicleDashboardSpeed(44), GetVehicleDashboardSpeed(99) }").unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([22.5, 0]));
+}
