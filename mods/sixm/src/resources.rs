@@ -1255,11 +1255,15 @@ fn screen_fade(
     shared: &Rc<RefCell<Shared>>,
     now: Rc<dyn Fn() -> f64>,
     can_draw: fn() -> bool,
+    shown: fn() -> bool,
 ) -> Result<(), String> {
     // `screen.faded()`: this resource's own cover as it is drawn now, how
-    // dark (0 to 1) and where it is going.
+    // dark (0 to 1) and where it is going. Nothing while nothing is drawn:
+    // before the first frame, or once drawing failed.
     let (faded, owner, clock) = (shared.clone(), vm.name().to_owned(), now.clone());
-    vm.function("screen", "faded", move |_, ()| Ok(faded.borrow().fades.state(&owner, clock())))?;
+    vm.function("screen", "faded", move |_, ()| {
+        Ok(if shown() { faded.borrow().fades.state(&owner, clock()) } else { (0.0, 0.0) })
+    })?;
     let (shared, owner) = (shared.clone(), vm.name().to_owned());
     vm.function("screen", "fade", move |_, (to, ms): (f64, f64)| {
         let (to, ms) = fade_args(to, ms).map_err(mlua::Error::runtime)?;
@@ -3976,7 +3980,7 @@ impl Runtime {
         seat_leave(vm, m)?;
 
         let clock = m.clone();
-        screen_fade(vm, &self.shared, Rc::new(move || clock.seconds()), crate::ui::can_fade)?;
+        screen_fade(vm, &self.shared, Rc::new(move || clock.seconds()), crate::ui::can_fade, crate::ui::fade_shown)?;
         screen_effects(vm, &self.shared, crate::screen_fx::supported(m))?;
 
         // `ui.game_notice(kind, title, line?, seconds?)`: the game's own
@@ -6729,8 +6733,13 @@ mod input_tests {
         let vm = Vm::new(name, Limits::CLIENT, |_| {}).unwrap();
         let clock = Rc::new(std::cell::Cell::new(0.0));
         let now = clock.clone();
-        super::screen_fade(&vm, shared, Rc::new(move || now.get()), can).unwrap();
+        super::screen_fade(&vm, shared, Rc::new(move || now.get()), can, || SHOWN.with(|s| s.get())).unwrap();
         (vm, clock)
+    }
+
+    thread_local! {
+        /// Whether the test's egui draws frames now.
+        static SHOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     }
 
     fn dark(shared: &Rc<RefCell<Shared>>, now: f64) -> f32 {
@@ -6811,6 +6820,17 @@ mod input_tests {
         let (blind, _) = fader("scene", &shared, || false);
         assert_eq!(blind.eval("return screen.fade(1, 0)").unwrap(), serde_json::json!(false));
         assert_eq!(read(&blind), (0.0, 0.0));
+        // Taken before the first frame, and drawing then fails: never black.
+        let shared = Rc::new(RefCell::new(Shared::default()));
+        let (early, _) = fader("scene", &shared, || true);
+        SHOWN.with(|s| s.set(false));
+        assert_eq!(early.eval("return screen.fade(1, 0)").unwrap(), serde_json::json!(true));
+        assert_eq!(read(&early), (0.0, 0.0), "taken is not drawn");
+        SHOWN.with(|s| s.set(true));
+        assert_eq!(read(&early), (1.0, 1.0), "drawn from the first frame");
+        SHOWN.with(|s| s.set(false));
+        assert_eq!(read(&early), (0.0, 0.0), "drawing failed: not black");
+        SHOWN.with(|s| s.set(true));
     }
 
     #[test]
