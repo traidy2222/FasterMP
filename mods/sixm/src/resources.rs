@@ -2759,7 +2759,7 @@ pub fn unload(m: &Mod) {
 
 /// What runs, for `mod sixm resources`.
 pub fn player_blips_report(m: &Mod) -> String {
-    with_rt(|rt| format!("{} | {} | {} | {} | {} | {} | {}", rt.player_blips.report(m, rt.shared.borrow().player_blips), rt.race_marks.report(m), rt.markers.report(m, &rt.shared.borrow().markers), rt.race_organizers.report(), rt.placed_peds.report(), rt.race_car.report(), rt.map_numbers.report()))
+    with_rt(|rt| format!("{} | {} | {} | {} | {} | {} | {} | {}", rt.player_blips.report(m, rt.shared.borrow().player_blips), rt.race_marks.report(m), rt.map_marks.map_report(), rt.markers.report(m, &rt.shared.borrow().markers), rt.race_organizers.report(), rt.placed_peds.report(), rt.race_car.report(), rt.map_numbers.report()))
 }
 
 pub fn report() -> String {

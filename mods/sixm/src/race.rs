@@ -623,6 +623,10 @@ pub(crate) struct RaceMarks {
     applied: Vec<Mark>,
     last: Option<Instant>,
     add_failed: u32,
+    /// Blips that went from the game without being asked to (made again).
+    lost: u32,
+    /// Marks past [`MAX_MARKS`] in the last list, left off the map.
+    cut: usize,
     /// The ground found under beam marks, by the place the script gave.
     grounds: Vec<(Pos, f32)>,
     starts: Vec<StartMarker>,
@@ -709,6 +713,7 @@ struct StartMarker {
 
 impl RaceMarks {
     fn reconcile(&mut self, want: &[Mark], engine: &mut impl Backend) {
+        self.cut = want.len().saturating_sub(MAX_MARKS);
         let want = &want[..want.len().min(MAX_MARKS)];
         self.live.resize_with(MAX_MARKS, || None);
         for (i, slot) in self.live.iter_mut().enumerate() {
@@ -730,6 +735,10 @@ impl RaceMarks {
                 }
             }
             if let Some(old) = slot.take() {
+                // Gone from the game though still wanted: counted, then made again below.
+                if target.is_some() && !engine.exists(old.handle, old.mark.kind) {
+                    self.lost = self.lost.saturating_add(1);
+                }
                 engine.remove(old.handle, old.mark.kind);
             }
             if let Some(w) = target {
@@ -793,6 +802,20 @@ impl RaceMarks {
             self.add_failed,
             self.grounds.len(),
             self.grounds.first().map_or(String::new(), |(p, g)| format!(" ({:.1} m down)", p[2] - g))
+        )
+    }
+
+    /// The `sixm blips` part for `map.marks`: the marks the game was given,
+    /// the blips it has, the ones it wouldn't make, the ones that went from it
+    /// and were made again, and the marks past the map's total.
+    pub(crate) fn map_report(&self) -> String {
+        format!(
+            "Map marks: asked {} | live {} | create failed {} | lost {} | over {}",
+            self.applied.len(),
+            self.live.iter().flatten().count(),
+            self.add_failed,
+            self.lost,
+            self.cut
         )
     }
 
@@ -1392,10 +1415,15 @@ mod tests {
         removed: usize,
         /// Like the game's race checkpoints: they can't be moved.
         fixed: bool,
+        /// Blips the game makes before it refuses more.
+        room: Option<usize>,
     }
     impl Backend for Mock {
         fn add(&mut self, mark: &Mark) -> Option<i32> {
             let (pos, kind) = (mark.pos, mark.kind);
+            if self.room.is_some_and(|r| self.handles.len() >= r) {
+                return None;
+            }
             self.next += 1;
             self.handles.insert(self.next, (pos, kind));
             Some(self.next)
@@ -1777,5 +1805,27 @@ mod tests {
             .collect();
         t.reconcile(&want, &mut e);
         assert_eq!(e.handles.len(), MAX_MARKS);
+        assert_eq!(t.map_report(), "Map marks: asked 500 | live 500 | create failed 0 | lost 0 | over 5");
+    }
+
+    #[test]
+    fn the_map_report_counts_every_mark_without_a_blip() {
+        let t = RaceMarks::default();
+        assert_eq!(t.map_report(), "Map marks: asked 0 | live 0 | create failed 0 | lost 0 | over 0");
+        // The game makes 3 of 5.
+        let (mut e, mut t) = (Mock { room: Some(3), ..Mock::default() }, RaceMarks::default());
+        let want: Vec<Mark> = (0..5).map(|i| m(i as f32 * 10.0, "place", "x")).collect();
+        t.reconcile(&want, &mut e);
+        assert_eq!(t.map_report(), "Map marks: asked 5 | live 3 | create failed 2 | lost 0 | over 0");
+        // One goes from the game: the next check sees it and makes it again.
+        e.room = None;
+        let gone = *e.handles.keys().next().unwrap();
+        e.handles.remove(&gone);
+        t.reconcile(&want, &mut e);
+        assert_eq!(t.map_report(), "Map marks: asked 5 | live 5 | create failed 2 | lost 1 | over 0");
+        assert_eq!(e.handles.len(), 5);
+        // Taking a mark off isn't losing it.
+        t.reconcile(&want[..4], &mut e);
+        assert_eq!(t.map_report(), "Map marks: asked 4 | live 4 | create failed 2 | lost 1 | over 0");
     }
 }
