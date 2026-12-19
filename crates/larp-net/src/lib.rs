@@ -114,6 +114,100 @@ mod tests {
     }
 
     #[test]
+    fn npc_pose_order_is_negotiated_per_observer() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let opts = server::ServerOptions {
+            bind: (std::net::Ipv4Addr::LOCALHOST, 0).into(),
+            ..Default::default()
+        };
+        let host = rt.block_on(server::start(opts, |_| {})).unwrap();
+        let join = |name, bits| {
+            Client::connect_with_mod_bits(
+                &host.addr.to_string(),
+                name,
+                Identity::generate().unwrap(),
+                bits,
+            )
+            .unwrap()
+        };
+        let sender = join("sender", world::offer());
+        let modern = join("modern", world::offer());
+        let legacy = join("legacy", world::offer_without(world::ORDERED_NPC_POSE));
+        until(|| [&sender, &modern, &legacy].iter().all(|c| c.view().players.len() == 2));
+        let mut seq = 1u32;
+        until(|| {
+            for (c, x) in [(&sender, 0.0), (&modern, 50.0), (&legacy, 50.0)] {
+                c.send_state(PlayerState {
+                    seq,
+                    pos: [x, 0.0, 0.0],
+                    health: 100,
+                    ..Default::default()
+                });
+            }
+            seq += 1;
+            [&sender, &modern, &legacy].iter().all(|c| c.view().states.len() == 2)
+        });
+        sender.share(ObjectKind::Ped, 42, [0.; 3], 0., 1);
+        until(|| modern.view().objects.len() == 1 && legacy.view().objects.len() == 1);
+        let oid = *modern.view().objects.keys().next().unwrap();
+        sender.send_object_pose(oid, 901, vec![8, 9]);
+        until(|| {
+            modern.view().object_poses.contains_key(&oid)
+                && legacy.view().object_poses.contains_key(&oid)
+        });
+        for (c, expected) in [(&modern, 1), (&legacy, 901)] {
+            let v = c.view();
+            let (seq, bytes, _) = &v.object_poses[&oid];
+            assert_eq!((*seq, bytes.as_ref()), (expected, &[8u8, 9][..]));
+        }
+
+        // Reordering at a send boundary (> 115 ms): a stale packet (900 < 901) must not
+        // consume `modern`'s due send slot before the fresh packet (902) right behind it.
+        std::thread::sleep(Duration::from_millis(130));
+        sender.send_object_pose(oid, 900, vec![7, 7]);
+        std::thread::sleep(Duration::from_millis(2));
+        sender.send_object_pose(oid, 902, vec![8, 10]);
+        until(|| {
+            modern
+                .view()
+                .object_poses
+                .get(&oid)
+                .is_some_and(|(s, b, _)| (*s, b.as_ref()) == (2, &[8u8, 10][..]))
+        });
+
+        // Hand off ownership to `modern` via cull and send a lower sender sequence (1 < 902).
+        let modern_id = id_of(&modern);
+        sender.culled_object(oid);
+        until(|| {
+            [&sender, &modern, &legacy].iter().all(|c| {
+                c.view()
+                    .objects
+                    .get(&oid)
+                    .is_some_and(|o| o.owner == modern_id)
+            })
+        });
+        std::thread::sleep(Duration::from_millis(130));
+        modern.send_object_pose(oid, 1, vec![3, 4]);
+        until(|| {
+            sender
+                .view()
+                .object_poses
+                .get(&oid)
+                .is_some_and(|(_, b, _)| b.as_ref() == [3u8, 4])
+                && legacy
+                    .view()
+                    .object_poses
+                    .get(&oid)
+                    .is_some_and(|(_, b, _)| b.as_ref() == [3u8, 4])
+        });
+        for (c, expected) in [(&sender, 3), (&legacy, 1)] {
+            let v = c.view();
+            let (seq, bytes, _) = &v.object_poses[&oid];
+            assert_eq!((*seq, bytes.as_ref()), (expected, &[3u8, 4][..]));
+        }
+    }
+
+    #[test]
     fn old_build_gets_one_private_notice_or_a_refusal_before_welcome() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let (logs, lines) = std::sync::mpsc::channel();
@@ -2965,7 +3059,7 @@ mod tests {
         let legacy = Client::connect_with_mod_bits(&addr, "legacy-off", Identity::generate().unwrap(), Some(legacy_offer)).unwrap();
         let lv = wait_for(&legacy, |v| v.id.is_some());
         assert_eq!(lv.mod_bits & world::SHARED_WANTED, 0, "legacy game keeps the police away");
-        assert_eq!(lv.mod_bits, world::SHOVE | world::COMPACT_POSE | world::COMPACT_STATE | world::CAR_LOOKS | world::LARGE_LOOKS | world::COMPACT_VOICE | world::RADIO_VOICE | world::RADIO2_VOICE | world::EMPTY_WORLD | world::STATION_AUDIO | world::PHONE_HELD | world::LOCAL_POPULATION | world::GRAPPLE | world::GRAPPLE_RENEW | world::GESTURES | world::GESTURE_READY | world::VOICE_EFFECTS | world::BIG_BUNDLES | world::CARRIED_WEAPONS, "the other features stay");
+        assert_eq!(lv.mod_bits, world::SHOVE | world::COMPACT_POSE | world::COMPACT_STATE | world::CAR_LOOKS | world::LARGE_LOOKS | world::COMPACT_VOICE | world::RADIO_VOICE | world::RADIO2_VOICE | world::EMPTY_WORLD | world::STATION_AUDIO | world::PHONE_HELD | world::LOCAL_POPULATION | world::GRAPPLE | world::GRAPPLE_RENEW | world::GESTURES | world::GESTURE_READY | world::VOICE_EFFECTS | world::BIG_BUNDLES | world::CARRIED_WEAPONS | world::ORDERED_NPC_POSE, "the other features stay");
 
         // Build 194+ client (offers WANTED): keeps SHARED_WANTED negotiated so dynamic wanted
         // enabling or leaving a quiet start zone can still share vehicle stars; World::wanted=false

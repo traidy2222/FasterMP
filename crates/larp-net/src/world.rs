@@ -91,6 +91,8 @@ pub fn local_population_owner(at: [f32; 3], sources: impl Iterator<Item = (u32, 
 // Reserve the message bits without enabling them in either handshake.
 pub const PATROL_RETURN: u32 = 65536;
 pub const EMERGENCY_VEHICLES: u32 = 262144;
+/// Receive NPC pose sequences assigned by the relay across ownership changes.
+pub const ORDERED_NPC_POSE: u32 = 1 << 31;
 const ENABLED: u32 = SHOVE
     | COMPACT_POSE
     | COMPACT_STATE
@@ -110,9 +112,10 @@ const ENABLED: u32 = SHOVE
     | STREAM_SOUNDS
     | GESTURES
     | GESTURE_READY
-    | WANTED | VOICE_EFFECTS | BIG_BUNDLES | KEYED_MODELS | LARGE_MODEL_PACKS | CARRIED_WEAPONS; // MAP stays off
+    | WANTED | VOICE_EFFECTS | BIG_BUNDLES | KEYED_MODELS | LARGE_MODEL_PACKS | CARRIED_WEAPONS | ORDERED_NPC_POSE; // MAP stays off
 /// Every feature, MAP too. A new one goes here as well.
-const FEATURES: [u32; 28] = [
+const FEATURES: [u32; 29] = [
+    ORDERED_NPC_POSE,
     CARRIED_WEAPONS,
     BIG_BUNDLES,
     KEYED_MODELS,
@@ -306,7 +309,7 @@ mod tests {
                     | STREAM_SOUNDS
                     | GESTURES
                     | GESTURE_READY
-                    | WANTED | VOICE_EFFECTS | BIG_BUNDLES | KEYED_MODELS | LARGE_MODEL_PACKS | CARRIED_WEAPONS
+                    | WANTED | VOICE_EFFECTS | BIG_BUNDLES | KEYED_MODELS | LARGE_MODEL_PACKS | CARRIED_WEAPONS | ORDERED_NPC_POSE
             )
         );
         assert_eq!(negotiate(ENABLED & !GRAPPLE, offer()), offer_without(GRAPPLE));
@@ -389,9 +392,16 @@ mod tests {
                     | STREAM_SOUNDS
                     | GESTURES
                     | GESTURE_READY
-                    | WANTED | VOICE_EFFECTS | BIG_BUNDLES | KEYED_MODELS | LARGE_MODEL_PACKS | CARRIED_WEAPONS
+                    | WANTED | VOICE_EFFECTS | BIG_BUNDLES | KEYED_MODELS | LARGE_MODEL_PACKS | CARRIED_WEAPONS | ORDERED_NPC_POSE
             )
         );
+    }
+    #[test]
+    fn ordered_npc_pose_needs_both_sides() {
+        assert_eq!(offer().unwrap() & ORDERED_NPC_POSE, ORDERED_NPC_POSE);
+        assert_eq!(offer_without(ORDERED_NPC_POSE).unwrap() & ORDERED_NPC_POSE, 0);
+        assert_eq!(accepted(Some(ORDERED_NPC_POSE)), Some(ORDERED_NPC_POSE));
+        assert_eq!(negotiate(ENABLED & !ORDERED_NPC_POSE, offer()), offer_without(ORDERED_NPC_POSE));
     }
     #[test]
     fn response_links_are_reserved_until_both_ends_can_use_them() {

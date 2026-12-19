@@ -907,6 +907,28 @@ impl ObjectRelay {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct PoseRelay {
+    last: Option<((u32, u32, usize), u32, Instant)>,
+    output: u32,
+}
+
+impl PoseRelay {
+    pub(crate) fn accept(&mut self, source: (u32, u32, usize), seq: u32, now: Instant) -> Option<u32> {
+        if let Some((previous, last, at)) = self.last {
+            let step = seq.wrapping_sub(last);
+            if previous == source && (step == 0 || step >= 1 << 31)
+                && now.saturating_duration_since(at) < Duration::from_secs(1)
+            {
+                return None;
+            }
+        }
+        self.last = Some((source, seq, now));
+        self.output = self.output.wrapping_add(1);
+        Some(self.output)
+    }
+}
+
 struct Hub {
     /// [`ServerOptions::console`].
     console: crate::proto::ConsoleAccess,
@@ -971,6 +993,7 @@ struct Hub {
     /// handed it back ([`CULL_BLOCK`]).
     cull_blocks: HashMap<u32, Vec<(u32, Instant)>>,
     object_relays: BTreeMap<u32, ObjectRelay>,
+    pose_relays: BTreeMap<u32, PoseRelay>,
     script_looks: VecDeque<u32>,
     script_looks_sent: Instant,
     /// Zones whose games share none of their own people, traffic and parked
@@ -1280,6 +1303,7 @@ impl Hub {
         self.script_cars.remove(&id);
         self.grants.remove(&id);
         self.object_relays.remove(&id);
+        self.pose_relays.remove(&id);
         self.script_looks.retain(|queued| *queued != id);
         self.cull_blocks.remove(&id);
         self.objects.remove(&id)
@@ -1525,17 +1549,63 @@ impl Hub {
     /// Who gets a body pose, come now, of `thing` at `at` (player `but`, or a
     /// ped they run).
     /// `beat`: a still player's heartbeat ([`crate::idle`]), not thinned again.
-    fn pose_audience(&mut self, thing: Thing, at: [f32; 3], but: u32, beat: bool) -> Vec<(Outbox, bool)> {
-        let (zone, now) = (self.zone_of(but), Instant::now());
+    fn pose_audience(&mut self, thing: Thing, at: [f32; 3], but: u32, beat: bool) -> Vec<(Outbox, u32)> {
+        self.pose_audience_at(thing, at, but, beat, true, Instant::now())
+    }
+
+    fn pose_audience_at(
+        &mut self,
+        thing: Thing,
+        at: [f32; 3],
+        but: u32,
+        beat: bool,
+        allow_ordered_npc: bool,
+        now: Instant,
+    ) -> Vec<(Outbox, u32)> {
+        let zone = self.zone_of(but);
         self.rank_feeds(now);
         self.peers
             .iter_mut()
-            .filter(|(id, p)| **id != but && p.zone == zone)
+            .filter(|(id, p)| {
+                **id != but
+                    && p.zone == zone
+                    && (allow_ordered_npc || p.mod_bits & crate::world::ORDERED_NPC_POSE == 0)
+            })
             .filter_map(|(_, p)| {
                 let d = p.pos.map(|q| dist(q, at));
-                p.feed.pose(thing, d, now, beat).then(|| (p.out.clone(), p.mod_bits & crate::world::COMPACT_POSE != 0))
+                p.feed.pose(thing, d, now, beat).then(|| (p.out.clone(), p.mod_bits))
             })
             .collect()
+    }
+
+    fn relay_object_pose(
+        &mut self,
+        id: u32,
+        stable_id: usize,
+        oid: u32,
+        seq: u32,
+        now: Instant,
+    ) -> (Vec<(Outbox, u32)>, Option<u32>) {
+        if !self.peers.get(&id).is_some_and(|p| p.conn.stable_id() == stable_id) {
+            return (Vec::new(), None);
+        }
+        let Some((at, epoch)) = self
+            .objects
+            .get(&oid)
+            .filter(|o| o.kind == ObjectKind::Ped && o.owner == id)
+            .map(|o| (o.pos, o.owner_epoch))
+        else {
+            return (Vec::new(), None);
+        };
+        let ordered = self
+            .pose_relays
+            .entry(oid)
+            .or_default()
+            .accept((id, epoch, stable_id), seq, now);
+        (
+            self.pose_audience_at(Thing::Object(oid), at, id, false, ordered.is_some(), now),
+            ordered,
+        )
     }
 
     /// Who gets a state, come now, of `thing` at `at` (player `but`, or an
@@ -2994,6 +3064,7 @@ pub async fn start_with_rules(options: ServerOptions, file: Option<std::path::Pa
         objects: BTreeMap::new(),
         cull_blocks: HashMap::new(),
         object_relays: BTreeMap::new(),
+        pose_relays: BTreeMap::new(),
         script_looks: VecDeque::new(),
         script_looks_sent: Instant::now(),
         quiet_zones: Default::default(),
@@ -5635,28 +5706,29 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                         };
                         if others.is_empty() { continue; }
                         let original = bytes::Bytes::from(crate::proto::encode_pose(id, seq, pose));
-                        let compact = if others.iter().any(|(_, enabled)| *enabled) {
+                        let compact = if others.iter().any(|(_, bits)| bits & crate::world::COMPACT_POSE != 0) {
                             crate::compact_pose::pack(&original)
                         } else { None };
-                        for (o, enabled) in others {
-                            let packet = if enabled { compact.as_ref().unwrap_or(&original) } else { &original };
+                        for (o, bits) in others {
+                            let packet = if bits & crate::world::COMPACT_POSE != 0 { compact.as_ref().unwrap_or(&original) } else { &original };
                             o.send(Kind::Pose(Thing::Player(id)), packet.clone());
                         }
                     }
                 }
                 Ok(bytes) if crate::proto::decode_object_pose(&bytes).is_some() => {
-                    if let Some((oid, _, _)) = crate::proto::decode_object_pose(&bytes) {
-                        let others = {
-                            let mut h = hub(&shared);
-                            if !h.peers.get(&id).is_some_and(|p| p.conn.stable_id() == conn.stable_id()) {
-                                continue;
-                            }
-                            let Some(at) = h.objects.get(&oid).filter(|o| o.kind == ObjectKind::Ped && o.owner == id).map(|o| o.pos)
-                                else { continue };
-                            h.pose_audience(Thing::Object(oid), at, id, false)
-                        };
-                        for (o, _) in others {
-                            o.send(Kind::Pose(Thing::Object(oid)), bytes.clone());
+                    if let Some((oid, seq, pose)) = crate::proto::decode_object_pose(&bytes) {
+                        let (others, ordered) = hub(&shared)
+                            .relay_object_pose(id, conn.stable_id(), oid, seq, Instant::now());
+                        // Keep the original datagram for legacy observers. Encode at most once.
+                        let mut packet = None;
+                        for (o, bits) in others {
+                            let data = if bits & crate::world::ORDERED_NPC_POSE != 0 {
+                                let Some(next) = ordered else { continue };
+                                packet.get_or_insert_with(|| bytes::Bytes::from(
+                                    crate::proto::encode_object_pose(oid, next, pose)
+                                )).clone()
+                            } else { bytes.clone() };
+                            o.send(Kind::Pose(Thing::Object(oid)), data);
                         }
                     }
                 }
@@ -6091,6 +6163,7 @@ fn a_server_without_wanted_levels_leaves_shared_wanted_out() {
                 | crate::world::KEYED_MODELS
                 | crate::world::LARGE_MODEL_PACKS
                 | crate::world::CARRIED_WEAPONS
+                | crate::world::ORDERED_NPC_POSE
         )
     );
     assert_eq!(welcome_bits(Some(SHARED_WANTED), true, true), Some(SHARED_WANTED));
@@ -6376,6 +6449,63 @@ mod car_looks_tests {
         let set = crate::proto::VehicleLooks { kit: 5, parts: vec![(1, 2)], ..Default::default() };
         assert_eq!(server.handle().set_car_looks(8, set), Err("its owner is not connected"));
         assert_eq!(server.handle().car_looks(8), None);
+    }
+
+    #[test]
+    fn rejected_npc_pose_does_not_consume_modern_observer_send_slot_at_boundary() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let options = ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), max_players: 4, ..Default::default() };
+        let server = rt.block_on(start(options, |_| {})).unwrap();
+        let addr = server.addr.to_string();
+        let join = |name, bits| {
+            crate::Client::connect_with_mod_bits(&addr, name, crate::Identity::generate().unwrap(), bits).unwrap()
+        };
+        let sender = join("sender", crate::world::offer());
+        let modern = join("modern", crate::world::offer());
+        let legacy = join("legacy", crate::world::offer_without(crate::world::ORDERED_NPC_POSE));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while [&sender, &modern, &legacy].iter().any(|c| c.view().id.is_none() || c.view().players.len() < 2) {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let sender_id = sender.view().id.unwrap();
+        let modern_id = modern.view().id.unwrap();
+        let legacy_id = legacy.view().id.unwrap();
+        let oid = 77u32;
+        let t0 = Instant::now();
+        {
+            let mut h = hub(&server.hub);
+            let sender_conn = h.peers[&sender_id].conn.stable_id();
+            h.peers.get_mut(&sender_id).unwrap().pos = Some([0.0, 0.0, 0.0]);
+            // Place both observers at 50 m so feed.pose throttles sends (70..115 ms).
+            h.peers.get_mut(&modern_id).unwrap().pos = Some([50.0, 0.0, 0.0]);
+            h.peers.get_mut(&legacy_id).unwrap().pos = Some([50.0, 0.0, 0.0]);
+            let ped: NetObject = serde_json::from_str(
+                &format!(r#"{{"id":{oid},"owner":{sender_id},"kind":"ped","model":42,"pos":[0,0,0],"heading":0}}"#)
+            ).unwrap();
+            h.objects.insert(oid, ped);
+
+            // Initial packet at t0: both observers receive it and start their send window.
+            let (others, ordered) = h.relay_object_pose(sender_id, sender_conn, oid, 10, t0);
+            assert_eq!(ordered, Some(1));
+            assert_eq!(others.len(), 2);
+
+            // At the next send boundary (+120 ms), a reordered older packet arrives.
+            // Legacy still gets its slot; modern has nothing to send and must keep its slot due.
+            let t_boundary = t0 + Duration::from_millis(120);
+            let (others, ordered) = h.relay_object_pose(sender_id, sender_conn, oid, 9, t_boundary);
+            assert_eq!(ordered, None);
+            assert_eq!(others.len(), 1);
+            assert_eq!(others[0].1 & crate::world::ORDERED_NPC_POSE, 0);
+
+            // 5 ms later (still inside the throttle window), the fresh packet arrives and
+            // immediately uses the preserved modern observer send slot.
+            let t_next = t_boundary + Duration::from_millis(5);
+            let (others, ordered) = h.relay_object_pose(sender_id, sender_conn, oid, 11, t_next);
+            assert_eq!(ordered, Some(2));
+            assert_eq!(others.len(), 1);
+            assert_ne!(others[0].1 & crate::world::ORDERED_NPC_POSE, 0);
+        }
     }
 
     #[test]
