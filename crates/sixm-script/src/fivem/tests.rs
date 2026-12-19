@@ -2696,6 +2696,24 @@ fn point_in_angled_area_checks_width_length_and_optional_z() {
 }
 
 #[test]
+fn entity_max_speed_set_and_get() {
+    let (vm, _) = vm_with("mspd", false, &Info::default(), None, |vm, _| {
+        vm.load("mocks", "__fivem.game = { PlayerPedId = function() return 1 end }").unwrap();
+    });
+    vm.load_fivem(
+        "mspd.lua",
+        r#"
+        local a = GetEntityMaxSpeed(12)
+        SetEntityMaxSpeed(12, 45.5)
+        local b = GetEntityMaxSpeed(12)
+        SetEntityMaxSpeed(12, -5)
+        local c = GetEntityMaxSpeed(12)
+        GOT = { a, b, c }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([0, 45.5, 0]));
+
 fn flush_resource_kvp_is_callable_after_nosync_writes() {
     let store: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, String>>> = Default::default();
     let s1 = store.clone();
