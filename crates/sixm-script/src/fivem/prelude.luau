@@ -2440,8 +2440,17 @@ do
         -- given back when the resource stops.
         local function on(v) return v == true or v == 1 end
         if sixm_ped.set then
+            local frozen_own = false
             function FreezeEntityPosition(ped, frozen)
-                if mine(ped, "FreezeEntityPosition") then sixm_ped.set({ frozen = on(frozen) }) end
+                local flag = on(frozen)
+                if mine(ped, "FreezeEntityPosition") then
+                    frozen_own = flag
+                    sixm_ped.set({ frozen = flag })
+                end
+            end
+            function IsEntityPositionFrozen(ped)
+                if game.IsEntityPositionFrozen then return game.IsEntityPositionFrozen(ped) == true end
+                return mine(ped, "IsEntityPositionFrozen") and frozen_own
             end
             local invincible_own = false
             function SetEntityInvincible(ped, yes)

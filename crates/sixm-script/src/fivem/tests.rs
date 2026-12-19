@@ -2696,6 +2696,25 @@ fn point_in_angled_area_checks_width_length_and_optional_z() {
 }
 
 #[test]
+fn is_entity_position_frozen_tracks_freeze_entity_position() {
+    let (vm, _) = vm_with("frz", false, &Info::default(), None, |vm, _| {
+        vm.load("mocks", "__fivem.game = { PlayerPedId = function() return 7 end }").unwrap();
+        vm.load("ped", "ped = { set = function() end }").unwrap();
+    });
+    vm.load_fivem(
+        "frz.lua",
+        r#"
+        local a = IsEntityPositionFrozen(PlayerPedId())
+        FreezeEntityPosition(PlayerPedId(), true)
+        local b = IsEntityPositionFrozen(PlayerPedId())
+        FreezeEntityPosition(PlayerPedId(), false)
+        local c = IsEntityPositionFrozen(PlayerPedId())
+        GOT = { a, b, c }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([false, true, false]));
+
 fn flush_resource_kvp_is_callable_after_nosync_writes() {
     let store: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, String>>> = Default::default();
     let s1 = store.clone();
