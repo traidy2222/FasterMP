@@ -2639,13 +2639,16 @@ fn point_in_angled_area_checks_width_length_and_optional_z() {
 
 #[test]
 fn is_vehicle_seat_free_checks_ped_in_seat() {
-    let (vm, _) = vm_with("seat", false, &Info::default(), None, |vm, _| {
+    let (vm, _) = vm_with("seat", true, &Info::default(), None, |vm, _| {
         vm.load(
-            "mocks",
-            "__fivem.game = { PlayerPedId = function() return 1 end, GetPedInVehicleSeat = function(v, s) return (v == 10 and s == -1) and 99 or 0 end }",
+            "objs",
+            r#"
+            object = function(id) return id == 10 and { id = 10, kind = 'vehicle', owner = 1 } or nil end
+            players = function() return { { id = 1, name = 'a', car = { object = 10, driver = true } } } end
+            "#,
         )
         .unwrap();
     });
-    vm.load_fivem("seat.lua", "GOT = { IsVehicleSeatFree(10, -1), IsVehicleSeatFree(10, 0) }").unwrap();
+    vm.load_fivem("seat.lua", "GOT = { IsVehicleSeatFree(0x40000000 + 10, -1), IsVehicleSeatFree(0x40000000 + 10, 0) }").unwrap();
     assert_eq!(vm.eval("return GOT").unwrap(), json!([false, true]));
 }

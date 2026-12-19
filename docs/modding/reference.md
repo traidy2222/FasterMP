@@ -923,7 +923,6 @@ Only with the [client game bindings](../../mods/sixm/src/fivem.rs). Use returned
 | `GetVehiclePedIsEntering` | `p` | Vehicle being entered or 0. | `GetVehiclePedIsEntering(p)` |
 | `IsPedGettingIntoAVehicle` | `p` | Boolean entry in progress. | `IsPedGettingIntoAVehicle(p)` |
 | `GetPedInVehicleSeat` | `v, seat` | Ped handle or 0. Driver −1; passengers from 0. | `GetPedInVehicleSeat(v,-1)` |
-| `IsVehicleSeatFree` | `v, seat` | True when seat `seat` in vehicle `v` is empty. | `IsVehicleSeatFree(v,-1)` |
 | `IsVehicleSeatFree` | `v, seat` | Boolean; invalid seats false. | `IsVehicleSeatFree(v,0)` |
 | `GetVehicleMaxNumberOfPassengers` | `v` | Passenger capacity clamped 0–15. | `GetVehicleMaxNumberOfPassengers(v)` |
 | `GetVehicleClass` | `v` | List estimate, unknown model 1, no model 0. | `GetVehicleClass(v)` |
