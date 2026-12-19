@@ -2650,9 +2650,13 @@ fn vehicle_dirt_level_set_and_get() {
         local b = GetVehicleDirtLevel(31)
         SetVehicleDirtLevel(31, 25)
         local c = GetVehicleDirtLevel(31)
-        GOT = { a, b, c }
+        SetVehicleDirtLevel(31, 0 / 0)
+        local d = GetVehicleDirtLevel(31)
+        SetVehicleDirtLevel(0, 5.0)
+        local e = GetVehicleDirtLevel(0)
+        GOT = { a, b, c, d, e }
         "#,
     )
     .unwrap();
-    assert_eq!(vm.eval("return GOT").unwrap(), json!([0, 7.5, 15]));
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([0, 7.5, 15, 15, 0]));
 }
