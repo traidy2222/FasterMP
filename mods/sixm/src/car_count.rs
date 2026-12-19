@@ -7,10 +7,11 @@
 //! in the mod's data directory (`m.data_dir()`) before launching the game:
 //! - absent: off (no title memory touched, no stubs allocated).
 //! - empty or `all`: raise the 3 component pools (`0x99AADE0` 150->400,
-//!   `0x99AB7A8` 250->500, `0x99AADA8` 300->550) AND all 9 `title+0x184A330`
-//!   vehicle gate pools (`0x99AAD98`, `0xA21B6A0`, `0x99AADB8`, `0x99AADB0`,
-//!   `0x99AAD80`, `0x99AADE8`, `0x99AAD68` -> 550; `0xA4B9970` -> 500;
-//!   `0x99AAD78` -> 3200).
+//!   `0x99AB7A8` 250->500, `0x99AADA8` 300->550) AND 8 of the 9 `title+0x184A330`
+//!   vehicle gate pools (`0x99AAD98`, `0x99AADB8`, `0x99AADB0`, `0x99AAD80`,
+//!   `0x99AADE8`, `0x99AAD68` -> 550; `0xA4B9970` -> 500; `0x99AAD78` -> 3200).
+//!   `0xA21B6A0` is intentionally kept at shipped 300 (fixed 6x50 bucket array
+//!   overflow at `title+0xA4A2A00`).
 //! - `3`: raise only the 3 component pools (PR #741 level).
 //!
 //! Read once at startup during `crashfix::apply()` while pool globals are
@@ -148,7 +149,13 @@ const TARGET_CAP_AADE0: u32 = 400;
 const TARGET_CAP_AB7A8: u32 = 500;
 const TARGET_CAP_AADA8: u32 = 550;
 const TARGET_CAP_99AAD98: u32 = 550;
-const TARGET_CAP_A21B6A0: u32 = 550;
+/// `0xA21B6A0` is NOT raised past shipped 300: `title+0x1FDFB3C` splits its
+/// capacity into 6 ranges of `ceil(cap / 6)` and `title+0x2E2AE17..0x2E2AE3B`
+/// writes into `title+0xA4A2A00`'s 6 fixed 50-slot inline buckets (`0x4D0` B
+/// stride) with no bounds check. Raising it to 550 overflowed bucket 0 into
+/// bucket 1 and crashed at `title+0x51A49B7` (`rcx=0x346627ff1`) in Run 3.
+const TARGET_CAP_A21B6A0: u32 = 300;
+const IDX_A21B6A0: usize = 4;
 const TARGET_CAP_99AADB8: u32 = 550;
 const TARGET_CAP_99AADB0: u32 = 550;
 const TARGET_CAP_99AAD80: u32 = 550;
@@ -886,33 +893,39 @@ fn validate_pool_raise_with(
     read_pool_cap: impl Fn(usize, u32) -> Option<u32>,
 ) -> Result<PoolRaisePlan, String> {
     check_build()?;
-    let active_len = match level {
+    let patchable_indices: &[usize] = match level {
         PoolRaiseLevel::Off => return Ok(PoolRaisePlan { already_installed: false, entries: Vec::new(), note_99aad78: None }),
-        PoolRaiseLevel::ThreeOnly => 3,
-        PoolRaiseLevel::All => POOL_RAISE_SITES.len(),
+        PoolRaiseLevel::ThreeOnly => &[0, 1, 2],
+        PoolRaiseLevel::All => &[0, 1, 2, 3, 5, 6, 7, 8, 9, 10, 11],
     };
-    let required_len = if level == PoolRaiseLevel::All { 11 } else { 3 };
+    let required_indices: &[usize] = match level {
+        PoolRaiseLevel::ThreeOnly => &[0, 1, 2],
+        PoolRaiseLevel::All => &[0, 1, 2, 3, 5, 6, 7, 8, 9, 10],
+        PoolRaiseLevel::Off => unreachable!(),
+    };
     let mut patched_count = 0usize;
-    for site in &POOL_RAISE_SITES[..active_len] {
-        if is_ours_patched(site) {
+    for &i in patchable_indices {
+        if is_ours_patched(&POOL_RAISE_SITES[i]) {
             patched_count += 1;
         }
     }
-    if patched_count == active_len {
+    if patched_count == patchable_indices.len() {
         return Ok(PoolRaisePlan { already_installed: true, entries: Vec::new(), note_99aad78: None });
     }
     if patched_count > 0 {
-        return Err(format!("partial pool-raise patches detected ({patched_count}/{active_len})"));
+        return Err(format!("partial pool-raise patches detected ({patched_count}/{})", patchable_indices.len()));
     }
     if !check_code(CONFIG_LOOKUP_FN, &CONFIG_LOOKUP_BYTES) {
         return Err(format!("signature mismatch at config lookup (title+0x{CONFIG_LOOKUP_FN:x})"));
     }
-    for site in &POOL_RAISE_SITES[..required_len] {
-        validate_pool_raise_site(site, &check_code, &read_ptr)?;
+    for &i in required_indices {
+        validate_pool_raise_site(&POOL_RAISE_SITES[i], &check_code, &read_ptr)?;
     }
-    let mut entries: Vec<(usize, u32)> = (0..required_len)
-        .map(|i| (i, POOL_RAISE_SITES[i].target_cap))
+    let mut entries: Vec<(usize, u32)> = required_indices
+        .iter()
+        .map(|&i| (i, POOL_RAISE_SITES[i].target_cap))
         .collect();
+    let _ = IDX_A21B6A0;
     let mut note_99aad78 = None;
     if level == PoolRaiseLevel::All {
         let idx_78 = 11;
@@ -3078,7 +3091,8 @@ mod tests {
         assert_eq!(p3.entries.len(), 3);
         assert!(p3.note_99aad78.is_none());
 
-        // Level All: raises all 12 pools when 0x99AAD78 is null and verifies.
+        // Level All: raises 11 pools (3 PR #741 + 8 gate pools; 0xA21B6A0 stays at shipped 300
+        // because 0xA4A2A00's 6 inline buckets hold 50 items each with no bounds check).
         let pall = validate_pool_raise_with(
             PoolRaiseLevel::All,
             || Ok(()),
@@ -3089,7 +3103,8 @@ mod tests {
         )
         .unwrap();
         assert!(!pall.already_installed);
-        assert_eq!(pall.entries.len(), 12);
+        assert_eq!(pall.entries.len(), 11);
+        assert!(!pall.entries.iter().any(|(i, _)| *i == IDX_A21B6A0));
         assert!(pall.note_99aad78.is_none());
 
         // Level All with 0x99AAD78 already non-null (cap=1600): skips 0x99AAD78, caps 0x99AADE8 to 376.
@@ -3102,8 +3117,8 @@ mod tests {
             |g, _| if g == G_99AAD78_GLOBAL { Some(1600) } else { None },
         )
         .unwrap();
-        assert_eq!(p_no78_cap.entries.len(), 11);
-        assert!(!p_no78_cap.entries.iter().any(|(i, _)| *i == 11));
+        assert_eq!(p_no78_cap.entries.len(), 10);
+        assert!(!p_no78_cap.entries.iter().any(|(i, _)| *i == 11 || *i == IDX_A21B6A0));
         assert_eq!(p_no78_cap.entries.iter().find(|(i, _)| *i == 8).map(|e| e.1), Some(376));
         assert!(p_no78_cap.note_99aad78.is_some());
 
@@ -3117,8 +3132,8 @@ mod tests {
             |_, _| None,
         )
         .unwrap();
-        assert_eq!(p_no78_sig.entries.len(), 10);
-        assert!(!p_no78_sig.entries.iter().any(|(i, _)| *i == 11 || *i == 8));
+        assert_eq!(p_no78_sig.entries.len(), 9);
+        assert!(!p_no78_sig.entries.iter().any(|(i, _)| *i == 11 || *i == 8 || *i == IDX_A21B6A0));
         assert!(p_no78_sig.note_99aad78.is_some());
 
         assert!(
