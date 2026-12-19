@@ -2636,3 +2636,21 @@ fn point_in_angled_area_checks_width_length_and_optional_z() {
     .unwrap();
     assert_eq!(vm.eval("return GOT").unwrap(), json!([true, true, false, true, false, false]));
 }
+
+#[test]
+fn vehicle_extra_colours_set_and_get_round_trip() {
+    let (vm, _) = vm_with("vxcol", false, &Info::default(), None, |vm, _| {
+        vm.load("mocks", "__fivem.game = { PlayerPedId = function() return 1 end }").unwrap();
+    });
+    vm.load_fivem(
+        "vxcol.lua",
+        r#"
+        local p0, w0 = GetVehicleExtraColours(44)
+        SetVehicleExtraColours(44, 5, 112)
+        local p1, w1 = GetVehicleExtraColours(44)
+        GOT = { p0, w0, p1, w1 }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([0, 0, 5, 112]));
+}
