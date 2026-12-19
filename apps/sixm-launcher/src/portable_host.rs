@@ -19,33 +19,19 @@ fn verify_bytes(bytes: &[u8], expected: &str) -> Result<(), String> {
 }
 
 /// Installs the host into `folder`, beside sixm.dll: it finds the client there.
-pub fn install_in(
-    folder: &Path,
-    game_is_running: impl Fn() -> Result<bool, String>,
-) -> Result<PathBuf, String> {
+pub fn install_in(folder: &Path) -> Result<PathBuf, String> {
     verify()?;
     let dest = folder.join("sixm_host.dll");
-    install_bytes(&dest, DLL, EXPECTED.trim(), game_is_running)?;
+    install_bytes(&dest, DLL, EXPECTED.trim())?;
     crate::say!("FasterMP host verified: {}", dest.display());
     Ok(dest)
 }
 
-fn install_bytes(
-    dest: &Path,
-    bytes: &[u8],
-    expected: &str,
-    game_is_running: impl Fn() -> Result<bool, String>,
-) -> Result<(), String> {
-    install_proven(dest, bytes, expected, super::RELEASE_KEY, game_is_running)
+fn install_bytes(dest: &Path, bytes: &[u8], expected: &str) -> Result<(), String> {
+    install_proven(dest, bytes, expected, super::RELEASE_KEY)
 }
 
-fn install_proven(
-    dest: &Path,
-    bytes: &[u8],
-    expected: &str,
-    key: &str,
-    game_is_running: impl Fn() -> Result<bool, String>,
-) -> Result<(), String> {
+fn install_proven(dest: &Path, bytes: &[u8], expected: &str, key: &str) -> Result<(), String> {
     use larp_net::host_release::{verified, version};
     verify_bytes(bytes, expected)?;
     let old = match super::read(dest, super::DLL_LIMIT) {
@@ -72,18 +58,17 @@ fn install_proven(
             return Err("A different, equal or newer FasterMP helper could not be verified against this launcher. It was not replaced. Get the latest FasterMP launcher.".into());
         }
     }
-    if game_is_running()? {
-        return Err("LARP started during installation; the FasterMP host was not changed. Close the game and rerun the launcher.".into());
-    }
     fs::create_dir_all(dest.parent().ok_or("Missing host folder")?)
         .map_err(|e| format!("Cannot create the runner's mods folder: {e}"))?;
     if let Some(old) = old {
         super::atomic(&dest.with_extension("dll.before-launcher.bak"), &old)
             .map_err(|e| format!("Cannot back up the FasterMP host: {e}"))?;
     }
-    super::atomic(dest, bytes).map_err(|e| {
-        format!("Cannot install the FasterMP host beside this runner (is the folder writable?): {e}")
-    })
+    // A loaded host moves aside, as sixm.dll does.
+    match super::put(dest, bytes)? {
+        super::Put::Now => Ok(()),
+        super::Put::NextStart => Err("The new FasterMP host is ready, but something still has the old sixm_host.dll open (a game that is still closing, or antivirus). Press PLAY or INSTALL again in a moment; if this keeps happening, restart the PC.".into()),
+    }
 }
 
 #[cfg(test)]
@@ -104,9 +89,7 @@ mod tests {
         let old = helper(1);
         let new = helper(2);
         fs::write(&dest, &old).unwrap();
-        assert!(install_bytes(&dest, &new, &sha256_hex(&new), || Ok(true)).is_err());
-        assert_eq!(fs::read(&dest).unwrap(), old);
-        install_bytes(&dest, &new, &sha256_hex(&new), || Ok(false)).unwrap();
+        install_bytes(&dest, &new, &sha256_hex(&new)).unwrap();
         assert_eq!(fs::read(&dest).unwrap(), new);
         assert_eq!(fs::read(dest.with_extension("dll.before-launcher.bak")).unwrap(), old);
     }
@@ -121,7 +104,7 @@ mod tests {
         assert_eq!(larp_net::host_release::version(&old), Ok(1));
         assert_eq!(larp_net::host_release::version(&new), Ok(2));
         fs::write(&dest, &old).unwrap();
-        install_bytes(&dest, &new, &sha256_hex(&new), || Ok(false)).unwrap();
+        install_bytes(&dest, &new, &sha256_hex(&new)).unwrap();
         assert_eq!(fs::read(&dest).unwrap(), new);
         assert_eq!(fs::read(dest.with_extension("dll.before-launcher.bak")).unwrap(), old);
     }
@@ -144,10 +127,10 @@ mod tests {
         fs::write(&client, b"pinned client").unwrap();
         fs::write(&host, &new).unwrap();
         larp_net::same_build::pin(mods, 193).unwrap();
-        let install = || install_proven(&host, &old, &sha256_hex(&old), &key.public_hex(), || Ok(false));
+        let install = || install_proven(&host, &old, &sha256_hex(&old), &key.public_hex());
         for _ in 0..2 {
             super::super::forget_server_build(super::super::Act::Play, mods);
-            super::super::update(mods, || Ok(false)).unwrap();
+            super::super::update(mods).unwrap();
             install().unwrap();
             assert_eq!(fs::read(&host).unwrap(), new);
             assert_eq!(fs::read(&client).unwrap(), b"pinned client");
@@ -171,7 +154,7 @@ mod tests {
         fs::write(&first, b"old").unwrap();
         fs::write(first.parent().unwrap().join("another-mod.dll"), b"keep").unwrap();
         let bytes = b"MZ test host";
-        install_bytes(&first, bytes, &sha256_hex(bytes), || Ok(false)).unwrap();
+        install_bytes(&first, bytes, &sha256_hex(bytes)).unwrap();
         assert_eq!(fs::read(&first).unwrap(), bytes);
         assert_eq!(
             fs::read(first.with_extension("dll.before-launcher.bak")).unwrap(),
@@ -181,22 +164,20 @@ mod tests {
             fs::read(first.parent().unwrap().join("another-mod.dll")).unwrap(),
             b"keep"
         );
-        install_bytes(&first, bytes, &sha256_hex(bytes), || {
-            panic!("unchanged host must not be rewritten")
-        })
-        .unwrap();
+        // Unchanged: not written again (the backup would be the new bytes).
+        install_bytes(&first, bytes, &sha256_hex(bytes)).unwrap();
+        assert_eq!(
+            fs::read(first.with_extension("dll.before-launcher.bak")).unwrap(),
+            b"old"
+        );
     }
 
     #[test]
-    fn rejects_corrupt_host_and_game_started_during_installation() {
+    fn rejects_a_corrupt_host() {
         let root = tempfile::tempdir().unwrap();
         let dest = root.path().join("sixm_host.dll");
-        let bytes = b"MZ test host";
-        assert!(install_bytes(&dest, bytes, "wrong hash", || Ok(false)).is_err());
+        assert!(install_bytes(&dest, b"MZ test host", "wrong hash").is_err());
         assert!(!dest.exists());
-        fs::write(&dest, b"existing").unwrap();
-        assert!(install_bytes(&dest, bytes, &sha256_hex(bytes), || Ok(true)).is_err());
-        assert_eq!(fs::read(&dest).unwrap(), b"existing");
     }
 
     #[test]
@@ -218,7 +199,7 @@ mod tests {
             &client,
         )
         .unwrap();
-        install_in(&runner.parent().unwrap().join("mods"), || Ok(false)).unwrap();
+        install_in(&runner.parent().unwrap().join("mods")).unwrap();
         let log = root.path().join("logs/host.log");
         let game = root.path().join("game_scarlett_master.exe");
         // A missing file lets a fast runner exit before the DLL's worker is
