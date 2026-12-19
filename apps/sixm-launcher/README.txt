@@ -56,8 +56,10 @@ AmericasLauncher's own FasterMP installer uses the same two files in the same
 folders: the FasterMP launcher updates that copy, it never adds a second one.
 VODKA: Play here starts the game through VODKA's own launcher (its Quick
 Play, VODKA 0.7.2 or newer), so your VODKA settings (resolution,
-upscaler, frame rate...) apply. It starts vodka.exe itself only when you
-chose your own save or cache folder here, or VODKA's launcher is older.
+upscaler, frame rate...) apply. That needs VODKA's saved settings to name
+the same vodka.exe, game and mods folder; otherwise, or when you chose your
+own save or cache folder here, or VODKA's launcher is older, it starts
+vodka.exe itself.
 launcher.bat --list shows every runner it found and what it knows about
 each. --runner "C:\path\to\vodka.exe" picks one for a single start.
 
