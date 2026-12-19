@@ -2,6 +2,7 @@ name: test
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main]
 
@@ -19,15 +20,50 @@ jobs:
   # scripts keep looking for `test`. Half the wait of one runner doing it all in a row.
   test:
     if: always()
-    needs: [build, unit, long-lines]
+    needs: [changes, build, unit, long-lines]
     runs-on: ubuntu-latest
     steps:
       - name: Every blocking job passed
         run: |
-          echo 'build=${{ needs.build.result }} unit=${{ needs.unit.result }} long-lines=${{ needs.long-lines.result }}'
+          echo 'rust=${{ needs.changes.outputs.rust }} build=${{ needs.build.result }} unit=${{ needs.unit.result }} long-lines=${{ needs.long-lines.result }}'
+          [ '${{ needs.changes.result }}' = success ] || exit 1
+          # A draft is never green untested: marking it ready for review starts the full run.
+          if [ '${{ github.event.pull_request.draft }}' = true ]; then echo 'Draft: not tested yet.'; exit 1; fi
+          # A docs-only change has nothing for the Rust jobs to test; the linux job still checks the docs.
+          [ '${{ needs.changes.outputs.rust }}' = false ] && exit 0
           [ '${{ needs.build.result }}' = success ] && [ '${{ needs.unit.result }}' = success ] && [ '${{ needs.long-lines.result }}' = success ]
 
+  # Decides what a run has to do. The Windows runners are the queue: a draft waits for
+  # ready_for_review, and a change that only touches docs skips the Rust jobs.
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      rust: ${{ steps.what.outputs.rust }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: what
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          DRAFT: ${{ github.event.pull_request.draft }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [ "$EVENT" != pull_request ]; then echo rust=true >> "$GITHUB_OUTPUT"; exit 0; fi
+          if [ "$DRAFT" = true ]; then
+            echo '::notice::Draft: the Rust jobs wait until it is marked ready for review.'
+            echo rust=false >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          files=$(git diff --name-only "$BASE...$HEAD")
+          echo "$files"
+          # Anything outside docs/ and Markdown files needs the full run.
+          if echo "$files" | grep -qvE '^docs/|\.md$'; then echo rust=true; else echo rust=false; fi >> "$GITHUB_OUTPUT"
+
   build:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -83,6 +119,8 @@ jobs:
           compression-level: 0
 
   unit:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -97,6 +135,8 @@ jobs:
         run: cargo test --locked -p sixm-launcher portable_host::tests::two_pinned_plays
 
   long-lines:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -117,8 +157,10 @@ jobs:
             [ -n "$passed" ] || exit 1
           done
 
-  # Informational only, and outside `test`: a slow one never holds a merge.
+  # Informational only, and outside `test`: a slow one never holds a merge. Main only, so it
+  # never takes a Windows runner from a pull request that is waiting for its required check.
   timing:
+    if: github.event_name == 'push'
     runs-on: windows-latest
     continue-on-error: true
     steps:
@@ -148,6 +190,8 @@ jobs:
 
   # Server databases on PostgreSQL ([database] url), against a real one.
   postgres:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     services:
       postgres:
