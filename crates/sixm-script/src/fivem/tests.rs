@@ -2636,3 +2636,23 @@ fn point_in_angled_area_checks_width_length_and_optional_z() {
     .unwrap();
     assert_eq!(vm.eval("return GOT").unwrap(), json!([true, true, false, true, false, false]));
 }
+
+#[test]
+fn vehicle_mod_kit_and_mods_round_trip() {
+    let (vm, _) = vm_with("vmod", false, &Info::default(), None, |vm, _| {
+        vm.load("mocks", "__fivem.game = { PlayerPedId = function() return 1 end }").unwrap();
+    });
+    vm.load_fivem(
+        "vmod.lua",
+        r#"
+        local a = GetVehicleMod(44, 11)
+        SetVehicleModKit(44, 0)
+        SetVehicleMod(44, 11, 3, false)
+        local b = GetVehicleMod(44, 11)
+        local n = GetNumVehicleMods(44, 11)
+        GOT = { a, b, n }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([-1, 3, 0]));
+}
