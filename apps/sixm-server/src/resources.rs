@@ -84,6 +84,7 @@ mod names;
 
 mod registry;
 mod places;
+mod seats;
 mod areas;
 mod projection;
 mod doors;
@@ -692,6 +693,7 @@ struct Host {
     world: registry::World,
     projection: projection::Projection,
     places: places::Sampler,
+    seats: seats::Seats,
     running: BTreeMap<String, Running>,
     unknown_events: BTreeMap<u32, UnknownEventLog>,
     /// The running resources, for `call` between them.
@@ -1180,6 +1182,7 @@ impl Host {
             world: registry::World::default(),
             projection: Default::default(),
             places: Default::default(),
+            seats: Default::default(),
             running: BTreeMap::new(),
             calls: Default::default(), unknown_events: BTreeMap::new(),
             later: Default::default(),
@@ -1299,6 +1302,7 @@ impl Host {
             self.joins.borrow_mut().sweep();
             self.send_player_data();
             self.sample_places();
+            self.sample_seats();
             self.projection.tick(&self.handle,&self.world);
             self.doors.borrow_mut().send(&self.handle, None);
         }
@@ -1344,6 +1348,7 @@ impl Host {
                 let gone = self.player_data.borrow_mut().left(p.id, &p.key);
                 self.send(gone);
                 self.limits.borrow_mut().left(p.id);
+                self.seats.left(p.id);
             }
             In::Died { player, killer, weapon } => {
                 let p = player_json(&player, None, self.handle.zone(player.id), None, None);

@@ -1312,6 +1312,17 @@ if SIDE_SERVER then
             run("baseevents:onPlayerDied", p.id, -1, if at then { at.x, at.y, at.z } else { 0, 0, 0 })
         end
     end)
+    -- baseevents' cars: the network ID is the shared car's object ID
+    -- (`NetToVeh` in the game), the vehicle the server's entity for it, the
+    -- object ID plus 0x40000000. The seat is -1 for the driver, 0 for anyone
+    -- else, and there is no display name.
+    sixm_on("player_car", function(p, now, before)
+        local was = if before then before.object else nil
+        local is = if now then now.object else nil
+        if was == is then return end
+        if before then run("baseevents:leftVehicle", p.id, 0x40000000 + was, if before.driver then -1 else 0, "", was) end
+        if now then run("baseevents:enteredVehicle", p.id, 0x40000000 + is, if now.driver then -1 else 0, "", is) end
+    end)
 end
 
 sixm_on("resource_started", function(name)
