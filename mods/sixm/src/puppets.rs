@@ -667,6 +667,11 @@ fn plain_local_car(m: &Mod, car: Guid) -> bool {
 static ROOM_WANTED: Mutex<Option<Instant>> = Mutex::new(None);
 const ROOM_WANTED_FOR: Duration = Duration::from_secs(4);
 
+/// Pure predicate: should `direct_car` ask `make_room` to evict far copies?
+pub(crate) fn should_want_room(direct_full: bool, players_short: bool) -> bool {
+    direct_full || players_short
+}
+
 fn want_room() { *ROOM_WANTED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now()); }
 
 /// Whether a player's car was refused for want of room just now.
@@ -735,6 +740,47 @@ fn background_vehicle_spawn_backpressure_keeps_room_for_player_cars() {
 }
 
 #[test]
+fn vanish_classification_separates_gone_from_model_swap_and_unreadable() {
+    assert_eq!(classify_vehicle_slot_change(100, 100, Some(true)), VehicleSlotAction::Keep);
+    // Model swap must never be misclassified as vanished.
+    assert_eq!(classify_vehicle_slot_change(100, 200, Some(true)), VehicleSlotAction::ModelSwap);
+    // Transient unreadable existence moves to VerifyVehicle, never Gone.
+    assert_eq!(classify_vehicle_slot_change(100, 100, None), VehicleSlotAction::Verify);
+    // Only definite Some(false) triggers ConfirmedGone / vanish recovery.
+    assert_eq!(classify_vehicle_slot_change(100, 100, Some(false)), VehicleSlotAction::Gone);
+    assert_eq!(classify_vehicle_slot_change(100, 200, Some(false)), VehicleSlotAction::Gone);
+}
+
+#[test]
+fn pool_floor_triggers_want_room_even_when_direct_car_not_full() {
+    // Would have failed on the old `if crate::direct_car::full()` wiring.
+    assert!(should_want_room(false, true));
+    assert!(should_want_room(true, false));
+    assert!(should_want_room(true, true));
+    assert!(!should_want_room(false, false));
+}
+
+#[test]
+fn known_police_models_stay_unconverted_in_stage3() {
+    assert!(!crate::copy_budget::should_convert_bg(
+        true,
+        true,
+        true,
+        VehicleKey::Shared(1),
+        true,
+        crate::vehicle_looks::is_police_model(0xab8a_9425_d879_b1c4),
+    ));
+    assert!(crate::copy_budget::should_convert_bg(
+        true,
+        true,
+        true,
+        VehicleKey::Shared(1),
+        true,
+        crate::vehicle_looks::is_police_model(0x4b07_db89_65f3_9ab4),
+    ));
+}
+
+#[test]
 fn a_spawned_car_is_overdue_for_its_spot_after_two_seconds_only() {
     assert!(!manual_overdue(Some(VehicleKey::Manual(77))));
     assert!(!manual_overdue(Some(VehicleKey::Npc(77))) && !manual_overdue(None));
@@ -745,7 +791,7 @@ fn a_spawned_car_is_overdue_for_its_spot_after_two_seconds_only() {
 static AWAITED: Mutex<Vec<Awaited>>=Mutex::new(Vec::new());
 pub(crate) fn forget_requests() {
     for w in AWAITED.lock().unwrap_or_else(|e|e.into_inner()).drain(..) {
-        if let Some(id) = w.direct { crate::direct_car::abandon(id); }
+        if let Some(id) = w.direct { crate::direct_car::cancel(id); }
     }
 }
 
@@ -941,16 +987,20 @@ fn consumed_direct_answer_has_one_model_decision() {
 fn direct_answer(m: &Mod, key: VehicleKey, id: u32, model: u64, before: Option<Guid>, player: Option<Guid>, background: bool) -> Option<Guid> {
     let strict = !crate::story::free(m);
     // PR #715 (ambient AI police dispatch copies) is not on this base branch.
-    // Keep police copies unconverted at raw_pop = 7 once merged.
-    let is_police = false;
-    let convert_bg = crate::copy_budget::should_convert_bg(
-        crate::copy_budget::active(),
-        crate::copy_budget::conversion_ok(),
-        true,
-        key,
-        background,
-        is_police,
-    );
+    // Known police models (vehicle_looks::is_police_model) stay unconverted at
+    // raw_pop = 7; short-circuit on active() so switch-off never triggers OnceLock init.
+    let convert_bg = if crate::copy_budget::active() {
+        crate::copy_budget::should_convert_bg(
+            true,
+            crate::copy_budget::conversion_ok(),
+            true,
+            key,
+            background,
+            crate::vehicle_looks::is_police_model(model),
+        )
+    } else {
+        false
+    };
     let handoff = |g| {
         let protected = Some(g) == before || Some(g) == player || is_puppet(g)
             || crate::objects::is_object(g) || crate::is_ours(g);
@@ -4204,25 +4254,68 @@ fn fight(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, npc: bool, on_foot
     true
 }
 
+/// Outcome of a single `drive_slot_checked` step for vehicle slots.
+/// Distinguishes confirmed engine deletion (`Some(false)`) from legitimate
+/// model swaps and transient unreadable existence reads (`None`), so vanish
+/// recovery never misclassifies or leaks live type-6 handles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DriveOutcome {
+    Unchanged,
+    ConfirmedGone(Guid),
+    ModelChanged(Guid),
+    Unreadable(Guid),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VehicleSlotAction {
+    Keep,
+    ModelSwap,
+    Gone,
+    Verify,
+}
+
+fn classify_vehicle_slot_change(had_model: u64, req_model: u64, existence: Option<bool>) -> VehicleSlotAction {
+    match existence {
+        Some(true) if had_model == req_model => VehicleSlotAction::Keep,
+        Some(true) => VehicleSlotAction::ModelSwap,
+        Some(false) => VehicleSlotAction::Gone,
+        None => VehicleSlotAction::Verify,
+    }
+}
+
 /// Moves `slot` on toward having an entity of `model` near `at`.
 pub(crate) fn drive_slot(m: &Mod, slot: &mut Slot, key: Option<VehicleKey>, model: u64, at: Vector3, heading: f32, driver: Option<Guid>, background: bool) {
+    let _ = drive_slot_checked(m, slot, key, model, at, heading, driver, background);
+}
+
+/// Same as [`drive_slot`], returning what happened to any previously bound vehicle.
+pub(crate) fn drive_slot_checked(m: &Mod, slot: &mut Slot, key: Option<VehicleKey>, model: u64, at: Vector3, heading: f32, driver: Option<Guid>, background: bool) -> DriveOutcome {
     let prior = slot.guid();
-    drive_slot_with_player(m,slot,key,model,at,heading,driver,None,background);
+    let mut outcome = DriveOutcome::Unchanged;
+    drive_slot_with_player(m,slot,key,model,at,heading,driver,None,background,Some(&mut outcome));
     // VerifyVehicle deliberately hides its handle from every teardown path.
     if let Some(old) = prior && slot.guid() != prior { crate::far_cars::forget(m, old); }
+    outcome
 }
-fn drive_slot_with_player(m:&Mod,slot:&mut Slot,key:Option<VehicleKey>,model:u64,at:Vector3,heading:f32,driver:Option<Guid>,mut proof:Option<(&mut PlayerSpawnProof,Option<u32>)>,background:bool){
+fn drive_slot_with_player(m:&Mod,slot:&mut Slot,key:Option<VehicleKey>,model:u64,at:Vector3,heading:f32,driver:Option<Guid>,mut proof:Option<(&mut PlayerSpawnProof,Option<u32>)>,background:bool,mut outcome:Option<&mut DriveOutcome>) {
+    let set_out = |out: Option<&mut DriveOutcome>, v: DriveOutcome| {
+        if let Some(o) = out { *o = v; }
+    };
     let _freeze = crate::Freeze(m, "drive_slot", Instant::now());
     let vehicle = key.is_some();
     let story_vehicle = vehicle && !crate::story::free(m);
     if story_vehicle {
         if let Slot::Have { guid, .. } | Slot::VerifyVehicle { guid, .. } = *slot
             && (!key.is_some_and(|k| crate::direct_car::for_slot(guid,k)) || !story_car(m,guid)) {
+                crate::copy_budget::forget_converted(guid);
                 *slot = Slot::None;
                 return;
             }
         if !crate::story::active(m) {
-            if let Some(g) = slot.guid() { crate::direct_car::disposition(g,"unknown_mode",true); }
+            if let Some(g) = slot.guid() {
+                crate::direct_car::disposition(g,"unknown_mode",true);
+                crate::copy_budget::forget_converted(g);
+            }
             *slot = Slot::None;
             return;
         }
@@ -4233,31 +4326,63 @@ fn drive_slot_with_player(m:&Mod,slot:&mut Slot,key:Option<VehicleKey>,model:u64
     let closest = |m: &Mod, at: Vector3| world::closest_ped(m, at, FIND_RADIUS);
     match *slot {
         Slot::VerifyVehicle {guid,model:had,next} if vehicle => {
-            if Instant::now()<next{return}
+            if Instant::now()<next{set_out(outcome.as_deref_mut(),DriveOutcome::Unreadable(guid));return}
             *slot=match world::existence(m,guid) {
-                Some(false)=>Slot::None,
+                Some(false)=>{
+                    crate::copy_budget::forget_converted(guid);
+                    set_out(outcome.as_deref_mut(),DriveOutcome::ConfirmedGone(guid));
+                    Slot::None
+                }
                 Some(true) => match world::model_of(m,guid){
                     Some(current) if current==had=>Slot::Have{guid,model:had},
-                    Some(_)=>Slot::None, // foreign handle; do not retire it
-                    None=>Slot::VerifyVehicle{guid,model:had,next:Instant::now()+Duration::from_millis(500)},
+                    Some(_)=>{
+                        crate::copy_budget::forget_converted(guid);
+                        Slot::None // foreign handle; do not retire it
+                    }
+                    None=>{
+                        set_out(outcome.as_deref_mut(),DriveOutcome::Unreadable(guid));
+                        Slot::VerifyVehicle{guid,model:had,next:Instant::now()+Duration::from_millis(500)}
+                    }
                 },
-                None=>Slot::VerifyVehicle{guid,model:had,next:Instant::now()+Duration::from_millis(500)},
+                None=>{
+                    set_out(outcome.as_deref_mut(),DriveOutcome::Unreadable(guid));
+                    Slot::VerifyVehicle{guid,model:had,next:Instant::now()+Duration::from_millis(500)}
+                }
             };
             // If the requested model changed, never expose the previous model
             // to this frame's steering/seat path.
-            if matches!(*slot,Slot::Have{..}) && had!=model{retire_car(m,guid);*slot=Slot::None;}
+            if matches!(*slot,Slot::Have{..}) && had!=model{
+                retire_car(m,guid);
+                *slot=Slot::None;
+                set_out(outcome.as_deref_mut(),DriveOutcome::ModelChanged(guid));
+            }
         }
         Slot::VerifyVehicle {..} => return,
         Slot::Have {guid,model:had} if vehicle => {
-            match world::existence(m,guid){
-                Some(true) if had==model=>{},
-                Some(true)=>{if world::model_of(m,guid)==Some(had){retire_car(m,guid);}*slot=Slot::None;},
-                Some(false) | None if story_vehicle => {
-                    crate::direct_car::disposition(guid,"existence_lost",true);
+            let ex = world::existence(m, guid);
+            if story_vehicle && !matches!(ex, Some(true)) {
+                crate::direct_car::disposition(guid,"existence_lost",true);
+                crate::copy_budget::forget_converted(guid);
+                *slot=Slot::None;
+                return;
+            }
+            match classify_vehicle_slot_change(had, model, ex) {
+                VehicleSlotAction::Keep => {}
+                VehicleSlotAction::ModelSwap => {
+                    if world::model_of(m,guid)==Some(had){retire_car(m,guid);}
+                    else {crate::copy_budget::forget_converted(guid);}
                     *slot=Slot::None;
+                    set_out(outcome.as_deref_mut(),DriveOutcome::ModelChanged(guid));
                 }
-                Some(false)=>*slot=Slot::None,
-                None=>*slot=Slot::VerifyVehicle{guid,model:had,next:Instant::now()+Duration::from_millis(500)},
+                VehicleSlotAction::Gone => {
+                    crate::copy_budget::forget_converted(guid);
+                    *slot=Slot::None;
+                    set_out(outcome.as_deref_mut(),DriveOutcome::ConfirmedGone(guid));
+                }
+                VehicleSlotAction::Verify => {
+                    *slot=Slot::VerifyVehicle{guid,model:had,next:Instant::now()+Duration::from_millis(500)};
+                    set_out(outcome.as_deref_mut(),DriveOutcome::Unreadable(guid));
+                }
             }
         }
         Slot::Have { guid, model: had } => {
@@ -4381,8 +4506,8 @@ fn drive_slot_with_player(m:&Mod,slot:&mut Slot,key:Option<VehicleKey>,model:u64
                     gate(7);
                     let since = Instant::now();
                     *slot = if matches!(key, VehicleKey::Manual(_)) {
-                        // A player's car: a street car's copy gives way to it.
-                        if crate::direct_car::full() { want_room(); }
+                        // A player's car: a street car's copy gives way to it (script cap or pool floor).
+                        if should_want_room(crate::direct_car::full(), crate::copy_budget::players_short()) { want_room(); }
                         Slot::NotQueued { since }
                     } else { Slot::Failed { since } };
                     return;
@@ -4486,7 +4611,7 @@ fn drive_slot_with_player(m:&Mod,slot:&mut Slot,key:Option<VehicleKey>,model:u64
                         // leave a busy retry queued for an unguarded later frame.
                         let mut next=Slot::None;
                         let mut fresh=PlayerSpawnProof{busy_issue:true,retried_here:true,attempt:1,..Default::default()};
-                        drive_slot_with_player(m,&mut next,None,model,at,heading,None,Some((&mut fresh,None)),background);
+                        drive_slot_with_player(m,&mut next,None,model,at,heading,None,Some((&mut fresh,None)),background,None);
                         if matches!(next,Slot::Asked{..}) { **state=fresh; *slot=next; }
                         else if fresh.busy_issue {state.attempt=0;state.retried_here=false;}
                         return
@@ -4881,7 +5006,7 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
         if player_replica {
             if !model_swap::drive_pending_without_old(m, p, model, target, s, player, relation) {
                 let proof = Some((&mut p.player_spawn,p.look_preset));
-                drive_slot_with_player(m, &mut p.ped, None, model, target, s.heading, None,proof,false);
+                drive_slot_with_player(m, &mut p.ped, None, model, target, s.heading, None,proof,false,None);
             }
         } else {
             drive_npc_ped(m, p, model, target, s.heading);
@@ -5196,8 +5321,9 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
         if is_npc_bg && let Some(old) = p.vehicle.guid()
             && (crate::copy_budget::active() || crate::copy_budget::is_converted(old))
         {
-            let pos = game::coords(m, old);
-            p.vehicle_vanish.note_coords(pos);
+            if p.vehicle_vanish.coords_read_due(now_npc) {
+                p.vehicle_vanish.note_coords(game::coords(m, old));
+            }
             let seed = match entity { EntityRef::Object(id) => id, _ => 0 };
             if p.vehicle_vanish.check_due(seed, now_npc) && world::existence(m, old) == Some(false) {
                 let raw_pop = if crate::copy_budget::is_converted(old) {
@@ -5228,9 +5354,13 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
             return;
         }
         let prior_npc_veh = p.vehicle.guid();
-        let prior_npc_pop = prior_npc_veh.and_then(|g| crate::copy_budget::is_converted(g).then_some(6));
-        drive_slot(m, &mut p.vehicle, Some(key), s.vehicle, target, s.heading, Some(ped), is_npc_bg);
-        if is_npc_bg && let Some(old) = prior_npc_veh && matches!(p.vehicle, Slot::None)
+        let prior_npc_pop = match p.vehicle {
+            Slot::Have { guid, .. } | Slot::VerifyVehicle { guid, .. }
+                if crate::copy_budget::is_converted(guid) => Some(6),
+            _ => None,
+        };
+        let outcome = drive_slot_checked(m, &mut p.vehicle, Some(key), s.vehicle, target, s.heading, Some(ped), is_npc_bg);
+        if is_npc_bg && let DriveOutcome::ConfirmedGone(old) = outcome
             && (crate::copy_budget::active() || prior_npc_pop.is_some())
         {
             let dist = game::player_ped(m)

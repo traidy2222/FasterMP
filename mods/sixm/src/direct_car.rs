@@ -495,7 +495,7 @@ pub(crate) fn submit(key: Option<crate::puppets::VehicleKey>, model: u64, at: [f
     if !queued {
         trace(seq,&format!("refused status={status}"));
         if status == REFUSED && crate::copy_budget::active() {
-            crate::copy_budget::note_creation_failure("refused");
+            crate::copy_budget::note_creation_failure(None, "refused");
         }
     }
     queued.then(|| { answers(|a| {
@@ -554,7 +554,7 @@ pub(crate) fn take(
         count(3);
         crate::stats::event("ev=direct_car phase=failed".to_string());
         if crate::copy_budget::active() {
-            crate::copy_budget::note_creation_failure("no_car");
+            crate::copy_budget::note_creation_failure(Some(m), "no_car");
         }
         return Some(None);
     }
@@ -580,11 +580,17 @@ pub(crate) fn take(
                 None
             };
             match crate::copy_budget::registration_allows_convert(registered, belongs) {
-                Ok(()) => {
-                    if crate::copy_budget::convert_to_pop6(m, g) {
+                Ok(()) => match crate::copy_budget::convert_to_pop6(m, g) {
+                    crate::copy_budget::ConvertResult::Converted => {
                         crate::copy_budget::note_creation_success();
                     }
-                }
+                    crate::copy_budget::ConvertResult::Failed => {
+                        crate::copy_budget::note_creation_failure(Some(m), "convert_failed");
+                    }
+                    // Signature/vtable mismatch already latched CONVERSION_DISABLED
+                    // and fell back to the fixed 80 rule.
+                    crate::copy_budget::ConvertResult::DisabledBySig => {}
+                },
                 Err(reason) => {
                     crate::copy_budget::note_convert_refused(reason);
                     let tag = match reason {
@@ -594,7 +600,7 @@ pub(crate) fn take(
                         crate::copy_budget::ConvertRefusal::Other => "other",
                     };
                     m.log(&format!("copybudget: leaving {g} at raw_pop=7 ({tag}); pausing background creation"));
-                    crate::copy_budget::note_creation_failure(tag);
+                    crate::copy_budget::note_creation_failure(Some(m), tag);
                 }
             }
         } else if crate::copy_budget::active() {
@@ -604,12 +610,20 @@ pub(crate) fn take(
     Some(guid)
 }
 
-/// Request `id` is no longer wanted (its copy went or gave up waiting).
+/// Request `id` was cancelled by disconnect or session reset (never trips the
+/// circuit breaker).
+pub(crate) fn cancel(id: u32) {
+    dropped(id,"session_cancel");
+    answers(|a| { a.asked.remove(&id); });
+}
+
+/// Request `id` timed out waiting for the title's answer. Trips the circuit
+/// breaker when `copybudget` is active (coalesced per stall window).
 pub(crate) fn abandon(id: u32) {
     dropped(id,"bind_timeout");
     answers(|a| { a.asked.remove(&id); });
     if crate::copy_budget::active() {
-        crate::copy_budget::note_creation_failure("timeout");
+        crate::copy_budget::note_creation_failure(None, "timeout");
     }
 }
 
@@ -716,6 +730,22 @@ fn test_tick(m: &larp_mod_api::Mod) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cancel_removes_request_without_tripping_breaker() {
+        answers(|a| {
+            let now = Instant::now();
+            a.asked.insert(777_001, now);
+            a.book.ask(777_001, 777_001, 0x1234, false, now);
+        });
+        cancel(777_001);
+        answers(|a| {
+            assert!(!a.asked.contains_key(&777_001));
+            assert!(a.book.rows.get(&777_001).is_some_and(|r| r.dropped));
+            a.book.rows.remove(&777_001);
+        });
+        assert!(!crate::copy_budget::breaker_paused());
+    }
+
     #[test]
     fn the_request_has_the_queues_layout() {
         let r = Request::new(0x1122334455667788, [1.0, 2.0, -500.0], 0.5);

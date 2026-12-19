@@ -893,6 +893,7 @@ pub(crate) fn forget_session() {
     crate::parked::clear();
     crate::traffic_vehicles::clear();
     crate::background_room::clear();
+    crate::copy_budget::forget_session();
 }
 
 pub fn clear(m: &Mod) {
@@ -1214,9 +1215,13 @@ fn room_order(mut copies: Vec<(f32, u32)>) -> Vec<u32> {
 /// room, the farthest copies of other games' street and parked cars that no
 /// one drives and we are not in are taken away, a few at a time, and not made
 /// again for [`ROOM_HOLD`]. Players' cars, ours, and what we shared stay.
+pub(crate) fn make_room_needed(room_wanted: bool, direct_full: bool, players_short: bool) -> bool {
+    room_wanted && (direct_full || players_short)
+}
+
 fn make_room(m: &Mod, view: &View, me: u32, here: Option<Vector3>, now: Instant) -> (usize, usize) {
     static LAST: Mutex<Option<Instant>> = Mutex::new(None);
-    if !puppets::room_wanted() || !(crate::direct_car::full() || crate::copy_budget::players_short()) { return (0, 0); }
+    if !make_room_needed(puppets::room_wanted(), crate::direct_car::full(), crate::copy_budget::players_short()) { return (0, 0); }
     {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
         if last.is_some_and(|t| t.elapsed() < ROOM_EVERY) { return (0, 0); }
@@ -1950,7 +1955,9 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
         if remote_bg && let Some(g) = l.slot.guid()
             && (crate::copy_budget::active() || crate::copy_budget::is_converted(g))
         {
-            l.vanish.note_coords(game::coords(m, g));
+            if l.vanish.coords_read_due(now) {
+                l.vanish.note_coords(game::coords(m, g));
+            }
             if l.vanish.check_due(*id, now) && world::existence(m, g) == Some(false) {
                 let raw_pop = if crate::copy_budget::is_converted(g) {
                     Some(6)
@@ -2039,9 +2046,12 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
             continue;
         }
         let had_guid = l.slot.guid().is_some();
-        let prior_guid = l.slot.guid();
-        let prior_pop = prior_guid.and_then(|g| crate::copy_budget::is_converted(g).then_some(6));
-        crate::low_fps::span("car_slot", || puppets::drive_slot(m, &mut l.slot, Some(key), net.model, at, heading, None, background));
+        let prior_pop = match l.slot {
+            Slot::Have { guid, .. } | Slot::VerifyVehicle { guid, .. }
+                if crate::copy_budget::is_converted(guid) => Some(6),
+            _ => None,
+        };
+        let outcome = crate::low_fps::span("car_slot", || puppets::drive_slot_checked(m, &mut l.slot, Some(key), net.model, at, heading, None, background));
         if traffic_remote {
             let has_budget_slot = slot_uses_traffic_budget(l.slot);
             if !had_budget_slot && has_budget_slot {
@@ -2053,7 +2063,7 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
             }
             if l.slot.guid().is_none() { traffic_wait_create += 1; }
         }
-        if remote_bg && let Some(old_g) = prior_guid && l.slot.guid().is_none()
+        if remote_bg && let puppets::DriveOutcome::ConfirmedGone(old_g) = outcome
             && (crate::copy_budget::active() || prior_pop.is_some())
         {
             let dist = here.zip(l.vanish.last_pos).map(|(a, b)| a.distance(b));
@@ -2297,11 +2307,17 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
                 l.copied.stop_horn_and_reset_lights(m, veh);
                 l.doing = "asked for (we drive it)";
                 if l.asked_take.is_none_or(|t| t.elapsed() >= TAKE_EVERY) {
-                    if crate::copy_budget::is_converted(veh) {
-                        crate::copy_budget::promote_to_pop7(m, veh);
-                    }
                     client.take(*id);
                     l.asked_take = Some(Instant::now());
+                }
+                // Promote 6->7 only after ownership confirmation (net.owner == me)
+                // so a rejected/abandoned Take cannot strand a remote car at pop 7.
+                // Warn (rate-limited) if a player remains driving a type-6 copy.
+                if crate::copy_budget::is_converted(veh)
+                    && l.asked_take.is_some_and(|t| t.elapsed() >= Duration::from_secs(2))
+                    && l.vanish.take_notice_due(now)
+                {
+                    m.log(&format!("copybudget: local player still driving converted {veh} (object {id}) pending Take confirmation"));
                 }
             } else if let Some(far) = far_place(*id, motion.map(|(_, at)| at.elapsed()),
                     view.states.get(&net.owner).map(|(s, at)| (s, at.elapsed())), here)
@@ -2447,6 +2463,14 @@ mod spawn_tests {
         assert!(spawn_overlap(at, Vector3::new(13.0, 16.0, 3.3)));
         assert!(!spawn_overlap(at, Vector3::new(14.5, 15.0, 3.0)));
         assert!(!spawn_overlap(at, Vector3::new(12.0, 15.0, 6.0)));
+    }
+
+    #[test]
+    fn make_room_triggers_on_pool_floor_when_room_wanted() {
+        assert!(make_room_needed(true, false, true));
+        assert!(make_room_needed(true, true, false));
+        assert!(!make_room_needed(true, false, false));
+        assert!(!make_room_needed(false, true, true));
     }
 
     #[test]

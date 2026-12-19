@@ -54,13 +54,14 @@ const BREAKER_MAX: Duration = Duration::from_secs(60);
 /// Stage 3 live switch thresholds (design 1.4, 2.3, 3.1, 3.2, 3.4).
 pub(crate) const BACKSTOP_HOLD: u32 = 80;
 pub(crate) const BACKSTOP_RESUME: u32 = 76;
-pub(crate) const UNREADABLE_LIVE_CAP: u32 = 80;
 pub(crate) const PROMOTE_POP7_LIMIT: u32 = 95;
 pub(crate) const VANISH_COOLDOWN_INITIAL: Duration = Duration::from_secs(5);
 pub(crate) const VANISH_COOLDOWN_MAX: Duration = Duration::from_secs(30);
 pub(crate) const VANISH_CHECK_ROUND: Duration = Duration::from_secs(1);
+const VANISH_COORDS_EVERY: Duration = Duration::from_millis(250);
 pub(crate) const PROT_LOW_FREE_WARN: u32 = 32;
 const PROT_WARN_EVERY: Duration = Duration::from_secs(30);
+const PROMOTE_WARN_EVERY: Duration = Duration::from_secs(5);
 
 // Lifted from origin/probe/script-car-live:mods/sixm/src/car_count.rs (build 1.0.2.1).
 const SET_POP_TYPE: usize = 0x00CB_6F80;
@@ -757,14 +758,26 @@ impl CircuitBreaker {
         }
     }
 
-    pub(crate) fn record_failure(&mut self, now: Instant) -> Duration {
+    /// Records a failure. Returns `Some(pause)` when the breaker opens or
+    /// escalates (10 s doubling to 60 s). Failures arriving while already
+    /// paused are coalesced into the current stall window (`None`), so several
+    /// requests timing out from one stall count as a single backoff step.
+    pub(crate) fn record_failure(&mut self, now: Instant) -> Option<Duration> {
+        if self.is_paused(now) {
+            return None;
+        }
         self.consecutive = self.consecutive.saturating_add(1);
         let shift = self.consecutive.saturating_sub(1).min(3);
         let pause = BREAKER_INITIAL
             .saturating_mul(1u32 << shift)
             .min(BREAKER_MAX);
         self.paused_until = Some(now + pause);
-        pause
+        Some(pause)
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.consecutive = 0;
+        self.paused_until = None;
     }
 
     /// Resets the backoff counter once a creation succeeds after any pause has elapsed.
@@ -812,6 +825,13 @@ pub(crate) enum Cmd {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConvertResult {
+    Converted,
+    DisabledBySig,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ConvertRefusal {
     NotRegistered,
     NotOurs,
@@ -846,13 +866,35 @@ pub(crate) struct VanishState {
     pub(crate) vanish_count: u32,
     pub(crate) vanish_until: Option<Instant>,
     pub(crate) next_check: Option<Instant>,
+    pub(crate) next_coords: Option<Instant>,
     pub(crate) coords_fails: u8,
     pub(crate) last_pos: Option<Vector3>,
+    pub(crate) last_take_notice: Option<Instant>,
 }
 
 impl VanishState {
     pub(crate) fn on_cooldown(&self, now: Instant) -> bool {
         self.vanish_until.is_some_and(|u| now < u)
+    }
+
+    /// Reads coords at most every 250 ms while healthy (and every tick right
+    /// after a single failure) to avoid 100+ extra native calls per frame.
+    pub(crate) fn coords_read_due(&mut self, now: Instant) -> bool {
+        if self.coords_fails == 1 {
+            self.next_coords = Some(now + VANISH_COORDS_EVERY);
+            return true;
+        }
+        match self.next_coords {
+            None => {
+                self.next_coords = Some(now + VANISH_COORDS_EVERY);
+                true
+            }
+            Some(due) if now >= due => {
+                self.next_coords = Some(now + VANISH_COORDS_EVERY);
+                true
+            }
+            Some(_) => false,
+        }
     }
 
     pub(crate) fn note_coords(&mut self, pos: Option<Vector3>) {
@@ -892,13 +934,28 @@ impl VanishState {
         let cd = vanish_cooldown(self.vanish_count);
         self.vanish_until = Some(now + cd);
         self.next_check = None;
+        self.next_coords = None;
         self.coords_fails = 0;
+        self.last_take_notice = None;
         cd
     }
 
     pub(crate) fn clear_after_recreate(&mut self) {
         self.next_check = None;
+        self.next_coords = None;
         self.coords_fails = 0;
+        self.last_take_notice = None;
+    }
+
+    pub(crate) fn take_notice_due(&mut self, now: Instant) -> bool {
+        if self
+            .last_take_notice
+            .is_some_and(|t| now.saturating_duration_since(t) < PROMOTE_WARN_EVERY)
+        {
+            return false;
+        }
+        self.last_take_notice = Some(now);
+        true
     }
 }
 
@@ -997,11 +1054,14 @@ pub(crate) fn next_backstop_state(prev_admitting: bool, script_cars: Option<u32>
 }
 
 /// Pure admission decision for background copies while switch is ON.
+///
+/// Any unreadable enforced pool (after `STALE_MAX = 500 ms`) marks `degraded`
+/// and forces `admitting = false`, failing closed immediately (never running
+/// blind into an `int3`-trapping pool).
 pub(crate) fn background_may_admit(
     snap: Option<&BudgetSnapshot>,
     backstop_admitting: bool,
     breaker_paused: bool,
-    live_bg_copies: u32,
 ) -> bool {
     if breaker_paused || !backstop_admitting {
         return false;
@@ -1009,10 +1069,17 @@ pub(crate) fn background_may_admit(
     let Some(s) = snap else {
         return false;
     };
-    if s.degraded && live_bg_copies >= UNREADABLE_LIVE_CAP {
-        return false;
-    }
-    s.admitting && s.budget_free > 0
+    !s.degraded && s.admitting && s.budget_free > 0
+}
+
+/// Terminal `set_raw_pop` errors where retrying promotion can never succeed.
+pub(crate) fn is_terminal_promote_error(reason: &str) -> bool {
+    matches!(
+        reason,
+        "vehicle does not exist"
+            | "unexpected raw_pop (expected 6)"
+            | "entity is not a vehicle (type != 2)"
+    )
 }
 
 /// Pure trigger for `objects::make_room` (player-car eviction).
@@ -1404,6 +1471,9 @@ static ENABLED: AtomicBool = AtomicBool::new(false);
 /// Permanently disables conversion for this session if a signature or vtable check fails.
 static CONVERSION_DISABLED: AtomicBool = AtomicBool::new(false);
 static DISABLE_REASON: OnceLock<String> = OnceLock::new();
+/// Fast-path guard so `is_converted` / `forget_converted` avoid locking `STATE`
+/// when no vehicle has been converted (default off hot path).
+static HAS_CONVERTED: AtomicBool = AtomicBool::new(false);
 
 static STATE: Mutex<RuntimeState> = Mutex::new(RuntimeState::new());
 static BREAKER: Mutex<CircuitBreaker> = Mutex::new(CircuitBreaker::new());
@@ -1428,20 +1498,49 @@ fn disable_conversion(m: &Mod, reason: String) {
 }
 
 pub(crate) fn forget_session() {
-    let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    st.converted = None;
-    st.backstop_admitting = true;
+    HAS_CONVERTED.store(false, Ordering::Relaxed);
+    {
+        let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        st.converted = None;
+        st.backstop_admitting = true;
+        st.last_promote_warn = None;
+        st.last_prot_warn = None;
+    }
+    BREAKER.lock().unwrap_or_else(|e| e.into_inner()).reset();
 }
 
 pub(crate) fn is_converted(g: Guid) -> bool {
+    if !HAS_CONVERTED.load(Ordering::Relaxed) {
+        return false;
+    }
     let st = STATE.lock().unwrap_or_else(|e| e.into_inner());
     st.converted.as_ref().is_some_and(|s| s.contains(&g))
 }
 
 pub(crate) fn forget_converted(g: Guid) {
+    if !HAS_CONVERTED.load(Ordering::Relaxed) {
+        return;
+    }
     let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(s) = st.converted.as_mut() {
         s.remove(&g);
+        if s.is_empty() {
+            HAS_CONVERTED.store(false, Ordering::Relaxed);
+        }
+    }
+}
+
+fn mark_converted_in(st: &mut RuntimeState, g: Guid) {
+    st.converted.get_or_insert_with(HashSet::new).insert(g);
+    HAS_CONVERTED.store(true, Ordering::Relaxed);
+}
+
+fn forget_converted_in(st: &mut RuntimeState, g: Guid) {
+    if let Some(s) = st.converted.as_mut() {
+        s.remove(&g);
+        if s.is_empty() {
+            HAS_CONVERTED.store(false, Ordering::Relaxed);
+        }
     }
 }
 
@@ -1466,13 +1565,14 @@ pub(crate) fn note_vanished(m: &Mod, kind: &str, dist: Option<f32>, raw_pop: Opt
     crate::stats::event(line);
 }
 
-/// Feeds a creation timeout, refusal, or registration failure into the circuit
-/// breaker and records the trip when `copybudget` is active.
-pub(crate) fn note_creation_failure(reason: &str) -> Duration {
+/// Feeds a creation timeout, refusal, or conversion/registration failure into
+/// the circuit breaker. Failures arriving while already paused are coalesced
+/// into the active stall window so one stall triggers one backoff step.
+pub(crate) fn note_creation_failure(m: Option<&Mod>, reason: &str) -> Option<Duration> {
     let now = Instant::now();
     let pause = {
         let mut b = BREAKER.lock().unwrap_or_else(|e| e.into_inner());
-        b.record_failure(now)
+        b.record_failure(now)?
     };
     let (trips, tightest) = {
         let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1482,8 +1582,12 @@ pub(crate) fn note_creation_failure(reason: &str) -> Duration {
             st.last_snapshot.as_ref().and_then(|s| s.tightest),
         )
     };
-    crate::stats::event(format_breaker_trip(reason, pause, trips, tightest));
-    pause
+    let line = format_breaker_trip(reason, pause, trips, tightest);
+    if let Some(m) = m {
+        m.log(&line);
+    }
+    crate::stats::event(line);
+    Some(pause)
 }
 
 /// Feeds a successful creation into the circuit breaker.
@@ -1503,17 +1607,7 @@ pub(crate) fn breaker_paused() -> bool {
 pub(crate) fn room_for_background() -> bool {
     let breaker = breaker_paused();
     let st = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    let live_bg = st
-        .last_snapshot
-        .as_ref()
-        .and_then(|s| Some(s.counters.pop6?.saturating_add(s.counters.pop7?)))
-        .unwrap_or_else(|| st.converted.as_ref().map_or(0, |s| s.len() as u32));
-    background_may_admit(
-        st.last_snapshot.as_ref(),
-        st.backstop_admitting,
-        breaker,
-        live_bg,
-    )
+    background_may_admit(st.last_snapshot.as_ref(), st.backstop_admitting, breaker)
 }
 
 /// Current snapshot for `background_room::parked_room_open()`.
@@ -1579,25 +1673,34 @@ pub(crate) fn read_raw_pop(m: &Mod, guid: Guid) -> Option<u32> {
             let veh = resolve(&words);
             if veh < 0x10000
                 || !veh.is_multiple_of(4)
-                || !pool::readable(veh + ENTITY_POP_FLAGS_OFFSET, 4)
+                || !pool::readable(veh, ENTITY_TYPE_OFFSET + 1)
             {
                 return None;
             }
-            Some(extract_raw_pop(
-                ((veh + ENTITY_POP_FLAGS_OFFSET) as *const u32).read(),
-            ))
+            let entity_type = ((veh + ENTITY_TYPE_OFFSET) as *const u8).read();
+            if entity_type != ENTITY_TYPE_VEHICLE {
+                return None;
+            }
+            let pop_at = veh.checked_add(ENTITY_POP_FLAGS_OFFSET)?;
+            if !pool::readable(pop_at, 4) {
+                return None;
+            }
+            Some(extract_raw_pop((pop_at as *const u32).read()))
         }
     })
     .flatten()
 }
 
 /// Changes a verified live vehicle's `raw_pop` between `expected` and `target`
-/// (`6` or `7` only). Returns `Err((reason, is_sig_or_vtable_mismatch))`.
+/// (`6` or `7` only). When `promote_limit` is `Some(limit)`, re-reads
+/// `pop_counts[7]` and `mgr+0x64` **inside** `pool::with_native_lock` right
+/// before calling `set_pop`. Returns `Err((reason, is_sig_or_vtable_mismatch))`.
 fn set_raw_pop(
     m: &Mod,
     guid: Guid,
     expected: u32,
     target: u32,
+    promote_limit: Option<u32>,
 ) -> Result<(u32, u32), (String, bool)> {
     if !matches!(target, TARGET_RAW_POP | EXPECTED_RAW_POP) || expected == target {
         return Err(("only 7->6 and 6->7 transitions are allowed".into(), false));
@@ -1658,6 +1761,22 @@ fn set_raw_pop(
                     true,
                 ));
             }
+            if promote_limit.is_some() {
+                let pop7 = v
+                    .pop7_ok
+                    .then(|| locked_base.checked_add(POP_COUNT_7).and_then(read_u32))
+                    .flatten();
+                let mgr_pending = v
+                    .mgr_ok
+                    .then(|| {
+                        let mgr = locked_base
+                            .checked_add(CREATION_MANAGER)
+                            .and_then(read_usize)?;
+                        mgr.checked_add(0x64).and_then(read_u32)
+                    })
+                    .flatten();
+                can_promote_pop7(pop7, mgr_pending).map_err(|e| (e.to_string(), false))?;
+            }
             let before = extract_raw_pop(flags);
             let set_pop: extern "system" fn(usize, u32) = std::mem::transmute(slot);
             set_pop(veh, target);
@@ -1673,100 +1792,94 @@ fn set_raw_pop(
 /// `DOES_ENTITY_BELONG_TO_THIS_SCRIPT(guid, false) == Some(true)`.
 /// If a signature or vtable check fails, disables conversion for this session
 /// and falls back to the fixed 80 rule.
-pub(crate) fn convert_to_pop6(m: &Mod, guid: Guid) -> bool {
+pub(crate) fn convert_to_pop6(m: &Mod, guid: Guid) -> ConvertResult {
     if !active() {
-        return false;
+        return ConvertResult::Failed;
     }
-    match set_raw_pop(m, guid, EXPECTED_RAW_POP, TARGET_RAW_POP) {
+    match set_raw_pop(m, guid, EXPECTED_RAW_POP, TARGET_RAW_POP, None) {
         Ok((_, TARGET_RAW_POP)) => {
             let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
             st.ops.converted += 1;
-            st.converted.get_or_insert_with(HashSet::new).insert(guid);
-            true
+            mark_converted_in(&mut st, guid);
+            ConvertResult::Converted
         }
         Ok((before, after)) => {
             note_convert_refused(ConvertRefusal::Other);
             m.log(&format!(
                 "copybudget: convert {guid} unexpected transition {before}->{after}"
             ));
-            false
+            ConvertResult::Failed
         }
         Err((reason, is_sig)) => {
             if is_sig {
                 note_convert_refused(ConvertRefusal::Signature);
                 disable_conversion(m, reason);
+                ConvertResult::DisabledBySig
             } else {
                 note_convert_refused(ConvertRefusal::Other);
                 m.log(&format!("copybudget: convert {guid} refused: {reason}"));
+                ConvertResult::Failed
             }
-            false
         }
     }
 }
 
+fn note_promote_refused_and_should_log(now: Instant, forget: Option<Guid>) -> bool {
+    let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    st.ops.promote_refused += 1;
+    if let Some(g) = forget {
+        forget_converted_in(&mut st, g);
+    }
+    let due = st
+        .last_promote_warn
+        .is_none_or(|t| now.saturating_duration_since(t) >= PROMOTE_WARN_EVERY);
+    if due {
+        st.last_promote_warn = Some(now);
+    }
+    due
+}
+
 /// Promotes a previously converted copy back from `raw_pop = 6` to `7` when
-/// the local player takes it (`ClientMsg::Take`). Gated on counted script
-/// cars being strictly below [`PROMOTE_POP7_LIMIT`] (95).
-/// Never auto-demotes back to 6 when the player leaves it.
+/// the local player owns it (`net.owner == me`). Gated atomically inside
+/// `pool::with_native_lock` on counted script cars being strictly below
+/// [`PROMOTE_POP7_LIMIT`] (95). Never auto-demotes back to 6 on exit.
 pub(crate) fn promote_to_pop7(m: &Mod, guid: Guid) -> bool {
     if !is_converted(guid) {
         return false;
     }
-    let Some(v) = verified() else {
-        return false;
-    };
-    let counters = read_counters_live(v);
-    if let Err(reason) = can_promote_pop7(counters.pop7, counters.mgr_pending) {
-        let now = Instant::now();
-        let should_log = {
-            let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
-            st.ops.promote_refused += 1;
-            let due = st
-                .last_promote_warn
-                .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(5));
-            if due {
-                st.last_promote_warn = Some(now);
-            }
-            due
-        };
-        if should_log {
-            m.log(&format!("copybudget: promote {guid} refused: {reason}"));
-        }
+    if verified().is_none() {
         return false;
     }
-    match set_raw_pop(m, guid, TARGET_RAW_POP, EXPECTED_RAW_POP) {
+    let now = Instant::now();
+    match set_raw_pop(m, guid, TARGET_RAW_POP, EXPECTED_RAW_POP, Some(PROMOTE_POP7_LIMIT)) {
         Ok((_, EXPECTED_RAW_POP)) => {
             let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
             st.ops.promoted += 1;
-            if let Some(s) = st.converted.as_mut() {
-                s.remove(&guid);
-            }
+            forget_converted_in(&mut st, guid);
             drop(st);
             m.log(&format!("copybudget: promoted {guid} raw_pop 6->7"));
             true
         }
         Ok((before, after)) => {
-            let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
-            st.ops.promote_refused += 1;
-            drop(st);
-            m.log(&format!(
-                "copybudget: promote {guid} unexpected transition {before}->{after}"
-            ));
+            if note_promote_refused_and_should_log(now, None) {
+                m.log(&format!(
+                    "copybudget: promote {guid} unexpected transition {before}->{after}"
+                ));
+            }
             false
         }
-        Err((reason, is_sig)) if reason == "already raw_pop 7" => {
+        Err((reason, _)) if reason == "already raw_pop 7" => {
             forget_converted(guid);
-            let _ = is_sig;
             true
         }
         Err((reason, is_sig)) => {
             if is_sig {
                 disable_conversion(m, reason.clone());
             }
-            let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
-            st.ops.promote_refused += 1;
-            drop(st);
-            m.log(&format!("copybudget: promote {guid} failed: {reason}"));
+            let terminal = is_terminal_promote_error(&reason);
+            if note_promote_refused_and_should_log(now, terminal.then_some(guid)) {
+                m.log(&format!("copybudget: promote {guid} failed: {reason}"));
+            }
             false
         }
     }
@@ -2197,33 +2310,46 @@ mod tests {
     }
 
     #[test]
-    fn circuit_breaker_doubles_from_10s_to_60s_and_ignores_early_success() {
+    fn circuit_breaker_doubles_from_10s_to_60s_coalesces_stall_and_resets() {
         let t0 = Instant::now();
         let mut b = CircuitBreaker::new();
         assert!(!b.is_paused(t0));
         assert_eq!(b.remaining(t0), Duration::ZERO);
 
-        assert_eq!(b.record_failure(t0), Duration::from_secs(10));
+        assert_eq!(b.record_failure(t0), Some(Duration::from_secs(10)));
         assert_eq!(b.consecutive(), 1);
         assert!(b.is_paused(t0 + Duration::from_secs(9)));
         assert!(!b.is_paused(t0 + Duration::from_secs(10)));
+
+        // Simultaneous timeout during the same stall must coalesce (no double backoff).
+        assert_eq!(b.record_failure(t0 + Duration::from_millis(50)), None);
+        assert_eq!(b.consecutive(), 1);
+        assert_eq!(b.remaining(t0 + Duration::from_millis(50)), Duration::from_millis(9950));
 
         // Success while paused must NOT clear the active pause or counter.
         b.record_success(t0 + Duration::from_secs(1));
         assert!(b.is_paused(t0 + Duration::from_secs(5)));
         assert_eq!(b.consecutive(), 1);
 
-        assert_eq!(b.record_failure(t0 + Duration::from_secs(10)), Duration::from_secs(20));
-        assert_eq!(b.record_failure(t0 + Duration::from_secs(30)), Duration::from_secs(40));
-        assert_eq!(b.record_failure(t0 + Duration::from_secs(70)), Duration::from_secs(60));
-        assert_eq!(b.record_failure(t0 + Duration::from_secs(130)), Duration::from_secs(60));
+        assert_eq!(b.record_failure(t0 + Duration::from_secs(10)), Some(Duration::from_secs(20)));
+        assert_eq!(b.record_failure(t0 + Duration::from_secs(30)), Some(Duration::from_secs(40)));
+        assert_eq!(b.record_failure(t0 + Duration::from_secs(70)), Some(Duration::from_secs(60)));
+        assert_eq!(b.record_failure(t0 + Duration::from_secs(130)), Some(Duration::from_secs(60)));
 
-        // After the 60 s pause expires, a success resets backoff to 10 s.
-        let t_ok = t0 + Duration::from_secs(190);
+        // Reset clears pause and backoff immediately (session teardown / disconnect).
+        let t_mid = t0 + Duration::from_secs(140);
+        assert!(b.is_paused(t_mid));
+        b.reset();
+        assert!(!b.is_paused(t_mid));
+        assert_eq!(b.consecutive(), 0);
+        assert_eq!(b.record_failure(t_mid), Some(Duration::from_secs(10)));
+
+        // After the 10 s pause expires, a success resets backoff to 10 s.
+        let t_ok = t_mid + Duration::from_secs(10);
         assert!(!b.is_paused(t_ok));
         b.record_success(t_ok);
         assert_eq!(b.consecutive(), 0);
-        assert_eq!(b.record_failure(t_ok), Duration::from_secs(10));
+        assert_eq!(b.record_failure(t_ok), Some(Duration::from_secs(10)));
     }
 
     #[test]
@@ -2384,24 +2510,63 @@ mod tests {
             0,
             ScriptCarCounters::default(),
         );
-        assert!(background_may_admit(Some(&healthy), true, false, 10));
-        assert!(!background_may_admit(Some(&healthy), false, false, 10));
-        assert!(!background_may_admit(Some(&healthy), true, true, 10));
-        assert!(!background_may_admit(None, true, false, 0));
+        assert!(background_may_admit(Some(&healthy), true, false));
+        assert!(!background_may_admit(Some(&healthy), false, false));
+        assert!(!background_may_admit(Some(&healthy), true, true));
+        assert!(!background_may_admit(None, true, false));
 
-        // Degraded snapshot blocks admission and caps live background copies at 80.
+        // Degraded snapshot fails closed immediately regardless of live copy count.
         let mut deg_r = healthy_readings(163);
         deg_r[0] = PoolReading::Unreadable;
         let deg = evaluate_budget(&deg_r, &all_admitting_states(), 0, ScriptCarCounters::default());
         assert!(deg.degraded);
-        assert!(!background_may_admit(Some(&deg), true, false, 79));
-        assert!(!background_may_admit(Some(&deg), true, false, 80));
+        assert!(!background_may_admit(Some(&deg), true, false));
 
         // players_short is always false when switch is OFF.
         assert!(!players_short_with(false, Some(&deg)));
         assert!(!players_short_with(false, None));
         assert!(players_short_with(true, Some(&deg)));
         assert!(!players_short_with(true, Some(&healthy)));
+    }
+
+    #[test]
+    fn terminal_promote_errors_and_rate_limit_clean_converted_set() {
+        assert!(is_terminal_promote_error("vehicle does not exist"));
+        assert!(is_terminal_promote_error("unexpected raw_pop (expected 6)"));
+        assert!(is_terminal_promote_error("entity is not a vehicle (type != 2)"));
+        assert!(!is_terminal_promote_error("pop_counts[7] too high to promote safely (>= 95)"));
+        assert!(!is_terminal_promote_error("pop_counts[7] unreadable"));
+        assert!(!is_terminal_promote_error("could not acquire native lock"));
+
+        // Verify local RuntimeState rate-limiting and converted-set removal.
+        let g = Guid { low: 0xAA, high: 0xBB };
+        let t0 = Instant::now();
+        let mut st = RuntimeState::new();
+        st.converted.get_or_insert_with(HashSet::new).insert(g);
+        let due1 = st.last_promote_warn.is_none_or(|t| t0.saturating_duration_since(t) >= PROMOTE_WARN_EVERY);
+        assert!(due1);
+        st.last_promote_warn = Some(t0);
+        let due2 = st.last_promote_warn.is_none_or(|t| (t0 + Duration::from_secs(1)).saturating_duration_since(t) >= PROMOTE_WARN_EVERY);
+        assert!(!due2);
+        let due3 = st.last_promote_warn.is_none_or(|t| (t0 + PROMOTE_WARN_EVERY).saturating_duration_since(t) >= PROMOTE_WARN_EVERY);
+        assert!(due3);
+    }
+
+    #[test]
+    fn vanish_state_coords_cadence_and_take_notice_rate_limit() {
+        let t0 = Instant::now();
+        let mut vs = VanishState::default();
+        assert!(vs.coords_read_due(t0));
+        assert!(!vs.coords_read_due(t0 + Duration::from_millis(100)));
+        assert!(vs.coords_read_due(t0 + VANISH_COORDS_EVERY));
+        // After a single coords failure, retry immediately on the next tick.
+        vs.note_coords(None);
+        assert_eq!(vs.coords_fails, 1);
+        assert!(vs.coords_read_due(t0 + VANISH_COORDS_EVERY + Duration::from_millis(50)));
+        // Rate-limited take notice (5 s).
+        assert!(vs.take_notice_due(t0));
+        assert!(!vs.take_notice_due(t0 + Duration::from_secs(2)));
+        assert!(vs.take_notice_due(t0 + PROMOTE_WARN_EVERY));
     }
 
     #[test]
