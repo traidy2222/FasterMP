@@ -178,6 +178,10 @@ struct Npcs {
     ghosts_looked: Option<Instant>,
     /// Ghost cars taken away since the start.
     ghosts_gone: u32,
+    /// Due ghost cars kept for a reason (`crate::ghost_cars::refusal`), each
+    /// logged once while it stays near us; and how many were kept.
+    ghosts_kept: std::collections::HashSet<Guid>,
+    ghosts_kept_count: u32,
 }
 
 static NPCS: Mutex<Option<Npcs>> = Mutex::new(None);
@@ -2120,30 +2124,92 @@ fn handed(clone: bool, handover: bool) -> Handed {
     }
 }
 
-/// Takes away ghost cars near us (`crate::ghost_cars`), twice a second.
+/// Takes away ghost cars near us (`crate::ghost_cars`), twice a second: at
+/// most [`crate::ghost_cars::MOST_PER_LOOK`] a look, and only one nothing
+/// holds on to right now ([`ghost_around`]). One that must stay is logged once.
 fn take_ghosts(m: &Mod, player: Guid, here: Vector3) {
     if !GHOSTS.load(Ordering::Relaxed) {
         // Off forgets what it saw: turned on again, every car starts at 0.
-        with(|s| { s.ghosts = Default::default(); s.ghosts_looked = None; });
+        with(|s| { s.ghosts = Default::default(); s.ghosts_looked = None; s.ghosts_kept.clear(); });
         return;
     }
     let now = Instant::now();
     if with(|s| s.ghosts_looked.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(500))) {
         return;
     }
-    let near: Vec<Guid> = crate::pool::vehicles().unwrap_or_default().into_iter()
+    let cars = crate::pool::vehicles();
+    let near: Vec<Guid> = cars.clone().unwrap_or_default().into_iter()
         .filter(|&car| game::coords(m, car).is_some_and(|c| c.distance(here) <= crate::ghost_cars::NEAR))
         .filter(|&car| empty_moving(m, car, player))
         .collect();
-    let gone = with(|s| {
+    let due = with(|s| {
         s.ghosts_looked = Some(now);
-        s.ghosts.look(near, now)
+        s.ghosts_kept.retain(|g| near.contains(g));
+        s.ghosts.look(near.iter().copied(), now)
     });
-    for car in gone {
+    if due.is_empty() { return; }
+    // Where every car and person is, read once for all the due cars.
+    let placed = |pool: Option<Vec<Guid>>| pool.map(|all| all.into_iter()
+        .filter_map(|g| game::coords(m, g).map(|c| (g, c))).collect::<Vec<_>>());
+    let cars = placed(cars);
+    let people = placed(crate::pool::peds().map(|mut p| { p.push(player); p }));
+    let mut taken = 0;
+    for car in due {
+        if taken >= crate::ghost_cars::MOST_PER_LOOK { break; }
+        let refused = crate::ghost_cars::refusal(&ghost_around(m, car, cars.as_deref(), people.as_deref()));
         let model = world::model_of(m, car).map_or_else(|| "?".into(), |v| format!("{v:016x}"));
+        with(|s| s.ghosts.done(car));
+        if let Some(why) = refused {
+            if with(|s| { s.ghosts_kept_count += 1; s.ghosts_kept.insert(car) }) {
+                m.log(&format!("npcs: ghost car {car} ({model}): empty and moving near us, kept: {why}"));
+            }
+            continue;
+        }
         m.log(&format!("npcs: ghost car {car} ({model}): empty and moving near us for {}s, taken away", crate::ghost_cars::FOR.as_secs()));
         delete_car(m, car);
+        taken += 1;
         with(|s| s.ghosts_gone += 1);
+    }
+}
+
+/// What holds on to a due ghost car, read now (#732): its kind, attachments
+/// either way, and the people near it, the player too. `cars` and `people`
+/// are the pools with where each is (None: unread).
+fn ghost_around(m: &Mod, car: Guid, cars: Option<&[(Guid, Vector3)]>, people: Option<&[(Guid, Vector3)]>) -> crate::ghost_cars::Around {
+    use crate::ghost_cars::LOOK_AROUND;
+    let at = game::coords(m, car);
+    let parent = |g: Guid| m.call(n::GET_ENTITY_ATTACHED_TO, &Args::new().guid(g)).map(|r| r.guid());
+    let is_car = world::model_of(m, car)
+        .and_then(|model| m.call(n::IS_THIS_MODEL_A_CAR, &Args::new().u64(model)))
+        .map(|r| r.bool());
+    let attached = parent(car).map(|p| p != Guid::NONE);
+    // Another vehicle near it that hangs on it; any unread one leaves it unread.
+    let towing = at.zip(cars).and_then(|(at, cars)| {
+        let mut hangs = false;
+        for &(other, c) in cars {
+            if other == car || c.distance(at) > LOOK_AROUND { continue; }
+            hangs |= parent(other)? == car;
+        }
+        Some(hangs)
+    });
+    // Everyone near it: how close the closest is, and whether anyone is getting in.
+    let near = at.zip(people).and_then(|(at, people)| {
+        let mut nearest = f32::INFINITY;
+        let mut entering = false;
+        for &(p, c) in people {
+            let d = c.distance(at);
+            if d > LOOK_AROUND { continue; }
+            nearest = nearest.min(d);
+            entering |= m.call(n::GET_VEHICLE_PED_IS_ENTERING, &Args::new().guid(p).int(0))?.guid() == car;
+        }
+        Some((nearest, entering))
+    });
+    crate::ghost_cars::Around {
+        is_car,
+        attached,
+        towing,
+        entering: near.map(|(_, e)| e),
+        nearest_person: near.map(|(d, _)| d),
     }
 }
 
@@ -2175,8 +2241,9 @@ pub fn traffic_report(m: &Mod) -> String {
         }
     }
     let band = |b: [u32; 3], name: &str| format!("{name}: {} cars, {} empty, {} of those moving", b[0], b[1], b[2]);
-    format!("{}; {}; {}; drivers {:?}; ghost cars taken away {}",
-        band(bands[0], "under 100 m"), band(bands[1], "100-250 m"), band(bands[2], "beyond"), drivers, with(|s| s.ghosts_gone))
+    format!("{}; {}; {}; drivers {:?}; ghost cars taken away {}, kept {}",
+        band(bands[0], "under 100 m"), band(bands[1], "100-250 m"), band(bands[2], "beyond"), drivers,
+        with(|s| s.ghosts_gone), with(|s| s.ghosts_kept_count))
 }
 
 /// Lets a driver handed to us carry on down the road.
