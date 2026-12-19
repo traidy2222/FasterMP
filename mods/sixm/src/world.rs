@@ -755,9 +755,23 @@ pub(crate) fn try_delete(m: &Mod, entity: Guid, vehicle: bool) -> Option<bool> {
 /// Asks for an object of ours to go; DELETE_OBJECT takes the id's address.
 /// It clears the id even when it refuses, so that says nothing.
 pub(crate) fn delete_object(m: &Mod, entity: Guid) {
-    if !DELETES.lock().unwrap_or_else(|e| e.into_inner()).may_ask(entity, std::time::Instant::now()) { return; }
+    let _ = request_object_delete(m, entity);
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ObjectDeleteRequest { Sent, AwaitingPrior, NoReply }
+
+/// Dispatch only. A return from the native is not proof that the object is gone.
+pub(crate) fn request_object_delete(m: &Mod, entity: Guid) -> ObjectDeleteRequest {
+    if !DELETES.lock().unwrap_or_else(|e| e.into_inner()).may_ask(entity, std::time::Instant::now()) {
+        return ObjectDeleteRequest::AwaitingPrior;
+    }
     let mut var = entity;
-    m.call(n::DELETE_OBJECT, &Args::new().ptr(&raw mut var));
+    if m.call(n::DELETE_OBJECT, &Args::new().ptr(&raw mut var)).is_some() {
+        ObjectDeleteRequest::Sent
+    } else {
+        ObjectDeleteRequest::NoReply
+    }
 }
 
 /// Every delete sixm asks the game for, lately. The game removes an entity

@@ -2603,8 +2603,8 @@ pub fn eval(resource: &str, code: &str) -> Result<String, String> {
     with_rt(|rt| rt.running.get(resource).ok_or_else(|| format!("{resource} isn't running"))?.vm.eval(code).map(|v| v.to_string()))
 }
 
-/// Stops every resource (leaving a server, sixm unloading).
-pub fn stop_all(m: &Mod) {
+/// Final stop: unlike a disconnect, nothing is left for another mod tick.
+fn stop_all(m: &Mod) {
     crate::script_map::refresh(None);
     with_rt(|rt| {
         let names: Vec<String> = rt.running.keys().cloned().collect();
@@ -2630,7 +2630,7 @@ pub fn stop_all(m: &Mod) {
         rt.god.clear_all(m);
         crate::wanted::cancel();
         crate::car_tune::clear(m);
-        crate::map_objects::clear(m);
+        crate::map_objects::finish(m);
         crate::map_parts::clear(m);
         #[cfg(windows)]
         crate::own_models::release(None);

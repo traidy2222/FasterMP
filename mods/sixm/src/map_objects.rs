@@ -395,16 +395,54 @@ pub fn release(owner: &str) {
     with(|p| retire(p, owner));
 }
 
-/// Leave the server or unload: withdraw hides, release model loads, and make
-/// one bounded deletion pass without forgetting unconfirmed objects.
-pub fn clear(m: &Mod) {
+#[derive(Debug, Default, PartialEq, Eq)]
+struct FinalDeletes {
+    unconfirmed: usize,
+    sent: usize,
+    awaiting_prior: usize,
+    no_reply: usize,
+}
+
+/// Final callback: address every known handle once without querying the
+/// game for existence. The native adapter keeps its recent-delete guard,
+/// so a handle already submitted this window is not sent a second time.
+fn dispatch_final_deletes(
+    entries: &[Entry], pending: VecDeque<Deletion>,
+    mut request: impl FnMut(Guid) -> world::ObjectDeleteRequest,
+) -> FinalDeletes {
+    use world::ObjectDeleteRequest::*;
+    let mut seen = HashSet::new();
+    let mut out = FinalDeletes::default();
+    let live = entries.iter().filter_map(|e| match e.state {
+        State::Shown(g) | State::Leaving(g) => Some(g),
+        _ => None, // An asynchronous create with no handle cannot be deleted here.
+    });
+    for g in live.chain(pending.into_iter().map(|d| d.guid)) {
+        if g == Guid::NONE || !seen.insert(g) { continue; }
+        out.unconfirmed += 1;
+        match request(g) {
+            Sent => out.sent += 1,
+            AwaitingPrior => out.awaiting_prior += 1,
+            NoReply => out.no_reply += 1,
+        }
+    }
+    out
+}
+
+/// Disconnect: make one bounded pass and keep the remaining work for ticks.
+pub fn clear(m: &Mod) { clear_map(m, false); }
+
+/// DLL unload: there will be no next tick to send the rest.
+pub fn finish(m: &Mod) { clear_map(m, true); }
+
+fn clear_map(m: &Mod, final_unload: bool) {
     let now = Instant::now();
-    let (hidden, models, left, unanswered) = with(|p| {
+    let (hidden, models, left, unanswered, final_counts) = with(|p| {
         let h: Vec<_> = p.hides.iter().filter(|h| h.made.is_some()).map(|h| h.spec).collect();
         let mut models = Vec::new();
         for e in &p.entries {
             match e.state {
-                State::Shown(g) => begin_delete(&mut p.deletions, g, now),
+                State::Shown(g) if !final_unload => begin_delete(&mut p.deletions, g, now),
                 State::Asked(_) => {
                     p.late.push((e.spec, now));
                     models.push(e.spec.model);
@@ -414,14 +452,22 @@ pub fn clear(m: &Mod) {
             }
         }
         let mut deletions = std::mem::take(&mut p.deletions);
-        drain_deletes(&mut deletions, now, |g| world::existence(m, g), |g| world::delete_object(m, g));
         let late = std::mem::take(&mut p.late);
-        let (left, unanswered) = (deletions.len(), late.len());
-        // At DLL unload this is the final pass; after disconnect ticks carry on.
-        *p = Placer { late, deletions, looked: Some(now), ..Placer::default() };
-        (h, models, left, unanswered)
+        if final_unload {
+            let counts = dispatch_final_deletes(&p.entries, deletions, |g| world::request_object_delete(m, g));
+            *p = Placer::default();
+            (h, models, counts.unconfirmed, late.len(), Some(counts))
+        } else {
+            drain_deletes(&mut deletions, now, |g| world::existence(m, g), |g| world::delete_object(m, g));
+            let (left, unanswered) = (deletions.len(), late.len());
+            *p = Placer { late, deletions, looked: Some(now), ..Placer::default() };
+            (h, models, left, unanswered, None)
+        }
     });
-    if left != 0 || unanswered != 0 {
+    if let Some(c) = final_counts {
+        m.log(&format!("map objects: final unload sent {} deletes, {} already requested, {} without native reply; {left} handles unconfirmed, {unanswered} creates without a handle",
+            c.sent, c.awaiting_prior, c.no_reply));
+    } else if left != 0 || unanswered != 0 {
         m.log(&format!("map objects: cleanup has {left} unconfirmed deletes, {unanswered} outstanding creates"));
     }
     for h in hidden {
@@ -992,6 +1038,31 @@ mod tests {
         remove_confirmed(&mut e, &gone);
         assert_eq!(e.state, State::Away);
         assert!(q.is_empty());
+    }
+
+    #[test]
+    fn final_unload_dispatches_each_handle_without_a_following_tick() {
+        use world::ObjectDeleteRequest::*;
+        let now = Instant::now();
+        let g = |low| Guid { low, high: 1 };
+        let spec = Spec { model: 1, pos: [0.0; 3], rotation: [0.0; 3], solid: true, frozen: true, distance: 10.0 };
+        let entry = |state| Entry { owner: "map".into(), generation: 1, spec, state };
+        let mut entries: Vec<_> = (1..=21).map(|i| entry(State::Shown(g(i)))).collect();
+        entries.extend([entry(State::Leaving(g(22))), entry(State::Asked(now))]);
+        let mut pending = VecDeque::new();
+        for guid in [g(22), g(23), g(1), Guid::NONE] { begin_delete(&mut pending, guid, now); }
+        let mut requested = Vec::new();
+        let out = dispatch_final_deletes(&entries, pending, |g| {
+            requested.push(g.low);
+            match g.low {
+                22 => AwaitingPrior,
+                23 => NoReply,
+                _ => Sent,
+            }
+        });
+        assert!(requested.len() > DELETE_ASKS_A_LOOK);
+        assert_eq!(requested, (1..=23).collect::<Vec<_>>());
+        assert_eq!(out, FinalDeletes { unconfirmed: 23, sent: 21, awaiting_prior: 1, no_reply: 1 });
     }
 
     #[test]
