@@ -2769,6 +2769,13 @@ impl Handle {
         h.objects.values().map(|o| object_view(&h, o)).collect()
     }
 
+    /// The id and kind of every shared object: cheap, for following which
+    /// come and go.
+    pub fn object_kinds(&self) -> Vec<(u32, ObjectKind)> {
+        let h = hub(&self.hub);
+        h.objects.values().map(|o| (o.id, o.kind)).collect()
+    }
+
     /// One shared object as [`ServerHandle::objects`] gives it, or None.
     pub fn object(&self, id: u32) -> Option<ObjectView> {
         let h = hub(&self.hub);

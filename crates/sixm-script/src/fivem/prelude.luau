@@ -1302,6 +1302,21 @@ if SIDE_SERVER then
     function DeleteEntity(e)
         if car_of(e) and sixm_remove then sixm_remove(e - VEHICLE) end
     end
+    -- FiveM's entityCreated and entityRemoved, for the shared cars the
+    -- server's entities are: sixm follows its objects only once a handler
+    -- for either is added.
+    local following = false
+    local function follow()
+        if following then return end
+        following = true
+        sixm_on("object_created", function(o)
+            if raw_type(o) == "table" and o.kind == "vehicle" then run("entityCreated", 0, VEHICLE + o.id) end
+        end)
+        sixm_on("object_removed", function(id, kind)
+            if kind == "vehicle" and tonumber(id) then run("entityRemoved", 0, VEHICLE + id) end
+        end)
+    end
+    on_first_handler.entityCreated, on_first_handler.entityRemoved = follow, follow
 
     -- Routing buckets are sixm's zones: players in one see and hear only each other.
     local sixm_set_zone, sixm_zone_ambient = set_zone, set_zone_ambient
