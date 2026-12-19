@@ -245,6 +245,8 @@ struct Shared {
     /// What each other resource asked the map to show (`map.marks`), by
     /// resource name.
     map_marks: std::collections::BTreeMap<String, Vec<crate::race::Mark>>,
+    /// The resources refused marks over their share or the map's total.
+    marks_refused: crate::mark_quota::Refused,
     /// The numbers each resource put on the map (`map.numbers`).
     map_numbers: crate::map_numbers::Wanted,
     /// The ground markers each resource asked for (`marker.set`).
@@ -442,6 +444,12 @@ impl Shared {
     /// How many people the resources other than `owner` ask for.
     fn peds_placed_besides(&self, owner: &str) -> usize {
         self.placed_peds.iter().filter(|(o, _)| o.as_str() != owner).map(|(_, l)| l.len()).sum()
+    }
+
+    /// How many map marks one resource may have on this server
+    /// (`map_marks_per_resource`; 100 when it says nothing).
+    fn marks_each(&self) -> usize {
+        crate::mark_quota::each(self.view.as_deref().and_then(|v| v.world).and_then(|(w, _)| w.map_marks_each))
     }
 
     /// How many of the game's 64 the race's own list may use: what the
@@ -732,8 +740,9 @@ fn map_icon(vm: &Vm, files: std::collections::BTreeMap<String, String>, supporte
 /// `map.marks(list)`: this resource's marks on the map, a list of
 /// `{x, y, z, kind, label?}` as `race.marks` takes them (`next` and `finish`
 /// also stand as the game's checkpoint beam). Nil or an empty list takes them
-/// off. All resources share [`crate::race::MAX_MARKS`] (100). True when this build
-/// can draw them; false: show it another way.
+/// off. All resources share [`crate::race::MAX_MARKS`] (500), each up to its own
+/// share ([`crate::mark_quota`]): a list over either raises, and the last list
+/// stays. True when this build can draw them; false: show it another way.
 fn map_marks(vm: &Vm, shared: &Rc<RefCell<Shared>>, supported: bool) -> Result<(), String> {
     let (shared, owner) = (shared.clone(), vm.name().to_owned());
     vm.function("map", "marks", move |_, list: Option<Table>| {
@@ -745,6 +754,11 @@ fn map_marks(vm: &Vm, shared: &Rc<RefCell<Shared>>, supported: bool) -> Result<(
             return Ok(false);
         }
         let mut sh = shared.borrow_mut();
+        let each = sh.marks_each();
+        if let Err(why) = crate::mark_quota::check(&owner, marks.len(), each, &sh.map_marks) {
+            sh.marks_refused.note(&owner, &why);
+            return Err(mlua::Error::runtime(why));
+        }
         if marks.is_empty() {
             sh.map_marks.remove(&owner);
         } else {
@@ -2507,6 +2521,9 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<std::sync::Arc<View>>
         rt.ped_flags.tick(m, &asked);
         // The keys changed hands: the left shows the panel of the one on top.
         apply_all(m, &mut rt.shared.borrow_mut());
+        for line in rt.shared.borrow_mut().marks_refused.take() {
+            m.log(&line);
+        }
         {
             let s = rt.shared.borrow();
             let enabled = s.player_blips && rt.running.contains_key(crate::playerblips::RESOURCE);
@@ -2748,7 +2765,7 @@ pub fn unload(m: &Mod) {
 
 /// What runs, for `mod sixm resources`.
 pub fn player_blips_report(m: &Mod) -> String {
-    with_rt(|rt| format!("{} | {} | {} | {} | {} | {} | {}", rt.player_blips.report(m, rt.shared.borrow().player_blips), rt.race_marks.report(m), rt.markers.report(m, &rt.shared.borrow().markers), rt.race_organizers.report(), rt.placed_peds.report(), rt.race_car.report(), rt.map_numbers.report()))
+    with_rt(|rt| format!("{} | {} | {} | {} | {} | {} | {} | {}", rt.player_blips.report(m, rt.shared.borrow().player_blips), rt.race_marks.report(m), rt.map_marks.map_report(), rt.markers.report(m, &rt.shared.borrow().markers), rt.race_organizers.report(), rt.placed_peds.report(), rt.race_car.report(), rt.map_numbers.report()))
 }
 
 pub fn report() -> String {
@@ -3809,7 +3826,14 @@ impl Runtime {
             vm.function("race", "marks", move |_, list: Table| {
                 let marks = crate::race::parse(&list)?;
                 if !supported { return Ok(false); }
-                shared.borrow_mut().race_marks = marks;
+                let mut sh = shared.borrow_mut();
+                // Its own blips, apart from map.marks: only its share is checked.
+                let each = sh.marks_each();
+                if let Err(why) = crate::mark_quota::check(crate::race::RESOURCE, marks.len(), each, &BTreeMap::new()) {
+                    sh.marks_refused.note(crate::race::RESOURCE, &why);
+                    return Err(mlua::Error::runtime(why));
+                }
+                sh.race_marks = marks;
                 Ok(true)
             })?;
             // `race.organizers(list)`: a person standing at each
@@ -8115,6 +8139,38 @@ mod input_tests {
         )
         .unwrap();
         assert!(shared.borrow().map_marks.is_empty());
+    }
+
+    /// One resource gets its share of the map's 500 marks, 100 unless the
+    /// server raised it; more raises, keeps the last list and is logged once.
+    #[test]
+    fn map_marks_keep_to_the_resources_share() {
+        let vm = Vm::new("cams", Limits::CLIENT, |_| {}).unwrap();
+        let shared = Rc::new(RefCell::new(Shared::default()));
+        map_marks(&vm, &shared, true).unwrap();
+        vm.load("lib", r#"function cams(n)
+            local list = {}
+            for i = 1, n do list[i] = {x=i, y=2, z=3, kind="place", label="Cam"} end
+            return pcall(map.marks, list)
+        end"#).unwrap();
+        let count = |sh: &Rc<RefCell<Shared>>| sh.borrow().map_marks.get("cams").map_or(0, Vec::len);
+        vm.load("a", "assert(cams(100))").unwrap();
+        assert_eq!(count(&shared), 100);
+        vm.load("b", r#"local ok, e = cams(101); assert(not ok and tostring(e):find("at most 100 map marks"), e)"#).unwrap();
+        vm.load("c", "assert(not cams(150))").unwrap();
+        assert_eq!(count(&shared), 100, "the last list stays");
+        assert_eq!(shared.borrow_mut().marks_refused.take().len(), 1, "logged once");
+        // A server with map_marks_per_resource = 450.
+        let world = larp_net::proto::World { map_marks_each: Some(450), ..Default::default() };
+        shared.borrow_mut().view = Some(std::sync::Arc::new(larp_net::View { world: Some((world, std::time::Instant::now())), ..Default::default() }));
+        vm.load("d", "assert(cams(450))").unwrap();
+        assert_eq!(count(&shared), 450);
+        // 50 are left for every other resource.
+        let other = Vm::new("shops", Limits::CLIENT, |_| {}).unwrap();
+        map_marks(&other, &shared, true).unwrap();
+        other.load("a", r#"local ok, e = pcall(map.marks, {{x=1,y=2,z=3,kind="place"}}); assert(ok, e)"#).unwrap();
+        assert!(shared.borrow_mut().marks_refused.take().is_empty());
+        assert_eq!(crate::race::merged(&shared.borrow().map_marks).len(), 451);
     }
 
     fn marker_vm(name: &str, shared: &Rc<RefCell<Shared>>, supported: bool) -> Vm {

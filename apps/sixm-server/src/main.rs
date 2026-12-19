@@ -164,6 +164,13 @@ struct Args {
         value_parser = clap::value_parser!(u8).range(0..=6),
     )]
     max_wanted: u8,
+    /// How many of the 500 map marks (`map.marks`) one resource may have, from 1 to 500.
+    #[arg(
+        long,
+        default_value_t = larp_net::proto::MAP_MARKS_EACH,
+        value_parser = clap::value_parser!(u16).range(1..=i64::from(larp_net::proto::MAP_MARKS_TOTAL)),
+    )]
+    map_marks_per_resource: u16,
     /// Players near each other each keep their own people instead of sharing one set.
     #[arg(long)]
     own_peds: bool,
@@ -616,6 +623,9 @@ fn main() {
                 wanted: Some(!args.no_wanted),
                 max_wanted: Some(args.max_wanted),
                 cops: args.no_cops.then_some(false),
+                // The default sends nothing: games take 100 without being told.
+                map_marks_each: (args.map_marks_per_resource != larp_net::proto::MAP_MARKS_EACH)
+                    .then_some(args.map_marks_per_resource),
                 ..World::default()
             };
             if let Err(e) = set_time(&mut world, &args.time) {

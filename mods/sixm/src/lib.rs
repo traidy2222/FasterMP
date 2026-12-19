@@ -40,6 +40,7 @@ mod map_numbers;
 mod map_zoom;
 mod bc7;
 mod map_icons;
+mod mark_quota;
 mod game_text;
 mod browse;
 mod combat;
