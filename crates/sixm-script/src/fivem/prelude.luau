@@ -961,6 +961,19 @@ function GetAngleBetween_2dVectors(x1, y1, x2, y2)
     if m1 == 0 or m2 == 0 then return 0 end
     return math.deg(math.acos(math.clamp((x1 * x2 + y1 * y2) / (m1 * m2), -1, 1)))
 end
+function IsPointInAngledArea(x, y, z, x1, y1, z1, x2, y2, z2, width, _, include_z)
+    numbers("IsPointInAngledArea", x, y, z, x1, y1, z1, x2, y2, z2, width)
+    if include_z and (z < math.min(z1, z2) or z > math.max(z1, z2)) then return false end
+    local dx, dy = x2 - x1, y2 - y1
+    local len = math.sqrt(dx * dx + dy * dy)
+    if len == 0 then return false end
+    local ux, uy = dx / len, dy / len
+    local px, py = x - x1, y - y1
+    local along = px * ux + py * uy
+    if along < 0 or along > len then return false end
+    local perp = math.abs(px * (-uy) + py * ux)
+    return perp <= math.abs(width) * 0.5
+end
 -- An empty range (`b <= a`) gives `a`, not an error.
 function GetRandomIntInRange(a, b)
     numbers("GetRandomIntInRange", a, b)
