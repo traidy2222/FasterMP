@@ -1554,6 +1554,8 @@ anim = { play = function(dict, ...) if dict == "" then error("bad dictionary") e
     stop = log("anim.stop"), playing = function() return true end,
     is = function(dict, clip) return (anim_state or {})[dict .. "/" .. clip] end }
 screen = { fade = function(...) __log("screen.fade", ...) return fade_ok ~= false end,
+    effect = function(...) __log("screen.effect", ...) return effects_ok ~= false end, effect_stop = log("screen.effect_stop"),
+    filter = function(...) __log("screen.filter", ...) return filter_ok ~= false end,
     faded = function() local c = cover or { 0, 0 } return c[1], c[2] end }
 wanted = { get = function() return 2 end, set = log("wanted.set"), clear = log("wanted.clear"), set_max = log("wanted.set_max") }
 ped = { set = log("ped.set"), face = log("ped.face") }
@@ -1835,6 +1837,100 @@ fn game_calls_go_through_sixms_own_functions() {
         vm.fivem_missing(["SetEntityCoords(a) GetSelectedPedWeapon(a) IsControlJustPressed(0, 38) CreateVehicle(a) IsModelValid(m) HasModelLoaded(m)"].into_iter()),
         ["CreateVehicle", "HasModelLoaded", "IsModelValid"]
     );
+}
+
+/// FiveM's screen effects and colour filter go through `screen.effect` and
+/// `screen.filter`: a timed effect stops by itself unless started again,
+/// and the strength set after a filter applies to it.
+#[test]
+fn screen_effects_and_filters_go_through_sixms_screen() {
+    let (vm, said) = game_vm();
+    vm.load_fivem(
+        "c.lua",
+        r#"
+        StartScreenEffect("DrugsMichaelAliensFight", 5, false)
+        AnimpostfxPlay("Rampage", 0, true)
+        StartScreenEffect("", 0, false)
+        SetTimecycleModifier("spectator5")
+        SetTimecycleModifierStrength(0.5)
+        running = { AnimpostfxIsRunning("Rampage"), AnimpostfxIsRunning("Other") }
+        "#,
+    )
+    .unwrap();
+    assert!(run_for(&vm, 40).is_empty());
+    vm.load("t", "AnimpostfxStop('Rampage') ClearTimecycleModifier() StopAllScreenEffects()").unwrap();
+    assert_eq!(vm.eval("return running").unwrap(), json!([true, false]));
+    assert_eq!(
+        logged(&said),
+        vec![
+            ("screen.effect".into(), vec![json!("DrugsMichaelAliensFight")]),
+            ("screen.effect".into(), vec![json!("Rampage")]),
+            ("screen.filter".into(), vec![json!("spectator5"), json!({"strength": 1})]),
+            ("screen.filter".into(), vec![json!("spectator5"), json!({"strength": 0.5})]),
+            ("screen.effect_stop".into(), vec![json!("DrugsMichaelAliensFight")]),
+            ("screen.effect_stop".into(), vec![json!("Rampage")]),
+            ("screen.filter".into(), vec![Json::Null]),
+            ("screen.effect_stop".into(), vec![]),
+        ]
+    );
+
+    // A timed effect stopped early and started again, looping: the first
+    // timer is not the new one's. The same after stopping them all.
+    said.borrow_mut().clear();
+    vm.load("t", "AnimpostfxPlay('Rampage', 5, false) AnimpostfxStop('Rampage') AnimpostfxPlay('Rampage', 0, true)").unwrap();
+    assert!(run_for(&vm, 40).is_empty());
+    assert_eq!(vm.eval("return AnimpostfxIsRunning('Rampage')").unwrap(), json!(true));
+    vm.load("t", "AnimpostfxPlay('Dont', 5, false) AnimpostfxStopAll() AnimpostfxPlay('Dont', 0, true)").unwrap();
+    assert!(run_for(&vm, 40).is_empty());
+    assert_eq!(vm.eval("return AnimpostfxIsRunning('Dont')").unwrap(), json!(true));
+    assert!(!said_after_last_play(&said, "Rampage") && !said_after_last_play(&said, "Dont"), "no old timer stopped them");
+
+    // Case doesn't count, as in the host's hash: a timed "Glow" restarted
+    // as looping "glow" is the same effect, and its old timer leaves it be;
+    // stopped as "GLOW", it is stopped.
+    said.borrow_mut().clear();
+    vm.load("t", "AnimpostfxPlay('Glow', 5, false) AnimpostfxPlay('glow', 0, true)").unwrap();
+    assert!(run_for(&vm, 40).is_empty());
+    assert!(!said_after_last_play(&said, "Glow") && !said_after_last_play(&said, "glow"), "no old timer stopped it");
+    assert_eq!(vm.eval("return { AnimpostfxIsRunning('GLOW'), AnimpostfxIsRunning('Glow') }").unwrap(), json!([true, true]));
+    vm.load("t", "AnimpostfxStop('GLOW')").unwrap();
+    assert_eq!(vm.eval("return { AnimpostfxIsRunning('glow'), AnimpostfxIsRunning('Glow') }").unwrap(), json!([false, false]));
+
+    // Refreshed a thousand times, a long effect takes no timers: the
+    // resource's own still run. A timed effect ends with no timer at all.
+    said.borrow_mut().clear();
+    vm.load_fivem("t", "for _ = 1, 1000 do AnimpostfxPlay('Long', 600000, false) end fired = false Citizen.SetTimeout(5, function() fired = true end)").unwrap();
+    assert!(run_for(&vm, 40).is_empty());
+    assert_eq!(vm.eval("return { fired, AnimpostfxIsRunning('Long') }").unwrap(), json!([true, true]));
+    vm.load_fivem("t", "local set = Citizen.SetTimeout Citizen.SetTimeout = function() error('no timers') end AnimpostfxPlay('Short', 5, false) Citizen.SetTimeout = set").unwrap();
+    assert!(run_for(&vm, 40).is_empty());
+    assert!(said_after_last_play(&said, "Short"), "ended on time");
+    assert_eq!(vm.eval("return AnimpostfxIsRunning('Short')").unwrap(), json!(false));
+    vm.load("t", "AnimpostfxStopAll()").unwrap();
+
+    // One the host doesn't take isn't running, and a refused filter leaves
+    // the strength on the one before it.
+    said.borrow_mut().clear();
+    vm.load("t", "effects_ok = false AnimpostfxPlay('Nope', 0, true) effects_ok = true").unwrap();
+    assert_eq!(vm.eval("return AnimpostfxIsRunning('Nope')").unwrap(), json!(false));
+    vm.load("t", "SetTimecycleModifier('kept') filter_ok = false SetTimecycleModifier('refused') filter_ok = true SetTimecycleModifierStrength(0.25)").unwrap();
+    assert_eq!(
+        logged(&said),
+        vec![
+            ("screen.effect".into(), vec![json!("Nope")]),
+            ("screen.filter".into(), vec![json!("kept"), json!({"strength": 1})]),
+            ("screen.filter".into(), vec![json!("refused"), json!({"strength": 1})]),
+            ("screen.filter".into(), vec![json!("kept"), json!({"strength": 0.25})]),
+        ]
+    );
+}
+
+/// Whether an `effect_stop` of `name` came after the last `effect` of it.
+fn said_after_last_play(said: &Said, name: &str) -> bool {
+    let log = logged(said);
+    let last_play = log.iter().rposition(|(f, a)| f == "screen.effect" && a.first() == Some(&json!(name)));
+    let last_stop = log.iter().rposition(|(f, a)| f == "screen.effect_stop" && a.first() == Some(&json!(name)));
+    matches!((last_play, last_stop), (Some(p), Some(s)) if s > p)
 }
 
 /// Animations, fades and the wanted level go through sixm's anim, screen and

@@ -2449,6 +2449,78 @@ do
         function IsScreenFadingIn() local a, going = sixm_screen.faded() return a > 0 and going < a end
     end
 
+    -- Screen effects by name (`screen.effect` hashes it; one it doesn't take
+    -- changes nothing and isn't counted as running). A timed one that doesn't
+    -- loop stops after `ms`, unless it was started, stopped or started again
+    -- meanwhile: each start has its own number, never used again.
+    if sixm_screen and sixm_screen.effect and sixm_screen.effect_stop then
+        -- Kept by the name as the host hashes it (case doesn't count), so
+        -- "Rampage" and "rampage" are the one effect here as on the screen.
+        -- A timed effect keeps its end time with it, and one frame handler
+        -- ends those that are due: no timer each, so a start again, a stop
+        -- or stopping them all replaces or drops that end with the effect,
+        -- and nothing runs out of timers.
+        local runs = {}
+        local function key(name) return if raw_type(name) == "string" then string.lower(name) else nil end
+        local function play(name, ms, looped)
+            if raw_type(name) ~= "string" or name == "" then return end
+            if sixm_screen.effect(name) == false then return end
+            ms = tonumber(ms) or 0
+            local timed = ms > 0 and not (looped == true or looped == 1)
+            runs[key(name)] = { name = name, ends = if timed then GetGameTimer() + ms else nil }
+        end
+        sixm_on("tick", function()
+            if next(runs) == nil then return end
+            local now = GetGameTimer()
+            for k, run in next, runs do
+                if run.ends and now >= run.ends then
+                    runs[k] = nil
+                    sixm_screen.effect_stop(run.name)
+                end
+            end
+        end)
+        local function stop(name)
+            if raw_type(name) ~= "string" then return end
+            runs[key(name)] = nil
+            sixm_screen.effect_stop(name)
+        end
+        local function stop_all()
+            table.clear(runs)
+            sixm_screen.effect_stop()
+        end
+        function StartScreenEffect(name, ms, looped) play(name, ms, looped) end
+        function AnimpostfxPlay(name, ms, looped) play(name, ms, looped) end
+        function StopScreenEffect(name) stop(name) end
+        function AnimpostfxStop(name) stop(name) end
+        function StopAllScreenEffects() stop_all() end
+        function AnimpostfxStopAll() stop_all() end
+        function AnimpostfxIsRunning(name)
+            local k = key(name)
+            return k ~= nil and runs[k] ~= nil
+        end
+    end
+    -- The colour filter by name (`screen.filter`; one it doesn't take changes
+    -- nothing, and the filter before it stays the one strength applies to).
+    if sixm_screen and sixm_screen.filter then
+        local current, strength = nil, 1
+        function SetTimecycleModifier(name)
+            if raw_type(name) ~= "string" or name == "" then return end
+            if sixm_screen.filter(name, { strength = 1 }) ~= false then current, strength = name, 1 end
+        end
+        function SetTimecycleModifierStrength(s)
+            local want = math.clamp(tonumber(s) or 1, 0, 1)
+            if not current then
+                strength = want
+                return
+            end
+            if sixm_screen.filter(current, { strength = want }) ~= false then strength = want end
+        end
+        function ClearTimecycleModifier()
+            current = nil
+            sixm_screen.filter(nil)
+        end
+    end
+
     -- The player's own wanted level, with sixm's wanted.
     local sixm_wanted = wanted
     if sixm_wanted then
