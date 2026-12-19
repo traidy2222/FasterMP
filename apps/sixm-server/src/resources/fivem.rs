@@ -63,13 +63,15 @@ struct Expand<'a> {
 
 impl Expand<'_> {
     /// The files `patterns` name, in their order, each once.
-    fn all(&mut self, patterns: &[String], allow_imports: bool) -> Vec<String> {
+    fn all(&mut self, patterns: &[String], import_client_only: Option<bool>) -> Vec<String> {
         let (mut seen, mut out) = (BTreeSet::new(), Vec::new());
         for raw in patterns {
             let p = raw.replace('\\', "/");
             let p = p.trim_start_matches("./").trim_start_matches('/');
             if p.starts_with('@') {
-                if allow_imports && super::checked_script_asset(self.dir, p).is_ok() {
+                if let Some(client_only) = import_client_only
+                    && super::checked_script_asset(self.dir, p, client_only).is_ok()
+                {
                     if seen.insert(p.to_owned()) {
                         out.push(p.to_owned());
                     }
@@ -91,8 +93,8 @@ impl Expand<'_> {
         out
     }
 
-    fn scripts(&mut self, patterns: &[String]) -> Vec<String> {
-        let all = self.all(patterns, true);
+    fn scripts(&mut self, patterns: &[String], client_only: bool) -> Vec<String> {
+        let all = self.all(patterns, Some(client_only));
         all.into_iter()
             .filter(|f| {
                 let lua = f.to_ascii_lowercase().ends_with(".lua");
@@ -119,14 +121,14 @@ fn load_mode(dir: &Path, name: &str, checking: bool) -> Result<(Manifest, Fx), S
     let mut files = Vec::new();
     walk(dir, "", 0, &mut files)?;
     let mut x = Expand { dir, files: &files, notes: Vec::new() };
-    let client = x.scripts(&said.scripts("client"));
+    let client = x.scripts(&said.scripts("client"), true);
     // Only server script imports can use the built-in compatibility library.
     let mut server_patterns = said.scripts("server");
     server_patterns.retain(|path| {
         !matches!(path.as_str(), "@oxmysql/lib/MySQL.lua" | "@mysql-async/lib/MySQL.lua")
     });
-    let server = x.scripts(&server_patterns);
-    let mut named = x.all(said.list("file"), false);
+    let server = x.scripts(&server_patterns, false);
+    let mut named = x.all(said.list("file"), None);
     let mut page = said.one("ui_page").map(|p| p.replace('\\', "/").trim_start_matches("./").trim_start_matches('/').to_owned());
     if page.as_deref().is_some_and(|p| p.contains("://")) {
         x.notes.push("ui_page: a page on the web, not shown".into());
@@ -225,8 +227,9 @@ pub fn files_api(vm: &Vm, dir: &Path, me: &str, calls: &sixm_script::Calls) -> R
     let me = me.to_owned();
     let calls = calls.clone();
     vm.function("__fivem", "read", move |lua, (res, path): (String, String)| {
-        let target_dir = if res == me {
-            d.clone()
+        let full = if res == me {
+            let Some(full) = at(&d, &path) else { return Ok(Value::Nil) };
+            full
         } else {
             if !super::good_name(&res) || !calls.has(&res) {
                 return Ok(Value::Nil);
@@ -240,9 +243,12 @@ pub fn files_api(vm: &Vm, dir: &Path, me: &str, calls: &sixm_script::Calls) -> R
             if !other.starts_with(&root) || !other.is_dir() {
                 return Ok(Value::Nil);
             }
-            other
+            let Some(_) = at(&other, &path) else { return Ok(Value::Nil) };
+            let Ok(full) = super::supplier_declared_file(&other, &path, true) else {
+                return Ok(Value::Nil);
+            };
+            full
         };
-        let Some(full) = at(&target_dir, &path) else { return Ok(Value::Nil) };
         let plain = std::fs::symlink_metadata(&full).is_ok_and(|m| m.is_file() && m.len() <= MOST_TEXT);
         match plain.then(|| std::fs::read(&full).ok()).flatten() {
             Some(b) => Ok(Value::String(lua.create_string(b)?)),
