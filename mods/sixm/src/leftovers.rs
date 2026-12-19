@@ -39,11 +39,40 @@ static SKIPPED: Mutex<[u32; 4]> = Mutex::new([0; 4]);
 /// The last ids taken (low 32 bits), for matching `mod sixm peds` pairs.
 static IDS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
-/// Called next to every release at unload.
+/// Most entries kept in `NOTED` for the next load.
+const MAX_NOTED: usize = 512;
+
+fn push_noted(list: &mut Vec<Entry>, entry: Entry) {
+    if list.iter().any(|e| e.guid == entry.guid) {
+        return;
+    }
+    if list.len() >= MAX_NOTED {
+        list.remove(0);
+    }
+    list.push(entry);
+}
+
+/// Called next to every release at unload or unseat give-up.
 pub(crate) fn note(m: &Mod, guid: Guid, car: bool) {
     if let Some(model) = world::model_of(m, guid) {
-        NOTED.lock().unwrap_or_else(|e| e.into_inner()).push(Entry { guid, model, car });
+        let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
+        push_noted(&mut noted, Entry { guid, model, car });
     }
+}
+
+#[test]
+fn noted_dedupes_and_caps_at_max() {
+    let mut list = Vec::new();
+    let e = |n: u64| Entry { guid: Guid { low: n, high: 1 }, model: n, car: false };
+    push_noted(&mut list, e(1));
+    push_noted(&mut list, e(1));
+    assert_eq!(list.len(), 1);
+    for i in 2..=(MAX_NOTED as u64 + 5) {
+        push_noted(&mut list, e(i));
+    }
+    assert_eq!(list.len(), MAX_NOTED);
+    assert!(!list.iter().any(|x| x.guid.low == 1));
+    assert!(list.iter().any(|x| x.guid.low == MAX_NOTED as u64 + 5));
 }
 
 fn render(pid: u32, entries: &[Entry]) -> String {
