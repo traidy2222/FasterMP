@@ -904,6 +904,7 @@ Only with the [client game bindings](../../mods/sixm/src/fivem.rs). Use returned
 | `IsVehicleSirenOn` | `veh` | Client. True when `car.lights()` reads a siren pattern above 0 for the car you drive; false otherwise, and in any other seat (`car.lights()` reads the driver's car only). The pattern, not the sound. | `IsVehicleSirenOn(veh)` |
 | `GetVehicleLightsState` | `veh` | Client. Three values, `ok, lightsOn, highbeamsOn`, from `car.lights()` for the car you drive; `false, false, false` for another car or any other seat (`car.lights()` reads the driver's car only). | `local ok, on, high = GetVehicleLightsState(veh)` |
 | `FreezeEntityPosition` | `ped, frozen` | Client. Your own character only: `ped.set({frozen})`, held until set again or the resource stops. Another entity is left, said once in the console. | `FreezeEntityPosition(PlayerPedId(), true)` |
+| `IsEntityPositionFrozen` | `entity` | Client. True if `entity` is frozen by this resource (or via host `IsEntityPositionFrozen`). | `IsEntityPositionFrozen(PlayerPedId())` |
 | `SetEntityInvincible` | `ped, on` | Client. Your own character only: `ped.set({invincible})`. | `SetEntityInvincible(PlayerPedId(), true)` |
 | `SetPlayerInvincible` | `player, on` | Client. Your own player (`PlayerId()` or -1) only: `ped.set({invincible})`. | `SetPlayerInvincible(PlayerId(), true)` |
 | `SetEntityHeading` | `ped, heading` | Client. Your own character, on foot: `ped.face(heading)`, degrees as on FiveM. | `SetEntityHeading(PlayerPedId(), 90.0)` |
