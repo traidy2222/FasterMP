@@ -2636,3 +2636,23 @@ fn point_in_angled_area_checks_width_length_and_optional_z() {
     .unwrap();
     assert_eq!(vm.eval("return GOT").unwrap(), json!([true, true, false, true, false, false]));
 }
+
+#[test]
+fn ped_prop_index_set_clear_and_get_round_trip() {
+    let (vm, _) = vm_with("pprop", false, &Info::default(), None, |vm, _| {
+        vm.load("mocks", "__fivem.game = { PlayerPedId = function() return 7 end }").unwrap();
+    });
+    vm.load_fivem(
+        "pprop.lua",
+        r#"
+        local p0 = GetPedPropIndex(7, 0)
+        SetPedPropIndex(7, 0, 12, 3, true)
+        local p1, t1 = GetPedPropIndex(7, 0), GetPedPropTextureIndex(7, 0)
+        ClearPedProp(7, 0)
+        local p2, t2 = GetPedPropIndex(7, 0), GetPedPropTextureIndex(7, 0)
+        GOT = { p0, p1, t1, p2, t2 }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([-1, 12, 3, -1, -1]));
+}
