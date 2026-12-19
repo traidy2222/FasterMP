@@ -671,6 +671,8 @@ KVP is separate from `store`. Keep the serialized map within 1 MiB. NoSync names
 | `msgpack.unpack` | `data` | Both. Decoded value from a MessagePack string (up to 4 MiB); rejects 64-bit integers outside exact 53-bit precision (`±2^53`) and malformed input. | `msgpack.unpack(bytes)` |
 | `math.tointeger` | `value` | Integral number or nil. | `math.tointeger("2")` |
 | `math.type` | `value` | String integer or float, nil for nonnumber. | `math.type(2)` |
+| `table.wipe` | `table` | Clears all entries from `table` in place and returns it. | `table.wipe(t)` |
+| `string.strsplit` | `sep, text [, limit]` | Splits `text` by literal `sep` into multiple return values. | `string.strsplit(",","a,b")` |
 | `debug.traceback` | `message?` | Just message string or empty string. | `debug.traceback("here")` |
 | `debug.getinfo` | `...` | Synthetic source table for this resource; line 0. | `debug.getinfo(1)` |
 | `collectgarbage` | `mode` | 0 for count, otherwise nil. No collection control. | `collectgarbage("count")` |

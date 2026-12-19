@@ -2432,3 +2432,22 @@ fn the_games_dead_or_dying_wins_over_the_alias() {
     vm.load_fivem("d.lua", "GOT = { IsPedDeadOrDying(PlayerPedId(), true), IsPlayerDead(PlayerId()) }").unwrap();
     assert_eq!(vm.eval("return GOT").unwrap(), json!([true, false]));
 }
+
+#[test]
+fn table_wipe_and_string_strsplit() {
+    let (vm, _) = vm_with("wipe", true, &Info::default(), None, |_, _| {});
+    vm.load_fivem(
+        "wipe.lua",
+        r#"
+        local t = { 1, 2, a = 3 }
+        local same = table.wipe(t)
+        assert(same == t and next(t) == nil)
+        local a, b, c = string.strsplit(",", "x,,z")
+        local p, q = string.strsplit(":", "one:two:three", 2)
+        local c1, c2, c3 = string.strsplit("", "abc")
+        GOT = { a, b, c, p, q, c1, c2, c3 }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!(["x", "", "z", "one", "two:three", "a", "b", "c"]));
+}
