@@ -235,10 +235,24 @@ mod tests {
         a
     }
 
+    fn is_wine() -> bool {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+        let name: Vec<u16> = "ntdll.dll\0".encode_utf16().collect();
+        // SAFETY: ntdll is always loaded; checking for Wine's version export.
+        unsafe {
+            let ntdll = GetModuleHandleW(name.as_ptr());
+            !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+        }
+    }
+
     /// The gate's unwind data: a stack walk from sixm's function finds the
     /// gate's caller (a crash report, say, gets the whole stack).
     #[test]
     fn a_stack_walk_from_sixm_passes_through_the_gate() {
+        if is_wine() {
+            eprintln!("call_gate: skipping stack walk test under Wine (Wine unwinder ignores gate unwind data)");
+            return;
+        }
         let g = gate();
         g.open(0, traced as *const c_void);
         assert_eq!(call(&g, 0, 4), 4);

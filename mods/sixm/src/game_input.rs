@@ -134,6 +134,9 @@ const RIM_TYPEMOUSE: u32 = 0;
 const RIM_TYPEKEYBOARD: u32 = 1;
 const RID_INPUT: u32 = 0x1000_0003;
 const RI_KEY_BREAK: u16 = 1;
+const WM_CLOSE: u32 = 0x0010;
+const WM_SYSCOMMAND: u32 = 0x0112;
+const SC_CLOSE: usize = 0xF060;
 const WM_KEYUP: u32 = 0x0101;
 const WM_SYSKEYUP: u32 = 0x0105;
 const WM_SYSKEYDOWN: u32 = 0x0104;
@@ -301,6 +304,14 @@ mod win {
         let _call = Call::enter();
         // SAFETY: a WH_GETMESSAGE hook: `message` is the MSG read, ours to change.
         unsafe {
+            if code >= 0 && removed == PM_REMOVE && message != 0 {
+                let msg = &*(message as *const MSG);
+                if msg.message == WM_CLOSE
+                    || (msg.message == WM_SYSCOMMAND && (msg.wParam & 0xFFF0) == SC_CLOSE)
+                {
+                    crate::ending::window_closing();
+                }
+            }
             // A captured NUI page with the focus gets them all (`nui_input`),
             // also one that lets the game keep them.
             if code >= 0 && removed == PM_REMOVE && message != 0 && crate::nui_input::armed() {
