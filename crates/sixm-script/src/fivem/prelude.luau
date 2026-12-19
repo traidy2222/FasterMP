@@ -2349,6 +2349,32 @@ if game.GetModelDimensions then
         return vector3(a, b, c), vector3(x, y, z)
     end
 end
+do
+    local alphas, noted = {}, false
+    local function note_once()
+        if not noted then
+            noted = true
+            sixm_print("SetEntityAlpha: sixm remembers alpha per resource only; nothing changes in the game")
+        end
+    end
+    if not game.SetEntityAlpha and not game.GetEntityAlpha and not game.ResetEntityAlpha then
+        function SetEntityAlpha(e, alpha)
+            note_once()
+            if e ~= nil and e ~= 0 then
+                local n = tonumber(alpha)
+                n = if n and n == n then n else 255
+                alphas[e] = math.clamp(math.floor(n), 0, 255)
+            end
+        end
+        function GetEntityAlpha(e)
+            return alphas[e] or 255
+        end
+        function ResetEntityAlpha(e)
+            note_once()
+            if e ~= nil then alphas[e] = nil end
+        end
+    end
+end
 if game.StartShapeTestRay and not game.StartShapeTestLosProbe then
     function StartShapeTestLosProbe(x1, y1, z1, x2, y2, z2, radius, mask, e)
         return game.StartShapeTestRay(x1, y1, z1, x2, y2, z2, radius, mask, e)

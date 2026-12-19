@@ -2696,6 +2696,30 @@ fn point_in_angled_area_checks_width_length_and_optional_z() {
 }
 
 #[test]
+fn entity_alpha_set_get_and_reset() {
+    let (vm, _) = vm_with("alpha", false, &Info::default(), None, |vm, _| {
+        vm.load("mocks", "__fivem.game = { PlayerPedId = function() return 9 end }").unwrap();
+    });
+    vm.load_fivem(
+        "alpha.lua",
+        r#"
+        local a = GetEntityAlpha(9)
+        SetEntityAlpha(9, 128, false)
+        local b = GetEntityAlpha(9)
+        SetEntityAlpha(9, 999, false)
+        local c = GetEntityAlpha(9)
+        SetEntityAlpha(9, -10, false)
+        local d = GetEntityAlpha(9)
+        SetEntityAlpha(9, "nan", false)
+        local e = GetEntityAlpha(9)
+        ResetEntityAlpha(9)
+        local f = GetEntityAlpha(9)
+        GOT = { a, b, c, d, e, f }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([255, 128, 255, 0, 255, 255]));
+
 fn flush_resource_kvp_is_callable_after_nosync_writes() {
     let store: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, String>>> = Default::default();
     let s1 = store.clone();
