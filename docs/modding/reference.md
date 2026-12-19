@@ -898,6 +898,8 @@ All five shape calls use the same approximate search, **including the radius slo
 | `StartShapeTestRay` | `x1,y1,z1,x2,y2,z2,radius,mask,e?` | Single-use numeric result ID; extra arguments ignored. | `StartShapeTestRay(0,0,0,0,10,0,1,2,e)` |
 | `StartShapeTestLosProbe` | `x1,y1,z1,x2,y2,z2,radius,mask,e?` | Single-use numeric result ID; extra arguments ignored. | `StartShapeTestLosProbe(0,0,0,0,10,0,1,2,e)` |
 | `GetShapeTestResult` | `ray` | Consumes ID. State (2 complete, 0 missing), hit integer 0/1, position vector3, fixed up vector, entity or 0. | `GetShapeTestResult(ray)` |
+| `StartShapeTestLosProbe` | `x1, y1, z1, x2, y2, z2, flags, ignore, p8?` | Client, alias of `StartShapeTestRay`. | `StartShapeTestLosProbe(0,0,0,1,1,1,1,0,7)` |
+| `GetShapeTestResultIncludingMaterial` | `ray` | Client, as `GetShapeTestResult` with `0` for material hash before entity. | `GetShapeTestResultIncludingMaterial(ray)` |
 
 ### Client changes and controls
 

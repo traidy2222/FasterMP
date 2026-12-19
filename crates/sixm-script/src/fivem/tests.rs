@@ -1730,3 +1730,35 @@ fn controls_are_their_keyboard_keys() {
     vm.fire("tick", &[]);
     assert_eq!(logged(&said), both, "no second release");
 }
+
+#[test]
+fn shape_test_los_probe_and_material_aliases() {
+    let (vm, _) = vm_with("radar", false, &Info::default(), None, |vm, _| {
+        vm.load(
+            "mocks",
+            r#"
+            __fivem.game = {
+                StartShapeTestRay = function(x1, y1, z1, x2, y2, z2, flags)
+                    return if flags == 1 then 42 else 0
+                end,
+                GetShapeTestResult = function(ray)
+                    if ray == 42 then return 2, 1, 10, 20, 30, 0, 0, 1, 99 end
+                    return 0, 0, 0, 0, 0, 0, 0, 1, 0
+                end,
+            }
+            "#,
+        )
+        .unwrap();
+    });
+    assert_eq!(
+        vm.eval(
+            r#"
+            local ray = StartShapeTestLosProbe(0, 0, 0, 10, 20, 30, 1, 0, 7)
+            local state, hit, pos, up, mat, ent = GetShapeTestResultIncludingMaterial(ray)
+            return { ray, state, hit, pos.x, pos.y, pos.z, up.z, mat, ent }
+            "#
+        )
+        .unwrap(),
+        json!([42, 2, 1, 10, 20, 30, 1, 0, 99])
+    );
+}
