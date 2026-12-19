@@ -889,6 +889,10 @@ Only with the [client game bindings](../../mods/sixm/src/fivem.rs). Use returned
 | `IsModelAVehicle` | `m` | Boolean model test. Unknown tokens return false. | `IsModelAVehicle(m)` |
 | `IsPedInAnyVehicle` | `p, ignored?` | Boolean, currently riding. | `IsPedInAnyVehicle(p,false)` |
 | `GetVehiclePedIsIn` | `p, ignored?` | Current vehicle handle or 0, no last vehicle lookup. | `GetVehiclePedIsIn(p,false)` |
+| `IsPedSittingInAnyVehicle` | `ped` | Client. Boolean: the game has the ped in a vehicle, as `GetVehiclePedIsIn` reads it (getting in doesn't count yet). | `IsPedSittingInAnyVehicle(PlayerPedId())` |
+| `IsPedSittingInVehicle` | `ped, vehicle` | Client. Boolean: the ped is in that vehicle. | `IsPedSittingInVehicle(PlayerPedId(), veh)` |
+| `IsPedInVehicle` | `ped, vehicle, atGetIn?` | Client. The same as `IsPedSittingInVehicle`; `atGetIn` is not read, so getting in doesn't count. | `IsPedInVehicle(ped, veh, false)` |
+| `IsPedOnFoot` | `ped` | Client. Boolean: the ped exists and is in no vehicle. | `IsPedOnFoot(PlayerPedId())` |
 | `SetVehicleEngineOn` | `veh, on, instantly?, noAutoStart?` | Client. For the car you drive, `car.engine(on)`: off is held, so the driver can't start it again until `true` (or the resource stops). Another car is left as it is, said once in the console. | `SetVehicleEngineOn(veh, false, true, true)` |
 | `SetVehicleFixed` | `veh` | Client. For the car you drive, `car.repair()`, with its limits (standing still, your own car). Another car is left as it is, said once in the console. | `SetVehicleFixed(GetVehiclePedIsIn(PlayerPedId(), false))` |
 | `SetVehicleDeformationFixed` | `veh` | Client. The same as `SetVehicleFixed`: `car.repair()` fixes the body too. | `SetVehicleDeformationFixed(veh)` |

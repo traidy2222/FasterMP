@@ -1565,6 +1565,8 @@ __fivem.game = {
     PlayerPedId = function() return 11 end,
     VehToNet = function(v) return if v == 22 then 900 else 0 end,
     GetVehiclePedIsIn = function(p) return if p == 11 and in_car then in_car else 0 end,
+    IsPedInAnyVehicle = function(p) return p == 11 and in_car ~= nil end,
+    DoesEntityExist = function(e) return e == 11 or e == 22 end,
     GetPedInVehicleSeat = function(v, s) return if v == in_car and s == -1 and driver then 11 else 0 end,
     DoesBlipExist = function(b) return b == 5 end,
     RemoveBlip = log("RemoveBlip"),
@@ -1587,6 +1589,26 @@ fn game_vm() -> (Vm, Said) {
 /// Only the calls the mocks wrote down, in order.
 fn logged(said: &Said) -> Vec<(String, Vec<Json>)> {
     said.borrow().iter().filter(|(name, _)| !name.contains(' ') && name != "notice").cloned().collect()
+}
+
+/// FiveM's other ways to ask whether a ped sits in a car read the game's
+/// own vehicle of that ped.
+#[test]
+fn sitting_in_a_car_is_asked_as_fivem_scripts_do() {
+    let (vm, _) = game_vm();
+    vm.load_fivem(
+        "c.lua",
+        r#"
+        local me = PlayerPedId()
+        local function ask() return { IsPedOnFoot(me), IsPedSittingInAnyVehicle(me), IsPedSittingInVehicle(me, 22), IsPedInVehicle(me, 22, false), IsPedSittingInVehicle(me, 33), IsPedOnFoot(99) } end
+        on_foot = ask()
+        in_car = 22
+        seated = ask()
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return on_foot").unwrap(), json!([true, false, false, false, false, false]));
+    assert_eq!(vm.eval("return seated").unwrap(), json!([false, true, true, true, false, false]));
 }
 
 /// FiveM's engine, repair and body health go through sixm's car functions,

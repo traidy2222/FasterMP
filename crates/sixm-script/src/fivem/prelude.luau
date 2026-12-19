@@ -2160,6 +2160,22 @@ if game.IsEntityDead then
         function IsPlayerDead(player) return if player == PlayerId() then game.IsEntityDead(game.PlayerPedId()) else false end
     end
 end
+-- Whether a ped sits in a car, from the game's own vehicle read: FiveM's
+-- other spellings of IsPedInAnyVehicle and GetVehiclePedIsIn.
+if game.IsPedInAnyVehicle and game.GetVehiclePedIsIn then
+    local function in_car(ped)
+        local v = game.GetVehiclePedIsIn(ped, false)
+        return if v and v ~= 0 then v else nil
+    end
+    function IsPedSittingInAnyVehicle(ped) return in_car(ped) ~= nil end
+    function IsPedSittingInVehicle(ped, veh) return veh ~= nil and veh ~= 0 and in_car(ped) == veh end
+    function IsPedInVehicle(ped, veh) return veh ~= nil and veh ~= 0 and in_car(ped) == veh end
+    -- On foot: a ped that exists and sits in no car.
+    function IsPedOnFoot(ped)
+        if game.DoesEntityExist and game.DoesEntityExist(ped) ~= true then return false end
+        return in_car(ped) == nil
+    end
+end
 if game.GetModelDimensions then
     function GetModelDimensions(model)
         local a, b, c, x, y, z = game.GetModelDimensions(model)
