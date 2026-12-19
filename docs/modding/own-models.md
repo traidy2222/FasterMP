@@ -239,7 +239,10 @@ a new model key.
 Older clients receive or keep the ordinary untextured geometry.
 A checked runner/build mismatch leaves the diffuse slot unchanged.
 `mod sixm models status` reports created pictures, uploaded bytes,
-view bindings and refusals.
+view bindings and refusals, plus the process-store generation and whether it was
+created or adopted. A DLL reload keeps verified views and their allocation charges.
+If the process store cannot be opened or its layout differs, no new pictures are
+made; restart the game to change pictures. An unknown existing view is not overwritten.
 
 One mip with sRGB RGBA8 is the default for colour art. The developer
 environment variable `SIXM_OWN_TEXTURE_MODE` supports `rgba8`,

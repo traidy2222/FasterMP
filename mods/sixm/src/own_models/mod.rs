@@ -1002,6 +1002,7 @@ pub(super) fn stop() {
     // a timeout here can only concern the permanent pass-through stub.
     let _stub_idle = hook::stop();
     slots::unhook();
+    pictures::stop();
 }
 
 /// The maker for now (no maker tool yet): `OWN_MODELS_DIR=<folder with targets.json> cargo test -p sixm
@@ -1204,6 +1205,11 @@ fn refresh(m: &larp_mod_api::Mod, s: &mut State) -> bool {
         }
     }
     let a: Arc<dyn Live> = Arc::new(lazy);
+    // Even if the native key still exists from an older DLL, recover the
+    // process-wide picture receipts and leave its already bound view in place.
+    if staged.iter().any(|(_, _, _, _, picture)| picture.is_some()) {
+        pictures::prepare_store();
+    }
     let mut picture_routes = Vec::new();
     match after_shape_hook(
         || hook::set(Some(a.clone() as Arc<dyn hook::Find>)),

@@ -2,6 +2,9 @@
 use std::{collections::BTreeMap, sync::{Arc, Mutex, OnceLock, atomic::{AtomicUsize, Ordering::Relaxed}}};
 use sixm_script::model_picture::{self as pic, Picture};
 
+mod store;
+use store::{Decision, Digest, Receipt, Store, Ticket};
+
 const FILL: usize = 0x501_F4A0;
 const STUB: usize = 0x520_4E60;
 const ENTRY: usize = 0x34_BEB0;
@@ -15,8 +18,6 @@ const SHADER: usize = 0x8b0;
 const LIST: usize = 0x428;
 const MAX_TEXTURES: usize = 16;
 const RESERVED_NAME: u64 = 0x5a5a_7e57_0000_0000;
-const MAX_GPU: usize = 256 << 20;
-const MAX_MADE: usize = 128;
 const MAX_STAGED: usize = 128 << 20;
 const MAX_PROBES: usize = 128;
 const FACTORY_PER_FRAME: usize = 1;
@@ -64,12 +65,23 @@ impl Drop for Pixels {
     fn drop(&mut self) { STAGED.fetch_sub(self.charge, Relaxed); }
 }
 pub(super) struct Source {
-    digest: String,
+    digest: Digest,
     pixels: Mutex<Option<Pixels>>,
 }
 
 impl Source {
     pub(super) fn decode(digest: String, bytes: &[u8]) -> Result<Self, String> {
+        let digest_bytes = digest.as_bytes();
+        if digest_bytes.len() != 64 { return Err("invalid picture digest".into()); }
+        let n = |b: u8| match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            _ => None,
+        };
+        let mut digest = [0; 32];
+        for (out, pair) in digest.iter_mut().zip(digest_bytes.chunks_exact(2)) {
+            *out = n(pair[0]).zip(n(pair[1])).map(|(a,b)| (a << 4) | b).ok_or("invalid picture digest")?;
+        }
         let mut picture = pic::picture(bytes)?;
         let levels = if mode().mips { mips(&mut picture) } else { 1 };
         let charge = picture.rgba.capacity();
@@ -83,11 +95,10 @@ pub(super) type Route = (u64, u64, Arc<Source>);
 
 #[derive(Default)]
 struct Runtime {
-    cached: BTreeMap<String, Result<usize, &'static str>>,
-    keys: BTreeMap<u64, String>,
-    names: BTreeMap<u32, String>,
-    bytes: usize,
-    made: usize,
+    store: Option<Result<Store, &'static str>>,
+    // Only a transient result awaiting the shared record lock, never the budget.
+    publish: Option<(Ticket, Option<Receipt>)>,
+    keys: BTreeMap<u64, Digest>,
     writes: usize,
     cursor: usize,
     refused: BTreeMap<&'static str, usize>,
@@ -98,12 +109,51 @@ fn locked() -> std::sync::MutexGuard<'static, Option<Runtime>> {
 }
 pub(super) fn status() -> String {
     let r = locked();
-    let (made, bytes, writes, refused) = r.as_ref().map_or((0, 0, 0, String::new()), |a| {
-        let reasons = a.refused.iter().map(|(why, n)| format!("{why}: {n}")).collect::<Vec<_>>().join(", ");
-        (a.made, a.bytes, a.writes, reasons)
-    });
-    format!("; own pictures: {made} made, {bytes} uploaded bytes, {writes} view binds, {} staged bytes; refused [{}]",
+    let (made, bytes, writes, generation, origin, refused) = r.as_ref().map_or(
+        (0, 0, 0, 0, "not opened", String::new()),
+        |a| {
+            let mut reasons = a.refused.iter().map(|(why, n)| format!("{why}: {n}")).collect::<Vec<_>>();
+            let (made, bytes, generation, origin) = match a.store.as_ref() {
+                Some(Ok(s)) => {
+                    let origin = if s.adopted { "adopted" } else { "created" };
+                    match s.stats() {
+                        Ok(stats) => (stats.made, stats.bytes, s.generation, origin),
+                        Err(why) => {
+                            reasons.push(why.to_owned());
+                            (0, 0, s.generation, origin)
+                        }
+                    }
+                }
+                Some(Err(why)) => {
+                    if !a.refused.contains_key(why) { reasons.push((*why).to_owned()); }
+                    (0, 0, 0, "refused")
+                }
+                None => (0, 0, 0, "not opened"),
+            };
+            (made, bytes, a.writes, generation, origin, reasons.join(", "))
+        },
+    );
+    format!("; own pictures: {made} made, {bytes} uploaded bytes, {writes} view binds, {} staged bytes; store generation {generation} ({origin}); refused [{}]",
         STAGED.load(Relaxed), refused)
+}
+
+/// Open/adopt before touching game memory or taking the game's native lock.
+pub(super) fn prepare_store() {
+    let mut state = locked();
+    if super::unloading() { return; }
+    let r = state.get_or_insert_with(Runtime::default);
+    if r.store.is_none() || matches!(r.store, Some(Err(store::BUSY))) {
+        r.store = Some(Store::open());
+    }
+}
+
+pub(super) fn stop() {
+    let mut state = locked();
+    if let Some(r) = state.take()
+        && let (Some(Ok(store)), Some((ticket, result))) = (r.store, r.publish)
+    {
+        let _ = store.finish(ticket, result);
+    }
 }
 
 fn matches_guard(fill: &[u8], stub: &[u8], entry: &[u8]) -> bool {
@@ -144,7 +194,7 @@ fn same_allocation(drawable: usize, list: usize, n: usize) -> bool {
         && list.checked_add((n+1)*8).zip(drawable.checked_add(SHADER)).is_some_and(|(end, limit)| end <= limit)
 }
 
-fn diffuse(base: usize, owned: (u8, u32), like: u64) -> Result<Option<usize>, &'static str> {
+fn diffuse(base: usize, owned: (u8, u32), like: u64) -> Result<Option<(usize, usize)>, &'static str> {
     if like != TEMPLATE { return Err("unverified template"); }
     let Some(drawable) = super::keys::owned_drawable(base, owned) else { return Ok(None) };
     let (_, donor) = super::bounds::stock_drawable(base, like);
@@ -173,16 +223,16 @@ fn diffuse(base: usize, owned: (u8, u32), like: u64) -> Result<Option<usize>, &'
     let i = slot(header, rows).ok_or("no verified DiffuseTex")?;
     let at = list + i*8;
     let value = word(at).ok_or("unreadable DiffuseTex slot")?;
-    // The original diffuse is a tagged stream reference. A checked plain view
-    // may be ours from an older DLL; only the pointer slot, never the view, is written.
+    // The original diffuse is a tagged stream reference. A plain view must
+    // also have a receipt in the shared process store before it can change.
     if value >> 63 == 0 && word(value) != Some(base + VIEW) { return Err("unexpected DiffuseTex slot"); }
     if !super::hook::writable_data(at, 8) { return Err("DiffuseTex slot isn't writable"); }
-    Ok(Some(at))
+    Ok(Some((at, value)))
 }
 
 #[repr(C, align(16))]
 struct Aligned([u8; 16]);
-fn make(base: usize, p: &Pixels, index: u32) -> Result<usize, &'static str> {
+fn make(base: usize, p: &Pixels, index: u32) -> Result<Receipt, &'static str> {
     let id = RESERVED_NAME | u64::from(index);
     let mut dims = Aligned([0; 16]);
     let zero = Aligned([0; 16]);
@@ -201,21 +251,42 @@ fn make(base: usize, p: &Pixels, index: u32) -> Result<usize, &'static str> {
     if word(view) != Some(base + VIEW) || word(view.checked_add(8).ok_or("bad view pointer")?) != Some(texture) {
         return Err("factory view does not match texture");
     }
-    Ok(view)
+    Ok(Receipt { texture: texture as u64, view: view as u64 })
+}
+
+fn valid_view(base: usize, r: Receipt) -> Option<usize> {
+    let view = usize::try_from(r.view).ok()?;
+    let texture = usize::try_from(r.texture).ok()?;
+    (word(view) == Some(base + VIEW)
+        && word(view.checked_add(8)?) == Some(texture)
+        && word(texture) == Some(base + TEXTURE)).then_some(view)
 }
 
 pub(super) fn tick(routes: &[Route]) {
-    if routes.is_empty() { return; }
+    if routes.is_empty() || super::unloading() { return; }
+    prepare_store();
     // Acquire the key book before the native lock, matching the registration
     // path's order. Revalidate the slot contents only under the native lock.
     let owned: Vec<_> = routes.iter().map(|(key, _, _)| super::keys::known_slot(*key)).collect();
     let _ = crate::pool::with_native_lock(|base| {
         let mut state = locked();
+        if super::unloading() { return; }
         let r = state.get_or_insert_with(Runtime::default);
         r.refused.clear();
         if !check_guard(base) {
             r.refused.insert("factory build guard mismatch", routes.len());
             return;
+        }
+        let store = match r.store.as_ref() {
+            Some(Ok(s)) => s,
+            Some(Err(why)) => { r.refused.insert(*why, routes.len()); return; }
+            None => return,
+        };
+        if let Some((ticket, receipt)) = r.publish {
+            match store.finish(ticket, receipt) {
+                Ok(()) => r.publish = None,
+                Err(why) => { r.refused.insert(why, routes.len()); return; }
+            }
         }
         let mut made_now = 0;
         let start = r.cursor % routes.len();
@@ -224,57 +295,64 @@ pub(super) fn tick(routes: &[Route]) {
             let index = (start+i) % routes.len();
             let (key, like, source) = &routes[index];
             let Some(owned) = owned[index] else { continue; };
-            let at = match diffuse(base, owned, *like) {
-                Ok(Some(at)) => at,
+            let (at, current) = match diffuse(base, owned, *like) {
+                Ok(Some(slot)) => slot,
                 Ok(None) => continue,
                 Err(why) => { *r.refused.entry(why).or_default() += 1; continue; }
             };
+            if current >> 63 == 0 {
+                match store.knows_view(current) {
+                    Ok(true) => (),
+                    Ok(false) => {
+                        *r.refused.entry("unknown DiffuseTex view; restart the game to change pictures").or_default() += 1;
+                        continue;
+                    }
+                    Err(why) => { *r.refused.entry(why).or_default() += 1; continue; }
+                }
+            }
             if (!r.keys.contains_key(key) && r.keys.len() >= 2048)
-                || r.keys.get(key).is_some_and(|old| old != &source.digest) {
+                || r.keys.get(key).is_some_and(|old| *old != source.digest) {
                 *r.refused.entry("picture changed without a new key").or_default() += 1;
                 continue;
             }
             let mut pixels = source.pixels.lock().unwrap_or_else(|e| e.into_inner());
-            let view = match r.cached.get(&source.digest).copied() {
-                Some(found) => { pixels.take(); found }
-                None if r.cached.len() >= MAX_MADE => Err("session picture count reached"),
-                None if made_now >= FACTORY_PER_FRAME => continue,
-                None => {
-                    let Some(p) = pixels.as_ref() else { continue };
-                    let bytes = p.picture.rgba.len();
-                    if r.bytes.checked_add(bytes).is_none_or(|n| n > MAX_GPU) {
-                        Err("session picture bytes reached")
-                    } else {
-                        // Charge even unconfirmed allocations. The native has no proven release.
-                        let Ok(index) = u32::from_str_radix(&source.digest[..8],16) else { continue };
-                        if r.names.get(&index).is_some_and(|name| name != &source.digest) {
-                            *r.refused.entry("picture name collision").or_default() += 1;
-                            continue;
-                        }
-                        r.names.insert(index,source.digest.clone());
-                        r.bytes += bytes;
-                        made_now += 1;
-                        let view = make(base, p, index);
-                        r.cached.insert(source.digest.clone(), view);
-                        if view.is_ok() { r.made += 1; }
-                        pixels.take();
-                        view
+            let bytes = pixels.as_ref().map_or(0, |p| p.picture.rgba.len());
+            let receipt = match store.reserve(source.digest, bytes, made_now < FACTORY_PER_FRAME && pixels.is_some()) {
+                Ok(Decision::Reuse(receipt)) => { pixels.take(); receipt }
+                Ok(Decision::Wait) => continue,
+                Ok(Decision::Reserved(ticket)) => {
+                    let Some(p) = pixels.as_ref() else { continue; };
+                    // reserve released the process-store lock before the native call.
+                    made_now += 1;
+                    let result = make(base, p, ticket.name);
+                    pixels.take();
+                    if let Err(why) = store.finish(ticket, result.ok()) {
+                        r.publish = Some((ticket, result.ok()));
+                        *r.refused.entry(why).or_default() += 1;
+                        break;
+                    }
+                    match result {
+                        Ok(receipt) => receipt,
+                        Err(why) => { *r.refused.entry(why).or_default() += 1; continue; }
                     }
                 }
+                Err(why) => { *r.refused.entry(why).or_default() += 1; continue; }
             };
-            match view {
-                Ok(view) if word(view) == Some(base + VIEW) => {
-                    if word(at) != Some(view) {
-                        // SAFETY: an aligned, checked writable entry in this key's
-                        // own drawable; native lock also held for this publication.
-                        unsafe { (at as *mut usize).write_volatile(view); }
-                        r.writes = r.writes.saturating_add(1);
-                    }
-                    r.keys.entry(*key).or_insert_with(|| source.digest.clone());
+            let Some(view) = valid_view(base, receipt) else {
+                *r.refused.entry("cached view no longer valid").or_default() += 1;
+                continue;
+            };
+            if current != view {
+                if word(at) != Some(current) {
+                    *r.refused.entry("DiffuseTex slot changed").or_default() += 1;
+                    continue;
                 }
-                Ok(_) => { *r.refused.entry("cached view no longer valid").or_default() += 1; }
-                Err(why) => { *r.refused.entry(why).or_default() += 1; }
+                // SAFETY: aligned checked writable slot in our own drawable,
+                // still holding its proved old value; native lock held.
+                unsafe { (at as *mut usize).write_volatile(view); }
+                r.writes = r.writes.saturating_add(1);
             }
+            r.keys.entry(*key).or_insert(source.digest);
         }
         r.cursor = (start + if probes == routes.len() {1} else {probes}) % routes.len();
     });
