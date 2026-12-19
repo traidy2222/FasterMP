@@ -2432,3 +2432,16 @@ fn the_games_dead_or_dying_wins_over_the_alias() {
     vm.load_fivem("d.lua", "GOT = { IsPedDeadOrDying(PlayerPedId(), true), IsPlayerDead(PlayerId()) }").unwrap();
     assert_eq!(vm.eval("return GOT").unwrap(), json!([true, false]));
 }
+
+#[test]
+fn is_vehicle_seat_free_checks_ped_in_seat() {
+    let (vm, _) = vm_with("seat", false, &Info::default(), None, |vm, _| {
+        vm.load(
+            "mocks",
+            "__fivem.game = { PlayerPedId = function() return 1 end, GetPedInVehicleSeat = function(v, s) return (v == 10 and s == -1) and 99 or 0 end }",
+        )
+        .unwrap();
+    });
+    vm.load_fivem("seat.lua", "GOT = { IsVehicleSeatFree(10, -1), IsVehicleSeatFree(10, 0) }").unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([false, true]));
+}

@@ -1289,6 +1289,7 @@ if SIDE_SERVER then
         end
         return 0
     end
+    function IsVehicleSeatFree(veh, seat) return GetPedInVehicleSeat(veh, seat) == 0 end
     function GetAllVehicles()
         local out = {}
         for _, o in (if sixm_objects then sixm_objects() else {}) do
@@ -2217,6 +2218,9 @@ do
     local own_player = PlayerId
     local player_ped, to_net = game.PlayerPedId, game.VehToNet
     local ped_in, in_seat = game.GetVehiclePedIsIn, game.GetPedInVehicleSeat
+    if not game.IsVehicleSeatFree and in_seat then
+        function IsVehicleSeatFree(veh, seat) return in_seat(veh, seat) == 0 end
+    end
     local said = {}
     local function only_mine(what)
         if said[what] then return end
