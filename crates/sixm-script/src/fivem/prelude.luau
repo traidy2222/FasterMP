@@ -238,8 +238,45 @@ local function revived(...)
     return unpack(out, 1, n)
 end
 
+local function json_format(v, indent, sort_keys, depth)
+    if v == host.null or v == nil then return "null" end
+    local t = raw_type(v)
+    if t ~= "table" then return sixm_json.encode(v) end
+    local count, n = 0, #v
+    local is_array = true
+    for k in next, v do
+        count += 1
+        if raw_type(k) ~= "number" or k < 1 or k > n or k % 1 ~= 0 then is_array = false end
+    end
+    if count == 0 then return "[]" end
+    local pad = if indent then string.rep("  ", depth + 1) else ""
+    local close_pad = if indent then string.rep("  ", depth) else ""
+    local sep = if indent then ",\n" else ","
+    local parts = {}
+    if is_array and count == n then
+        for i = 1, n do
+            parts[i] = pad .. json_format(rawget(v, i), indent, sort_keys, depth + 1)
+        end
+        return if indent then `[\n{table.concat(parts, sep)}\n{close_pad}]` else `[{table.concat(parts, sep)}]`
+    end
+    local keys = {}
+    for k in next, v do table.insert(keys, tostring(k)) end
+    if sort_keys then table.sort(keys) end
+    local colon = if indent then ": " else ":"
+    for i, k in ipairs(keys) do
+        parts[i] = `{pad}{sixm_json.encode(k)}{colon}{json_format(v[k], indent, sort_keys, depth + 1)}`
+    end
+    return if indent then `\{\n{table.concat(parts, sep)}\n{close_pad}\}` else `\{{table.concat(parts, sep)}\}`
+end
+
 json = {
-    encode = function(v) return sixm_json.encode(clean(v)) end,
+    encode = function(v, opts)
+        local c = clean(v)
+        if raw_type(opts) == "table" and (opts.indent or opts.sort_keys) then
+            return json_format(c, opts.indent == true, opts.sort_keys == true, 0)
+        end
+        return sixm_json.encode(c)
+    end,
     decode = function(s)
         if raw_type(s) ~= "string" then return nil end
         local ok, v = pcall(sixm_json.decode, s)
@@ -318,6 +355,47 @@ function promise:next(good, bad)
     end
     if self.state ~= 0 then go() else table.insert(self.waiting, go) end
     return after
+end
+function promise:catch(bad) return self:next(nil, bad) end
+function promise.resolved(v)
+    local p = promise.new()
+    p:resolve(v)
+    return p
+end
+function promise.rejected(e)
+    local p = promise.new()
+    p:reject(e)
+    return p
+end
+function promise.all(list)
+    local p = promise.new()
+    if raw_type(list) ~= "table" then
+        p:reject("promise.all: table expected")
+        return p
+    end
+    local total = #list
+    if total == 0 then
+        p:resolve({})
+        return p
+    end
+    local results, remaining = {}, total
+    for i = 1, total do
+        local item = list[i]
+        if raw_type(item) == "table" and raw_type(item.next) == "function" then
+            item:next(function(v)
+                results[i] = v
+                remaining -= 1
+                if remaining == 0 then p:resolve(results) end
+            end, function(e)
+                p:reject(e)
+            end)
+        else
+            results[i] = item
+            remaining -= 1
+            if remaining == 0 then p:resolve(results) end
+        end
+    end
+    return p
 end
 function Citizen.Await(p)
     if p.state == 0 then

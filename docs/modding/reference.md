@@ -575,6 +575,10 @@ Use `AddEventHandler`. No return expected. Start events fire in the order below,
 | `promise:resolve` | `value` | Void. First settlement wins. | `p:resolve(1)` |
 | `promise:reject` | `reason` | Void. First settlement wins. | `p:reject("closed")` |
 | `promise:next` | `good?, bad?` | New promise settled from chosen callback or passed through. | `p:next(print,print)` |
+| `promise:catch` | `bad` | New promise handling rejection (`p:next(nil, bad)`). | `p:catch(print)` |
+| `promise.resolved` | `value` | Already-resolved promise. | `promise.resolved(1)` |
+| `promise.rejected` | `reason` | Already-rejected promise. | `promise.rejected("err")` |
+| `promise.all` | `list` | Promise resolving to an array of all values, or rejecting on the first failure. | `promise.all({p1,p2})` |
 | `Citizen.Await` | `p` | Yield until settled, return value or raise rejection. | `Citizen.Await(p)` |
 | `AddEventHandler` | `name, fn` | Handler record for removal; local only unless network registered. | `AddEventHandler("ready",fn)` |
 | `RemoveEventHandler` | `handler` | Void. Remove matching callback. | `RemoveEventHandler(handler)` |
@@ -639,7 +643,7 @@ KVP is separate from `store`. Keep the serialized map within 1 MiB. NoSync names
 | `PerformHttpRequest` | `url, cb?` | Void. No network; schedules `cb(0,nil,{})`. | `PerformHttpRequest("example.com",fn)` |
 | `joaat` | `text` | Signed 32-bit case-folded hash, not a FasterMP model ID. | `joaat("demo")` |
 | `GetHashKey` | `value` | Number unchanged, otherwise joaat of string form. | `GetHashKey("demo")` |
-| `json.encode` | `value` | JSON string, compatibility cleanup to 32 table levels. Nonfinite numbers become null. | `json.encode({n=1})` |
+| `json.encode` | `value, opts?` | JSON string, compatibility cleanup to 32 table levels. Nonfinite numbers become null. Optional `{indent = true, sort_keys = true}`. | `json.encode({n=1})` |
 | `json.decode` | `text` | Value or nil on failure; pure coordinate tables can become vectors. | `json.decode("[1]")` |
 | `math.tointeger` | `value` | Integral number or nil. | `math.tointeger("2")` |
 | `math.type` | `value` | String integer or float, nil for nonnumber. | `math.type(2)` |
