@@ -235,9 +235,27 @@ pub fn closest_vehicle_read(m: &Mod, at: Vector3, radius: f32, model: u64) -> Op
     closest_vehicle_listed(m, at, radius, model)
 }
 
+/// Re-reads cached coordinates for any entity moved at once (`MOVED`) at or
+/// after `read_at`. Returns `None` (fail closed) if a moved entity's current
+/// position cannot be read.
+fn refresh_moved_places<G: Copy + Eq + std::hash::Hash>(
+    places: &mut [(G, Vector3)],
+    read_at: std::time::Instant,
+    moved: &std::collections::HashMap<G, std::time::Instant>,
+    mut read_now: impl FnMut(G) -> Option<Vector3>,
+) -> Option<()> {
+    for (g, c) in places.iter_mut() {
+        if moved.get(g).is_some_and(|t| *t >= read_at) {
+            *c = read_now(*g)?;
+        }
+    }
+    Some(())
+}
+
 /// The nearest vehicle within `radius` of `at` (of `model` unless 0) from the
-/// game's vehicle pool, its places read at most every 250 ms. `None` when the
-/// pool cannot be read either.
+/// game's vehicle pool, its places read at most every 250 ms (re-reading any
+/// vehicle moved since via `MOVED`). `None` when the pool or a moved vehicle
+/// cannot be read.
 fn closest_vehicle_listed(m: &Mod, at: Vector3, radius: f32, model: u64) -> Option<Option<Guid>> {
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
@@ -247,18 +265,47 @@ fn closest_vehicle_listed(m: &Mod, at: Vector3, radius: f32, model: u64) -> Opti
         crate::stats::event("ev=native_refused name=GET_CLOSEST_VEHICLE fallback=pool".into());
     }
     let mut listed = LISTED.lock().unwrap_or_else(|e| e.into_inner());
-    if listed.as_ref().is_none_or(|(t, _)| t.elapsed() >= Duration::from_millis(250)) {
+    let now = Instant::now();
+    if listed.as_ref().is_none_or(|(t, _)| now.saturating_duration_since(*t) >= Duration::from_millis(250)) {
         let cars = crate::pool::vehicles()?;
         let places = cars.into_iter().filter_map(|g| Some((g, larp_mod_api::game::coords(m, g)?))).collect();
-        *listed = Some((Instant::now(), places));
+        *listed = Some((now, places));
     }
-    let (_, places) = listed.as_ref()?;
+    let (read_at, places) = listed.as_mut()?;
+    let moved: std::collections::HashMap<Guid, Instant> =
+        MOVED.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().collect();
+    if !moved.is_empty() {
+        refresh_moved_places(places, *read_at, &moved, |g| larp_mod_api::game::coords(m, g))?;
+    }
     let near = places.iter()
         .filter(|(_, c)| c.distance(at) <= radius)
         .filter(|(g, _)| model == 0 || model_of(m, *g) == Some(model))
         .min_by(|a, b| a.1.distance(at).total_cmp(&b.1.distance(at)))
         .map(|(g, _)| *g);
     Some(near)
+}
+
+#[test]
+fn closest_vehicle_listed_refreshes_moved_entities_and_fails_closed() {
+    use std::collections::HashMap;
+    use std::time::{Duration, Instant};
+    let t0 = Instant::now();
+    let t_after = t0 + Duration::from_millis(5);
+    let mut places = vec![(1u32, Vector3::new(0.0, 0.0, 0.0)), (2u32, Vector3::new(100.0, 0.0, 0.0))];
+    let mut moved = HashMap::new();
+    moved.insert(1u32, t_after);
+    // Vehicle 1 moved to (50, 0, 0) after snapshot; vehicle 2 untouched.
+    assert_eq!(
+        refresh_moved_places(&mut places, t0, &moved, |g| {
+            assert_eq!(g, 1);
+            Some(Vector3::new(50.0, 0.0, 0.0))
+        }),
+        Some(())
+    );
+    assert_eq!(places[0].1.x, 50.0);
+    assert_eq!(places[1].1.x, 100.0);
+    // Unreadable moved entity fails closed (`None`).
+    assert_eq!(refresh_moved_places(&mut places, t0, &moved, |_| None), None);
 }
 
 /// What was moved at once (`set_coords` and the like), and when: a place read

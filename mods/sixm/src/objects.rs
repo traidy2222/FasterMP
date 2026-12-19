@@ -1157,6 +1157,10 @@ fn at_the_wheel(s: &PlayerState, age: Duration, id: u32) -> bool {
         && s.flags & larp_net::flags::DRIVER != 0
 }
 
+fn parked_counts_as_traffic(parked: bool, owner_driving: bool, remote_occupant: bool) -> bool {
+    parked && !owner_driving && !remote_occupant
+}
+
 #[test]
 fn only_the_owner_at_the_wheel_makes_a_parked_car_a_driven_one() {
     let driver = PlayerState { seat_parent: 7, seat: -1, flags: larp_net::flags::DRIVER, ..Default::default() };
@@ -1166,6 +1170,13 @@ fn only_the_owner_at_the_wheel_makes_a_parked_car_a_driven_one() {
     assert!(!at_the_wheel(&driver, Duration::from_secs(3), 7), "not heard of for a while");
     assert!(!at_the_wheel(&PlayerState { seat: 0, flags: 0, ..driver }, now, 7), "a passenger");
     assert!(!at_the_wheel(&PlayerState::default(), now, 0), "on foot beside it");
+    // A parked-tag car with any remote player in a passenger seat must NOT stay ambient_shared.
+    let passenger = PlayerState { seat_parent: 7, seat: 0, flags: larp_net::flags::IN_VEHICLE, ..Default::default() };
+    assert!(remote_occupant_in(&passenger, now, 7));
+    assert!(!parked_counts_as_traffic(true, false, true));
+    assert!(parked_counts_as_traffic(true, false, false));
+    assert!(!parked_counts_as_traffic(true, true, false));
+    assert!(!parked_counts_as_traffic(false, false, false));
 }
 
 /// Whether a car's copy here is of one that is elsewhere by now: nobody has
@@ -2303,9 +2314,9 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
                 l.doing = "far off: moved by its driver's state";
                 l.steered = Some(Instant::now());
             } else if let Some(s) = state {
-                // Marked as parked, but its owner sits at the wheel: a player's
-                // car like any other, not street traffic.
-                let standing = l.parked && !owner_driving;
+                // Marked as parked, but its owner sits at the wheel or any remote
+                // player rides in any seat: not street traffic.
+                let standing = parked_counts_as_traffic(l.parked, owner_driving, remote_occupant_alive(view, *id));
                 let slow_window = standing && l.steered.is_some_and(|t| t.elapsed() < Duration::from_millis(500));
                 let settled = slow_window && s.speed < 0.3 && l.copied.switches_match(veh, &s) && parked_copy_settled(
                     s.speed, game::coords(m, veh).map(|c| c.distance(at)),
