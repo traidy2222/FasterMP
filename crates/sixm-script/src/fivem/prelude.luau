@@ -2368,6 +2368,21 @@ function GetGamePool(name)
     local f = POOLS[name] and game[POOLS[name]]
     return if f then f() else {}
 end
+if not game.GetClosestPed then
+    function GetClosestPed(x, y, z, radius)
+        local r = tonumber(radius) or 0
+        if r <= 0 or not host.env.GetEntityCoords then return false, 0 end
+        local best, best_d2 = 0, r * r
+        for _, p in GetGamePool("CPed") do
+            local c = host.env.GetEntityCoords(p)
+            local d2 = (c.x - x) ^ 2 + (c.y - y) ^ 2 + (c.z - z) ^ 2
+            if d2 <= best_d2 then
+                best, best_d2 = p, d2
+            end
+        end
+        return best ~= 0, best
+    end
+end
 local walks = {}
 local function walk(pool)
     local function first()
