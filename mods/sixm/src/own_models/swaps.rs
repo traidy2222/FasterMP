@@ -454,6 +454,11 @@ impl Lazy {
         }
         Ok(())
     }
+    #[cfg(test)]
+    pub(super) fn staged_uv(&self, key: u64) -> Option<[f32; 2]> {
+        let h = self.halves.iter().find(|h| h.slot.as_ref().is_some_and(|(k, _)| *k == key))?;
+        h.part.corners.first()?.uv
+    }
     pub(super) fn disable(&self) {
         self.off.store(true, std::sync::atomic::Ordering::Release);
     }
