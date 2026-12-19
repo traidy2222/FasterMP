@@ -145,8 +145,10 @@ signed volume, the server's own test, which wins. A corner stored without a
 normal takes the normal of a face it is on. Placement rotations use the map
 order Rz·Rx·Ry.
 
-Each named model takes one donor today. A whole sector needs far more than a
-server has, so baking and donor-free slots are left to the loading side.
+Each named model gets its own key from the server (no donors), and a
+resource holds up to 4096 of them. Until grown shapes are released, the game
+runs out of registrations at about 1,100 grown models in one session. A sector
+converts to about 1,700 models, so that limit applies.
 
 ## Output and limits (--mesh-dir)
 
