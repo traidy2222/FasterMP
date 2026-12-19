@@ -676,6 +676,8 @@ export const SYNC_EVERY_MS = 150_000;
 export const SYNC_PAUSE_MS = 15 * 60_000;
 /** A goodbye is copied at once, but not more often than this. */
 export const GOODBYE_EVERY_MS = 60_000;
+/** How long a goodbye is kept, so no stale copy of the listing outlives it. */
+export const GOODBYE_KEEP_MS = 600_000;
 /** Goodbyes kept for servers nobody here has seen: anybody can sign one. */
 export const UNSEEN_GOODBYES = 200;
 /** How long a request waits for the database at most. */
@@ -884,7 +886,7 @@ export function createSyncedStore({ url, token, fetchImpl = fetch, now = () => D
       }
       const done = await memory.remove(key, opts);
       if (done.ok) {
-        const m = { gone: true, value: { key, time }, owner: "", until: now() + 600_000 };
+        const m = { gone: true, value: { key, time }, owner: "", until: now() + GOODBYE_KEEP_MS };
         if (!seen && !gone.has(key)) unseen.add(key);
         hints.forget(key);
         gone.set(key, m);

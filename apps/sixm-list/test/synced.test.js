@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { GOODBYE_EVERY_MS, SYNC_EVERY_MS, SYNC_PAUSE_MS, UNSEEN_GOODBYES, createSyncedStore } from "../lib/store.js";
+import { GOODBYE_EVERY_MS, GOODBYE_KEEP_MS, SYNC_EVERY_MS, SYNC_PAUSE_MS, UNSEEN_GOODBYES, createSyncedStore } from "../lib/store.js";
 
 // Model the database contract; this exercises the client, not a Lua runtime.
 function database() {
@@ -322,4 +322,71 @@ test("a server beating every 90 s to changing copies never drops off another cop
     if (seenOnce) assert.ok(shown, `dropped at ${s} s`);
   }
   assert.ok(seenOnce);
+});
+
+// One run of the list: two copies take a server's heartbeats in turn, a third
+// only reads, and every copy has requests all the time, so each copies to and
+// from the database at its own phase (`writerPhase`, `readerPhase`; the first
+// writer at 0). The server beats every 90 s from `start`; beat `missed` never
+// arrives and the next comes `late` seconds late; it beats four more times and stops.
+// Returns where a copy that had shown the server lost it while it was still
+// beating, and the last time any copy showed it after the last beat.
+async function heartbeatsAcrossCopies({ writerPhase, readerPhase, start, missed, late, keep }) {
+  const TICK = 15;
+  const db = database();
+  const copies = [make(db), make(db), make(db)];
+  const phases = [0, writerPhase, readerPhase];
+  const zero = at.ms;
+  const due = [];
+  for (let k = 0; k <= missed + 5; k++) {
+    if (k !== missed) due.push({ at: start + 90 * k + (k === missed + 1 ? late : 0), copy: copies[k % 2] });
+  }
+  const last = due[due.length - 1].at;
+  const shown = [false, false, false];
+  let dropped = null, lastShown = null;
+  for (let t = 0; t <= last + keep + 2 * TICK; t += TICK) {
+    at.ms = zero + t * 1000;
+    const beat = due.find((b) => b.at === t);
+    if (beat) {
+      // As the heartbeat route does: read the listing (which copies when due), then keep it.
+      await beat.copy.get("steady");
+      const time = Math.floor(at.ms / 1000);
+      const put = await beat.copy.put("steady", { key: "steady", time, seen: time, players: [] }, keep,
+        { ownerIp: "192.0.2.9", beatTime: time, nowSec: time });
+      assert.ok(put.ok);
+    }
+    for (let i = 0; i < copies.length; i++) {
+      if (t < phases[i]) continue;
+      const on = (await names(copies[i])).includes("steady");
+      if (on) shown[i] = true;
+      if (t <= last && shown[i] && !on && !dropped) dropped = { copy: i, at: t };
+      if (t > last && on) lastShown = t;
+    }
+  }
+  return { dropped, lastShown, last };
+}
+
+test("one missed heartbeat never hides a server, whatever the copies' phases; a dead one leaves within KEEP_FOR", async () => {
+  const { KEEP_FOR, HEARTBEAT_EVERY, LATE_BEAT } = await import("../lib/listing.js");
+  const S = SYNC_EVERY_MS / 1000;
+  // The worst case KEEP_FOR is made for: a beat is missed, the next comes up
+  // to LATE_BEAT late and lands on a copy that has just copied (so it reaches
+  // the database a whole SYNC_EVERY_MS later), and the reader copied just
+  // before that (so it reads it a whole SYNC_EVERY_MS after that).
+  assert.ok(KEEP_FOR >= 2 * HEARTBEAT_EVERY + LATE_BEAT + 2 * S, `KEEP_FOR ${KEEP_FOR} s`);
+  assert.ok(KEEP_FOR * 1000 < GOODBYE_KEEP_MS, "a goodbye must outlive any copy of the listing");
+  const hid = [];
+  for (const late of [0, LATE_BEAT]) {
+    for (const missed of [1, 2]) {
+      for (let writerPhase = 0; writerPhase < S; writerPhase += 30) {
+        for (let readerPhase = 0; readerPhase < S; readerPhase += 15) {
+          const r = await heartbeatsAcrossCopies({ writerPhase, readerPhase, start: S, missed, late, keep: KEEP_FOR });
+          if (r.dropped) hid.push({ late, missed, writerPhase, readerPhase, ...r.dropped });
+          // Every copy drops it by its own clock, at the last beat + KEEP_FOR.
+          assert.ok(r.lastShown === null || r.lastShown < r.last + KEEP_FOR, `shown at ${r.lastShown} s, last beat ${r.last} s`);
+        }
+      }
+    }
+  }
+  assert.equal(hid.length, 0, `${hid.length} runs hid a beating server, first ${JSON.stringify(hid[0])}`);
 });
