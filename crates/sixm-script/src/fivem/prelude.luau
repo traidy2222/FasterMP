@@ -2338,6 +2338,21 @@ do
             return if h then h.body * 1000 else 1000.0
         end
     end
+    do
+        local plates = {}
+        if not game.SetVehicleNumberPlateText then
+            function SetVehicleNumberPlateText(veh, text)
+                if veh ~= nil and veh ~= 0 then
+                    plates[veh] = tostring(text or ""):sub(1, 8)
+                end
+            end
+        end
+        if not game.GetVehicleNumberPlateText then
+            function GetVehicleNumberPlateText(veh)
+                return plates[veh] or ""
+            end
+        end
+    end
 
     -- Doors: FiveM numbers them front left, front right, rear left, rear
     -- right, hood, boot; sixm names them. The car you are in, or a shared

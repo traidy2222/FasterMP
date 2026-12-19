@@ -2432,3 +2432,21 @@ fn the_games_dead_or_dying_wins_over_the_alias() {
     vm.load_fivem("d.lua", "GOT = { IsPedDeadOrDying(PlayerPedId(), true), IsPlayerDead(PlayerId()) }").unwrap();
     assert_eq!(vm.eval("return GOT").unwrap(), json!([true, false]));
 }
+
+#[test]
+fn vehicle_plate_text_set_and_get() {
+    let (vm, _) = vm_with("plt", false, &Info::default(), None, |vm, _| {
+        vm.load("mocks", "__fivem.game = { PlayerPedId = function() return 1 end }").unwrap();
+    });
+    vm.load_fivem(
+        "plt.lua",
+        r#"
+        local a = GetVehicleNumberPlateText(66)
+        SetVehicleNumberPlateText(66, "FASTERMP99")
+        local b = GetVehicleNumberPlateText(66)
+        GOT = { a, b }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!(["", "FASTERMP"]));
+}
