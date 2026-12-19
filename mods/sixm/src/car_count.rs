@@ -24,12 +24,12 @@
 //! - Vehicle vtable `+0x310` (`title+0xCB6F80`, `extern "system" fn(veh, new_pop)`)
 //!   moves a vehicle from `old_pop` to `new_pop`, preserving bits 22..25 and
 //!   leaving `0xA4AC190` membership unchanged when both are in `{6, 7}`.
-//!   Note: `0xCB6FAD` uses `movsxd rsi, edx` without masking `0xF`, so only pass `6`.
+//!   Note: `0xCB6FAD` uses `movsxd rsi, edx` without masking `0xF`, so only pass `6` or `7`.
 
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use larp_mod_api::{Guid, Mod, Vector3, game, script};
+use larp_mod_api::{Args, Guid, Mod, Vector3, game, natives as n, script};
 
 use crate::{direct_car, pool, story, world};
 
@@ -213,6 +213,15 @@ const TARGET_RAW_POP: u32 = 6;
 
 // Diagnostic limits.
 const STRESS_MAX: u32 = 350;
+const LIVE_DEFAULT: u32 = 2;
+const LIVE_MAX: u32 = 8;
+const LIVE_START_AHEAD: f32 = 8.0;
+const LIVE_SPACING_X: f32 = 7.5;
+const LIVE_SPACING_Y: f32 = 9.0;
+const WATCH_AUTO_INTERVAL: Duration = Duration::from_secs(5);
+const VANISH_CHECK_INTERVAL: Duration = Duration::from_millis(250);
+/// Keep headroom for engine scripts when promoting 6 -> 7 (matches design doc).
+const PROMOTE_POP7_LIMIT: u32 = 95;
 /// Matches `puppets.rs` background budget (`DIRECT_IN_FLIGHT - 1`).
 const MAX_IN_FLIGHT: usize = 2;
 const SUBMIT_SPACING: Duration = Duration::from_millis(150);
@@ -272,6 +281,11 @@ pub(crate) enum Cmd {
     One,
     OneNoReg,
     Stress { count: u32, cycle_models: bool },
+    Live { count: u32 },
+    Promote { index: u32 },
+    Demote { index: u32 },
+    Watch,
+    Explode { index: u32 },
     Clean,
 }
 
@@ -330,13 +344,51 @@ impl CountsSnapshot {
 
 /// Pure command parser.
 pub(crate) fn parse_command<'a>(mut args: impl Iterator<Item = &'a str>) -> Result<Cmd, String> {
+    let usage = || {
+        format!(
+            "usage: carcount status | one | one_noreg | stress <1..={STRESS_MAX}> [models] | live [1..={LIVE_MAX}] | promote <index> | demote <index> | watch | explode <index> | clean"
+        )
+    };
+    let parse_index = |cmd_name: &str, raw: Option<&str>, has_more: bool| -> Result<u32, String> {
+        if has_more {
+            return Err(format!("usage: carcount {cmd_name} <index>"));
+        }
+        let s = raw.ok_or_else(|| format!("usage: carcount {cmd_name} <index>"))?;
+        s.parse::<u32>()
+            .map_err(|_| format!("carcount {cmd_name} expects a non-negative integer index"))
+    };
     let sub = args.next().unwrap_or("status");
     let extra = args.next();
     match sub {
         "status" if extra.is_none() => Ok(Cmd::Status),
         "one" if extra.is_none() => Ok(Cmd::One),
         "one_noreg" if extra.is_none() => Ok(Cmd::OneNoReg),
+        "watch" if extra.is_none() => Ok(Cmd::Watch),
         "clean" if extra.is_none() => Ok(Cmd::Clean),
+        "live" => {
+            if args.next().is_some() {
+                return Err(format!("usage: carcount live [1..={LIVE_MAX}]"));
+            }
+            let count = match extra {
+                None => LIVE_DEFAULT,
+                Some(s) => s
+                    .parse::<u32>()
+                    .map_err(|_| format!("carcount live expects a whole number 1..={LIVE_MAX}"))?,
+            };
+            if count == 0 || count > LIVE_MAX {
+                return Err(format!("carcount live count must be 1..={LIVE_MAX}"));
+            }
+            Ok(Cmd::Live { count })
+        }
+        "promote" => Ok(Cmd::Promote {
+            index: parse_index("promote", extra, args.next().is_some())?,
+        }),
+        "demote" => Ok(Cmd::Demote {
+            index: parse_index("demote", extra, args.next().is_some())?,
+        }),
+        "explode" => Ok(Cmd::Explode {
+            index: parse_index("explode", extra, args.next().is_some())?,
+        }),
         "stress" => {
             let n_str = extra.ok_or_else(|| format!("usage: carcount stress <1..={STRESS_MAX}> [models]"))?;
             let cycle_models = match args.next() {
@@ -358,7 +410,7 @@ pub(crate) fn parse_command<'a>(mut args: impl Iterator<Item = &'a str>) -> Resu
                 cycle_models,
             })
         }
-        _ => Err(format!("usage: carcount status | one | one_noreg | stress <1..={STRESS_MAX}> [models] | clean")),
+        _ => Err(usage()),
     }
 }
 
@@ -632,17 +684,43 @@ fn extract_raw_pop(flags: u32) -> u32 {
     (flags >> 18) & 0xF
 }
 
-fn can_convert_raw_pop(entity_type: u8, flags: u32) -> Result<(), &'static str> {
+fn can_set_raw_pop(entity_type: u8, flags: u32, expected: u32, target: u32) -> Result<(), &'static str> {
+    if !matches!(target, TARGET_RAW_POP | EXPECTED_RAW_POP) {
+        return Err("target raw_pop must be 6 or 7");
+    }
+    if expected == target {
+        return Err("expected and target raw_pop must differ");
+    }
     if entity_type != ENTITY_TYPE_VEHICLE {
         return Err("entity is not a vehicle (type != 2)");
     }
     let raw_pop = extract_raw_pop(flags);
-    if raw_pop != EXPECTED_RAW_POP {
-        return Err(if raw_pop == TARGET_RAW_POP {
-            "already raw_pop 6"
-        } else {
+    if raw_pop != expected {
+        return Err(if raw_pop == target {
+            if target == TARGET_RAW_POP {
+                "already raw_pop 6"
+            } else {
+                "already raw_pop 7"
+            }
+        } else if expected == EXPECTED_RAW_POP {
             "unexpected raw_pop (expected 7)"
+        } else {
+            "unexpected raw_pop (expected 6)"
         });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn can_convert_raw_pop(entity_type: u8, flags: u32) -> Result<(), &'static str> {
+    can_set_raw_pop(entity_type, flags, EXPECTED_RAW_POP, TARGET_RAW_POP)
+}
+
+fn can_promote_pop7(counts: CountsSnapshot) -> Result<(), &'static str> {
+    let pop7 = counts.pop7.ok_or("pop_counts[7] unreadable")?;
+    let total = pop7.saturating_add(counts.in_flight.unwrap_or(0));
+    if total >= PROMOTE_POP7_LIMIT {
+        return Err("pop_counts[7] too high to promote safely (>= 95)");
     }
     Ok(())
 }
@@ -782,6 +860,30 @@ fn grid_offset(index: usize) -> (f32, f32) {
     let right = (col - (GRID_COLUMNS as f32 - 1.0) * 0.5) * GRID_SPACING_X;
     let forward = GRID_START_AHEAD + row * GRID_SPACING_Y;
     (right, forward)
+}
+
+/// Spaces `live` cars cleanly ahead and to the sides of the player so car 0
+/// has a clear lane forward and no cars overlap.
+fn live_offset(index: usize) -> (f32, f32) {
+    let row = index / 3;
+    let col = match index % 3 {
+        0 => 0.0,
+        1 => 1.0,
+        _ => -1.0,
+    };
+    let right = col * LIVE_SPACING_X;
+    let forward = LIVE_START_AHEAD + (row as f32) * LIVE_SPACING_Y;
+    (right, forward)
+}
+
+fn world_offset(origin: Vector3, heading_rad: f32, right: f32, forward: f32) -> Vector3 {
+    let (sin_h, cos_h) = heading_rad.sin_cos();
+    // Matches world.rs heading convention: forward = (-sin h, cos h), right = (cos h, sin h).
+    Vector3::new(
+        origin.x + (-sin_h * forward) + (cos_h * right),
+        origin.y + (cos_h * forward) + (sin_h * right),
+        origin.z + 0.5,
+    )
 }
 
 fn read_u32(addr: usize) -> Option<u32> {
@@ -970,9 +1072,12 @@ fn read_vehicle_pool(base: usize) -> Option<PoolSlots> {
     parse_vehicle_pool_header(&buf)
 }
 
-/// Converts a tracked, live vehicle from raw pop type 7 to raw pop type 6.
-/// Never called on anything not in [`Tracker::cars`].
-fn convert_to_pop6(m: &Mod, guid: Guid) -> Result<(u32, u32), String> {
+/// Changes a tracked, live vehicle's raw pop type between `expected` and `target`
+/// (only `6` or `7` are accepted). Never called on anything not in [`Tracker::cars`].
+fn set_raw_pop(m: &Mod, guid: Guid, expected: u32, target: u32) -> Result<(u32, u32), String> {
+    if !matches!(target, TARGET_RAW_POP | EXPECTED_RAW_POP) || expected == target {
+        return Err("only 7->6 and 6->7 transitions are allowed".into());
+    }
     if !guid.is_some() {
         return Err("invalid guid".into());
     }
@@ -1003,7 +1108,7 @@ fn convert_to_pop6(m: &Mod, guid: Guid) -> Result<(u32, u32), String> {
             }
             let entity_type = ((veh + ENTITY_TYPE_OFFSET) as *const u8).read();
             let flags = ((veh + ENTITY_POP_FLAGS_OFFSET) as *const u32).read();
-            can_convert_raw_pop(entity_type, flags).map_err(|e| e.to_string())?;
+            can_set_raw_pop(entity_type, flags, expected, target).map_err(|e| e.to_string())?;
             let vtable = (veh as *const usize).read();
             let slot_addr = vtable
                 .checked_add(VTABLE_SET_POP_TYPE_OFFSET)
@@ -1020,12 +1125,18 @@ fn convert_to_pop6(m: &Mod, guid: Guid) -> Result<(u32, u32), String> {
             }
             let before = extract_raw_pop(flags);
             let set_pop: extern "system" fn(usize, u32) = std::mem::transmute(slot);
-            set_pop(veh, TARGET_RAW_POP);
+            set_pop(veh, target);
             let after = extract_raw_pop(((veh + ENTITY_POP_FLAGS_OFFSET) as *const u32).read());
             Ok((before, after))
         }
     });
     out.ok_or_else(|| "could not acquire native lock".to_string())?
+}
+
+/// Converts a tracked, live vehicle from raw pop type 7 to raw pop type 6.
+/// Never called on anything not in [`Tracker::cars`].
+fn convert_to_pop6(m: &Mod, guid: Guid) -> Result<(u32, u32), String> {
+    set_raw_pop(m, guid, EXPECTED_RAW_POP, TARGET_RAW_POP)
 }
 
 fn read_raw_pop(guid: Guid) -> Option<u32> {
@@ -1054,6 +1165,121 @@ fn read_raw_pop(guid: Guid) -> Option<u32> {
     .flatten()
 }
 
+#[derive(Clone, Debug)]
+struct LiveCar {
+    index: u32,
+    guid: Guid,
+    model_name: &'static str,
+    spawn_pos: Vector3,
+    last_pos: Option<Vector3>,
+    last_dist: Option<f32>,
+    last_raw_pop: Option<u32>,
+    vanished_logged: bool,
+}
+
+#[derive(Clone, Debug)]
+struct WatchSample {
+    index: u32,
+    guid: Guid,
+    model_name: &'static str,
+    exists: Option<bool>,
+    raw_pop: Option<u32>,
+    pop_native: Option<u64>,
+    ours: Option<bool>,
+    pos: Option<Vector3>,
+    dist: Option<f32>,
+    speed: Option<f32>,
+    health: Option<i32>,
+    dead: Option<bool>,
+    body: Option<f32>,
+    engine: Option<f32>,
+    occupied: String,
+}
+
+fn fmt_pos(pos: Option<Vector3>) -> String {
+    pos.map_or_else(|| "?".into(), |p| format!("({:.1},{:.1},{:.1})", p.x, p.y, p.z))
+}
+
+fn fmt_opt_f(v: Option<f32>, prec: usize) -> String {
+    v.map_or_else(|| "?".into(), |x| format!("{x:.prec$}"))
+}
+
+fn fmt_opt_disp<T: std::fmt::Display>(v: Option<T>) -> String {
+    v.map_or_else(|| "?".into(), |x| x.to_string())
+}
+
+impl WatchSample {
+    fn fmt_line(&self, prefix: &str) -> String {
+        format!(
+            "{prefix} idx={} guid={} model={} exists={} raw_pop={} pop_native={} ours={} pos={} dist_m={} speed={} hp={} dead={} body={} eng={} occ={}",
+            self.index,
+            self.guid,
+            self.model_name,
+            self.exists.map_or("?", |b| if b { "true" } else { "false" }),
+            fmt_opt_disp(self.raw_pop),
+            fmt_opt_disp(self.pop_native),
+            self.ours.map_or("?", |b| if b { "true" } else { "false" }),
+            fmt_pos(self.pos),
+            fmt_opt_f(self.dist, 1),
+            fmt_opt_f(self.speed, 1),
+            fmt_opt_disp(self.health),
+            self.dead.map_or("?", |b| if b { "true" } else { "false" }),
+            fmt_opt_f(self.body, 3),
+            fmt_opt_f(self.engine, 1),
+            self.occupied,
+        )
+    }
+}
+
+fn format_occupancy(max_pass: Option<i32>, occupants: &[Option<Option<Guid>>], player: Option<Guid>) -> String {
+    if max_pass.is_none() || occupants.is_empty() {
+        return "?".into();
+    }
+    let mut any_unreadable = false;
+    let mut occupied_count = 0usize;
+    let mut player_inside = false;
+    let mut driver = false;
+    for (i, occ) in occupants.iter().enumerate() {
+        match occ {
+            None => any_unreadable = true,
+            Some(None) => {}
+            Some(Some(ped)) => {
+                occupied_count += 1;
+                if i == 0 {
+                    driver = true;
+                }
+                if player == Some(*ped) {
+                    player_inside = true;
+                }
+            }
+        }
+    }
+    if occupied_count > 0 {
+        format!(
+            "yes(n={occupied_count},drv={driver},player={player_inside}{})",
+            if any_unreadable { ",partial" } else { "" }
+        )
+    } else if any_unreadable {
+        "?".into()
+    } else {
+        "no".into()
+    }
+}
+
+fn format_vanished_line(car: &LiveCar, player_dist_now: Option<f32>, counts: CountsSnapshot) -> String {
+    format!(
+        "carcount vanished idx={} guid={} model={} last_pos={} last_dist_m={} last_raw_pop={} player_dist_now_m={} [{}]",
+        car.index,
+        car.guid,
+        car.model_name,
+        fmt_pos(car.last_pos.or(Some(car.spawn_pos))),
+        fmt_opt_f(car.last_dist, 1),
+        fmt_opt_disp(car.last_raw_pop),
+        fmt_opt_f(player_dist_now, 1),
+        counts.fmt_line()
+    )
+}
+
 /// Pure tracking state for cars created by `carcount`.
 #[derive(Default)]
 struct Tracker {
@@ -1061,6 +1287,11 @@ struct Tracker {
     cars: Vec<Guid>,
     /// Subset of `cars` created by `one_noreg` that have not yet been registered.
     unregistered: Vec<Guid>,
+    /// Subset of `cars` created by `live` (kept across ticks until `clean`).
+    live: Vec<LiveCar>,
+    next_live_idx: u32,
+    last_watch_auto: Option<Instant>,
+    last_vanish_check: Option<Instant>,
 }
 
 impl Tracker {
@@ -1085,6 +1316,18 @@ impl Tracker {
         }
         self.cars.push(guid);
         true
+    }
+
+    fn add_live_car(&mut self, car: LiveCar) -> bool {
+        if !self.add_car(car.guid) {
+            return false;
+        }
+        self.live.push(car);
+        true
+    }
+
+    fn live_by_index(&self, index: u32) -> Option<LiveCar> {
+        self.live.iter().find(|c| c.index == index).cloned()
     }
 
     fn add_unregistered(&mut self, guid: Guid) -> bool {
@@ -1116,6 +1359,10 @@ impl Tracker {
         self.pending.clear();
         self.cars.clear();
         self.unregistered.clear();
+        self.live.clear();
+        self.next_live_idx = 0;
+        self.last_watch_auto = None;
+        self.last_vanish_check = None;
     }
 }
 
@@ -1151,6 +1398,20 @@ enum Job {
         reg_at: Instant,
         /// 0: +1s, 1: +5s then convert + delete
         step: u8,
+    },
+    Live {
+        target: u32,
+        origin: Vector3,
+        heading_rad: f32,
+        next_idx: u32,
+        last_submit: Option<Instant>,
+        pending_slots: Vec<(u32, u32, Vector3)>,
+        created: u32,
+        converted: u32,
+        convert_failed: u32,
+        failed: u32,
+        refused: u32,
+        timed_out: u32,
     },
     Stress {
         target: u32,
@@ -1196,7 +1457,7 @@ fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> R {
 
 fn format_job_summary(job: &Job, tracker: &Tracker) -> String {
     match job {
-        Job::Idle => format!("idle (tracked={})", tracker.cars.len()),
+        Job::Idle => format!("idle (tracked={} live={})", tracker.cars.len(), tracker.live.len()),
         Job::OneWaiting { id, .. } => format!("one:waiting id={id}"),
         Job::OneObserving {
             guid, secs_logged, ..
@@ -1205,6 +1466,21 @@ fn format_job_summary(job: &Job, tracker: &Tracker) -> String {
         Job::NoregWaiting { id, .. } => format!("one_noreg:waiting id={id}"),
         Job::NoregPreReg { guid, step, .. } => format!("one_noreg:pre_reg {guid} step={step}"),
         Job::NoregPostReg { guid, step, .. } => format!("one_noreg:post_reg {guid} step={step}"),
+        Job::Live {
+            target,
+            next_idx,
+            created,
+            converted,
+            convert_failed,
+            failed,
+            refused,
+            timed_out,
+            ..
+        } => format!(
+            "live: {next_idx}/{target} created={created} converted={converted} convert_failed={convert_failed} failed={failed} refused={refused} timed_out={timed_out} in_flight={} live={}",
+            tracker.pending.len(),
+            tracker.live.len()
+        ),
         Job::Stress {
             target,
             cycle_models,
@@ -1254,12 +1530,17 @@ pub(crate) fn command<'a>(m: &Mod, args: impl Iterator<Item = &'a str>) -> Resul
             count,
             cycle_models,
         } => start_stress(m, count, cycle_models),
+        Cmd::Live { count } => start_live(m, count),
+        Cmd::Promote { index } => promote_or_demote_live(m, index, TARGET_RAW_POP, EXPECTED_RAW_POP, "promote"),
+        Cmd::Demote { index } => promote_or_demote_live(m, index, EXPECTED_RAW_POP, TARGET_RAW_POP, "demote"),
+        Cmd::Watch => watch_live(m),
+        Cmd::Explode { index } => explode_live(m, index),
     }
 }
 
 fn is_state_idle() -> bool {
     let g = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    g.as_ref().is_none_or(|s| matches!(s.job, Job::Idle))
+    g.as_ref().is_none_or(|s| matches!(s.job, Job::Idle) && s.tracker.live.is_empty())
 }
 
 fn is_ours(m: &Mod, g: Guid) -> Option<bool> {
@@ -1390,16 +1671,17 @@ fn start_stress(m: &Mod, target: u32, cycle_models: bool) -> Result<String, Stri
 /// Deletes every car created by `carcount` and abandons any in-flight requests.
 /// Never touches any car `carcount` did not create.
 pub(crate) fn cleanup(m: &Mod, reason: &str) -> String {
-    let (pending, cars, unreg, was_active) = {
+    let (pending, cars, unreg, live_saved, was_active) = {
         let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
         let Some(s) = g.as_mut() else {
             return format!("carcount clean ({reason}): nothing tracked");
         };
         let active = !matches!(s.job, Job::Idle);
         s.job = Job::Idle;
+        let live_saved = std::mem::take(&mut s.tracker.live);
         let (p, c, u) = s.tracker.drain_all();
         s.tracker.clear_empty();
-        (p, c, u, active)
+        (p, c, u, live_saved, active)
     };
     if !was_active && pending.is_empty() && cars.is_empty() {
         return format!("carcount clean ({reason}): nothing tracked");
@@ -1452,6 +1734,9 @@ pub(crate) fn cleanup(m: &Mod, reason: &str) -> String {
             for g in not_acked {
                 if still_unreg.contains(&g) {
                     s.tracker.add_unregistered(g);
+                } else if let Some(info) = live_saved.iter().find(|c| c.guid == g).cloned() {
+                    s.tracker.next_live_idx = s.tracker.next_live_idx.max(info.index.saturating_add(1));
+                    s.tracker.add_live_car(info);
                 } else {
                     s.tracker.add_car(g);
                 }
@@ -1469,6 +1754,541 @@ pub(crate) fn cleanup(m: &Mod, reason: &str) -> String {
     msg
 }
 
+fn start_live(m: &Mod, target: u32) -> Result<String, String> {
+    ensure_ready_to_spawn(m)?;
+    if !with_state(|s| matches!(s.job, Job::Idle)) {
+        return Err("a carcount run is already active; run `carcount clean` first".into());
+    }
+    let existing = with_state(|s| s.tracker.live.len());
+    if existing.saturating_add(target as usize) > LIVE_MAX as usize {
+        return Err(format!("already tracking {existing} live cars (max {LIVE_MAX}); run `carcount clean` first"));
+    }
+    let player = game::player_ped(m).ok_or("no player ped")?;
+    let origin = game::coords(m, player).ok_or("no player position")?;
+    let heading_rad = game::heading(m, player).ok_or("no player heading")?;
+    if !world::load_model(m, world::DEFAULT_CAR) {
+        return Err("model is loading; run `carcount live` again in a moment".into());
+    }
+    let before = read_counts();
+    with_state(|s| {
+        s.job = Job::Live {
+            target,
+            origin,
+            heading_rad,
+            next_idx: 0,
+            last_submit: None,
+            pending_slots: Vec::new(),
+            created: 0,
+            converted: 0,
+            convert_failed: 0,
+            failed: 0,
+            refused: 0,
+            timed_out: 0,
+        };
+    });
+    let msg = format!(
+        "carcount live: starting count={target} model=tulip({:016x}) origin={} heading_deg={:.1} before=[{}]",
+        world::DEFAULT_CAR,
+        fmt_pos(Some(origin)),
+        heading_rad.to_degrees(),
+        before.fmt_line()
+    );
+    m.log(&msg);
+    Ok(msg)
+}
+
+fn promote_or_demote_live(
+    m: &Mod,
+    index: u32,
+    expected: u32,
+    target: u32,
+    verb: &str,
+) -> Result<String, String> {
+    if !story::free(m) {
+        return Err(format!("carcount {verb} is disabled in story mode"));
+    }
+    let car = with_state(|s| s.tracker.live_by_index(index))
+        .ok_or_else(|| format!("no tracked live car at index {index}"))?;
+    if !with_state(|s| s.tracker.owns(car.guid)) {
+        return Err(format!("car index {index} ({}) is not owned by tracker", car.guid));
+    }
+    let ours = is_ours(m, car.guid);
+    can_convert_ownership(ours).map_err(|e| format!("carcount {verb} idx={index}: {e}"))?;
+    let before = read_counts();
+    if target == EXPECTED_RAW_POP {
+        can_promote_pop7(before).map_err(|e| format!("carcount {verb} idx={index}: {e} [{}]", before.fmt_line()))?;
+    }
+    let (old_pop, new_pop) = set_raw_pop(m, car.guid, expected, target)
+        .map_err(|e| format!("carcount {verb} idx={index} guid={} failed: {e} [{}]", car.guid, before.fmt_line()))?;
+    let after = read_counts();
+    let pop_native = script::entity::get_entity_population_type(m, car.guid);
+    let mission = script::entity::is_entity_a_mission_entity(m, car.guid);
+    with_state(|s| {
+        if let Some(entry) = s.tracker.live.iter_mut().find(|c| c.index == index) {
+            entry.last_raw_pop = Some(new_pop);
+        }
+    });
+    let line = format!(
+        "carcount {verb}: idx={index} guid={} raw_pop={old_pop}->{new_pop} pop_native={} mission={} ours={ours:?} before=[{}] after=[{}]",
+        car.guid,
+        fmt_opt_disp(pop_native),
+        mission.map_or("?", |b| if b { "true" } else { "false" }),
+        before.fmt_line(),
+        after.fmt_line()
+    );
+    m.log(&line);
+    Ok(line)
+}
+
+fn explode_live(m: &Mod, index: u32) -> Result<String, String> {
+    if !story::free(m) {
+        return Err("carcount explode is disabled in story mode".into());
+    }
+    let car = with_state(|s| s.tracker.live_by_index(index))
+        .ok_or_else(|| format!("no tracked live car at index {index}"))?;
+    if !with_state(|s| s.tracker.owns(car.guid)) {
+        return Err(format!("car index {index} ({}) is not owned by tracker", car.guid));
+    }
+    match world::existence(m, car.guid) {
+        Some(true) => {}
+        Some(false) => return Err(format!("car index {index} ({}) does not exist", car.guid)),
+        None => return Err(format!("car index {index} ({}) existence unreadable", car.guid)),
+    }
+    let before = read_counts();
+    let before_hp = m.call(n::GET_ENTITY_HEALTH, &Args::new().guid(car.guid)).map(|r| r.int());
+    let before_dead = m.call(n::IS_ENTITY_DEAD, &Args::new().guid(car.guid)).map(|r| r.bool());
+    let before_body = m.call(n::GET_VEHICLE_BODY_HEALTH, &Args::new().guid(car.guid)).map(|r| r.float());
+    let before_eng = m.call(n::GET_VEHICLE_ENGINE_HEALTH, &Args::new().guid(car.guid)).map(|r| r.float());
+    let before_pop = read_raw_pop(car.guid);
+    if m.call(
+        n::EXPLODE_VEHICLE,
+        &Args::new().guid(car.guid).int(1).bool(false).guid(Guid::NONE),
+    )
+    .is_none()
+    {
+        return Err(format!("EXPLODE_VEHICLE call returned None for idx={index} guid={}", car.guid));
+    }
+    let after = read_counts();
+    let after_hp = m.call(n::GET_ENTITY_HEALTH, &Args::new().guid(car.guid)).map(|r| r.int());
+    let after_dead = m.call(n::IS_ENTITY_DEAD, &Args::new().guid(car.guid)).map(|r| r.bool());
+    let after_body = m.call(n::GET_VEHICLE_BODY_HEALTH, &Args::new().guid(car.guid)).map(|r| r.float());
+    let after_eng = m.call(n::GET_VEHICLE_ENGINE_HEALTH, &Args::new().guid(car.guid)).map(|r| r.float());
+    let after_pop = read_raw_pop(car.guid);
+    let line = format!(
+        "carcount explode: idx={index} guid={} raw_pop={}->{} hp={}->{} dead={before_dead:?}->{after_dead:?} body={}->{} eng={}->{} before=[{}] after=[{}]",
+        car.guid,
+        fmt_opt_disp(before_pop),
+        fmt_opt_disp(after_pop),
+        fmt_opt_disp(before_hp),
+        fmt_opt_disp(after_hp),
+        fmt_opt_f(before_body, 3),
+        fmt_opt_f(after_body, 3),
+        fmt_opt_f(before_eng, 1),
+        fmt_opt_f(after_eng, 1),
+        before.fmt_line(),
+        after.fmt_line()
+    );
+    m.log(&line);
+    Ok(line)
+}
+
+fn read_occupancy(m: &Mod, vehicle: Guid, player: Option<Guid>) -> String {
+    let max_pass = m
+        .call(n::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS, &Args::new().guid(vehicle))
+        .map(|r| r.int())
+        .and_then(world::capped_passengers);
+    let Some(count) = max_pass else {
+        return "?".into();
+    };
+    let mut occupants = Vec::with_capacity((count + 1) as usize);
+    for seat in -1..count {
+        occupants.push(world::seat_occupant(m, vehicle, seat));
+    }
+    format_occupancy(Some(count), &occupants, player)
+}
+
+fn sample_live_car(m: &Mod, car: &LiveCar, player: Option<Guid>, player_pos: Option<Vector3>) -> WatchSample {
+    let exists = world::existence(m, car.guid);
+    if exists != Some(true) {
+        return WatchSample {
+            index: car.index,
+            guid: car.guid,
+            model_name: car.model_name,
+            exists,
+            raw_pop: None,
+            pop_native: None,
+            ours: None,
+            pos: None,
+            dist: None,
+            speed: None,
+            health: None,
+            dead: None,
+            body: None,
+            engine: None,
+            occupied: "?".into(),
+        };
+    }
+    let raw_pop = read_raw_pop(car.guid);
+    let pop_native = script::entity::get_entity_population_type(m, car.guid);
+    let ours = is_ours(m, car.guid);
+    let pos = game::coords(m, car.guid);
+    let dist = player_pos.zip(pos).map(|(a, b)| a.distance(b));
+    let speed = m.call(n::GET_ENTITY_SPEED, &Args::new().guid(car.guid)).map(|r| r.float());
+    let health = m.call(n::GET_ENTITY_HEALTH, &Args::new().guid(car.guid)).map(|r| r.int());
+    let dead = m.call(n::IS_ENTITY_DEAD, &Args::new().guid(car.guid)).map(|r| r.bool());
+    let body = m.call(n::GET_VEHICLE_BODY_HEALTH, &Args::new().guid(car.guid)).map(|r| r.float());
+    let engine = m.call(n::GET_VEHICLE_ENGINE_HEALTH, &Args::new().guid(car.guid)).map(|r| r.float());
+    let occupied = read_occupancy(m, car.guid, player);
+    WatchSample {
+        index: car.index,
+        guid: car.guid,
+        model_name: car.model_name,
+        exists,
+        raw_pop,
+        pop_native,
+        ours,
+        pos,
+        dist,
+        speed,
+        health,
+        dead,
+        body,
+        engine,
+        occupied,
+    }
+}
+
+fn read_cam_yaw_deg(m: &Mod) -> Option<f32> {
+    m.call(n::GET_FINAL_RENDERED_CAM_ROT, &Args::new().int(2))
+        .map(|r| r.vector().z.to_degrees())
+}
+
+fn emit_watch(m: &Mod, prefix: &str) -> String {
+    let cars: Vec<LiveCar> = with_state(|s| s.tracker.live.clone());
+    let counts = read_counts();
+    let player = game::player_ped(m);
+    let player_pos = player.and_then(|p| game::coords(m, p));
+    let player_hdg = player.and_then(|p| game::heading(m, p)).map(f32::to_degrees);
+    let cam_yaw = read_cam_yaw_deg(m);
+    let mut lines = Vec::with_capacity(cars.len() + 1);
+    let header = format!(
+        "{prefix} counters: n={} player_pos={} player_hdg={} cam_yaw={} [{}]",
+        cars.len(),
+        fmt_pos(player_pos),
+        fmt_opt_f(player_hdg, 1),
+        fmt_opt_f(cam_yaw, 1),
+        counts.fmt_line()
+    );
+    m.log(&header);
+    lines.push(header);
+    for car in &cars {
+        let sample = sample_live_car(m, car, player, player_pos);
+        if sample.exists == Some(true) {
+            with_state(|s| {
+                if let Some(entry) = s.tracker.live.iter_mut().find(|c| c.index == car.index) {
+                    if sample.pos.is_some() {
+                        entry.last_pos = sample.pos;
+                    }
+                    if sample.dist.is_some() {
+                        entry.last_dist = sample.dist;
+                    }
+                    if sample.raw_pop.is_some() {
+                        entry.last_raw_pop = sample.raw_pop;
+                    }
+                }
+            });
+        } else if sample.exists == Some(false) {
+            let should_log_vanish = with_state(|s| {
+                if let Some(entry) = s.tracker.live.iter_mut().find(|c| c.index == car.index)
+                    && !entry.vanished_logged
+                {
+                    entry.vanished_logged = true;
+                    return Some(entry.clone());
+                }
+                None
+            });
+            if let Some(v) = should_log_vanish {
+                let pdist = player_pos.zip(v.last_pos.or(Some(v.spawn_pos))).map(|(a, b)| a.distance(b));
+                let vline = format_vanished_line(&v, pdist, counts);
+                m.log(&vline);
+                lines.push(vline);
+            }
+        }
+        let line = sample.fmt_line(prefix);
+        m.log(&line);
+        lines.push(line);
+    }
+    lines.join("\n")
+}
+
+fn watch_live(m: &Mod) -> Result<String, String> {
+    let count = with_state(|s| s.tracker.live.len());
+    if count == 0 {
+        let line = format!("carcount watch: no live cars tracked [{}]", read_counts().fmt_line());
+        m.log(&line);
+        return Ok(line);
+    }
+    Ok(emit_watch(m, "carcount watch"))
+}
+
+fn tick_live_monitor(m: &Mod) {
+    let now = Instant::now();
+    let (check_vanish, auto_watch) = with_state(|s| {
+        if s.tracker.live.is_empty() {
+            return (false, false);
+        }
+        let cv = s.tracker.last_vanish_check.is_none_or(|t| t.elapsed() >= VANISH_CHECK_INTERVAL);
+        let aw = s.tracker.last_watch_auto.is_none_or(|t| t.elapsed() >= WATCH_AUTO_INTERVAL);
+        if cv {
+            s.tracker.last_vanish_check = Some(now);
+        }
+        if aw {
+            s.tracker.last_watch_auto = Some(now);
+        }
+        (cv, aw)
+    });
+    if auto_watch {
+        let _ = emit_watch(m, "carcount watch auto");
+        return;
+    }
+    if check_vanish {
+        let cars: Vec<LiveCar> = with_state(|s| s.tracker.live.clone());
+        let player_pos = game::player_ped(m).and_then(|p| game::coords(m, p));
+        for car in cars {
+            if car.vanished_logged {
+                continue;
+            }
+            if world::existence(m, car.guid) == Some(false) {
+                let should_log = with_state(|s| {
+                    if let Some(entry) = s.tracker.live.iter_mut().find(|c| c.index == car.index)
+                        && !entry.vanished_logged
+                    {
+                        entry.vanished_logged = true;
+                        return Some(entry.clone());
+                    }
+                    None
+                });
+                if let Some(v) = should_log {
+                    let counts = read_counts();
+                    let pdist = player_pos.zip(v.last_pos.or(Some(v.spawn_pos))).map(|(a, b)| a.distance(b));
+                    m.log(&format_vanished_line(&v, pdist, counts));
+                }
+            }
+        }
+    }
+}
+
+fn tick_live(m: &Mod) {
+    let now = Instant::now();
+    // 1. Drain completed/timed-out requests.
+    let pending: Vec<(u32, Instant)> = with_state(|s| s.tracker.pending.clone());
+    for (id, since) in pending {
+        match direct_car::take(id, false, |_| true) {
+            Some(Some(g)) => {
+                let slot = with_state(|s| {
+                    s.tracker.take_pending(id);
+                    let slot = if let Job::Live {
+                        pending_slots,
+                        created,
+                        ..
+                    } = &mut s.job
+                    {
+                        *created += 1;
+                        pending_slots
+                            .iter()
+                            .position(|&(pid, _, _)| pid == id)
+                            .map(|pos| pending_slots.swap_remove(pos))
+                    } else {
+                        None
+                    };
+                    let (idx, spawn_pos) = slot.map_or((s.tracker.next_live_idx, Vector3::new(0.0, 0.0, 0.0)), |(_, i, p)| (i, p));
+                    s.tracker.next_live_idx = s.tracker.next_live_idx.max(idx.saturating_add(1));
+                    s.tracker.add_live_car(LiveCar {
+                        index: idx,
+                        guid: g,
+                        model_name: "tulip",
+                        spawn_pos,
+                        last_pos: None,
+                        last_dist: None,
+                        last_raw_pop: None,
+                        vanished_logged: false,
+                    });
+                    idx
+                });
+                let ours = is_ours(m, g);
+                let conv = match can_convert_ownership(ours) {
+                    Ok(()) => convert_to_pop6(m, g),
+                    Err(why) => Err(why.to_string()),
+                };
+                let pos = game::coords(m, g);
+                let counts = read_counts();
+                match conv {
+                    Ok((old_p, new_p)) => {
+                        with_state(|s| {
+                            if let Job::Live { converted, .. } = &mut s.job {
+                                *converted += 1;
+                            }
+                            if let Some(entry) = s.tracker.live.iter_mut().find(|c| c.index == slot) {
+                                entry.last_pos = pos;
+                                entry.last_raw_pop = Some(new_p);
+                            }
+                        });
+                        m.log(&format!(
+                            "carcount live: created idx={slot} guid={g} model=tulip({:016x}) ours={ours:?} raw_pop={old_p}->{new_p} pos={} [{}]",
+                            world::DEFAULT_CAR,
+                            fmt_pos(pos),
+                            counts.fmt_line()
+                        ));
+                    }
+                    Err(e) => {
+                        with_state(|s| {
+                            if let Job::Live { convert_failed, .. } = &mut s.job {
+                                *convert_failed += 1;
+                            }
+                            if let Some(entry) = s.tracker.live.iter_mut().find(|c| c.index == slot) {
+                                entry.last_pos = pos;
+                                entry.last_raw_pop = read_raw_pop(g);
+                            }
+                        });
+                        m.log(&format!(
+                            "carcount live: CONVERT FAILED idx={slot} guid={g} ours={ours:?} err={e} pos={} [{}]",
+                            fmt_pos(pos),
+                            counts.fmt_line()
+                        ));
+                    }
+                }
+            }
+            Some(None) => {
+                with_state(|s| {
+                    s.tracker.take_pending(id);
+                    if let Job::Live {
+                        pending_slots,
+                        failed,
+                        ..
+                    } = &mut s.job
+                    {
+                        pending_slots.retain(|&(pid, _, _)| pid != id);
+                        *failed += 1;
+                    }
+                });
+                m.log(&format!("carcount live: req={id} failed (no car) [{}]", read_counts().fmt_line()));
+            }
+            None if since.elapsed() > REQUEST_TIMEOUT => {
+                direct_car::abandon(id);
+                with_state(|s| {
+                    s.tracker.take_pending(id);
+                    if let Job::Live {
+                        pending_slots,
+                        timed_out,
+                        ..
+                    } = &mut s.job
+                    {
+                        pending_slots.retain(|&(pid, _, _)| pid != id);
+                        *timed_out += 1;
+                    }
+                });
+                m.log(&format!(
+                    "carcount live: req={id} timed out after {} s [{}]",
+                    REQUEST_TIMEOUT.as_secs(),
+                    read_counts().fmt_line()
+                ));
+            }
+            None => {}
+        }
+    }
+
+    // 2. Submit next live car.
+    let counts = read_counts();
+    let in_flight = with_state(|s| s.tracker.pending.len());
+    let next = with_state(|s| match s.job {
+        Job::Live {
+            target,
+            origin,
+            heading_rad,
+            next_idx,
+            last_submit,
+            ..
+        } if next_idx < target
+            && in_flight < MAX_IN_FLIGHT
+            && last_submit.is_none_or(|t| t.elapsed() >= SUBMIT_SPACING) =>
+        {
+            Some((origin, heading_rad, s.tracker.next_live_idx))
+        }
+        _ => None,
+    });
+    if let Some((origin, heading_rad, live_idx)) = next {
+        if let Some(reason) = stress_floor_hit(counts, (in_flight as u32).saturating_add(1)) {
+            m.log(&format!(
+                "carcount live: STOPPING early before idx={live_idx}: {reason} [{}]",
+                counts.fmt_line()
+            ));
+            with_state(|s| {
+                if let Job::Live { next_idx: n, target, .. } = &mut s.job {
+                    *n = *target;
+                }
+            });
+        } else if world::load_model(m, world::DEFAULT_CAR) {
+            let (right, forward) = live_offset(live_idx as usize);
+            let spawn_pos = world_offset(origin, heading_rad, right, forward);
+            let at = [spawn_pos.x, spawn_pos.y, spawn_pos.z];
+            let heading_deg = heading_rad.to_degrees();
+            match direct_car::submit(None, world::DEFAULT_CAR, at, heading_deg) {
+                Some(id) => {
+                    with_state(|s| {
+                        s.tracker.add_pending(id, now);
+                        s.tracker.next_live_idx = live_idx.saturating_add(1);
+                        if let Job::Live {
+                            next_idx: n,
+                            last_submit,
+                            pending_slots,
+                            ..
+                        } = &mut s.job
+                        {
+                            *n += 1;
+                            *last_submit = Some(now);
+                            pending_slots.push((id, live_idx, spawn_pos));
+                        }
+                    });
+                }
+                None => {
+                    with_state(|s| {
+                        if let Job::Live {
+                            next_idx: n,
+                            refused,
+                            last_submit,
+                            ..
+                        } = &mut s.job
+                        {
+                            *n += 1;
+                            *refused += 1;
+                            *last_submit = Some(now);
+                        }
+                    });
+                    m.log(&format!(
+                        "carcount live: submit REFUSED at idx={live_idx} [{}]",
+                        read_counts().fmt_line()
+                    ));
+                }
+            }
+        }
+    }
+
+    // 3. Finish spawning (cars remain tracked until `carcount clean`).
+    let finished = with_state(|s| match &s.job {
+        Job::Live { target, next_idx, .. } => *next_idx >= *target && s.tracker.pending.is_empty(),
+        _ => false,
+    });
+    if finished {
+        let summary = with_state(|s| {
+            let text = format_job_summary(&s.job, &s.tracker);
+            s.job = Job::Idle;
+            s.tracker.last_watch_auto = None;
+            text
+        });
+        m.log(&format!("carcount live: READY {summary} [{}]", read_counts().fmt_line()));
+    }
+}
+
 pub(crate) fn tick(m: &Mod) {
     if game::player_ped(m).is_some()
         && let Some(base) = pool::title_at_hand()
@@ -1483,15 +2303,19 @@ pub(crate) fn tick(m: &Mod) {
         return;
     }
     // Check job kind without holding the mutex across game calls.
-    let phase = with_state(|s| match &s.job {
-        Job::Idle => 0,
-        Job::OneWaiting { .. } => 1,
-        Job::OneObserving { .. } => 2,
-        Job::OneDeleting { .. } => 3,
-        Job::Stress { .. } => 4,
-        Job::NoregWaiting { .. } => 5,
-        Job::NoregPreReg { .. } => 6,
-        Job::NoregPostReg { .. } => 7,
+    let (phase, has_live) = with_state(|s| {
+        let p = match &s.job {
+            Job::Idle => 0,
+            Job::OneWaiting { .. } => 1,
+            Job::OneObserving { .. } => 2,
+            Job::OneDeleting { .. } => 3,
+            Job::Stress { .. } => 4,
+            Job::NoregWaiting { .. } => 5,
+            Job::NoregPreReg { .. } => 6,
+            Job::NoregPostReg { .. } => 7,
+            Job::Live { .. } => 8,
+        };
+        (p, !s.tracker.live.is_empty())
     });
     match phase {
         1 => tick_one_waiting(m),
@@ -1501,7 +2325,11 @@ pub(crate) fn tick(m: &Mod) {
         5 => tick_noreg_waiting(m),
         6 => tick_noreg_pre_reg(m),
         7 => tick_noreg_post_reg(m),
+        8 => tick_live(m),
         _ => {}
+    }
+    if has_live {
+        tick_live_monitor(m);
     }
 }
 
@@ -2080,13 +2908,8 @@ fn tick_stress(m: &Mod) {
             }
         } else {
             let (right, forward) = grid_offset(next_idx as usize);
-            let (sin_h, cos_h) = heading_rad.sin_cos();
-            // Matches world.rs heading convention: forward = (-sin h, cos h), right = (cos h, sin h).
-            let at = [
-                origin.x + (-sin_h * forward) + (cos_h * right),
-                origin.y + (cos_h * forward) + (sin_h * right),
-                origin.z + 0.5,
-            ];
+            let p = world_offset(origin, heading_rad, right, forward);
+            let at = [p.x, p.y, p.z];
             let heading_deg = heading_rad.to_degrees();
             match direct_car::submit(None, model, at, heading_deg) {
                 Some(id) => {
@@ -2180,7 +3003,25 @@ mod tests {
         assert_eq!(parse("stress 250 models"), Ok(Cmd::Stress { count: 250, cycle_models: true }));
         assert_eq!(parse("stress 350"), Ok(Cmd::Stress { count: 350, cycle_models: false }));
         assert_eq!(parse("stress 60 models"), Ok(Cmd::Stress { count: 60, cycle_models: true }));
+        assert_eq!(parse("live"), Ok(Cmd::Live { count: LIVE_DEFAULT }));
+        assert_eq!(parse("live 1"), Ok(Cmd::Live { count: 1 }));
+        assert_eq!(parse("live 3"), Ok(Cmd::Live { count: 3 }));
+        assert_eq!(parse("live 8"), Ok(Cmd::Live { count: 8 }));
+        assert_eq!(parse("promote 0"), Ok(Cmd::Promote { index: 0 }));
+        assert_eq!(parse("demote 2"), Ok(Cmd::Demote { index: 2 }));
+        assert_eq!(parse("watch"), Ok(Cmd::Watch));
+        assert_eq!(parse("explode 1"), Ok(Cmd::Explode { index: 1 }));
 
+        assert!(parse("live 0").is_err());
+        assert!(parse("live 9").is_err());
+        assert!(parse("live abc").is_err());
+        assert!(parse("live 3 extra").is_err());
+        assert!(parse("promote").is_err());
+        assert!(parse("promote -1").is_err());
+        assert!(parse("promote 0 extra").is_err());
+        assert!(parse("demote").is_err());
+        assert!(parse("explode").is_err());
+        assert!(parse("watch extra").is_err());
         assert!(parse("stress").is_err());
         assert!(parse("stress 0").is_err());
         assert!(parse("stress 351").is_err());
@@ -2256,6 +3097,20 @@ mod tests {
         assert!(can_convert_raw_pop(ENTITY_TYPE_VEHICLE, flags_pop6).is_err());
         assert!(can_convert_raw_pop(ENTITY_TYPE_VEHICLE, flags_pop5).is_err());
         assert!(can_convert_raw_pop(1, flags_pop7).is_err());
+
+        // Bidirectional 7->6 and 6->7 guards (never allow anything outside {6, 7}).
+        assert_eq!(can_set_raw_pop(ENTITY_TYPE_VEHICLE, flags_pop6, TARGET_RAW_POP, EXPECTED_RAW_POP), Ok(()));
+        assert!(can_set_raw_pop(ENTITY_TYPE_VEHICLE, flags_pop7, TARGET_RAW_POP, EXPECTED_RAW_POP).is_err());
+        assert!(can_set_raw_pop(ENTITY_TYPE_VEHICLE, flags_pop5, TARGET_RAW_POP, EXPECTED_RAW_POP).is_err());
+        assert!(can_set_raw_pop(ENTITY_TYPE_VEHICLE, flags_pop6, 6, 5).is_err());
+        assert!(can_set_raw_pop(ENTITY_TYPE_VEHICLE, flags_pop6, 6, 6).is_err());
+        assert!(can_set_raw_pop(1, flags_pop6, 6, 7).is_err());
+
+        let base_counts = CountsSnapshot { pop7: Some(94), in_flight: Some(0), ..CountsSnapshot::default() };
+        assert_eq!(can_promote_pop7(base_counts), Ok(()));
+        assert!(can_promote_pop7(CountsSnapshot { pop7: Some(95), ..base_counts }).is_err());
+        assert!(can_promote_pop7(CountsSnapshot { pop7: Some(94), in_flight: Some(1), ..base_counts }).is_err());
+        assert!(can_promote_pop7(CountsSnapshot { pop7: None, ..base_counts }).is_err());
     }
 
     #[test]
@@ -2629,5 +3484,94 @@ mod tests {
             }
             pts.push((x, y));
         }
+    }
+
+    #[test]
+    fn live_layout_and_watch_formatting_work() {
+        let mut pts: Vec<(f32, f32)> = Vec::new();
+        for i in 0..LIVE_MAX as usize {
+            let (x, y) = live_offset(i);
+            assert!(x.is_finite() && y.is_finite());
+            for &(ox, oy) in &pts {
+                let d = ((x - ox).powi(2) + (y - oy).powi(2)).sqrt();
+                assert!(d >= 7.0, "live cars too close: {i} d={d}");
+            }
+            pts.push((x, y));
+        }
+        assert_eq!(live_offset(0), (0.0, LIVE_START_AHEAD));
+
+        let p = Guid { low: 1, high: 1 };
+        let other = Guid { low: 2, high: 2 };
+        assert_eq!(format_occupancy(None, &[], Some(p)), "?");
+        assert_eq!(format_occupancy(Some(2), &[Some(None), Some(None), Some(None)], Some(p)), "no");
+        assert_eq!(format_occupancy(Some(2), &[Some(Some(p)), Some(None)], Some(p)), "yes(n=1,drv=true,player=true)");
+        assert_eq!(format_occupancy(Some(2), &[Some(None), Some(Some(other))], Some(p)), "yes(n=1,drv=false,player=false)");
+        assert_eq!(format_occupancy(Some(2), &[Some(None), None], Some(p)), "?");
+        assert_eq!(format_occupancy(Some(2), &[Some(Some(p)), None], Some(p)), "yes(n=1,drv=true,player=true,partial)");
+
+        let car = LiveCar {
+            index: 1,
+            guid: other,
+            model_name: "tulip",
+            spawn_pos: Vector3::new(1.0, 2.0, 3.0),
+            last_pos: Some(Vector3::new(10.0, 20.0, 30.0)),
+            last_dist: Some(412.3),
+            last_raw_pop: Some(6),
+            vanished_logged: true,
+        };
+        let vline = format_vanished_line(&car, Some(415.0), CountsSnapshot::default());
+        assert!(vline.starts_with("carcount vanished idx=1 "));
+        assert!(vline.contains("last_dist_m=412.3"));
+        assert!(vline.contains("last_raw_pop=6"));
+        assert!(vline.contains("player_dist_now_m=415.0"));
+
+        let sample = WatchSample {
+            index: 0,
+            guid: p,
+            model_name: "tulip",
+            exists: Some(true),
+            raw_pop: Some(6),
+            pop_native: Some(7),
+            ours: Some(true),
+            pos: Some(Vector3::new(1.5, 2.5, 3.5)),
+            dist: Some(12.4),
+            speed: Some(5.2),
+            health: Some(1000),
+            dead: Some(false),
+            body: Some(0.95),
+            engine: Some(1000.0),
+            occupied: "no".into(),
+        };
+        let wline = sample.fmt_line("carcount watch auto");
+        assert!(wline.starts_with("carcount watch auto idx=0 "));
+        assert!(wline.contains("raw_pop=6"));
+        assert!(wline.contains("dist_m=12.4"));
+        assert!(wline.contains("occ=no"));
+    }
+
+    #[test]
+    fn tracker_live_lookup_and_clear() {
+        let mut t = Tracker::default();
+        let g0 = Guid { low: 100, high: 1 };
+        let g1 = Guid { low: 101, high: 1 };
+        let mk = |index, guid| LiveCar {
+            index,
+            guid,
+            model_name: "tulip",
+            spawn_pos: Vector3::new(0.0, 0.0, 0.0),
+            last_pos: None,
+            last_dist: None,
+            last_raw_pop: Some(6),
+            vanished_logged: false,
+        };
+        assert!(t.add_live_car(mk(0, g0)));
+        assert!(!t.add_live_car(mk(0, g0)));
+        assert!(t.add_live_car(mk(1, g1)));
+        assert!(t.owns(g0) && t.owns(g1));
+        assert_eq!(t.live_by_index(1).map(|c| c.guid), Some(g1));
+        assert!(t.live_by_index(2).is_none());
+        t.clear_empty();
+        assert!(t.live.is_empty() && t.cars.is_empty());
+        assert_eq!(t.next_live_idx, 0);
     }
 }
