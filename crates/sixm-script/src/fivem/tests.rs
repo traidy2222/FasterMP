@@ -2636,3 +2636,23 @@ fn point_in_angled_area_checks_width_length_and_optional_z() {
     .unwrap();
     assert_eq!(vm.eval("return GOT").unwrap(), json!([true, true, false, true, false, false]));
 }
+
+#[test]
+fn entity_mission_flag_round_trip() {
+    let (vm, _) = vm_with("miss", false, &Info::default(), None, |vm, _| {
+        vm.load("mocks", "__fivem.game = { PlayerPedId = function() return 1 end }").unwrap();
+    });
+    vm.load_fivem(
+        "miss.lua",
+        r#"
+        local a = IsEntityAMissionEntity(15)
+        SetEntityAsMissionEntity(15, true, true)
+        local b = IsEntityAMissionEntity(15)
+        SetEntityAsMissionEntity(15, false, true)
+        local c = IsEntityAMissionEntity(15)
+        GOT = { a, b, c }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([false, true, false]));
+}

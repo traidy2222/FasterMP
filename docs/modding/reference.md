@@ -874,6 +874,8 @@ Only with the [client game bindings](../../mods/sixm/src/fivem.rs). Use returned
 | `GetEntityRoll` | `e` | Rotation y in degrees. | `GetEntityRoll(e)` |
 | `GetEntitySpeed` | `e` | Scalar game speed. | `GetEntitySpeed(e)` |
 | `GetEntityVelocity` | `e` | Velocity vector3. | `GetEntityVelocity(e)` |
+| `SetEntityAsMissionEntity` | `e, toggle?, unk?` | Client. Marks `e` as a mission entity in this resource (`false`/`0` clears); does not change game persistence or sync. | `SetEntityAsMissionEntity(e, true, true)` |
+| `IsEntityAMissionEntity` | `e` | Client. Returns whether `e` is marked as a mission entity in this resource (`false` if unset). | `IsEntityAMissionEntity(e)` |
 | `GetEntityForwardVector` | `e` | Forward vector3. | `GetEntityForwardVector(e)` |
 | `GetEntityHealth` | `e` | Integer health. | `GetEntityHealth(e)` |
 | `GetEntityMaxHealth` | `e` | Integer maximum health the game gives the entity; 0 for no entity. | `GetEntityHealth(e) / GetEntityMaxHealth(e)` |
