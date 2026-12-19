@@ -2919,6 +2919,100 @@ fn resources_call_each_other_while_they_run() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+#[test]
+fn fivem_loads_cross_resource_scripts_and_reads_running_resource_files() {
+    struct OwnedTempDir(PathBuf);
+    impl Drop for OwnedTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    static NEXT_TEMP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let unique = NEXT_TEMP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root_path = std::env::temp_dir().join(format!(
+        "sixm-cross-files-{}-{nanos}-{unique}",
+        std::process::id()
+    ));
+    std::fs::create_dir(&root_path).unwrap();
+    let root = OwnedTempDir(root_path);
+
+    let lib = root.0.join("lib");
+    std::fs::create_dir_all(&lib).unwrap();
+    std::fs::write(lib.join("fxmanifest.lua"), "fx_version 'cerulean'\ngame 'gta5'\nserver_script 's.lua'\n").unwrap();
+    std::fs::write(lib.join("s.lua"), "-- lib running").unwrap();
+    std::fs::write(lib.join("shared.lua"), "LIB_VAL = 'from-lib'").unwrap();
+    std::fs::write(lib.join("client_helper.lua"), "CLIENT_HELPER = true").unwrap();
+    std::fs::write(lib.join("data.json"), "{\"ok\":true}").unwrap();
+    std::fs::write(lib.join(".secret"), "hidden").unwrap();
+
+    let app = root.0.join("app");
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::write(
+        app.join("fxmanifest.lua"),
+        r#"fx_version 'cerulean'
+game 'gta5'
+shared_script '@lib/shared.lua'
+client_scripts { '@lib/client_helper.lua', 'c.lua' }
+server_scripts { '@lib/data.json', '@missing/x.lua', 's.lua' }
+"#,
+    )
+    .unwrap();
+    std::fs::write(app.join("c.lua"), "print(CLIENT_HELPER)").unwrap();
+    std::fs::write(
+        app.join("s.lua"),
+        r#"
+        RegisterCommand("probe_files", function()
+            local data = LoadResourceFile("lib", "data.json")
+            local hidden = LoadResourceFile("lib", ".secret")
+            local trav = LoadResourceFile("lib", "../app/s.lua")
+            local saved = SaveResourceFile("lib", "out.json", "{}")
+            print("PROBE:" .. tostring(LIB_VAL) .. "|" .. tostring(data) .. "|" .. tostring(hidden == nil) .. "|" .. tostring(trav == nil) .. "|" .. tostring(saved))
+        end)
+        RegisterCommand("probe_stopped", function()
+            print("AFTER_STOP:" .. tostring(LoadResourceFile("lib", "data.json") == nil))
+        end)
+        "#,
+    )
+    .unwrap();
+
+    // Verify client bundle includes @lib/shared.lua and @lib/client_helper.lua, and preflight passes.
+    let (m, fx) = fivem::load(&app, "fxmanifest.lua").unwrap();
+    assert_eq!(m.client_scripts, ["@lib/shared.lua", "@lib/client_helper.lua", "c.lua"]);
+    assert_eq!(m.server_scripts, ["@lib/shared.lua", "s.lua"]);
+    assert!(fx.notes.iter().any(|n| n.contains("@lib/data.json")));
+    assert!(fx.notes.iter().any(|n| n.contains("@missing/x.lua")));
+    let b = client_bundle("app", &app, &m, Some(&fx), &Default::default()).unwrap();
+    assert_eq!(b.files.get("@lib/shared.lua").map(String::as_str), Some("LIB_VAL = 'from-lib'"));
+    assert_eq!(b.files.get("@lib/client_helper.lua").map(String::as_str), Some("CLIENT_HELPER = true"));
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let options = ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), max_players: 4, ..Default::default() };
+    let server = rt.block_on(start(options, |_| {})).unwrap();
+    let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let l = lines.clone();
+    let r = Resources::start(&server, root.0.clone(), Admins::default(), move |line| l.lock().unwrap().push(line));
+    until("lib starts before app", || {
+        lines.lock().unwrap().iter().any(|l| l.starts_with("lib ") && l.contains("started"))
+    });
+
+    lines.lock().unwrap().clear();
+    r.console("probe_files");
+    let out = lines.lock().unwrap().join("\n");
+    assert!(out.contains("PROBE:from-lib|{\"ok\":true}|true|true|false"), "{out}");
+
+    assert!(r.console("stop lib").contains("stopped"));
+    lines.lock().unwrap().clear();
+    r.console("probe_stopped");
+    let stopped_out = lines.lock().unwrap().join("\n");
+    assert!(stopped_out.contains("AFTER_STOP:true"), "{stopped_out}");
+
+    drop((r, server));
+}
+
 /// What `c` is sent until `done` says it has all it needs (or 10 s), in order: script events as
 /// (name, first argument), notices as ("notice", text). A batch is kept whole.
 fn collect(c: &Client, done: impl Fn(&[(String, serde_json::Value)]) -> bool) -> Vec<(String, serde_json::Value)> {

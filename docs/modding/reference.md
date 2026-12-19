@@ -508,7 +508,7 @@ These are conventions, not extra VM functions. They depend on the [shipped resou
 
 ## Compatibility manifest
 
-Without `resource.toml`, the loader looks for `fxmanifest.lua` then `__resource.lua`. Starts automatically. The [reader](../../crates/sixm-script/src/fivem/manifest.luau) accepts arbitrary metadata, removes one trailing s, flattens lists and stringifies values. Only these keys have loader effects. Singular examples also accept plural lists (e.g. `client_scripts {"a.lua","b.lua"}`). Patterns use `*` within names and `**` across folders. Up to 4096 files scanned, descending 12 levels, skipping dot names, symlinks and node_modules. Only .lua scripts run. No cross-resource file loads, streaming packs or remote pages.
+Without `resource.toml`, the loader looks for `fxmanifest.lua` then `__resource.lua`. Starts automatically. The [reader](../../crates/sixm-script/src/fivem/manifest.luau) accepts arbitrary metadata, removes one trailing s, flattens lists and stringifies values. Only these keys have loader effects. Singular examples also accept plural lists (e.g. `client_scripts {"a.lua","b.lua"}`). Patterns use `*` within names and `**` across folders. Up to 4096 files scanned, descending 12 levels, skipping dot names, symlinks and node_modules. Only .lua scripts run; `shared_script`, `server_script`, and `client_script` may also import `@other_resource/path.lua` from a sibling resource folder (checked for traversal and symlinks). No cross-resource `file` assets, streaming packs or remote pages.
 
 | Key | Effect | Example |
 |---|---|---|
@@ -597,7 +597,7 @@ KVP is separate from `store`. Keep the serialized map within 1 MiB. NoSync names
 | `GetResourceState` | `res` | String started for self, missing otherwise. | `GetResourceState(res)` |
 | `GetResourcePath` | `res` | Returns argument, not filesystem path. | `GetResourcePath(res)` |
 | `exports` | `name, fn` | Void. Registers `fn` here and also provides it as `name` (see `provide`) to the other resources on the same side, which call it with `exports[res]:count()`. As in FiveM, that raises an error when the call can't be answered (the resource is not running, or has no such export). A name `provide` refuses (a space, over 64 characters, a 257th) stays this resource's own and is reported. Exports a manifest declares (`export`, `server_export`) are provided automatically as the global of that name when called. A cross-resource export must return without yielding or calling Citizen.Wait. `GetResourceState` of another resource still says `missing`; `GetInvokingResource()` still reports the current resource, not the caller. | `exports("count",fn)` |
-| `LoadResourceFile` | `res, path` | String or nil. Own resource only. Client bundle text; server regular non-hidden file up to 4 MiB. | `LoadResourceFile(res,"data.txt")` |
+| `LoadResourceFile` | `res, path` | String or `nil`. Server: own or running sibling resource's regular non-hidden file up to 4 MiB. Client: own resource bundle text only. | `LoadResourceFile(res,"data.txt")` |
 | `SaveResourceFile` | `res, path, data` | Boolean. Only own server data file up to 4 MiB, existing directory; json/txt/log/csv/md/cfg/ini/xml/yml/yaml. | `SaveResourceFile(res,"data.txt","ok")` |
 | `GetResourceKvpString` | `key` | String or nil. | `GetResourceKvpString("label")` |
 | `GetResourceKvpInt` | `key` | Floored number or 0. | `GetResourceKvpInt("n")` |

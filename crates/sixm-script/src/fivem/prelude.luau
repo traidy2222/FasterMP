@@ -482,8 +482,9 @@ end
 function GetResourceState(res) return if res == me_name then "started" else "missing" end
 function GetResourcePath(res) return res end
 function LoadResourceFile(res, path)
-    if res ~= me_name then return nil end
-    return if SIDE_SERVER then host.read(path) else sixm_files.read(path)
+    if raw_type(res) ~= "string" or raw_type(path) ~= "string" then return nil end
+    if SIDE_SERVER then return host.read(res, path) end
+    return if res == me_name then sixm_files.read(path) else nil
 end
 function SaveResourceFile(res, path, data)
     return SIDE_SERVER and res == me_name and host.write(path, tostring(data))

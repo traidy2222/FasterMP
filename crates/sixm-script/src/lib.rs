@@ -860,6 +860,16 @@ impl Calls {
         self.0.running.borrow_mut().remove(name);
     }
 
+    /// Whether `name` is currently running on this side.
+    pub fn has(&self, name: &str) -> bool {
+        self.0
+            .running
+            .borrow()
+            .get(name)
+            .and_then(std::rc::Weak::upgrade)
+            .is_some()
+    }
+
     /// `resource`'s function `name` called with `args` (the values of the
     /// caller's `lua`), for a caller whose time ends at `until`. The values
     /// cross as JSON. The answer, or why not.

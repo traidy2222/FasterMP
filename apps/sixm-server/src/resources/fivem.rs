@@ -56,19 +56,26 @@ fn walk(dir: &Path, under: &str, depth: usize, out: &mut Vec<String>) -> Result<
 }
 
 struct Expand<'a> {
+    dir: &'a Path,
     files: &'a [String],
     notes: Vec<String>,
 }
 
 impl Expand<'_> {
     /// The files `patterns` name, in their order, each once.
-    fn all(&mut self, patterns: &[String]) -> Vec<String> {
+    fn all(&mut self, patterns: &[String], allow_imports: bool) -> Vec<String> {
         let (mut seen, mut out) = (BTreeSet::new(), Vec::new());
         for raw in patterns {
             let p = raw.replace('\\', "/");
             let p = p.trim_start_matches("./").trim_start_matches('/');
             if p.starts_with('@') {
-                self.notes.push(format!("{raw}: another resource's file, not loaded"));
+                if allow_imports && super::checked_script_asset(self.dir, p).is_ok() {
+                    if seen.insert(p.to_owned()) {
+                        out.push(p.to_owned());
+                    }
+                } else {
+                    self.notes.push(format!("{raw}: another resource's file, not loaded"));
+                }
                 continue;
             }
             let found: Vec<&String> = self.files.iter().filter(|f| fivem::matches(p, f)).collect();
@@ -85,7 +92,7 @@ impl Expand<'_> {
     }
 
     fn scripts(&mut self, patterns: &[String]) -> Vec<String> {
-        let all = self.all(patterns);
+        let all = self.all(patterns, true);
         all.into_iter()
             .filter(|f| {
                 let lua = f.to_ascii_lowercase().ends_with(".lua");
@@ -111,7 +118,7 @@ fn load_mode(dir: &Path, name: &str, checking: bool) -> Result<(Manifest, Fx), S
     let said = fivem::Manifest::read(&read(dir, name)?).map_err(|e| format!("{name}: {e}"))?;
     let mut files = Vec::new();
     walk(dir, "", 0, &mut files)?;
-    let mut x = Expand { files: &files, notes: Vec::new() };
+    let mut x = Expand { dir, files: &files, notes: Vec::new() };
     let client = x.scripts(&said.scripts("client"));
     // Only server script imports can use the built-in compatibility library.
     let mut server_patterns = said.scripts("server");
@@ -119,7 +126,7 @@ fn load_mode(dir: &Path, name: &str, checking: bool) -> Result<(Manifest, Fx), S
         !matches!(path.as_str(), "@oxmysql/lib/MySQL.lua" | "@mysql-async/lib/MySQL.lua")
     });
     let server = x.scripts(&server_patterns);
-    let mut named = x.all(said.list("file"));
+    let mut named = x.all(said.list("file"), false);
     let mut page = said.one("ui_page").map(|p| p.replace('\\', "/").trim_start_matches("./").trim_start_matches('/').to_owned());
     if page.as_deref().is_some_and(|p| p.contains("://")) {
         x.notes.push("ui_page: a page on the web, not shown".into());
@@ -200,9 +207,10 @@ fn load_mode(dir: &Path, name: &str, checking: bool) -> Result<(Manifest, Fx), S
     Ok((manifest, Fx { said, texts, notes: x.notes }))
 }
 
-/// `LoadResourceFile` and `SaveResourceFile` on the server: the resource's
-/// own folder, and only data may be written.
-pub fn files_api(vm: &Vm, dir: &Path) -> Result<(), String> {
+/// `LoadResourceFile` and `SaveResourceFile` on the server: regular
+/// non-hidden files in own or running sibling resources for reading, and
+/// own folder data files only for writing.
+pub fn files_api(vm: &Vm, dir: &Path, me: &str, calls: &sixm_script::Calls) -> Result<(), String> {
     let at = |dir: &Path, path: &str| -> Option<std::path::PathBuf> {
         let path = path.replace('\\', "/");
         let full = inside(dir, path.trim_start_matches("./").trim_start_matches('/')).ok()?;
@@ -214,8 +222,27 @@ pub fn files_api(vm: &Vm, dir: &Path) -> Result<(), String> {
         full.parent()?.canonicalize().ok()?.starts_with(&root).then_some(full)
     };
     let d = dir.to_owned();
-    vm.function("__fivem", "read", move |lua, path: String| {
-        let Some(full) = at(&d, &path) else { return Ok(Value::Nil) };
+    let me = me.to_owned();
+    let calls = calls.clone();
+    vm.function("__fivem", "read", move |lua, (res, path): (String, String)| {
+        let target_dir = if res == me {
+            d.clone()
+        } else {
+            if !super::good_name(&res) || !calls.has(&res) {
+                return Ok(Value::Nil);
+            }
+            let Some(root) = d.parent().and_then(|p| p.canonicalize().ok()) else {
+                return Ok(Value::Nil);
+            };
+            let Ok(other) = root.join(&res).canonicalize() else {
+                return Ok(Value::Nil);
+            };
+            if !other.starts_with(&root) || !other.is_dir() {
+                return Ok(Value::Nil);
+            }
+            other
+        };
+        let Some(full) = at(&target_dir, &path) else { return Ok(Value::Nil) };
         let plain = std::fs::symlink_metadata(&full).is_ok_and(|m| m.is_file() && m.len() <= MOST_TEXT);
         match plain.then(|| std::fs::read(&full).ok()).flatten() {
             Some(b) => Ok(Value::String(lua.create_string(b)?)),

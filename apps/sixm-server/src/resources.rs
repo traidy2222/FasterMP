@@ -833,7 +833,7 @@ fn client_bundle_picked(
         return Err("reserved NUI metadata filename".into());
     }
     for p in &manifest.client_scripts {
-        files.insert(p.clone(), read(dir, p)?);
+        files.insert(p.clone(), read_script(dir, p)?);
     }
     if let Some(page) = &manifest.ui_page {
         let mut assets = BTreeMap::new();
@@ -963,7 +963,12 @@ pub(crate) fn check_declarations(root: &Path, online: bool) -> Vec<String> {
             .collect::<std::collections::BTreeSet<_>>();
         let mut raw_bytes = 0u64;
         for path in &bundle_paths {
-            match checked_asset(&dir, path).and_then(|p| p.metadata().map_err(|e| e.to_string())) {
+            let check = if manifest.client_scripts.contains(path) {
+                checked_script_asset(&dir, path)
+            } else {
+                checked_asset(&dir, path)
+            };
+            match check.and_then(|p| p.metadata().map_err(|e| e.to_string())) {
                 Ok(meta) => raw_bytes = raw_bytes.saturating_add(meta.len()),
                 Err(e) => out.push(format!("{name}: {path}: {e}")),
             }
@@ -982,7 +987,7 @@ pub(crate) fn check_declarations(root: &Path, online: bool) -> Vec<String> {
         for path in manifest.server_scripts.iter().collect::<std::collections::BTreeSet<_>>() {
             // NUI files may be binary even when also declared as scripts.
             // Every server script needs its own bounded text validation.
-            if let Err(e) = checked_asset(&dir, path).and_then(|p| {
+            if let Err(e) = checked_script_asset(&dir, path).and_then(|p| {
                 let f = std::fs::File::open(p).map_err(|e| e.to_string())?;
                 use std::io::Read as _;
                 let mut bytes = Vec::new();
@@ -1052,6 +1057,39 @@ fn checked_asset(dir: &Path, relative: &str) -> Result<PathBuf, String> {
         return Err("resource manifest larger than 4 MiB".into());
     }
     Ok(real)
+}
+
+pub(super) fn checked_script_asset(dir: &Path, path: &str) -> Result<PathBuf, String> {
+    let Some(rest) = path.strip_prefix('@') else {
+        return checked_asset(dir, path);
+    };
+    if !rest.to_ascii_lowercase().ends_with(".lua") {
+        return Err("only .lua scripts may be imported from another resource".into());
+    }
+    let Some((other, rel)) = rest.split_once('/') else {
+        return Err("invalid cross-resource script path".into());
+    };
+    if !good_name(other)
+        || rel.is_empty()
+        || rel.split('/').any(|seg| seg.starts_with('.') && seg != ".")
+    {
+        return Err("invalid cross-resource script path".into());
+    }
+    let resources_root = dir
+        .parent()
+        .ok_or_else(|| "no resources parent directory".to_owned())?
+        .canonicalize()
+        .map_err(|e| e.to_string())?;
+    let other_dir = resources_root.join(other).canonicalize().map_err(|e| e.to_string())?;
+    if !other_dir.starts_with(&resources_root) || !other_dir.is_dir() {
+        return Err("imported resource directory is outside the resources folder".into());
+    }
+    checked_asset(&other_dir, rel)
+}
+
+fn read_script(dir: &Path, path: &str) -> Result<String, String> {
+    let real = checked_script_asset(dir, path)?;
+    std::fs::read_to_string(real).map_err(|e| format!("{path}: {e}"))
 }
 
 /// A resource's name: what its folder is called, plain.
@@ -1633,7 +1671,7 @@ impl Host {
                     later.borrow_mut().push(Later::Others(me.clone(), event, to_json(lua, args)?));
                     Ok(())
                 })?;
-                fivem::files_api(&vm, &dir)?;
+                fivem::files_api(&vm, &dir, name, &self.calls)?;
                 vm.fivem_kvp(dir.join("kvp.json"))?;
                 let mut info = fx.said.info("server");
                 info.convars = self.convars.all();
@@ -1641,7 +1679,7 @@ impl Host {
                 vm.load("mysql", include_str!("mysql.luau"))?;
                 let mut sources = Vec::new();
                 for path in &manifest.server_scripts {
-                    let source = read(&dir, path)?;
+                    let source = read_script(&dir, path)?;
                     vm.load_fivem(path, &source).map_err(|e| format!("{path}: {e}"))?;
                     sources.push(source);
                 }
