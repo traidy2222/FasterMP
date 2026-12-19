@@ -2696,6 +2696,34 @@ fn point_in_angled_area_checks_width_length_and_optional_z() {
 }
 
 #[test]
+fn get_player_max_health_reads_host_entity_max_health() {
+    let (vm, _) = vm_with("mhp", false, &Info::default(), None, |vm, _| {
+        vm.load(
+            "mocks",
+            r#"
+            __fivem.game = {
+                PlayerPedId = function() return 77 end,
+                PlayerId = function() return 0 end,
+                GetEntityMaxHealth = function(e) return e == 77 and 200 or 0 end,
+            }
+            "#,
+        )
+        .unwrap();
+    });
+    vm.load_fivem(
+        "mhp.lua",
+        r#"
+        local a = GetPlayerMaxHealth(PlayerId())
+        SetEntityMaxHealth(PlayerPedId(), 350)
+        local b = GetEntityMaxHealth(PlayerPedId())
+        local c = GetPlayerMaxHealth(PlayerId())
+        local d = GetPlayerMaxHealth(PlayerId() + 1)
+        GOT = { a, b, c, d }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([200, 200, 200, 200]));
+
 fn flush_resource_kvp_is_callable_after_nosync_writes() {
     let store: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, String>>> = Default::default();
     let s1 = store.clone();

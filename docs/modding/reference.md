@@ -1042,6 +1042,8 @@ Made from FasterMP's own client functions, with their limits. The ones that chan
 | `IsPlayerTeleportActive` | none | `teleport.busy()`. | `IsPlayerTeleportActive()` |
 | `NetworkResurrectLocalPlayer` | `x, y, z, ...` | Void. `health.revive(x, y, z)`; a player who is alive is moved there as `SetEntityCoords` does. | `NetworkResurrectLocalPlayer(x, y, z, h, true, false)` |
 | `SetEntityHealth` | `p, n` | Void. `health.set(n)`, `n` kept within 0 to 100000. | `SetEntityHealth(PlayerPedId(), 200)` |
+| `SetEntityMaxHealth` | `e, n` | Client. Void. Does nothing: the game's maximum health is not changed. | `SetEntityMaxHealth(PlayerPedId(), 200)` |
+| `GetPlayerMaxHealth` | `player` | Client. Returns `GetEntityMaxHealth(PlayerPedId())` for the local player, or `200` if unavailable or for another player. | `GetPlayerMaxHealth(PlayerId())` |
 | `SetPedIntoVehicle` | `p, v, seat` | Void. `seat.put(VehToNet(v), seat)`; seat `-2` (any) and below is the first free passenger seat. Only a car the server shares: another prints once and does nothing. | `SetPedIntoVehicle(PlayerPedId(), v, -1)` |
 | `TaskWarpPedIntoVehicle` | `p, v, seat` | As `SetPedIntoVehicle`. | `TaskWarpPedIntoVehicle(PlayerPedId(), v, -1)` |
 | `TaskEnterVehicle` | `p, v, timeout, seat, ...` | As `SetPedIntoVehicle`. | `TaskEnterVehicle(PlayerPedId(), v, 10000, -1, 1.0, 1, 0)` |

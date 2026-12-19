@@ -2434,6 +2434,17 @@ do
             if mine(ped, "SetEntityHealth") then sixm_health.set(math.clamp(tonumber(n) or 0, 0, 100000)) end
         end
     end
+    if not game.SetEntityMaxHealth then
+        function SetEntityMaxHealth() end
+    end
+    if not game.GetPlayerMaxHealth then
+        function GetPlayerMaxHealth(player)
+            if (player == -1 or (own_player and player == own_player())) and player_ped and host.env.GetEntityMaxHealth then
+                return host.env.GetEntityMaxHealth(player_ped())
+            end
+            return 200
+        end
+    end
 
     if sixm_ped then
         -- Held still, kept from harm and turned: sixm's own holds,
