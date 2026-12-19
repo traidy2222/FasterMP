@@ -238,8 +238,46 @@ local function revived(...)
     return unpack(out, 1, n)
 end
 
+local function json_format(v, indent, sort_keys, depth)
+    if v == host.null or v == nil then return "null" end
+    local t = raw_type(v)
+    if t ~= "table" then return sixm_json.encode(v) end
+    local count, n = 0, #v
+    local is_array = true
+    for k in next, v do
+        count += 1
+        if raw_type(k) ~= "number" or k < 1 or k > n or k % 1 ~= 0 then is_array = false end
+    end
+    if count == 0 then return sixm_json.encode(v) end
+    local pad = if indent then string.rep("  ", depth + 1) else ""
+    local close_pad = if indent then string.rep("  ", depth) else ""
+    local sep = if indent then ",\n" else ","
+    local parts = {}
+    if is_array and count == n then
+        for i = 1, n do
+            parts[i] = pad .. json_format(rawget(v, i), indent, sort_keys, depth + 1)
+        end
+        return if indent then `[\n{table.concat(parts, sep)}\n{close_pad}]` else `[{table.concat(parts, sep)}]`
+    end
+    local keys = {}
+    for k in next, v do table.insert(keys, tostring(k)) end
+    if sort_keys then table.sort(keys) end
+    local colon = if indent then ": " else ":"
+    for i, k in ipairs(keys) do
+        parts[i] = `{pad}{sixm_json.encode(k)}{colon}{json_format(v[k], indent, sort_keys, depth + 1)}`
+    end
+    return if indent then `\{\n{table.concat(parts, sep)}\n{close_pad}\}` else `\{{table.concat(parts, sep)}\}`
+end
+
 json = {
-    encode = function(v) return sixm_json.encode(clean(v)) end,
+    encode = function(v, opts)
+        local c = clean(v)
+        local raw = sixm_json.encode(c)
+        if raw_type(opts) == "table" and (opts.indent or opts.sort_keys) then
+            return json_format(c, opts.indent == true, opts.sort_keys == true, 0)
+        end
+        return raw
+    end,
     decode = function(s)
         if raw_type(s) ~= "string" then return nil end
         local ok, v = pcall(sixm_json.decode, s)
@@ -247,6 +285,242 @@ json = {
     end,
     null = host.null,
 }
+
+-- MessagePack encoding/decoding for FiveM scripts (`msgpack.pack` / `msgpack.unpack`).
+do
+    local fbuf = buffer.create(8)
+    local function u16be(n)
+        return string.char(bit32.band(bit32.rshift(n, 8), 0xff), bit32.band(n, 0xff))
+    end
+    local function u32be(n)
+        return string.char(
+            bit32.band(bit32.rshift(n, 24), 0xff),
+            bit32.band(bit32.rshift(n, 16), 0xff),
+            bit32.band(bit32.rshift(n, 8), 0xff),
+            bit32.band(n, 0xff)
+        )
+    end
+    local function pack_val(out, v, depth)
+        local t = raw_type(v)
+        if t == "nil" then
+            table.insert(out, "\xc0")
+        elseif t == "boolean" then
+            table.insert(out, if v then "\xc3" else "\xc2")
+        elseif t == "number" then
+            if v == v and v ~= math.huge and v ~= -math.huge and v % 1 == 0 and v >= -2147483648 and v <= 4294967295 then
+                if v >= 0 and v <= 127 then
+                    table.insert(out, string.char(v))
+                elseif v >= -32 and v < 0 then
+                    table.insert(out, string.char(256 + v))
+                elseif v >= 128 and v <= 255 then
+                    table.insert(out, "\xcc" .. string.char(v))
+                elseif v >= 256 and v <= 65535 then
+                    table.insert(out, "\xcd" .. u16be(v))
+                elseif v >= 65536 then
+                    table.insert(out, "\xce" .. u32be(v))
+                elseif v >= -128 then
+                    table.insert(out, "\xd0" .. string.char(256 + v))
+                elseif v >= -32768 then
+                    table.insert(out, "\xd1" .. u16be(65536 + v))
+                else
+                    table.insert(out, "\xd2" .. u32be(4294967296 + v))
+                end
+            else
+                buffer.writef64(fbuf, 0, v)
+                table.insert(out, "\xcb" .. string.char(
+                    buffer.readu8(fbuf, 7), buffer.readu8(fbuf, 6),
+                    buffer.readu8(fbuf, 5), buffer.readu8(fbuf, 4),
+                    buffer.readu8(fbuf, 3), buffer.readu8(fbuf, 2),
+                    buffer.readu8(fbuf, 1), buffer.readu8(fbuf, 0)
+                ))
+            end
+        elseif t == "string" then
+            local len = #v
+            if len <= 31 then
+                table.insert(out, string.char(0xa0 + len))
+            elseif len <= 255 then
+                table.insert(out, "\xd9" .. string.char(len))
+            elseif len <= 65535 then
+                table.insert(out, "\xda" .. u16be(len))
+            else
+                table.insert(out, "\xdb" .. u32be(len))
+            end
+            table.insert(out, v)
+        elseif t == "table" then
+            depth = (depth or 0) + 1
+            if depth > 32 then error("msgpack: value nests too deep (or holds itself)", 0) end
+            local count, is_array = 0, true
+            local n = #v
+            for k in next, v do
+                count += 1
+                if raw_type(k) ~= "number" or k < 1 or k > n or k % 1 ~= 0 then
+                    is_array = false
+                end
+            end
+            if is_array and count == n then
+                if n <= 15 then
+                    table.insert(out, string.char(0x90 + n))
+                elseif n <= 65535 then
+                    table.insert(out, "\xdc" .. u16be(n))
+                else
+                    table.insert(out, "\xdd" .. u32be(n))
+                end
+                for i = 1, n do pack_val(out, rawget(v, i), depth) end
+            else
+                if count <= 15 then
+                    table.insert(out, string.char(0x80 + count))
+                elseif count <= 65535 then
+                    table.insert(out, "\xde" .. u16be(count))
+                else
+                    table.insert(out, "\xdf" .. u32be(count))
+                end
+                for k, val in next, v do
+                    pack_val(out, k, depth)
+                    pack_val(out, val, depth)
+                end
+            end
+        else
+            error(`msgpack: cannot pack {t}`, 0)
+        end
+    end
+
+    local function read_u16(s, i, len)
+        if i + 1 > len then error("msgpack: truncated input", 0) end
+        local a, b = string.byte(s, i, i + 1)
+        return a * 256 + b, i + 2
+    end
+    local function read_u32(s, i, len)
+        if i + 3 > len then error("msgpack: truncated input", 0) end
+        local a, b, c, d = string.byte(s, i, i + 3)
+        return ((a * 256 + b) * 256 + c) * 256 + d, i + 4
+    end
+    local function unpack_val(s, i, len, depth)
+        if i > len then error("msgpack: truncated input", 0) end
+        depth = (depth or 0) + 1
+        if depth > 64 then error("msgpack: nesting too deep", 0) end
+        local b = string.byte(s, i)
+        i += 1
+        if b <= 0x7f then
+            return b, i
+        elseif b >= 0xe0 then
+            return b - 256, i
+        elseif b >= 0xa0 and b <= 0xbf then
+            local n = b - 0xa0
+            if i + n - 1 > len then error("msgpack: truncated string", 0) end
+            return string.sub(s, i, i + n - 1), i + n
+        elseif b >= 0x90 and b <= 0x9f then
+            local n, arr = b - 0x90, {}
+            for idx = 1, n do arr[idx], i = unpack_val(s, i, len, depth) end
+            return arr, i
+        elseif b >= 0x80 and b <= 0x8f then
+            local n, map = b - 0x80, {}
+            for _ = 1, n do
+                local k, val
+                k, i = unpack_val(s, i, len, depth)
+                val, i = unpack_val(s, i, len, depth)
+                if k ~= nil then map[k] = val end
+            end
+            return map, i
+        elseif b == 0xc0 then
+            return nil, i
+        elseif b == 0xc2 then
+            return false, i
+        elseif b == 0xc3 then
+            return true, i
+        elseif b == 0xcc then
+            if i > len then error("msgpack: truncated uint8", 0) end
+            return string.byte(s, i), i + 1
+        elseif b == 0xcd then
+            return read_u16(s, i, len)
+        elseif b == 0xce then
+            return read_u32(s, i, len)
+        elseif b == 0xcf then
+            local hi, lo
+            hi, i = read_u32(s, i, len)
+            lo, i = read_u32(s, i, len)
+            if hi > 0x200000 or (hi == 0x200000 and lo ~= 0) then
+                error("msgpack: 64-bit integer exceeds exact 53-bit precision", 0)
+            end
+            return hi * 4294967296 + lo, i
+        elseif b == 0xd0 then
+            if i > len then error("msgpack: truncated int8", 0) end
+            local v = string.byte(s, i)
+            return (if v >= 128 then v - 256 else v), i + 1
+        elseif b == 0xd1 then
+            local v
+            v, i = read_u16(s, i, len)
+            return (if v >= 32768 then v - 65536 else v), i
+        elseif b == 0xd2 then
+            local v
+            v, i = read_u32(s, i, len)
+            return (if v >= 2147483648 then v - 4294967296 else v), i
+        elseif b == 0xd3 then
+            local hi, lo
+            hi, i = read_u32(s, i, len)
+            lo, i = read_u32(s, i, len)
+            if hi >= 2147483648 then hi -= 4294967296 end
+            if hi > 0x200000 or (hi == 0x200000 and lo ~= 0) or hi < -0x200000 then
+                error("msgpack: 64-bit integer exceeds exact 53-bit precision", 0)
+            end
+            return hi * 4294967296 + lo, i
+        elseif b == 0xca then
+            if i + 3 > len then error("msgpack: truncated float32", 0) end
+            for k = 0, 3 do buffer.writeu8(fbuf, 3 - k, string.byte(s, i + k)) end
+            return buffer.readf32(fbuf, 0), i + 4
+        elseif b == 0xcb then
+            if i + 7 > len then error("msgpack: truncated float64", 0) end
+            for k = 0, 7 do buffer.writeu8(fbuf, 7 - k, string.byte(s, i + k)) end
+            return buffer.readf64(fbuf, 0), i + 8
+        elseif b == 0xd9 or b == 0xc4 then
+            if i > len then error("msgpack: truncated len", 0) end
+            local n = string.byte(s, i)
+            i += 1
+            if i + n - 1 > len then error("msgpack: truncated bytes", 0) end
+            return string.sub(s, i, i + n - 1), i + n
+        elseif b == 0xda or b == 0xc5 then
+            local n
+            n, i = read_u16(s, i, len)
+            if i + n - 1 > len then error("msgpack: truncated bytes", 0) end
+            return string.sub(s, i, i + n - 1), i + n
+        elseif b == 0xdb or b == 0xc6 then
+            local n
+            n, i = read_u32(s, i, len)
+            if i + n - 1 > len then error("msgpack: truncated bytes", 0) end
+            return string.sub(s, i, i + n - 1), i + n
+        elseif b == 0xdc or b == 0xdd then
+            local n
+            if b == 0xdc then n, i = read_u16(s, i, len) else n, i = read_u32(s, i, len) end
+            local arr = {}
+            for idx = 1, n do arr[idx], i = unpack_val(s, i, len, depth) end
+            return arr, i
+        elseif b == 0xde or b == 0xdf then
+            local n
+            if b == 0xde then n, i = read_u16(s, i, len) else n, i = read_u32(s, i, len) end
+            local map = {}
+            for _ = 1, n do
+                local k, val
+                k, i = unpack_val(s, i, len, depth)
+                val, i = unpack_val(s, i, len, depth)
+                if k ~= nil then map[k] = val end
+            end
+            return map, i
+        end
+        error(`msgpack: unsupported tag {b}`, 0)
+    end
+
+    msgpack = {}
+    function msgpack.pack(v)
+        local out = {}
+        pack_val(out, v, 0)
+        return table.concat(out)
+    end
+    function msgpack.unpack(s)
+        if raw_type(s) ~= "string" then error("msgpack.unpack: string expected", 2) end
+        if #s > 4 * 1024 * 1024 then error("msgpack.unpack: payload too large", 2) end
+        local val = unpack_val(s, 1, #s, 0)
+        return val
+    end
+end
 
 -- threads -----------------------------------------------------------------
 
@@ -319,6 +593,47 @@ function promise:next(good, bad)
     if self.state ~= 0 then go() else table.insert(self.waiting, go) end
     return after
 end
+function promise:catch(bad) return self:next(nil, bad) end
+function promise.resolved(v)
+    local p = promise.new()
+    p:resolve(v)
+    return p
+end
+function promise.rejected(e)
+    local p = promise.new()
+    p:reject(e)
+    return p
+end
+function promise.all(list)
+    local p = promise.new()
+    if raw_type(list) ~= "table" then
+        p:reject("promise.all: table expected")
+        return p
+    end
+    local total = #list
+    if total == 0 then
+        p:resolve({})
+        return p
+    end
+    local results, remaining = {}, total
+    for i = 1, total do
+        local item = list[i]
+        if raw_type(item) == "table" and raw_type(item.next) == "function" then
+            item:next(function(v)
+                results[i] = v
+                remaining -= 1
+                if remaining == 0 then p:resolve(results) end
+            end, function(e)
+                p:reject(e)
+            end)
+        else
+            results[i] = item
+            remaining -= 1
+            if remaining == 0 then p:resolve(results) end
+        end
+    end
+    return p
+end
 function Citizen.Await(p)
     if p.state == 0 then
         local co, src = running(), source
@@ -333,6 +648,9 @@ end
 
 local handlers, from_net, heard = {}, {}, {}
 local cancelled = false
+-- Events that need sixm to listen to something of its own, done when a
+-- handler for them is first added, not before: listening costs.
+local on_first_handler = {}
 
 local function run(name, src, ...)
     local list = handlers[name]
@@ -349,6 +667,7 @@ function AddEventHandler(name, f)
     -- Other resources' events reach this one through sixm.
     if not heard[name] then
         heard[name] = true
+        if on_first_handler[name] then on_first_handler[name]() end
         sixm_on(name, function(...) run(name, if SIDE_SERVER then 0 else "", revived(...)) end)
     end
     return handle
@@ -375,6 +694,7 @@ function RegisterNetEvent(name, f)
     return nil
 end
 RegisterServerEvent = RegisterNetEvent
+RegisterClientEvent = RegisterNetEvent
 
 -- FiveM's chat, as sixm's chat box shows it.
 local function chat_line(name, ...)
@@ -496,13 +816,32 @@ function GetInvokingResource()
     if top ~= nil and top >= depth then return me_name end
     return inv
 end
+local function nonneg_int(v)
+    local n = tonumber(v)
+    return if n and n >= 0 and n % 1 == 0 and n <= 0x7fffffff then n else nil
+end
+function GetNumResources() return host.resource_count() end
+function GetResourceByFindIndex(i)
+    local n = nonneg_int(i)
+    return if n then host.resource_by_index(n) else nil
+end
 function GetResourceMetadata(res, key, i)
-    local list = res == me_name and host.meta[key]
-    return if list then list[(i or 0) + 1] else nil
+    if raw_type(res) ~= "string" or raw_type(key) ~= "string" then return nil end
+    local idx = if i == nil then 0 else nonneg_int(i)
+    if not idx then return nil end
+    if res == me_name then
+        local list = host.meta[key]
+        return if list then list[idx + 1] else nil
+    end
+    return host.resource_meta(res, key, idx)
 end
 function GetNumResourceMetadata(res, key)
-    local list = res == me_name and host.meta[key]
-    return if list then #list else 0
+    if raw_type(res) ~= "string" or raw_type(key) ~= "string" then return 0 end
+    if res == me_name then
+        local list = host.meta[key]
+        return if list then #list else 0
+    end
+    return host.resource_meta_count(res, key)
 end
 function GetResourceState(res)
     if res == me_name then return "started" end
@@ -573,8 +912,24 @@ end
 function SetConvar() end
 function SetConvarReplicated() end
 function GetGameTimer() return math.floor(sixm_now() * 1000) end
+function GetCloudTimeAsInt() return os.time() end
+function GetPosixTime()
+    local t = os.date("!*t")
+    return t.year, t.month, t.day, t.hour, t.min, t.sec
+end
+function GetUtcTime()
+    local t = os.date("!*t")
+    return t.year, t.month, t.day, t.hour, t.min, t.sec
+end
+function GetLocalTime()
+    local t = os.date("*t")
+    return t.year, t.month, t.day, t.hour, t.min, t.sec
+end
 function IsDuplicityVersion() return SIDE_SERVER end
 function GetGameName() return "sixm" end
+-- Not GTA V's: scripts that check a minimum build see 0 and take their
+-- oldest path.
+function GetGameBuildNumber() return 0 end
 
 -- Distances and random numbers: plain maths, nothing kept between calls.
 local function numbers(name, ...)
@@ -594,6 +949,17 @@ end
 function Vdist2(x1, y1, z1, x2, y2, z2)
     numbers("Vdist2", x1, y1, z1, x2, y2, z2)
     return (x2 - x1) ^ 2 + (y2 - y1) ^ 2 + (z2 - z1) ^ 2
+end
+function GetHeadingFromVector_2d(dx, dy)
+    numbers("GetHeadingFromVector_2d", dx, dy)
+    if dx == 0 and dy == 0 then return 0 end
+    return math.deg(math.atan2(-dx, dy)) % 360
+end
+function GetAngleBetween_2dVectors(x1, y1, x2, y2)
+    numbers("GetAngleBetween_2dVectors", x1, y1, x2, y2)
+    local m1, m2 = math.sqrt(x1 * x1 + y1 * y1), math.sqrt(x2 * x2 + y2 * y2)
+    if m1 == 0 or m2 == 0 then return 0 end
+    return math.deg(math.acos(math.clamp((x1 * x2 + y1 * y2) / (m1 * m2), -1, 1)))
 end
 -- An empty range (`b <= a`) gives `a`, not an error.
 function GetRandomIntInRange(a, b)
@@ -832,6 +1198,9 @@ if SIDE_SERVER then
         local n = player_id(id)
         return if n then sixm_player(n) else nil
     end
+    function DoesPlayerExist(id)
+        return who(id) ~= nil
+    end
     function GetPlayerName(id)
         local p = who(id)
         return if p then p.name else nil
@@ -863,16 +1232,93 @@ if SIDE_SERVER then
         local p = who(id)
         return if p and p.ping then p.ping else 0
     end
+    -- Whole seconds since they came in, as FiveM gives it.
+    function GetPlayerTimeOnline(id)
+        local p = who(id)
+        return if p and p.online then p.online else 0
+    end
     function DropPlayer(id, why) return sixm_kick(tonumber(id) or 0, why) end
     function IsPlayerAceAllowed(id) return sixm_admin(tonumber(id) or -1) end
     function IsPrincipalAceAllowed() return false end
     -- A player's ped, as the server knows it: where they are.
     function GetPlayerPed(id) return if who(id) then 0x10000 + tonumber(id) else 0 end
-    function DoesEntityExist(e) return e ~= nil and e > 0x10000 and who(e - 0x10000) ~= nil end
-    function GetEntityCoords(e)
-        local p = who((e or 0) - 0x10000)
-        return if p and p.pos then vector3(p.pos.x, p.pos.y, p.pos.z) else vector3(0, 0, 0)
+
+    -- A shared car on the server is VEHICLE + its object id, and its network
+    -- ID is the object id: the one `NetToVeh` takes in the game.
+    local VEHICLE = 0x40000000
+    local sixm_object, sixm_objects, sixm_remove = object, objects, remove_object
+    local function car_of(e)
+        if raw_type(e) ~= "number" or e <= VEHICLE or not sixm_object then return nil end
+        local o = sixm_object(e - VEHICLE)
+        return if o and o.kind == "vehicle" then o else nil
     end
+    local function ped_of(e)
+        return if raw_type(e) == "number" and e > 0x10000 and e < VEHICLE then who(e - 0x10000) else nil
+    end
+    function DoesEntityExist(e) return ped_of(e) ~= nil or car_of(e) ~= nil end
+    function IsPedAPlayer(e) return ped_of(e) ~= nil end
+    function GetEntityCoords(e)
+        local at = (ped_of(e) or car_of(e) or {}).pos
+        return if at then vector3(at.x, at.y, at.z) else vector3(0, 0, 0)
+    end
+    function GetEntityType(e) return if ped_of(e) then 1 elseif car_of(e) then 2 else 0 end
+    function NetworkGetEntityFromNetworkId(net)
+        local n = tonumber(net)
+        return if n and n > 0 and car_of(VEHICLE + n) then VEHICLE + n else 0
+    end
+    function NetworkGetNetworkIdFromEntity(e) return if car_of(e) then e - VEHICLE else 0 end
+    -- Whose game runs it: a car's owner, a ped's own player.
+    function NetworkGetEntityOwner(e)
+        local p = ped_of(e)
+        if p then return p.id end
+        local o = car_of(e)
+        return if o then o.owner else -1
+    end
+    -- The shared car a player is in, by the seat their game last reported.
+    -- A car taken away since that report is none.
+    function GetVehiclePedIsIn(ped)
+        local p = ped_of(ped)
+        local veh = if p and p.car then VEHICLE + p.car.object else 0
+        return if veh ~= 0 and car_of(veh) then veh else 0
+    end
+    -- The driver only: the server keeps no other seat numbers.
+    function GetPedInVehicleSeat(veh, seat)
+        if tonumber(seat) ~= -1 or not car_of(veh) then return 0 end
+        for _, p in sixm_players() do
+            if p.car and p.car.driver and VEHICLE + p.car.object == veh then return 0x10000 + p.id end
+        end
+        return 0
+    end
+    function GetAllVehicles()
+        local out = {}
+        for _, o in (if sixm_objects then sixm_objects() else {}) do
+            if o.kind == "vehicle" then table.insert(out, VEHICLE + o.id) end
+        end
+        return out
+    end
+    function GetAllPeds()
+        local out = {}
+        for _, p in sixm_players() do table.insert(out, 0x10000 + p.id) end
+        return out
+    end
+    function DeleteEntity(e)
+        if car_of(e) and sixm_remove then sixm_remove(e - VEHICLE) end
+    end
+    -- FiveM's entityCreated and entityRemoved, for the shared cars the
+    -- server's entities are: sixm follows its objects only once a handler
+    -- for either is added.
+    local following = false
+    local function follow()
+        if following then return end
+        following = true
+        sixm_on("object_created", function(o)
+            if raw_type(o) == "table" and o.kind == "vehicle" then run("entityCreated", 0, VEHICLE + o.id) end
+        end)
+        sixm_on("object_removed", function(id, kind)
+            if kind == "vehicle" and tonumber(id) then run("entityRemoved", 0, VEHICLE + id) end
+        end)
+    end
+    on_first_handler.entityCreated, on_first_handler.entityRemoved = follow, follow
 
     -- Routing buckets are sixm's zones: players in one see and hear only each other.
     local sixm_set_zone, sixm_zone_ambient = set_zone, set_zone_ambient
@@ -897,9 +1343,11 @@ if SIDE_SERVER then
     -- Only a player's ped is an entity the server has.
     function SetEntityRoutingBucket(e, n)
         local b = bucket(n, "SetEntityRoutingBucket")
-        if raw_type(e) == "number" and e > 0x10000 then SetPlayerRoutingBucket(e - 0x10000, b) end
+        if ped_of(e) then SetPlayerRoutingBucket(e - 0x10000, b) end
     end
     function GetEntityRoutingBucket(e)
+        local o = car_of(e)
+        if o then return o.zone or 0 end
         return if raw_type(e) == "number" and e > 0x10000 then GetPlayerRoutingBucket(e - 0x10000) else 0
     end
     if sixm_zone_ambient then
@@ -912,12 +1360,29 @@ if SIDE_SERVER then
     -- A player's game sends no hardware tokens to a sixm server.
     function GetNumPlayerTokens() return 0 end
     function GetPlayerToken() return nil end
+    -- No hardware tokens: an empty list, as ban scripts loop over it.
+    function GetPlayerTokens() return {} end
     -- Their key, as `license:` has it.
     function GetPlayerGuid(id)
         local p = who(id)
         return if p then p.key else nil
     end
     -- The weapon in a player's hand as their game said, as a number (0 for none known).
+    -- Which way a player's ped faces and how fast it moves, by their last
+    -- state: their vehicle's when in one.
+    function GetEntityHeading(e)
+        local p = raw_type(e) == "number" and e > 0x10000 and who(e - 0x10000)
+        return if p and p.heading then p.heading + 0.0 else 0.0
+    end
+    function GetEntityVelocity(e)
+        local p = raw_type(e) == "number" and e > 0x10000 and who(e - 0x10000)
+        local v = p and p.velocity
+        return if v then vector3(v.x, v.y, v.z) else vector3(0, 0, 0)
+    end
+    function GetEntitySpeed(e)
+        local v = GetEntityVelocity(e)
+        return math.sqrt(v.x * v.x + v.y * v.y + v.z * v.z)
+    end
     function GetSelectedPedWeapon(e)
         local p = raw_type(e) == "number" and who(e - 0x10000)
         local w = p and raw_type(p.weapon) == "string" and tonumber(p.weapon, 16)
@@ -936,6 +1401,7 @@ if SIDE_SERVER then
     -- What the server list shows in FiveM: sixm's list shows the server's own words.
     function SetGameType() end
     function SetMapName() end
+    function SetConvarServerInfo() end
 
     -- FiveM's `playerConnecting(name, setKickReason, deferrals)`, from sixm's
     -- `player_connecting`: CancelEvent, or `deferrals.done(why)`, refuses them.
@@ -1010,6 +1476,44 @@ if SIDE_SERVER then
     local DROPPED = { quit = "Exiting", crashed = "Game crashed", timeout = "Timed out", kicked = "Kicked",
         stopped = "Server shutting down" }
     sixm_on("player_left", function(p, why) run("playerDropped", p.id, DROPPED[why] or "Disconnected") end)
+    -- FiveM's `chatMessage` (source, author, text): a line said to everyone,
+    -- as the chat resource tells once it has let it through. The line is
+    -- already shown, so CancelEvent can't hold it back.
+    sixm_on("chat:said", function(src, kind, text)
+        if kind ~= "say" then return end
+        local p = who(src)
+        run("chatMessage", src, src, if p then p.name else "", text)
+    end)
+    -- FiveM's `weaponDamageEvent` (sender, data): a player's hit on another
+    -- player or on a shared object, before it is passed on; CancelEvent in
+    -- a handler (before any Wait) stops it, as sixm's `impact` veto does.
+    on_first_handler.weaponDamageEvent = function()
+        sixm_on("impact", function(from, hit)
+            if raw_type(hit) ~= "table" or (tonumber(hit.damage) or 0) <= 0 then return end
+            local target = hit.target or {}
+            local at = hit.at or { 0, 0, 0 }
+            local data = {
+                weaponType = tonumber(hit.weapon) or 0,
+                weaponDamage = tonumber(hit.damage) or 0,
+                hitComponent = tonumber(hit.bone) or -1,
+                -- A shared object's network ID (its object id); 0 for a
+                -- player, who is `hitPlayer` instead.
+                hitGlobalId = tonumber(target.object) or 0,
+                hitGlobalIds = { tonumber(target.object) or 0 },
+                hitPlayer = tonumber(target.player),
+                localPosX = at[1], localPosY = at[2], localPosZ = at[3],
+                willKill = false,
+                silenced = false,
+                damageType = 0,
+            }
+            local outer = cancelled
+            cancelled = false
+            run("weaponDamageEvent", from, from, data)
+            local stop = cancelled
+            cancelled = outer
+            if stop then return false end
+        end)
+    end
     -- baseevents' deaths, which FiveM's own scripts send to the server.
     sixm_on("player_died", function(p, death)
         local killer = death and tonumber(death.killer)
@@ -1018,6 +1522,32 @@ if SIDE_SERVER then
         else
             local at = p.pos or (who(p.id) or {}).pos
             run("baseevents:onPlayerDied", p.id, -1, if at then { at.x, at.y, at.z } else { 0, 0, 0 })
+        end
+    end)
+    -- baseevents' cars: the network ID is the shared car's object ID
+    -- (`NetToVeh` in the game), the vehicle the server's entity for it, the
+    -- object ID plus 0x40000000. The seat is -1 for the driver, 0 for anyone
+    -- else, and there is no display name.
+    sixm_on("player_car", function(p, now, before)
+        local was = if before then before.object else nil
+        local is = if now then now.object else nil
+        if was == is then return end
+        if before then run("baseevents:leftVehicle", p.id, 0x40000000 + was, if before.driver then -1 else 0, "", was) end
+        if now then run("baseevents:enteredVehicle", p.id, 0x40000000 + is, if now.driver then -1 else 0, "", is) end
+    end)
+end
+-- baseevents' deaths in the player's own game, as FiveM's deathevents
+-- raise them there too (the server's come from `player_died`): killed by
+-- another player, or died with no player to blame (`killerType` -1).
+if not SIDE_SERVER then
+    sixm_on("own_died", function(death)
+        if raw_type(death) ~= "table" then return end
+        local killer = tonumber(death.killer)
+        if killer then
+            run("baseevents:onPlayerKilled", "", killer, { weaponhash = tonumber(death.weapon) or 0 })
+        else
+            local x, y, z = tonumber(death.x), tonumber(death.y), tonumber(death.z)
+            run("baseevents:onPlayerDied", "", -1, if x and y and z then { x, y, z } else { 0, 0, 0 })
         end
     end)
 end
@@ -1431,12 +1961,20 @@ do
         function IsDisabledControlJustPressed(group, control) return IsControlJustPressed(group, control) end
         function IsDisabledControlJustReleased(group, control) return IsControlJustReleased(group, control) end
         function IsDisabledControlReleased(group, control) return IsControlReleased(group, control) end
+        function GetControlNormal(group, control) return if IsControlPressed(group, control) then 1.0 else 0.0 end
+        function GetDisabledControlNormal(group, control) return GetControlNormal(group, control) end
+        function GetControlUnboundNormal(group, control) return GetControlNormal(group, control) end
+        function GetDisabledControlUnboundNormal(group, control) return GetControlNormal(group, control) end
 
         -- Turning a control off lasts a frame in FiveM, so scripts ask every
         -- frame: sixm's block is kept while they do and given back once they stop.
         -- Only the controls sixm can block; the rest stay on.
         local BLOCKS = { [22] = "jump", [23] = "enter", [24] = "attack", [25] = "aim", [140] = "punch", [141] = "punch",
             [142] = "punch", [257] = "attack", [263] = "punch", [264] = "punch", [37] = "wheel" }
+        -- Each kind of block is its own claim (`input.block`'s third
+        -- argument), so the per-frame blocks, the player-control lock and
+        -- the script's own `input.block` calls never give back each other's.
+        local FRAME, LOCK = "fivem frame", "fivem lock"
         local blocked, asked = {}, {}
         if sixm_input.block then
             -- `disable` false (a menu passing whether it is open) asks for
@@ -1446,29 +1984,163 @@ do
                 local name = BLOCKS[tonumber(control) or -1]
                 if not name then return end
                 asked[name] = true
+                -- Kept only once the host took it: a block refused for room
+                -- is asked again on the next call.
                 if not blocked[name] then
+                    sixm_input.block(name, true, FRAME)
                     blocked[name] = true
-                    sixm_input.block(name, true)
                 end
             end
             function EnableControlAction(_, control)
                 local name = BLOCKS[tonumber(control) or -1]
                 if name and blocked[name] then
                     blocked[name], asked[name] = nil, nil
-                    sixm_input.block(name, false)
+                    sixm_input.block(name, false, FRAME)
                 end
+            end
+            -- `SetPlayerControl(PlayerId(), false)`: walking, attacking,
+            -- aiming, jumping and getting into cars stay blocked until it is
+            -- given back with true, whatever the other blocks do.
+            local LOCKED = { "INPUT_MOVE_UD", "INPUT_MOVE_LR", "INPUT_MOVE_UP_ONLY", "attack", "aim", "punch", "jump", "enter" }
+            local locked, said_full = false, false
+            -- All the claims or none: one the host refuses (its limit of
+            -- blocks) gives back those this call took, and control stays on,
+            -- so a later call tries again.
+            local function lock()
+                local took = {}
+                for _, name in LOCKED do
+                    local ok, why = pcall(sixm_input.block, name, true, LOCK)
+                    if not ok then
+                        for _, back in took do
+                            pcall(sixm_input.block, back, false, LOCK)
+                        end
+                        if not said_full then
+                            said_full = true
+                            sixm_print(`SetPlayerControl: control stays on, {why}`)
+                        end
+                        return false
+                    end
+                    table.insert(took, name)
+                end
+                return true
+            end
+            function SetPlayerControl(player, on)
+                if tonumber(player) ~= PlayerId() then return end
+                local off = not (on == true or on == 1)
+                if off == locked then return end
+                if off then
+                    locked = lock()
+                    return
+                end
+                locked = false
+                for _, name in LOCKED do
+                    sixm_input.block(name, false, LOCK)
+                end
+            end
+            function IsPlayerControlOn(player)
+                return not (locked and tonumber(player) == PlayerId())
             end
             sixm_on("tick", function()
                 for name in next, blocked do
                     if not asked[name] then
                         blocked[name] = nil
-                        sixm_input.block(name, false)
+                        sixm_input.block(name, false, FRAME)
                     end
                 end
                 asked = {}
             end)
         end
     end
+end
+
+-- FiveM's `DrawMarker` draws one marker for one frame, and scripts call it
+-- every frame they want it; sixm's `marker.set` keeps one. The n-th call of a
+-- frame is marker "fivem:n", and the markers a frame did not draw again are
+-- taken down at the next. sixm makes a changed marker anew, a few a frame:
+-- so a marker that moves keeps its last place until its turn, at most
+-- RESPEC a frame, the longest waiting first.
+local sixm_marker = marker
+if not SIDE_SERVER and raw_type(sixm_marker) == "table" and sixm_marker.set then
+    -- The colours sixm's markers have, by their tone.
+    local TONES = { red = { 255, 0, 0 }, blue = { 0, 0, 255 }, green = { 0, 255, 0 }, yellow = { 255, 255, 0 },
+        white = { 255, 255, 255 } }
+    -- FiveM's arrows and chevrons; the rest (cylinders, rings, circles) stand as a cylinder.
+    local CHEVRONS = { [0] = true, [2] = true, [3] = true, [4] = true, [20] = true, [21] = true, [22] = true,
+        [26] = true, [29] = true, [30] = true, [36] = true, [39] = true }
+    -- sixm keeps 32 markers a resource, and makes 4 a frame for everyone.
+    local MOST, RESPEC = 32, 2
+    local FIELDS = { "x", "y", "z", "kind", "colour", "scale", "rx", "ry", "rz", "alpha" }
+    -- This frame's draws, what sixm has for each place, and how long each
+    -- has waited for a change to go out.
+    local wanted, kept, waits, drawn, shown = {}, {}, {}, 0, 0
+    -- The refusals already said, so a script asking every frame says each once.
+    local said, says = {}, 0
+    local function tone(r, g, b)
+        local best, far = "red", math.huge
+        for name, t in TONES do
+            local d = (r - t[1]) ^ 2 + (g - t[2]) ^ 2 + (b - t[3]) ^ 2
+            if d < far then best, far = name, d end
+        end
+        return best
+    end
+    local function num(v, default)
+        v = tonumber(v)
+        return if v and v == v and math.abs(v) < math.huge then v else default
+    end
+    local function same(a, b)
+        for _, f in FIELDS do
+            if a[f] ~= b[f] then return false end
+        end
+        return true
+    end
+    local function id(i) return `fivem:{i}` end
+    local function put(i)
+        local ok, why = pcall(sixm_marker.set, id(i), wanted[i])
+        if ok then
+            kept[i], waits[i] = wanted[i], nil
+            return
+        end
+        -- Refused: nothing stands for this draw, not the one before it.
+        if kept[i] then sixm_marker.clear(id(i)) end
+        kept[i], waits[i] = nil, nil
+        why = tostring(why)
+        if not said[why] and says < 16 then
+            said[why], says = true, says + 1
+            sixm_print(`DrawMarker: {why}`)
+        end
+    end
+    function DrawMarker(kind, x, y, z, _, _, _, rx, ry, rz, sx, sy, _, r, g, b, a)
+        x, y, z = num(x), num(y), num(z)
+        if not (x and y and z) or drawn >= MOST then return end
+        drawn += 1
+        wanted[drawn] = {
+            x = x, y = y, z = z,
+            kind = if CHEVRONS[num(kind, 1)] then "chevron" else "cylinder",
+            colour = tone(num(r, 255), num(g, 0), num(b, 0)),
+            scale = math.clamp(math.max(num(sx, 1), num(sy, 1)), 0.1, 10),
+            rx = num(rx, 0) % 360, ry = num(ry, 0) % 360, rz = num(rz, 0) % 360,
+            alpha = math.clamp(num(a, 255) / 255, 0, 1),
+        }
+        -- A new place stands at once; a change waits for its turn.
+        if not kept[drawn] then put(drawn) end
+    end
+    DrawMarker_2 = DrawMarker
+    sixm_on("tick", function()
+        local late = {}
+        for i = 1, drawn do
+            if kept[i] and not same(kept[i], wanted[i]) then
+                waits[i] = (waits[i] or 0) + 1
+                table.insert(late, i)
+            end
+        end
+        table.sort(late, function(p, q) return waits[p] > waits[q] or (waits[p] == waits[q] and p < q) end)
+        for k = 1, math.min(RESPEC, #late) do put(late[k]) end
+        for i = drawn + 1, shown do
+            if kept[i] then sixm_marker.clear(id(i)) end
+            wanted[i], kept[i], waits[i] = nil, nil, nil
+        end
+        shown, drawn = drawn, 0
+    end)
 end
 
 -- The game's own functions, given by the host when it has them: plain
@@ -1488,16 +2160,34 @@ for _, name in { "GetEntityCoords", "GetEntityVelocity", "GetEntityRotation", "G
         end
     end
 end
+if game.IsEntityDead then
+    -- The game's own dead-or-dying when the mod gives it; else dead.
+    if not game.IsPedDeadOrDying then
+        function IsPedDeadOrDying(ped) return game.IsEntityDead(ped) end
+    end
+    if game.PlayerPedId then
+        function IsPlayerDead(player) return if player == PlayerId() then game.IsEntityDead(game.PlayerPedId()) else false end
+    end
+end
 if game.GetModelDimensions then
     function GetModelDimensions(model)
         local a, b, c, x, y, z = game.GetModelDimensions(model)
         return vector3(a, b, c), vector3(x, y, z)
     end
 end
+if game.StartShapeTestRay and not game.StartShapeTestLosProbe then
+    function StartShapeTestLosProbe(x1, y1, z1, x2, y2, z2, radius, mask, e)
+        return game.StartShapeTestRay(x1, y1, z1, x2, y2, z2, radius, mask, e)
+    end
+end
 if game.GetShapeTestResult then
     function GetShapeTestResult(ray)
         local state, hit, x, y, z, a, b, c, entity = game.GetShapeTestResult(ray)
         return state, hit, vector3(x, y, z), vector3(a, b, c), entity
+    end
+    function GetShapeTestResultIncludingMaterial(ray)
+        local state, hit, pos, up, entity = GetShapeTestResult(ray)
+        return state, hit, pos, up, 0, entity
     end
 end
 local POOLS = { CVehicle = "_vehicles", CPed = "_peds", CObject = "_objects" }
@@ -1531,7 +2221,11 @@ FindFirstObject, FindNextObject, EndFindObject = walk("CObject")
 -- move what its game doesn't own; it is said once in the console.
 do
     local sixm_teleport, sixm_seat, sixm_weapon, sixm_ammo, sixm_health = teleport, seat, weapon, ammo, health
+    local sixm_car = car
+    local sixm_ped = if raw_type(ped) == "table" then ped else nil
+    local own_player = PlayerId
     local player_ped, to_net = game.PlayerPedId, game.VehToNet
+    local ped_in, in_seat = game.GetVehiclePedIsIn, game.GetPedInVehicleSeat
     local said = {}
     local function only_mine(what)
         if said[what] then return end
@@ -1567,6 +2261,33 @@ do
         end
     end
 
+    if sixm_ped then
+        -- Held still, kept from harm and turned: sixm's own holds,
+        -- given back when the resource stops.
+        local function on(v) return v == true or v == 1 end
+        if sixm_ped.set then
+            function FreezeEntityPosition(ped, frozen)
+                if mine(ped, "FreezeEntityPosition") then sixm_ped.set({ frozen = on(frozen) }) end
+            end
+            function SetEntityInvincible(ped, yes)
+                if mine(ped, "SetEntityInvincible") then sixm_ped.set({ invincible = on(yes) }) end
+            end
+            function SetPlayerInvincible(player, yes)
+                if player == -1 or player == own_player() then
+                    sixm_ped.set({ invincible = on(yes) })
+                else
+                    only_mine("SetPlayerInvincible")
+                end
+            end
+        end
+        if sixm_ped.face then
+            function SetEntityHeading(ped, heading)
+                local h = tonumber(heading)
+                if h and mine(ped, "SetEntityHeading") then sixm_ped.face(h % 360) end
+            end
+        end
+    end
+
     -- Seats: only a car the server shares can be sat in this way. FiveM's -2
     -- is any free seat.
     if sixm_seat and to_net then
@@ -1589,6 +2310,126 @@ do
         local function leave(what, ped) if mine(ped, what) then sixm_seat.leave() end end
         function TaskLeaveVehicle(ped) leave("TaskLeaveVehicle", ped) end
         function TaskLeaveAnyVehicle(ped) leave("TaskLeaveAnyVehicle", ped) end
+    end
+
+    -- The car the player is in, and the one they drive: sixm's car functions
+    -- work on that car only. Another is said once in the console.
+    local function in_car(veh, what)
+        if veh ~= nil and veh ~= 0 and player_ped and ped_in and ped_in(player_ped(), false) == veh then return true end
+        if what then
+            local key = what .. " car"
+            if not said[key] then
+                said[key] = true
+                sixm_print(`{what}: sixm does this for the car the player is in only`)
+            end
+        end
+        return false
+    end
+    local function driving(veh, what)
+        return in_car(veh, what) and in_seat ~= nil and in_seat(veh, -1) == player_ped()
+    end
+    if sixm_car and sixm_car.engine then
+        -- On or off, held as FiveM's scripts expect: off stays off.
+        function SetVehicleEngineOn(veh, on)
+            if driving(veh, "SetVehicleEngineOn") then sixm_car.engine(on == true or on == 1) end
+        end
+    end
+    if sixm_car and sixm_car.repair then
+        function SetVehicleFixed(veh)
+            if driving(veh, "SetVehicleFixed") then sixm_car.repair() end
+        end
+        function SetVehicleDeformationFixed(veh) SetVehicleFixed(veh) end
+    end
+    if sixm_car and sixm_car.health then
+        -- 0 to 1000 as on FiveM; a car the player isn't in reads whole.
+        function GetVehicleBodyHealth(veh)
+            local h = if in_car(veh) then sixm_car.health() else nil
+            return if h then h.body * 1000 else 1000.0
+        end
+    end
+
+    -- Doors: FiveM numbers them front left, front right, rear left, rear
+    -- right, hood, boot; sixm names them. The car you are in, or a shared
+    -- car by its network ID; another is said once.
+    if sixm_car and sixm_car.door then
+        local DOOR = { [0] = "front_left", "front_right", "rear_left", "rear_right", "hood", "boot" }
+        local function which(veh, what)
+            if in_car(veh) then return true, nil end
+            local id = if to_net and veh ~= nil and veh ~= 0 then to_net(veh) else 0
+            if id and id > 0 then return true, id end
+            in_car(veh, what)
+            return false
+        end
+        local function door(what, veh, index, open)
+            local name = DOOR[tonumber(index) or -1]
+            if not name then return end
+            local ok, id = which(veh, what)
+            if ok then sixm_car.door(id, name, open) end
+        end
+        function SetVehicleDoorOpen(veh, index) door("SetVehicleDoorOpen", veh, index, true) end
+        function SetVehicleDoorShut(veh, index) door("SetVehicleDoorShut", veh, index, false) end
+        function SetVehicleDoorsShut(veh)
+            for i = 0, 5 do door("SetVehicleDoorsShut", veh, i, false) end
+        end
+        if sixm_car.doors then
+            -- 1.0 for a door the game reads open, else 0.0: sixm tells open
+            -- from shut, not how far.
+            function GetVehicleDoorAngleRatio(veh, index)
+                local name = DOOR[tonumber(index) or -1]
+                local ok, id = which(veh)
+                local open = if name and ok then sixm_car.doors(id) else nil
+                return if open and table.find(open, name) then 1.0 else 0.0
+            end
+        end
+    end
+
+    -- Lights: `car.lights` holds every part a call names and lets go of the
+    -- rest, so a FiveM call, which sets one part, sends the parts this
+    -- resource holds now (`car.lights_held`) with its own changed. Nothing
+    -- is kept here: what is held ends as the host's hold does (released,
+    -- taken, or the driver's seat left).
+    if sixm_car and sixm_car.lights and sixm_car.lights_held then
+        local function send(what, veh, part, value)
+            if not driving(veh, what) then return end
+            local parts = sixm_car.lights_held()
+            parts[part] = value
+            sixm_car.lights(parts)
+        end
+        -- FiveM's turn signal 0 is the right, 1 the left; both are hazards.
+        local SIDES = { hazard = { left = true, right = true }, left = { left = true }, right = { right = true } }
+        function SetVehicleIndicatorLights(veh, signal, on)
+            if not driving(veh, "SetVehicleIndicatorLights") then return end
+            local now = sixm_car.lights_held().indicators
+            local sides = table.clone(SIDES[now] or {})
+            sides[if tonumber(signal) == 1 then "left" else "right"] = on == true or on == 1
+            local l, r = sides.left, sides.right
+            send("SetVehicleIndicatorLights", veh, "indicators",
+                if l and r then "hazard" elseif l then "left" elseif r then "right" else "off")
+        end
+        -- 0 the game's own, 1 off, 2 on.
+        function SetVehicleLights(veh, state)
+            local n = tonumber(state)
+            send("SetVehicleLights", veh, "headlights", if n == 1 then false elseif n == 2 then true else nil)
+        end
+        function SetVehicleFullbeam(veh, on) send("SetVehicleFullbeam", veh, "high_beams", on == true or on == 1) end
+        -- The emergency lights; the sound stays the driver's own button.
+        function SetVehicleSiren(veh, on)
+            send("SetVehicleSiren", veh, "siren", if on == true or on == 1 then 1 else 0)
+        end
+        -- `car.lights()` reads the car the player drives.
+        local function now(veh)
+            return if driving(veh) then sixm_car.lights() else nil
+        end
+        function IsVehicleSirenOn(veh)
+            local l = now(veh)
+            return l ~= nil and (l.siren or 0) > 0
+        end
+        -- `local ok, lightsOn, highbeamsOn = GetVehicleLightsState(veh)`
+        function GetVehicleLightsState(veh)
+            local l = now(veh)
+            if not l then return false, false, false end
+            return true, l.headlights == true, l.high_beams == true
+        end
     end
 
     -- Weapons: sixm names one as hex text, FiveM as a number.
@@ -1688,6 +2529,78 @@ do
         function IsScreenFadedIn() local a = sixm_screen.faded() return a <= 0 end
         function IsScreenFadingOut() local a, going = sixm_screen.faded() return a < 1 and going > a end
         function IsScreenFadingIn() local a, going = sixm_screen.faded() return a > 0 and going < a end
+    end
+
+    -- Screen effects by name (`screen.effect` hashes it; one it doesn't take
+    -- changes nothing and isn't counted as running). A timed one that doesn't
+    -- loop stops after `ms`, unless it was started, stopped or started again
+    -- meanwhile: each start has its own number, never used again.
+    if sixm_screen and sixm_screen.effect and sixm_screen.effect_stop then
+        -- Kept by the name as the host hashes it (case doesn't count), so
+        -- "Rampage" and "rampage" are the one effect here as on the screen.
+        -- A timed effect keeps its end time with it, and one frame handler
+        -- ends those that are due: no timer each, so a start again, a stop
+        -- or stopping them all replaces or drops that end with the effect,
+        -- and nothing runs out of timers.
+        local runs = {}
+        local function key(name) return if raw_type(name) == "string" then string.lower(name) else nil end
+        local function play(name, ms, looped)
+            if raw_type(name) ~= "string" or name == "" then return end
+            if sixm_screen.effect(name) == false then return end
+            ms = tonumber(ms) or 0
+            local timed = ms > 0 and not (looped == true or looped == 1)
+            runs[key(name)] = { name = name, ends = if timed then GetGameTimer() + ms else nil }
+        end
+        sixm_on("tick", function()
+            if next(runs) == nil then return end
+            local now = GetGameTimer()
+            for k, run in next, runs do
+                if run.ends and now >= run.ends then
+                    runs[k] = nil
+                    sixm_screen.effect_stop(run.name)
+                end
+            end
+        end)
+        local function stop(name)
+            if raw_type(name) ~= "string" then return end
+            runs[key(name)] = nil
+            sixm_screen.effect_stop(name)
+        end
+        local function stop_all()
+            table.clear(runs)
+            sixm_screen.effect_stop()
+        end
+        function StartScreenEffect(name, ms, looped) play(name, ms, looped) end
+        function AnimpostfxPlay(name, ms, looped) play(name, ms, looped) end
+        function StopScreenEffect(name) stop(name) end
+        function AnimpostfxStop(name) stop(name) end
+        function StopAllScreenEffects() stop_all() end
+        function AnimpostfxStopAll() stop_all() end
+        function AnimpostfxIsRunning(name)
+            local k = key(name)
+            return k ~= nil and runs[k] ~= nil
+        end
+    end
+    -- The colour filter by name (`screen.filter`; one it doesn't take changes
+    -- nothing, and the filter before it stays the one strength applies to).
+    if sixm_screen and sixm_screen.filter then
+        local current, strength = nil, 1
+        function SetTimecycleModifier(name)
+            if raw_type(name) ~= "string" or name == "" then return end
+            if sixm_screen.filter(name, { strength = 1 }) ~= false then current, strength = name, 1 end
+        end
+        function SetTimecycleModifierStrength(s)
+            local want = math.clamp(tonumber(s) or 1, 0, 1)
+            if not current then
+                strength = want
+                return
+            end
+            if sixm_screen.filter(current, { strength = want }) ~= false then strength = want end
+        end
+        function ClearTimecycleModifier()
+            current = nil
+            sixm_screen.filter(nil)
+        end
     end
 
     -- The player's own wanted level, with sixm's wanted.
