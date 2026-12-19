@@ -2487,6 +2487,21 @@ do
             return if h then h.body * 1000 else 1000.0
         end
     end
+    do
+        local tints = {}
+        if not game.SetVehicleWindowTint then
+            function SetVehicleWindowTint(veh, tint)
+                if veh ~= nil and veh ~= 0 then
+                    tints[veh] = math.clamp(math.floor(tonumber(tint) or 0), 0, 6)
+                end
+            end
+        end
+        if not game.GetVehicleWindowTint then
+            function GetVehicleWindowTint(veh)
+                return tints[veh] or 0
+            end
+        end
+    end
 
     -- Doors: FiveM numbers them front left, front right, rear left, rear
     -- right, hood, boot; sixm names them. The car you are in, or a shared

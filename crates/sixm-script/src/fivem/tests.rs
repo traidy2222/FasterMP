@@ -2636,3 +2636,23 @@ fn point_in_angled_area_checks_width_length_and_optional_z() {
     .unwrap();
     assert_eq!(vm.eval("return GOT").unwrap(), json!([true, true, false, true, false, false]));
 }
+
+#[test]
+fn vehicle_window_tint_set_and_get_clamps_range() {
+    let (vm, _) = vm_with("vtint", false, &Info::default(), None, |vm, _| {
+        vm.load("mocks", "__fivem.game = { PlayerPedId = function() return 1 end }").unwrap();
+    });
+    vm.load_fivem(
+        "vtint.lua",
+        r#"
+        local a = GetVehicleWindowTint(44)
+        SetVehicleWindowTint(44, 3)
+        local b = GetVehicleWindowTint(44)
+        SetVehicleWindowTint(44, 99)
+        local c = GetVehicleWindowTint(44)
+        GOT = { a, b, c }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([0, 3, 6]));
+}
