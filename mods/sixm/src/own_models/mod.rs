@@ -152,11 +152,8 @@ fn load(dir: &Path, mut add: impl FnMut(&format::Part, Stock) -> Result<(), Stri
 trait Live: hook::Find {
     fn disable(&self);
     fn status(&self) -> String;
-    /// Grown shapes whose boxes the game must hold ([`bounds`]).
-    fn shapes(&self) -> Vec<bounds::Shape> {
-        Vec::new()
-    }
-    fn keyed_shapes(&self, _key: u64) -> Vec<bounds::Shape> {
+    /// Grown shapes for this key (or unkeyed stock replacements).
+    fn shapes(&self, _key: Option<u64>) -> Vec<&bounds::Shape> {
         Vec::new()
     }
 }
@@ -175,11 +172,8 @@ impl Live for swaps::Lazy {
     fn status(&self) -> String {
         swaps::Lazy::status(self)
     }
-    fn shapes(&self) -> Vec<bounds::Shape> {
-        swaps::Lazy::shapes(self)
-    }
-    fn keyed_shapes(&self, key: u64) -> Vec<bounds::Shape> {
-        self.shapes_for(Some(key))
+    fn shapes(&self, key: Option<u64>) -> Vec<&bounds::Shape> {
+        self.shapes_for(key)
     }
 }
 
@@ -786,35 +780,165 @@ pub(super) fn tick(m: &larp_mod_api::Mod) {
         }
     }
     if in_mode && ready && !s.server_off && !UNLOADING.load(Acquire) {
-        key_stage::advance(m, &mut s);
+        crate::low_fps::span("own_models/key_stage", || key_stage::advance(m, &mut s));
     }
-    if in_mode && let Some(a) = s.active.clone() {
+    if in_mode && ready && !UNLOADING.load(Acquire) && let Some(a) = s.active.clone() {
         let routes = s.picture_routes.clone();
         drop(s);
-        fit_bounds(m, a.as_ref());
-        if let Some(routes) = routes { pictures::tick(&routes); }
+        crate::low_fps::span("own_models/fit_bounds", || fit_bounds(m, &a));
+        if let Some(routes) = routes {
+            crate::low_fps::span("own_models/pictures", || pictures::tick(&routes));
+        }
     }
 }
 
-/// Every half second: the boxes of models placed by map files grown around their grown parts
-/// ([`bounds`]), for objects the game makes itself. Map objects fit their model right before
-/// they are made ([`fit_model`]): an object keeps the box it was made with.
-fn fit_bounds(m: &larp_mod_api::Mod, a: &dyn Live) {
-    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-    {
-        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        if last.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(500)) {
-            return;
-        }
-        *last = Some(std::time::Instant::now());
+/// Budget the background sweep. The placement path has its own existing
+/// per-look admission cap and uses the same per-drawable cache.
+const FIT_PROBES: usize = 24;
+const FIT_WRITES: usize = 2;
+const FIT_SLICE: std::time::Duration = std::time::Duration::from_micros(850);
+const FIT_RECHECK: std::time::Duration = std::time::Duration::from_millis(500);
+
+struct Memo<T> {
+    binding: T,
+    shapes: Vec<usize>,
+    result: Arc<bounds::Fitted>,
+    retry_at: Option<Instant>,
+}
+impl<T: PartialEq> Memo<T> {
+    fn hit(&self, binding: T, shapes: impl IntoIterator<Item = usize>, now: Instant) -> bool {
+        self.binding == binding && self.shapes.iter().copied().eq(shapes)
+            && self.retry_at.is_none_or(|at| now < at)
     }
-    let shapes = a.shapes();
-    let Some(base) = (!shapes.is_empty()).then(crate::pool::title_at_hand).flatten() else { return };
-    for key in crate::map_objects::models() {
-        let f = bounds::fit(base, key, &shapes);
+}
+
+#[derive(Default)]
+struct FitCache {
+    source: Option<std::sync::Weak<dyn Live>>,
+    keys: Option<Arc<[u64]>>,
+    cursor: usize,
+    next_pass: Option<Instant>,
+    entries: std::collections::HashMap<u64, Memo<bounds::Binding>>,
+}
+
+impl FitCache {
+    fn plan(&mut self, source: &Arc<dyn Live>) {
+        if !self.source.as_ref().and_then(std::sync::Weak::upgrade).is_some_and(|old| Arc::ptr_eq(&old, source)) {
+            *self = Self { source: Some(Arc::downgrade(source)), ..Self::default() };
+        }
+    }
+
+    fn follow(&mut self, keys: Arc<[u64]>) {
+        if !self.keys.as_ref().is_some_and(|old| Arc::ptr_eq(old, &keys)) {
+            self.entries.retain(|key, _| keys.binary_search(key).is_ok());
+            self.keys = Some(keys);
+            self.cursor = 0;
+            self.next_pass = None;
+        }
+    }
+
+    fn next(&mut self, now: Instant) -> Option<u64> {
+        if self.next_pass.is_some_and(|at| now < at) { return None; }
+        let keys = self.keys.as_ref()?;
+        let key = *keys.get(self.cursor)?;
+        self.cursor += 1;
+        if self.cursor == keys.len() {
+            self.cursor = 0;
+            self.next_pass = Some(now + FIT_RECHECK);
+        }
+        Some(key)
+    }
+
+    fn slice(&mut self, now: Instant, mut spent: impl FnMut() -> bool, mut check: impl FnMut(&mut Self, u64) -> bool) {
+        let mut fits = 0;
+        for _ in 0..FIT_PROBES {
+            if fits >= FIT_WRITES || spent() { break; }
+            let Some(key) = self.next(now) else { break; };
+            fits += usize::from(check(self, key));
+        }
+    }
+}
+
+static FITS: std::sync::LazyLock<Mutex<FitCache>> = std::sync::LazyLock::new(|| Mutex::new(FitCache::default()));
+
+fn fit_cached(
+    cache: &mut FitCache, a: &dyn Live, base: usize, key: u64, now: Instant,
+) -> Option<(Arc<bounds::Fitted>, bool)> {
+    let shapes = a.shapes(is_keyed(key).then_some(key));
+    if shapes.is_empty() {
+        cache.entries.remove(&key);
+        return None;
+    }
+    let Some(binding) = bounds::binding(base, key) else {
+        // An observed unload must invalidate even if the next load reuses the address.
+        cache.entries.remove(&key);
+        return None;
+    };
+    let ids = || shapes.iter().map(|&s| std::ptr::from_ref(s) as usize);
+    if let Some(entry) = cache.entries.get(&key).filter(|e| e.hit(binding, ids(), now)) {
+        return Some((entry.result.clone(), false));
+    }
+    let stamp = ids().collect();
+    let result = Arc::new(bounds::fit(base, key, binding, &shapes));
+    let retry_at = (!result.complete).then_some(now + FIT_RECHECK);
+    cache.entries.insert(key, Memo { binding, shapes: stamp, result: result.clone(), retry_at });
+    Some((result, true))
+}
+
+fn fit_bounds(m: &larp_mod_api::Mod, a: &Arc<dyn Live>) {
+    let keys = crate::map_objects::models();
+    let Some(base) = (!keys.is_empty()).then(crate::pool::title_at_hand).flatten() else { return };
+    let begin = Instant::now();
+    let mut cache = FITS.lock().unwrap_or_else(|e| e.into_inner());
+    cache.plan(a);
+    cache.follow(keys);
+    cache.slice(begin, || begin.elapsed() >= FIT_SLICE, |cache, key| {
+        let Some((f, true)) = fit_cached(cache, a.as_ref(), base, key, begin) else { return false; };
         if f.info_grew || f.drawable_grew || f.buffer_grew {
             m.log(&format!("models: {key:016x} loaded: {} grown part(s), its boxes grown to hold them", f.parts));
         }
+        true
+    });
+}
+
+#[cfg(test)]
+mod fit_cache_tests {
+    use super::*;
+
+    #[test]
+    fn unchanged_3000_drawables_do_not_fit_again() {
+        let now = Instant::now();
+        let entries: Vec<_> = (0..3000).map(|i| Memo {
+            binding: (i, i + 3000), shapes: vec![i + 6000],
+            result: Arc::new(bounds::Fitted::default()), retry_at: None,
+        }).collect();
+        assert_eq!(entries.iter().enumerate().filter(|(i,e)| !e.hit((*i, i + 3000), [i + 6000], now)).count(), 0);
+        assert!(!entries[0].hit((0, 4000), [6000], now));
+        assert!(!entries[0].hit((0, 3000), [7000], now));
+        let reloaded = Memo { binding: (0, 4000), shapes: vec![6000], result: entries[0].result.clone(), retry_at: None };
+        assert!(reloaded.hit((0, 4000), [6000], now));
+    }
+
+    #[test]
+    fn cursor_keeps_its_place_across_budgeted_ticks() {
+        let now = Instant::now();
+        let mut cache = FitCache::default();
+        cache.follow((0..3000).collect::<Vec<_>>().into());
+        let mut seen = Vec::new();
+        // A burst of misses gets two fits; if the clock budget is already
+        // spent, no next key is consumed.
+        cache.slice(now, || false, |_, key| { seen.push(key); true });
+        assert_eq!(seen, [0, 1]);
+        cache.slice(now, || true, |_, _| panic!("budget had expired"));
+        cache.slice(now, || false, |_, key| { seen.push(key); false });
+        assert_eq!(seen.len(), 2 + FIT_PROBES);
+        assert_eq!(seen[2], 2);
+        while seen.len() < 3000 {
+            cache.slice(now, || false, |_, key| { seen.push(key); false });
+        }
+        assert!(seen.iter().copied().eq(0..3000));
+        assert_eq!(cache.next(now), None);
+        assert_eq!(cache.next(now + FIT_RECHECK), Some(0));
     }
 }
 
@@ -842,30 +966,26 @@ pub(crate) fn placement_key_pending(owner: &str, key: u64) -> bool {
 /// Whether the model has grown parts (its collision then comes from their shape).
 pub(crate) fn fit_model(m: &larp_mod_api::Mod, key: u64) -> bool {
     let Some(a) = STATE.lock().unwrap_or_else(|e| e.into_inner()).active.clone() else { return false };
-    let shapes = if is_keyed(key) {
-        if keys::known_slot(key).is_none() {
-            return false;
-        }
-        a.keyed_shapes(key)
-    } else {
-        a.shapes()
+    if is_keyed(key) && keys::known_slot(key).is_none() { return false; }
+    let Some(base) = crate::pool::title_at_hand() else { return false };
+    let f = {
+        let mut cache = FITS.lock().unwrap_or_else(|e| e.into_inner());
+        cache.plan(&a);
+        fit_cached(&mut cache, a.as_ref(), base, key, Instant::now())
     };
-    if let Some(base) = (!shapes.is_empty()).then(crate::pool::title_at_hand).flatten() {
-        let f = bounds::fit(base, key, &shapes);
-        if f.info_grew || f.drawable_grew || f.buffer_grew {
-            m.log(&format!("models: {key:016x} boxes grown before its object is made ({} grown part(s))", f.parts));
-        }
-        // Its shape made solid, before its first object (objects made before keep none).
-        if f.drawable != 0 && !f.pieces.is_empty() {
-            match collision::install(base, key, f.info, f.drawable, &f.pieces) {
-                Ok(what) => m.log(&format!("models: {key:016x} collision from its shape: {what}")),
-                Err("off" | "done") => {}
-                Err(why) => m.log(&format!("models: {key:016x} {why}")),
-            }
-        }
-        return f.parts > 0;
+    let Some((f, fresh)) = f else { return false };
+    if fresh && (f.info_grew || f.drawable_grew || f.buffer_grew) {
+        m.log(&format!("models: {key:016x} boxes grown before its object is made ({} grown part(s))", f.parts));
     }
-    false
+    if f.drawable == 0 || bounds::stock_drawable(base, key) != (f.info, f.drawable) { return false; }
+    if !f.pieces.is_empty() {
+        match collision::install(base, key, f.info, f.drawable, &f.pieces) {
+            Ok(what) => m.log(&format!("models: {key:016x} collision from its shape: {what}")),
+            Err("off" | "done") => {}
+            Err(why) => m.log(&format!("models: {key:016x} {why}")),
+        }
+    }
+    f.parts > 0
 }
 
 /// A stock model a map file places solid gets collision from its own parts' boxes before each of

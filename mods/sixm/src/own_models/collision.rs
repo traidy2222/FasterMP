@@ -413,7 +413,11 @@ pub(super) fn install(base: usize, key: u64, info: usize, drawable: usize, piece
         let unlock: extern "system" fn(usize) = std::mem::transmute(base + UNLOCK.rva);
         let make: extern "system" fn(usize, u32) -> u8 = std::mem::transmute(base + MAKE_ARCHETYPE.rva);
         lock(base + NATIVE_LOCK);
-        let r = locked(base, &mut published, key, generation, info, slot, pieces, make);
+        let r = if super::bounds::stock_drawable(base, key) == (info, drawable) {
+            locked(base, &mut published, key, generation, info, slot, pieces, make)
+        } else {
+            Err("model changed before collision: retry when loaded")
+        };
         unlock(base + NATIVE_LOCK);
         r
     }
