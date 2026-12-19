@@ -40,6 +40,7 @@ pub mod model_picture;
 pub mod nui;
 
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -160,6 +161,10 @@ pub struct Vm {
     commands: Table,
     /// Its timers: id -> { at, every, fn } (at: seconds on its clock).
     timers: Table,
+    /// The live timers by when they are due, so a tick looks only at those
+    /// that are: (the bits of `at`, which order as `at` does since it is
+    /// never negative, id).
+    timers_due: Rc<RefCell<BTreeSet<(u64, i64)>>>,
     /// What it provides to the other resources: name -> function.
     provided: Table,
     /// Where the other resources are found, and who is asking for what.
@@ -233,6 +238,7 @@ impl Vm {
             net_handlers: lua.create_table().map_err(err)?,
             commands: lua.create_table().map_err(err)?,
             timers: lua.create_table().map_err(err)?,
+            timers_due: Rc::default(),
             provided: lua.create_table().map_err(err)?,
             calls: Rc::new(RefCell::new(Calls::default())),
             next_timer: Rc::new(Cell::new(1)),
@@ -362,8 +368,9 @@ impl Vm {
         )?;
 
         for (name, repeat) in [("set_timeout", false), ("set_interval", true)] {
-            let (timers, next, live) = (
+            let (timers, due, next, live) = (
                 self.timers.clone(),
+                self.timers_due.clone(),
                 self.next_timer.clone(),
                 self.live_timers.clone(),
             );
@@ -379,20 +386,25 @@ impl Vm {
                     next.set(id + 1);
                     let secs = (ms / 1000.0).max(0.0);
                     let t = lua.create_table()?;
-                    t.raw_set("at", Self::now(start) + secs)?;
+                    let at = Self::now(start) + secs;
+                    t.raw_set("at", at)?;
                     t.raw_set("every", if repeat { secs.max(0.001) } else { 0.0 })?;
                     t.raw_set("fn", f)?;
                     timers.raw_set(id, t)?;
+                    due.borrow_mut().insert((at.to_bits(), id));
                     live.set(live.get() + 1);
                     Ok(id)
                 })?,
             )?;
         }
-        let (timers, live) = (self.timers.clone(), self.live_timers.clone());
+        let (timers, due, live) = (self.timers.clone(), self.timers_due.clone(), self.live_timers.clone());
         self.env.raw_set(
             "clear_timer",
             lua.create_function(move |_, id: i64| {
-                if !matches!(timers.raw_get::<Value>(id)?, Value::Nil) {
+                if let Value::Table(t) = timers.raw_get::<Value>(id)? {
+                    if let Ok(at) = t.raw_get::<f64>("at") {
+                        due.borrow_mut().remove(&(at.to_bits(), id));
+                    }
                     timers.raw_set(id, Value::Nil)?;
                     live.set(live.get() - 1);
                 }
@@ -749,18 +761,26 @@ impl Vm {
     /// calls the host did not wait on.
     pub fn tick(&self) -> Vec<String> {
         let now = Self::now(self.start);
-        let mut due: Vec<(i64, Table)> = Vec::new();
-        for (id, t) in self.timers.clone().pairs::<i64, Table>().flatten() {
-            if t.raw_get::<f64>("at").unwrap_or(f64::MAX) <= now {
-                due.push((id, t));
-            }
-        }
+        // Those due now, taken off the index before any runs: one a call
+        // sets for now waits for the next tick, as ever.
+        let ready: Vec<i64> = {
+            let mut index = self.timers_due.borrow_mut();
+            let later = index.split_off(&(now.to_bits(), i64::MAX));
+            std::mem::replace(&mut *index, later).into_iter().map(|(_, id)| id).collect()
+        };
+        let mut due: Vec<(i64, Table)> =
+            ready.into_iter().filter_map(|id| self.timers.raw_get::<Option<Table>>(id).ok().flatten().map(|t| (id, t))).collect();
         due.sort_by_key(|(id, _)| *id);
         let mut errors = self.take_errors();
         for (id, t) in due {
             let every: f64 = t.raw_get("every").unwrap_or(0.0);
             if every > 0.0 {
                 let _ = t.raw_set("at", now + every);
+                // Back on the index only while it is still set: one an
+                // earlier call cleared runs this once more, and no more.
+                if !matches!(self.timers.raw_get::<Value>(id), Ok(Value::Nil)) {
+                    self.timers_due.borrow_mut().insert(((now + every).to_bits(), id));
+                }
             } else {
                 // One an earlier timer's call cleared meanwhile still runs, as ever; it is not counted twice.
                 if !matches!(self.timers.raw_get::<Value>(id), Ok(Value::Nil)) {
