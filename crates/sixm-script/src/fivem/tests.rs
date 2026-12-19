@@ -1996,6 +1996,15 @@ fn blips_set_up_as_fivem_scripts_do() {
             ("RemoveBlip".into(), vec![json!(44)]),
         ]
     );
+    // A route, the waypoint cleared, then one of the script's own: the
+    // route's number is older than the new one's, so removing the blip
+    // names only its own.
+    said.borrow_mut().clear();
+    vm.load("t", "local b = AddBlipForCoord(1, 1, 1) SetBlipRoute(b, true) map.waypoint() map.waypoint(70, 80, 0) mine = wp_token RemoveBlip(b)").unwrap();
+    let log = logged(&said);
+    let released = log.iter().find(|(f, _)| f == "map.waypoint_release").map(|(_, a)| a[0].clone());
+    assert_eq!(released, Some(json!(5)), "{log:?}");
+    assert_eq!(vm.eval("return mine").unwrap(), json!(7));
 }
 
 /// Animations, fades and the wanted level go through sixm's anim, screen and

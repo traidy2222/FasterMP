@@ -4878,7 +4878,7 @@ fn map_api(vm: &Vm, m: &Mod) -> Result<(), String> {
             return (false, None);
         }
         let mut set = waypoint_set();
-        let token = set.as_ref().map_or(0, |w| w.token) + 1;
+        let token = next_waypoint_token();
         *set = place.map(|(x, y, _)| Waypoint { owner: owner.clone(), at: [x, y], token });
         (true, place.map(|_| token))
     }))?;
@@ -4905,6 +4905,22 @@ struct Waypoint {
     owner: String,
     at: [f32; 2],
     token: u64,
+}
+
+/// The number of the next waypoint set: it only goes up, whatever is
+/// cleared, so an old route's number never names a newer waypoint.
+fn next_waypoint_token() -> u64 {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    LAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+}
+
+#[test]
+fn a_waypoint_number_is_never_given_twice() {
+    let a = next_waypoint_token();
+    // A clear in between changes nothing: the next is still newer.
+    *waypoint_set() = None;
+    let b = next_waypoint_token();
+    assert!(b > a);
 }
 
 fn waypoint_set() -> std::sync::MutexGuard<'static, Option<Waypoint>> {
