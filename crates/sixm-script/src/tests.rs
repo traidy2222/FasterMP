@@ -233,6 +233,56 @@ fn timers_fire_when_due() {
     assert_eq!(vm.eval("return once").unwrap(), json!(1));
 }
 
+/// Timers due in one tick run in the order they were set, whatever their
+/// times: one an earlier call clears still runs that once, one set during
+/// the tick waits for the next, and a cleared timer never runs.
+#[test]
+fn due_timers_run_in_order_and_cleared_ones_never() {
+    let (vm, _) = vm();
+    vm.load(
+        "t",
+        "order = {}
+         local b
+         local far = set_timeout(60000, function() table.insert(order, 'far') end)
+         set_timeout(5, function()
+             table.insert(order, 'a')
+             clear_timer(b)
+             clear_timer(iv)
+             set_timeout(0, function() table.insert(order, 'later') end)
+         end)
+         b = set_timeout(0, function() table.insert(order, 'b') end)
+         iv = set_interval(1, function() table.insert(order, 'iv') end)
+         local gone = set_timeout(0, function() table.insert(order, 'gone') end)
+         clear_timer(gone)
+         clear_timer(far)",
+    )
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    assert!(vm.tick().is_empty());
+    assert_eq!(vm.eval("return order").unwrap(), json!(["a", "b", "iv"]));
+    for _ in 0..3 {
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(vm.tick().is_empty());
+    }
+    assert_eq!(vm.eval("return order").unwrap(), json!(["a", "b", "iv", "later"]));
+}
+
+/// Waiting timers cost a tick nothing: only those due are looked at.
+/// Not a pass or fail: `cargo test --release -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn waiting_timers_cost_a_tick_nothing() {
+    for waiting in [0, 200, 1000] {
+        let (vm, _) = vm();
+        vm.load("t", &format!("for i = 1, {waiting} do set_timeout(60000, function() end) end set_interval(0, function() end)")).unwrap();
+        let t = Instant::now();
+        for _ in 0..1000 {
+            vm.tick();
+        }
+        println!("{waiting:5} waiting: {:6.2} us a tick", t.elapsed().as_secs_f64() * 1e3);
+    }
+}
+
 #[test]
 fn hosts_add_functions() {
     let (vm, _) = vm();
