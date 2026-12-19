@@ -2636,3 +2636,25 @@ fn point_in_angled_area_checks_width_length_and_optional_z() {
     .unwrap();
     assert_eq!(vm.eval("return GOT").unwrap(), json!([true, true, false, true, false, false]));
 }
+
+#[test]
+fn is_entity_in_area_checks_aabb_bounds() {
+    let (vm, _) = vm_with("eina", false, &Info::default(), None, |vm, _| {
+        vm.load(
+            "mocks",
+            "__fivem.game = { PlayerPedId = function() return 1 end, GetEntityCoords = function(e) return e == 1 and 5 or 15, 5, 5 end }",
+        )
+        .unwrap();
+    });
+    vm.load_fivem(
+        "eina.lua",
+        r#"
+        GOT = {
+            IsEntityInArea(1, 10, 10, 10, 0, 0, 0, false, true, 0),
+            IsEntityInArea(2, 0, 0, 0, 10, 10, 10, false, true, 0),
+        }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([true, false]));
+}
