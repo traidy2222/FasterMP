@@ -2338,6 +2338,21 @@ do
             return if h then h.body * 1000 else 1000.0
         end
     end
+    do
+        local locks = {}
+        if not game.SetVehicleDoorsLocked then
+            function SetVehicleDoorsLocked(veh, status)
+                if veh ~= nil and veh ~= 0 then
+                    locks[veh] = math.clamp(math.floor(tonumber(status) or 1), 0, 10)
+                end
+            end
+        end
+        if not game.GetVehicleDoorLockStatus then
+            function GetVehicleDoorLockStatus(veh)
+                return locks[veh] or 1
+            end
+        end
+    end
 
     -- Doors: FiveM numbers them front left, front right, rear left, rear
     -- right, hood, boot; sixm names them. The car you are in, or a shared
