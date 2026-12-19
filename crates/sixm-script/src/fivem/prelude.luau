@@ -611,6 +611,7 @@ function RegisterNetEvent(name, f)
     return nil
 end
 RegisterServerEvent = RegisterNetEvent
+RegisterClientEvent = RegisterNetEvent
 
 -- FiveM's chat, as sixm's chat box shows it.
 local function chat_line(name, ...)
@@ -732,13 +733,32 @@ function GetInvokingResource()
     if top ~= nil and top >= depth then return me_name end
     return inv
 end
+local function nonneg_int(v)
+    local n = tonumber(v)
+    return if n and n >= 0 and n % 1 == 0 and n <= 0x7fffffff then n else nil
+end
+function GetNumResources() return host.resource_count() end
+function GetResourceByFindIndex(i)
+    local n = nonneg_int(i)
+    return if n then host.resource_by_index(n) else nil
+end
 function GetResourceMetadata(res, key, i)
-    local list = res == me_name and host.meta[key]
-    return if list then list[(i or 0) + 1] else nil
+    if raw_type(res) ~= "string" or raw_type(key) ~= "string" then return nil end
+    local idx = if i == nil then 0 else nonneg_int(i)
+    if not idx then return nil end
+    if res == me_name then
+        local list = host.meta[key]
+        return if list then list[idx + 1] else nil
+    end
+    return host.resource_meta(res, key, idx)
 end
 function GetNumResourceMetadata(res, key)
-    local list = res == me_name and host.meta[key]
-    return if list then #list else 0
+    if raw_type(res) ~= "string" or raw_type(key) ~= "string" then return 0 end
+    if res == me_name then
+        local list = host.meta[key]
+        return if list then #list else 0
+    end
+    return host.resource_meta_count(res, key)
 end
 function GetResourceState(res)
     if res == me_name then return "started" end
@@ -809,6 +829,19 @@ end
 function SetConvar() end
 function SetConvarReplicated() end
 function GetGameTimer() return math.floor(sixm_now() * 1000) end
+function GetCloudTimeAsInt() return os.time() end
+function GetPosixTime()
+    local t = os.date("!*t")
+    return t.year, t.month, t.day, t.hour, t.min, t.sec
+end
+function GetUtcTime()
+    local t = os.date("!*t")
+    return t.year, t.month, t.day, t.hour, t.min, t.sec
+end
+function GetLocalTime()
+    local t = os.date("*t")
+    return t.year, t.month, t.day, t.hour, t.min, t.sec
+end
 function IsDuplicityVersion() return SIDE_SERVER end
 function GetGameName() return "sixm" end
 
@@ -830,6 +863,17 @@ end
 function Vdist2(x1, y1, z1, x2, y2, z2)
     numbers("Vdist2", x1, y1, z1, x2, y2, z2)
     return (x2 - x1) ^ 2 + (y2 - y1) ^ 2 + (z2 - z1) ^ 2
+end
+function GetHeadingFromVector_2d(dx, dy)
+    numbers("GetHeadingFromVector_2d", dx, dy)
+    if dx == 0 and dy == 0 then return 0 end
+    return math.deg(math.atan2(-dx, dy)) % 360
+end
+function GetAngleBetween_2dVectors(x1, y1, x2, y2)
+    numbers("GetAngleBetween_2dVectors", x1, y1, x2, y2)
+    local m1, m2 = math.sqrt(x1 * x1 + y1 * y1), math.sqrt(x2 * x2 + y2 * y2)
+    if m1 == 0 or m2 == 0 then return 0 end
+    return math.deg(math.acos(math.clamp((x1 * x2 + y1 * y2) / (m1 * m2), -1, 1)))
 end
 -- An empty range (`b <= a`) gives `a`, not an error.
 function GetRandomIntInRange(a, b)
@@ -1250,6 +1294,14 @@ if SIDE_SERVER then
     local DROPPED = { quit = "Exiting", crashed = "Game crashed", timeout = "Timed out", kicked = "Kicked",
         stopped = "Server shutting down" }
     sixm_on("player_left", function(p, why) run("playerDropped", p.id, DROPPED[why] or "Disconnected") end)
+    -- FiveM's `chatMessage` (source, author, text): a line said to everyone,
+    -- as the chat resource tells once it has let it through. The line is
+    -- already shown, so CancelEvent can't hold it back.
+    sixm_on("chat:said", function(src, kind, text)
+        if kind ~= "say" then return end
+        local p = who(src)
+        run("chatMessage", src, src, if p then p.name else "", text)
+    end)
     -- baseevents' deaths, which FiveM's own scripts send to the server.
     sixm_on("player_died", function(p, death)
         local killer = death and tonumber(death.killer)
@@ -1719,6 +1771,12 @@ for _, name in { "GetEntityCoords", "GetEntityVelocity", "GetEntityRotation", "G
         end
     end
 end
+if game.IsEntityDead then
+    function IsPedDeadOrDying(ped) return game.IsEntityDead(ped) end
+    if game.PlayerPedId then
+        function IsPlayerDead(player) return if player == PlayerId() then game.IsEntityDead(game.PlayerPedId()) else false end
+    end
+end
 if game.GetModelDimensions then
     function GetModelDimensions(model)
         local a, b, c, x, y, z = game.GetModelDimensions(model)
@@ -1762,7 +1820,11 @@ FindFirstObject, FindNextObject, EndFindObject = walk("CObject")
 -- move what its game doesn't own; it is said once in the console.
 do
     local sixm_teleport, sixm_seat, sixm_weapon, sixm_ammo, sixm_health = teleport, seat, weapon, ammo, health
+    local sixm_car = car
+    local sixm_ped = if raw_type(ped) == "table" then ped else nil
+    local own_player = PlayerId
     local player_ped, to_net = game.PlayerPedId, game.VehToNet
+    local ped_in, in_seat = game.GetVehiclePedIsIn, game.GetPedInVehicleSeat
     local said = {}
     local function only_mine(what)
         if said[what] then return end
@@ -1798,6 +1860,33 @@ do
         end
     end
 
+    if sixm_ped then
+        -- Held still, kept from harm and turned: sixm's own holds,
+        -- given back when the resource stops.
+        local function on(v) return v == true or v == 1 end
+        if sixm_ped.set then
+            function FreezeEntityPosition(ped, frozen)
+                if mine(ped, "FreezeEntityPosition") then sixm_ped.set({ frozen = on(frozen) }) end
+            end
+            function SetEntityInvincible(ped, yes)
+                if mine(ped, "SetEntityInvincible") then sixm_ped.set({ invincible = on(yes) }) end
+            end
+            function SetPlayerInvincible(player, yes)
+                if player == -1 or player == own_player() then
+                    sixm_ped.set({ invincible = on(yes) })
+                else
+                    only_mine("SetPlayerInvincible")
+                end
+            end
+        end
+        if sixm_ped.face then
+            function SetEntityHeading(ped, heading)
+                local h = tonumber(heading)
+                if h and mine(ped, "SetEntityHeading") then sixm_ped.face(h % 360) end
+            end
+        end
+    end
+
     -- Seats: only a car the server shares can be sat in this way. FiveM's -2
     -- is any free seat.
     if sixm_seat and to_net then
@@ -1820,6 +1909,42 @@ do
         local function leave(what, ped) if mine(ped, what) then sixm_seat.leave() end end
         function TaskLeaveVehicle(ped) leave("TaskLeaveVehicle", ped) end
         function TaskLeaveAnyVehicle(ped) leave("TaskLeaveAnyVehicle", ped) end
+    end
+
+    -- The car the player is in, and the one they drive: sixm's car functions
+    -- work on that car only. Another is said once in the console.
+    local function in_car(veh, what)
+        if veh ~= nil and veh ~= 0 and player_ped and ped_in and ped_in(player_ped(), false) == veh then return true end
+        if what then
+            local key = what .. " car"
+            if not said[key] then
+                said[key] = true
+                sixm_print(`{what}: sixm does this for the car the player is in only`)
+            end
+        end
+        return false
+    end
+    local function driving(veh, what)
+        return in_car(veh, what) and in_seat ~= nil and in_seat(veh, -1) == player_ped()
+    end
+    if sixm_car and sixm_car.engine then
+        -- On or off, held as FiveM's scripts expect: off stays off.
+        function SetVehicleEngineOn(veh, on)
+            if driving(veh, "SetVehicleEngineOn") then sixm_car.engine(on == true or on == 1) end
+        end
+    end
+    if sixm_car and sixm_car.repair then
+        function SetVehicleFixed(veh)
+            if driving(veh, "SetVehicleFixed") then sixm_car.repair() end
+        end
+        function SetVehicleDeformationFixed(veh) SetVehicleFixed(veh) end
+    end
+    if sixm_car and sixm_car.health then
+        -- 0 to 1000 as on FiveM; a car the player isn't in reads whole.
+        function GetVehicleBodyHealth(veh)
+            local h = if in_car(veh) then sixm_car.health() else nil
+            return if h then h.body * 1000 else 1000.0
+        end
     end
 
     -- Weapons: sixm names one as hex text, FiveM as a number.

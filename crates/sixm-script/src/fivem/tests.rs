@@ -793,6 +793,97 @@ fn an_info_file_without_convars_still_reads() {
 }
 
 #[test]
+fn resource_enumeration_and_cross_resource_metadata_work() {
+    let calls = crate::Calls::default();
+    let core_info = Info {
+        meta: [
+            ("version".into(), vec!["2.4".into()]),
+            ("tag".into(), vec!["auth".into(), "sql".into()]),
+        ]
+        .into(),
+        ..Default::default()
+    };
+    let (core_vm, _) = vm_named("core", true, &core_info, Some(&calls));
+    let core_vm = Rc::new(core_vm);
+    calls.publish(&core_vm);
+
+    let app_info = Info {
+        meta: [("version".into(), vec!["1.0".into()])].into(),
+        ..Default::default()
+    };
+    let (app_vm, _) = vm_named("app", true, &app_info, Some(&calls));
+    // Own metadata is already readable before `publish`.
+    assert_eq!(
+        app_vm
+            .eval("return GetResourceMetadata('app', 'version')")
+            .unwrap(),
+        json!("1.0")
+    );
+    let app_vm = Rc::new(app_vm);
+    calls.publish(&app_vm);
+
+    assert_eq!(
+        app_vm
+            .eval(
+                r#"
+                local names = {}
+                for i = 0, GetNumResources() - 1 do
+                    table.insert(names, GetResourceByFindIndex(i))
+                end
+                return {
+                    count = GetNumResources(),
+                    names = names,
+                    neg = GetResourceByFindIndex(-1) == nil,
+                    oob = GetResourceByFindIndex(2) == nil,
+                    frac = GetResourceByFindIndex(0.5) == nil,
+                    ver = GetResourceMetadata('core', 'version'),
+                    tags_n = GetNumResourceMetadata('core', 'tag'),
+                    tag0 = GetResourceMetadata('core', 'tag', 0),
+                    tag1 = GetResourceMetadata('core', 'tag', 1),
+                    tag_oob = GetResourceMetadata('core', 'tag', 2) == nil,
+                    tag_neg = GetResourceMetadata('core', 'tag', -1) == nil,
+                    missing_n = GetNumResourceMetadata('ghost', 'version'),
+                    missing_v = GetResourceMetadata('ghost', 'version') == nil,
+                    nil_res = GetResourceMetadata(nil, 'version') == nil,
+                    nil_key = GetResourceMetadata('core', nil) == nil,
+                    false_idx = GetResourceMetadata('core', 'version', false) == nil,
+                    nil_count = GetNumResourceMetadata(nil, 'version'),
+                }
+                "#
+            )
+            .unwrap(),
+        json!({
+            "count": 2,
+            "names": ["app", "core"],
+            "neg": true,
+            "oob": true,
+            "frac": true,
+            "ver": "2.4",
+            "tags_n": 2,
+            "tag0": "auth",
+            "tag1": "sql",
+            "tag_oob": true,
+            "tag_neg": true,
+            "missing_n": 0,
+            "missing_v": true,
+            "nil_res": true,
+            "nil_key": true,
+            "false_idx": true,
+            "nil_count": 0,
+        })
+    );
+
+    calls.withdraw("core");
+    assert_eq!(app_vm.eval("return GetNumResources()").unwrap(), json!(1));
+    assert_eq!(
+        app_vm
+            .eval("return { GetNumResourceMetadata('core', 'tag'), GetResourceMetadata('core', 'version') == nil }")
+            .unwrap(),
+        json!([0, true])
+    );
+}
+
+#[test]
 fn a_fluxer_account_is_an_identifier_of_a_player_signed_in_with_it() {
     let (vm, _) = vm(true, &Info::default());
     vm.load_fivem(
@@ -1401,16 +1492,21 @@ waypoint = function() if wp then return 10, 20, 30 end return nil end
 weapon = { current = function() return "362c337e" end, remove = log("weapon.remove") }
 ammo = { count = function() return 12, 250 end, fill = log("ammo.fill") }
 health = { set = log("health.set"), revive = function(...) __log("health.revive", ...) return false end }
+car = { engine = log("car.engine"), repair = log("car.repair"), health = function() return if car_body then { body = car_body, parts = 0 } else nil end }
 anim = { play = function(dict, ...) if dict == "" then error("bad dictionary") end __log("anim.play", dict, ...) end,
     stop = log("anim.stop"), playing = function() return true end,
     is = function(dict, clip) return (anim_state or {})[dict .. "/" .. clip] end }
 screen = { fade = function(...) __log("screen.fade", ...) return fade_ok ~= false end,
     faded = function() local c = cover or { 0, 0 } return c[1], c[2] end }
 wanted = { get = function() return 2 end, set = log("wanted.set"), clear = log("wanted.clear"), set_max = log("wanted.set_max") }
+ped = { set = log("ped.set"), face = log("ped.face") }
+me = function() return { id = 3 } end
 input.block = log("input.block")
 __fivem.game = {
     PlayerPedId = function() return 11 end,
     VehToNet = function(v) return if v == 22 then 900 else 0 end,
+    GetVehiclePedIsIn = function(p) return if p == 11 and in_car then in_car else 0 end,
+    GetPedInVehicleSeat = function(v, s) return if v == in_car and s == -1 and driver then 11 else 0 end,
     DoesBlipExist = function(b) return b == 5 end,
     RemoveBlip = log("RemoveBlip"),
 }
@@ -1432,6 +1528,74 @@ fn game_vm() -> (Vm, Said) {
 /// Only the calls the mocks wrote down, in order.
 fn logged(said: &Said) -> Vec<(String, Vec<Json>)> {
     said.borrow().iter().filter(|(name, _)| !name.contains(' ') && name != "notice").cloned().collect()
+}
+
+/// FiveM's engine, repair and body health go through sixm's car functions,
+/// for the car the player drives (or is in, to read) only.
+#[test]
+fn car_calls_go_through_sixms_car_functions() {
+    let (vm, said) = game_vm();
+    vm.load_fivem(
+        "c.lua",
+        r#"
+        in_car, driver, car_body = 22, true, 0.75
+        SetVehicleEngineOn(22, false, true, true)
+        SetVehicleEngineOn(22, true, false)
+        SetVehicleFixed(22)
+        SetVehicleEngineOn(33, false, true, true)
+        SetVehicleFixed(33)
+        got = { GetVehicleBodyHealth(22), GetVehicleBodyHealth(33) }
+        driver = false
+        SetVehicleEngineOn(22, false, true, true)
+        SetVehicleFixed(22)
+        table.insert(got, GetVehicleBodyHealth(22))
+        in_car = nil
+        table.insert(got, GetVehicleBodyHealth(22))
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return got").unwrap(), json!([750, 1000, 750, 1000]));
+    assert_eq!(
+        logged(&said),
+        vec![
+            ("car.engine".into(), vec![json!(false)]),
+            ("car.engine".into(), vec![json!(true)]),
+            ("car.repair".into(), vec![]),
+        ]
+    );
+}
+
+/// Freezing, invincibility and heading of the player's own character go
+/// through `ped.set` and `ped.face`; another entity or player is left as it
+/// is. `PlayerId()` is the prelude's own, from the host's `me`.
+#[test]
+fn ped_holds_go_through_sixms_ped_functions() {
+    let (vm, said) = game_vm();
+    vm.load_fivem(
+        "c.lua",
+        r#"
+        local me = PlayerPedId()
+        FreezeEntityPosition(me, true)
+        FreezeEntityPosition(99, true)
+        SetEntityInvincible(me, false)
+        SetPlayerInvincible(PlayerId(), 1)
+        SetPlayerInvincible(5, true)
+        SetPlayerInvincible(-1, false)
+        SetEntityHeading(me, 450.5)
+        SetEntityHeading(99, 10)
+        "#,
+    )
+    .unwrap();
+    assert_eq!(
+        logged(&said),
+        vec![
+            ("ped.set".into(), vec![json!({"frozen": true})]),
+            ("ped.set".into(), vec![json!({"invincible": false})]),
+            ("ped.set".into(), vec![json!({"invincible": true})]),
+            ("ped.set".into(), vec![json!({"invincible": false})]),
+            ("ped.face".into(), vec![json!(90.5)]),
+        ]
+    );
 }
 
 /// What FiveM scripts change in the game goes through sixm's own functions,
@@ -1724,4 +1888,79 @@ fn msgpack_round_trips_values_and_rejects_bad_inputs() {
         .unwrap(),
         json!([true, 1, -33, 70000, -70000, 3.25, "hello world", true, false, 10, "x", true, false, false, true, false, true, false, true, false])
     );
+}
+
+#[test]
+fn heading_and_angle_from_2d_vectors() {
+    let (vm, _) = vm(true, &Info::default());
+    assert_eq!(
+        vm.eval(
+            r#"
+            return {
+                GetHeadingFromVector_2d(0, 1),
+                GetHeadingFromVector_2d(-1, 0),
+                GetHeadingFromVector_2d(0, -1),
+                GetHeadingFromVector_2d(1, 0),
+                GetHeadingFromVector_2d(0, 0),
+                math.abs(GetAngleBetween_2dVectors(1, 0, 0, 1) - 90) < 1e-6,
+                math.abs(GetAngleBetween_2dVectors(1, 0, -1, 0) - 180) < 1e-6,
+                GetAngleBetween_2dVectors(0, 0, 1, 0),
+            }
+            "#
+        )
+        .unwrap(),
+        json!([0, 90, 180, 270, 0, true, true, 0])
+    );
+}
+
+#[test]
+fn cloud_posix_utc_and_local_time_return_valid_components() {
+    let (vm, _) = vm(true, &Info::default());
+    assert_eq!(
+        vm.eval(
+            r#"
+            local ts = GetCloudTimeAsInt()
+            local py, pm, pd, ph, pmin, ps = GetPosixTime()
+            local uy, um, ud, uh, umin, us = GetUtcTime()
+            local ly, lm, ld, lh, lmin, ls = GetLocalTime()
+            return {
+                type(ts) == "number" and ts > 1700000000,
+                py >= 2024 and pm >= 1 and pm <= 12 and pd >= 1 and pd <= 31 and ph >= 0 and ph <= 23 and pmin >= 0 and pmin <= 59 and ps >= 0 and ps <= 60,
+                uy == py and um == pm and ud == pd,
+                ly >= 2024 and lm >= 1 and lm <= 12 and ld >= 1 and ld <= 31 and lh >= 0 and lh <= 23 and lmin >= 0 and lmin <= 59 and ls >= 0 and ls <= 60,
+            }
+            "#
+        )
+        .unwrap(),
+        json!([true, true, true, true])
+    );
+}
+
+
+#[test]
+fn register_client_event_and_ped_player_dead_aliases() {
+    let (vm, _) = vm_with("radar", false, &Info::default(), None, |vm, _| {
+        vm.load(
+            "mocks",
+            "__fivem.game = { PlayerPedId = function() return 77 end, IsEntityDead = function(e) return e == 77 end }",
+        )
+        .unwrap();
+    });
+    vm.load_fivem(
+        "ev.lua",
+        r#"
+        local seen
+        RegisterClientEvent("demo:ping", function(v) seen = v end)
+        TriggerEvent("demo:ping", 42)
+        GOT = {
+            seen,
+            IsPedDeadOrDying(PlayerPedId(), true),
+            IsPedDeadOrDying(88, true),
+            IsPlayerDead(PlayerId()),
+            IsPlayerDead(PlayerId() + 1),
+        }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([42, true, false, true, false]));
 }

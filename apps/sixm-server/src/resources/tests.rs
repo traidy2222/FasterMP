@@ -214,7 +214,7 @@ fn the_chat_resource_routes_lines() {
     let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let l = log.clone();
     let resources = Resources::start(&server, shipped(), Admins::default(), move |line| l.lock().unwrap().push(line));
-    assert!(resources.console("resources").contains("chat 1.6: running, sent to players"), "{}", resources.console("resources"));
+    assert!(resources.console("resources").contains("chat 1.7: running, sent to players"), "{}", resources.console("resources"));
     let addr = server.addr.to_string();
 
     let a = Client::connect(&addr, "alice", Identity::generate().unwrap()).unwrap();
@@ -3658,6 +3658,65 @@ fn the_servers_own_data_reaches_every_game() {
     let said = lines.lock().unwrap().join("\n");
     assert!(said.contains("set true") && said.contains("private false"), "{said}");
     drop((a, b, own));
+}
+
+/// A line said in the chat reaches FiveM's server scripts as `chatMessage`
+/// (source, author, text), cleaned as the chat shows it; /me does not.
+#[test]
+fn fivem_server_scripts_hear_the_chat() {
+    /// A folder this test made, new, and so may remove.
+    struct Own(std::path::PathBuf);
+    impl Drop for Own {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let own = {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let path = std::env::temp_dir().join(format!("sixm-fxchat-{}-{nanos}", std::process::id()));
+        // `create_dir` fails on a folder that is there: that one isn't ours.
+        std::fs::create_dir(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        Own(path)
+    };
+    let chat = own.0.join("chat");
+    std::fs::create_dir(&chat).unwrap();
+    for f in ["resource.toml", "server.luau", "client.luau"] {
+        std::fs::copy(shipped().join("chat").join(f), chat.join(f)).unwrap();
+    }
+    let toml = std::fs::read_to_string(chat.join("resource.toml")).unwrap();
+    let toml: String = toml.lines().filter(|l| !l.starts_with("ui_page") && !l.starts_with("files")).collect::<Vec<_>>().join("\n");
+    std::fs::write(chat.join("resource.toml"), toml).unwrap();
+    let fx = own.0.join("fxchat");
+    std::fs::create_dir(&fx).unwrap();
+    std::fs::write(fx.join("fxmanifest.lua"), "fx_version 'cerulean'\ngame 'gta5'\nserver_script 'server.lua'").unwrap();
+    std::fs::write(fx.join("server.lua"), r#"
+        AddEventHandler('chatMessage', function(src, author, text)
+            print(('heard %s %s [%s] %s'):format(tostring(src == source), author, text, type(src)))
+        end)
+    "#).unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let options = ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), max_players: 8, ..Default::default() };
+    let server = rt.block_on(start(options, |_| {})).unwrap();
+    let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let l = lines.clone();
+    let _r = Resources::start(&server, own.0.clone(), Admins::default(), move |line| l.lock().unwrap().push(line));
+    let a = Client::connect(&server.addr.to_string(), "alice", Identity::generate().unwrap()).unwrap();
+    wait(&a, 400);
+    a.emit("chat:message", vec![json!("  hello\u{7} all  ")]);
+    a.command("me waves");
+    let until = Instant::now() + Duration::from_secs(5);
+    let said = loop {
+        let all = lines.lock().unwrap().join("\n");
+        if all.contains("heard") || Instant::now() > until {
+            break all;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    std::thread::sleep(Duration::from_millis(300));
+    let said = said + &lines.lock().unwrap().join("\n");
+    assert!(said.contains("heard true alice [hello all] number"), "{said}");
+    assert!(!said.contains("waves]"), "/me is not chatMessage: {said}");
+    drop((a, own));
 }
 
 #[test]
