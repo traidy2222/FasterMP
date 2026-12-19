@@ -2304,6 +2304,37 @@ if game.GetModelDimensions then
         return vector3(a, b, c), vector3(x, y, z)
     end
 end
+do
+    local groups, rels = {}, {}
+    local function hash_of(g) return if raw_type(g) == "string" then GetHashKey(g) else (tonumber(g) or 0) end
+    if not game.AddRelationshipGroup then
+        function AddRelationshipGroup(name)
+            local h = hash_of(name)
+            groups[h] = true
+            return true, h
+        end
+    end
+    if not game.RemoveRelationshipGroup then
+        function RemoveRelationshipGroup(group)
+            local h = hash_of(group)
+            groups[h] = nil
+            rels[h] = nil
+        end
+    end
+    if not game.SetRelationshipBetweenGroups then
+        function SetRelationshipBetweenGroups(rel, g1, g2)
+            local a, b = hash_of(g1), hash_of(g2)
+            rels[a] = rels[a] or {}
+            rels[a][b] = math.clamp(math.floor(tonumber(rel) or 255), 0, 255)
+        end
+    end
+    if not game.GetRelationshipBetweenGroups then
+        function GetRelationshipBetweenGroups(g1, g2)
+            local r = rels[hash_of(g1)]
+            return if r and r[hash_of(g2)] ~= nil then r[hash_of(g2)] else 255
+        end
+    end
+end
 if game.StartShapeTestRay and not game.StartShapeTestLosProbe then
     function StartShapeTestLosProbe(x1, y1, z1, x2, y2, z2, radius, mask, e)
         return game.StartShapeTestRay(x1, y1, z1, x2, y2, z2, radius, mask, e)

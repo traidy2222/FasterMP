@@ -2636,3 +2636,25 @@ fn point_in_angled_area_checks_width_length_and_optional_z() {
     .unwrap();
     assert_eq!(vm.eval("return GOT").unwrap(), json!([true, true, false, true, false, false]));
 }
+
+#[test]
+fn relationship_groups_add_set_get_and_remove_round_trip() {
+    let (vm, _) = vm_with("rel", false, &Info::default(), None, |vm, _| {
+        vm.load("mocks", "__fivem.game = { PlayerPedId = function() return 1 end }").unwrap();
+    });
+    vm.load_fivem(
+        "rel.lua",
+        r#"
+        local ok1, g1 = AddRelationshipGroup("GANG_A")
+        local ok2, g2 = AddRelationshipGroup("GANG_B")
+        local r0 = GetRelationshipBetweenGroups(g1, g2)
+        SetRelationshipBetweenGroups(5, g1, g2)
+        local r1 = GetRelationshipBetweenGroups(g1, g2)
+        RemoveRelationshipGroup(g1)
+        local r2 = GetRelationshipBetweenGroups(g1, g2)
+        GOT = { ok1, ok2, g1 == GetHashKey("GANG_A"), r0, r1, r2 }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([true, true, true, 255, 5, 255]));
+}

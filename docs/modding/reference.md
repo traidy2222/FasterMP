@@ -882,6 +882,10 @@ Only with the [client game bindings](../../mods/sixm/src/fivem.rs). Use returned
 | `IsPedDeadOrDying` | `ped, ignored?` | Client. Boolean: the game's dead-or-dying for a ped (false for anything else or a handle that is gone); where the mod does not give it, `IsEntityDead`. | `IsPedDeadOrDying(PlayerPedId(), true)` |
 | `IsPedRagdoll` | `ped` | Boolean: the ped is ragdolled (knocked over, falling). | `IsPedRagdoll(PlayerPedId())` |
 | `IsPedMale` | `ped` | Boolean: the game's male flag for a ped's model. | `IsPedMale(ped)` |
+| `AddRelationshipGroup` | `name` | Client. Registers a per-resource relationship group and returns `true, GetHashKey(name)`. | `AddRelationshipGroup("COP")` |
+| `RemoveRelationshipGroup` | `groupHash` | Client. Removes a per-resource relationship group. | `RemoveRelationshipGroup(h)` |
+| `SetRelationshipBetweenGroups` | `relationship, group1, group2` | Client. Stores per-resource relationship (`0..5`); does not change AI behaviour. | `SetRelationshipBetweenGroups(5, g1, g2)` |
+| `GetRelationshipBetweenGroups` | `group1, group2` | Client. Returns relationship stored by this resource (`255` if unset). | `GetRelationshipBetweenGroups(g1, g2)` |
 | `IsPlayerDead` | `player` | Client, boolean dead flag for `PlayerId()`, false for others. | `IsPlayerDead(PlayerId())` |
 | `GetEntityModel` | `e` | Numeric low-53-bit token, not full model hash. | `GetEntityModel(e)` |
 | `GetOffsetFromEntityInWorldCoords` | `e, x, y, z` | World vector3 from local offset; each component finite and below 100000 in magnitude. | `GetOffsetFromEntityInWorldCoords(e,0,1,0)` |
