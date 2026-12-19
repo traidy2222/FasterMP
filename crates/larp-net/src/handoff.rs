@@ -106,7 +106,7 @@ impl Hub {
 /// racer is still at the organizer, 100 m off (30 m before 2026-12-14).
 pub const PLACE_REACH: f32 = 150.;
 
-fn spawn_origin(at: [f32; 3], heading: f32, place: Option<([f32; 3], f32)>) -> Option<([f32; 3], f32, bool)> {
+pub(crate) fn spawn_origin(at: [f32; 3], heading: f32, place: Option<([f32; 3], f32)>) -> Option<([f32; 3], f32, bool)> {
     let (pos, heading) = match place {
         Some((pos, heading)) => {
             let (dx, dy, dz) = (pos[0] - at[0], pos[1] - at[1], pos[2] - at[2]);
@@ -223,6 +223,40 @@ fn a_chosen_version_is_the_cars_first_looks_for_everyone() {
     let plain = server.handle().spawn_held_car(&fleet, id, 0x3d45).unwrap();
     wait(&|| near.view().objects.contains_key(&plain));
     assert!(near.view().objects[&plain].looks.is_none());
+}
+
+#[test]
+fn spawn_car_at_places_without_handoff() {
+    use crate::{client::Client, identity::Identity, proto::PlayerState};
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let options = ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), max_players: 8, ..Default::default() };
+    let server = rt.block_on(start(options, |_| {})).unwrap();
+    let owner = Client::connect(&server.addr.to_string(), "Owner", Identity::generate().unwrap()).unwrap();
+    let until = Instant::now() + Duration::from_secs(10);
+    while owner.view().id.is_none() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let id = owner.view().id.unwrap();
+    owner.send_state(PlayerState { seq: 1, pos: [1., 2., 3.], ..PlayerState::default() });
+    let mut car1 = None;
+    let until = Instant::now() + Duration::from_secs(10);
+    while car1.is_none() && Instant::now() < until {
+        car1 = server.handle().spawn_car_at(id, 0x3d45, Some(([11., 22., 3.], 90.)));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let car1 = car1.unwrap();
+    let car2 = server.handle().spawn_car_at(id, 0x3d45, Some(([15., 26., 3.], 180.))).unwrap();
+    assert_ne!(car1, car2);
+    // Out of reach (>150 m) is refused.
+    assert!(server.handle().spawn_car_at(id, 0x3d45, Some(([300., 2., 3.], 0.))).is_none());
+    let until = Instant::now() + Duration::from_secs(5);
+    while owner.view().objects.len() < 2 && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let o1 = &owner.view().objects[&car1];
+    let o2 = &owner.view().objects[&car2];
+    assert_eq!((o1.pos, o1.heading, o1.auto_place), ([11., 22., 3.], 90., false));
+    assert_eq!((o2.pos, o2.heading, o2.auto_place), ([15., 26., 3.], 180., false));
 }
 
 #[cfg(test)]

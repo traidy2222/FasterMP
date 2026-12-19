@@ -2146,7 +2146,7 @@ impl Host {
             }
             let Some(version) = version else { return Ok(None) };
             Ok(u64::from_str_radix(&model, 16).ok().and_then(|model| {
-                if handoff { h.spawn_held_car_at(&fleet, id, model, place, version) } else { h.spawn_car(id, model, 5.0) }
+                if handoff { h.spawn_held_car_at(&fleet, id, model, place, version) } else { h.spawn_car_at(id, model, place) }
             }))
         })?;
         let h = self.handle.clone();
