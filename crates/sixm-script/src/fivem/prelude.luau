@@ -2194,33 +2194,27 @@ do
     end
 
     -- Lights: `car.lights` holds every part a call names and lets go of the
-    -- rest, so what FiveM's calls set one at a time is kept here and sent
-    -- whole. What is kept is what `car.lights` took, for the car the player
-    -- drives, and only while they stay in its driver's seat: getting out
-    -- ends the host's hold, and so ends what is kept here.
-    if sixm_car and sixm_car.lights then
-        -- `{veh, parts, signals}` of the last call `car.lights` took.
-        local claim = nil
-        local function clone(t) return if t then table.clone(t) else {} end
-        local function send(what, veh, part, value, signals)
+    -- rest, so a FiveM call, which sets one part, sends the parts this
+    -- resource holds now (`car.lights_held`) with its own changed. Nothing
+    -- is kept here: what is held ends as the host's hold does (released,
+    -- taken, or the driver's seat left).
+    if sixm_car and sixm_car.lights and sixm_car.lights_held then
+        local function send(what, veh, part, value)
             if not driving(veh, what) then return end
-            local base = if claim and claim.veh == veh then claim else nil
-            local parts = clone(base and base.parts)
+            local parts = sixm_car.lights_held()
             parts[part] = value
-            if sixm_car.lights(table.clone(parts)) == true then
-                claim = { veh = veh, parts = parts, signals = signals or clone(base and base.signals) }
-            end
+            sixm_car.lights(parts)
         end
-        sixm_on("tick", function()
-            if claim and not driving(claim.veh) then claim = nil end
-        end)
         -- FiveM's turn signal 0 is the right, 1 the left; both are hazards.
+        local SIDES = { hazard = { left = true, right = true }, left = { left = true }, right = { right = true } }
         function SetVehicleIndicatorLights(veh, signal, on)
-            local signals = clone(if claim and claim.veh == veh then claim.signals else nil)
-            signals[if tonumber(signal) == 1 then "left" else "right"] = on == true or on == 1
-            local l, r = signals.left, signals.right
-            local both = if l and r then "hazard" elseif l then "left" elseif r then "right" else "off"
-            send("SetVehicleIndicatorLights", veh, "indicators", both, signals)
+            if not driving(veh, "SetVehicleIndicatorLights") then return end
+            local now = sixm_car.lights_held().indicators
+            local sides = table.clone(SIDES[now] or {})
+            sides[if tonumber(signal) == 1 then "left" else "right"] = on == true or on == 1
+            local l, r = sides.left, sides.right
+            send("SetVehicleIndicatorLights", veh, "indicators",
+                if l and r then "hazard" elseif l then "left" elseif r then "right" else "off")
         end
         -- 0 the game's own, 1 off, 2 on.
         function SetVehicleLights(veh, state)

@@ -4981,6 +4981,18 @@ fn car_api(vm: &Vm, m: &Mod) -> Result<(), String> {
             &mm, &owner, want,
         )))
     })?;
+    let owner = vm.name().to_owned();
+    // What this resource holds now, as `car.lights` takes it: one call can
+    // change one part and keep the rest, for as long as the hold lasts.
+    vm.function("car", "lights_held", move |lua, ()| {
+        let held = crate::car_lights::held(&owner);
+        let t = lua.create_table()?;
+        if let Some(on) = held.headlights { t.set("headlights", on)?; }
+        if let Some(high) = held.high_beams { t.set("high_beams", high)?; }
+        if let Some(mode) = held.indicators { t.set("indicators", indicator_name(mode))?; }
+        if let Some(level) = held.siren { t.set("siren", level)?; }
+        Ok(t)
+    })?;
     let (mm, owner) = (m.clone(), vm.name().to_owned());
     // A real boolean holds the engine; nil releases it without starting.
     vm.function("car", "engine", move |_, on: Value| {
