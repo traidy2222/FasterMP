@@ -454,6 +454,7 @@ function RegisterNetEvent(name, f)
     return nil
 end
 RegisterServerEvent = RegisterNetEvent
+RegisterClientEvent = RegisterNetEvent
 
 -- FiveM's chat, as sixm's chat box shows it.
 local function chat_line(name, ...)
@@ -705,6 +706,17 @@ end
 function Vdist2(x1, y1, z1, x2, y2, z2)
     numbers("Vdist2", x1, y1, z1, x2, y2, z2)
     return (x2 - x1) ^ 2 + (y2 - y1) ^ 2 + (z2 - z1) ^ 2
+end
+function GetHeadingFromVector_2d(dx, dy)
+    numbers("GetHeadingFromVector_2d", dx, dy)
+    if dx == 0 and dy == 0 then return 0 end
+    return math.deg(math.atan2(-dx, dy)) % 360
+end
+function GetAngleBetween_2dVectors(x1, y1, x2, y2)
+    numbers("GetAngleBetween_2dVectors", x1, y1, x2, y2)
+    local m1, m2 = math.sqrt(x1 * x1 + y1 * y1), math.sqrt(x2 * x2 + y2 * y2)
+    if m1 == 0 or m2 == 0 then return 0 end
+    return math.deg(math.acos(math.clamp((x1 * x2 + y1 * y2) / (m1 * m2), -1, 1)))
 end
 -- An empty range (`b <= a`) gives `a`, not an error.
 function GetRandomIntInRange(a, b)
@@ -1598,6 +1610,12 @@ for _, name in { "GetEntityCoords", "GetEntityVelocity", "GetEntityRotation", "G
         end
     end
 end
+if game.IsEntityDead then
+    function IsPedDeadOrDying(ped) return game.IsEntityDead(ped) end
+    if game.PlayerPedId then
+        function IsPlayerDead(player) return if player == PlayerId() then game.IsEntityDead(game.PlayerPedId()) else false end
+    end
+end
 if game.GetModelDimensions then
     function GetModelDimensions(model)
         local a, b, c, x, y, z = game.GetModelDimensions(model)
@@ -1642,6 +1660,8 @@ FindFirstObject, FindNextObject, EndFindObject = walk("CObject")
 do
     local sixm_teleport, sixm_seat, sixm_weapon, sixm_ammo, sixm_health = teleport, seat, weapon, ammo, health
     local sixm_car = car
+    local sixm_ped = if raw_type(ped) == "table" then ped else nil
+    local own_player = PlayerId
     local player_ped, to_net = game.PlayerPedId, game.VehToNet
     local ped_in, in_seat = game.GetVehiclePedIsIn, game.GetPedInVehicleSeat
     local said = {}
@@ -1676,6 +1696,33 @@ do
         end
         function SetEntityHealth(ped, n)
             if mine(ped, "SetEntityHealth") then sixm_health.set(math.clamp(tonumber(n) or 0, 0, 100000)) end
+        end
+    end
+
+    if sixm_ped then
+        -- Held still, kept from harm and turned: sixm's own holds,
+        -- given back when the resource stops.
+        local function on(v) return v == true or v == 1 end
+        if sixm_ped.set then
+            function FreezeEntityPosition(ped, frozen)
+                if mine(ped, "FreezeEntityPosition") then sixm_ped.set({ frozen = on(frozen) }) end
+            end
+            function SetEntityInvincible(ped, yes)
+                if mine(ped, "SetEntityInvincible") then sixm_ped.set({ invincible = on(yes) }) end
+            end
+            function SetPlayerInvincible(player, yes)
+                if player == -1 or player == own_player() then
+                    sixm_ped.set({ invincible = on(yes) })
+                else
+                    only_mine("SetPlayerInvincible")
+                end
+            end
+        end
+        if sixm_ped.face then
+            function SetEntityHeading(ped, heading)
+                local h = tonumber(heading)
+                if h and mine(ped, "SetEntityHeading") then sixm_ped.face(h % 360) end
+            end
         end
     end
 

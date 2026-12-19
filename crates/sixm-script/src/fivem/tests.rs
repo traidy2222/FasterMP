@@ -1499,6 +1499,8 @@ anim = { play = function(dict, ...) if dict == "" then error("bad dictionary") e
 screen = { fade = function(...) __log("screen.fade", ...) return fade_ok ~= false end,
     faded = function() local c = cover or { 0, 0 } return c[1], c[2] end }
 wanted = { get = function() return 2 end, set = log("wanted.set"), clear = log("wanted.clear"), set_max = log("wanted.set_max") }
+ped = { set = log("ped.set"), face = log("ped.face") }
+me = function() return { id = 3 } end
 input.block = log("input.block")
 __fivem.game = {
     PlayerPedId = function() return 11 end,
@@ -1559,6 +1561,39 @@ fn car_calls_go_through_sixms_car_functions() {
             ("car.engine".into(), vec![json!(false)]),
             ("car.engine".into(), vec![json!(true)]),
             ("car.repair".into(), vec![]),
+        ]
+    );
+}
+
+/// Freezing, invincibility and heading of the player's own character go
+/// through `ped.set` and `ped.face`; another entity or player is left as it
+/// is. `PlayerId()` is the prelude's own, from the host's `me`.
+#[test]
+fn ped_holds_go_through_sixms_ped_functions() {
+    let (vm, said) = game_vm();
+    vm.load_fivem(
+        "c.lua",
+        r#"
+        local me = PlayerPedId()
+        FreezeEntityPosition(me, true)
+        FreezeEntityPosition(99, true)
+        SetEntityInvincible(me, false)
+        SetPlayerInvincible(PlayerId(), 1)
+        SetPlayerInvincible(5, true)
+        SetPlayerInvincible(-1, false)
+        SetEntityHeading(me, 450.5)
+        SetEntityHeading(99, 10)
+        "#,
+    )
+    .unwrap();
+    assert_eq!(
+        logged(&said),
+        vec![
+            ("ped.set".into(), vec![json!({"frozen": true})]),
+            ("ped.set".into(), vec![json!({"invincible": false})]),
+            ("ped.set".into(), vec![json!({"invincible": true})]),
+            ("ped.set".into(), vec![json!({"invincible": false})]),
+            ("ped.face".into(), vec![json!(90.5)]),
         ]
     );
 }
@@ -1770,6 +1805,29 @@ fn controls_are_their_keyboard_keys() {
 }
 
 #[test]
+fn heading_and_angle_from_2d_vectors() {
+    let (vm, _) = vm(true, &Info::default());
+    assert_eq!(
+        vm.eval(
+            r#"
+            return {
+                GetHeadingFromVector_2d(0, 1),
+                GetHeadingFromVector_2d(-1, 0),
+                GetHeadingFromVector_2d(0, -1),
+                GetHeadingFromVector_2d(1, 0),
+                GetHeadingFromVector_2d(0, 0),
+                math.abs(GetAngleBetween_2dVectors(1, 0, 0, 1) - 90) < 1e-6,
+                math.abs(GetAngleBetween_2dVectors(1, 0, -1, 0) - 180) < 1e-6,
+                GetAngleBetween_2dVectors(0, 0, 1, 0),
+            }
+            "#
+        )
+        .unwrap(),
+        json!([0, 90, 180, 270, 0, true, true, 0])
+    );
+}
+
+#[test]
 fn cloud_posix_utc_and_local_time_return_valid_components() {
     let (vm, _) = vm(true, &Info::default());
     assert_eq!(
@@ -1847,4 +1905,32 @@ fn promise_all_catch_and_json_encode_options() {
         vm.eval("return RESULT").unwrap(),
         json!(["a", "b", "c", "boom", true, "bad", true, true, true, true, false, false])
     );
+}
+
+#[test]
+fn register_client_event_and_ped_player_dead_aliases() {
+    let (vm, _) = vm_with("radar", false, &Info::default(), None, |vm, _| {
+        vm.load(
+            "mocks",
+            "__fivem.game = { PlayerPedId = function() return 77 end, IsEntityDead = function(e) return e == 77 end }",
+        )
+        .unwrap();
+    });
+    vm.load_fivem(
+        "ev.lua",
+        r#"
+        local seen
+        RegisterClientEvent("demo:ping", function(v) seen = v end)
+        TriggerEvent("demo:ping", 42)
+        GOT = {
+            seen,
+            IsPedDeadOrDying(PlayerPedId(), true),
+            IsPedDeadOrDying(88, true),
+            IsPlayerDead(PlayerId()),
+            IsPlayerDead(PlayerId() + 1),
+        }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([42, true, false, true, false]));
 }
