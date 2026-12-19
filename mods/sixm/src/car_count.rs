@@ -3,12 +3,21 @@
 //! Default off: nothing runs and no memory or game state is touched unless the
 //! `carcount` console command is invoked.
 //!
-//! Optional pre-init pool raise (default OFF): create an empty file named
-//! `raise-car-pools.txt` in the mod's data directory (`m.data_dir()`) before
-//! launching the game to raise `0x99AADE0` (150->400), `0x99AB7A8` (250->500),
-//! and `0x99AADA8` (300->550) during `crashfix::apply()`. Read once at startup
-//! while all three pool globals are still null; fails closed (all three or none)
-//! if any signature mismatches or any pool pointer is already non-null.
+//! Optional pre-init pool raise (default OFF): create `raise-car-pools.txt`
+//! in the mod's data directory (`m.data_dir()`) before launching the game:
+//! - absent: off (no title memory touched, no stubs allocated).
+//! - empty or `all`: raise the 3 component pools (`0x99AADE0` 150->400,
+//!   `0x99AB7A8` 250->500, `0x99AADA8` 300->550) AND all 9 `title+0x184A330`
+//!   vehicle gate pools (`0x99AAD98`, `0xA21B6A0`, `0x99AADB8`, `0x99AADB0`,
+//!   `0x99AAD80`, `0x99AADE8`, `0x99AAD68` -> 550; `0xA4B9970` -> 500;
+//!   `0x99AAD78` -> 3200).
+//! - `3`: raise only the 3 component pools (PR #741 level).
+//!
+//! Read once at startup during `crashfix::apply()` while pool globals are
+//! still null; fails closed (all-or-nothing per level). Exception: `0x99AAD78`
+//! initializes on a separate startup chain; if it alone is non-null or fails
+//! verification, it is skipped and `0x99AADE8` is capped to what `0x99AAD78`
+//! can serve (or left unraised if `0x99AAD78`'s capacity is unreadable).
 //! Does not patch the `0x65` compare, does not write any counter directly, and
 //! never modifies normal copy creation.
 //!
@@ -133,10 +142,128 @@ const P_AADA8_TRAP: (usize, [u8; 1]) = (0x0133_0144, [0xCC]);
 // Startup pool raise switch (default OFF): marker file in `m.data_dir()`.
 const POOL_RAISE_FILE: &str = "raise-car-pools.txt";
 // Target capacities (verified build 1.0.2.1: u16 component slot tables cap at 65,534;
-// 400/500/550 add ~1.06 MiB exact / ~1.07 MiB with 64 KiB-rounded data buffers).
+// 400/500/550 add ~1.06 MiB exact / ~1.07 MiB with 64 KiB-rounded data buffers;
+// the 9 gate pools add ~9.93 MiB exact / ~9.95 MiB rounded, ~11.0 MiB total).
 const TARGET_CAP_AADE0: u32 = 400;
 const TARGET_CAP_AB7A8: u32 = 500;
 const TARGET_CAP_AADA8: u32 = 550;
+const TARGET_CAP_99AAD98: u32 = 550;
+const TARGET_CAP_A21B6A0: u32 = 550;
+const TARGET_CAP_99AADB8: u32 = 550;
+const TARGET_CAP_99AADB0: u32 = 550;
+const TARGET_CAP_99AAD80: u32 = 550;
+const TARGET_CAP_99AADE8: u32 = 550;
+const TARGET_CAP_A4B9970: u32 = 500;
+const TARGET_CAP_99AAD68: u32 = 550;
+const TARGET_CAP_99AAD78: u32 = 3200;
+/// Observed `0x99AAD78` sub-objects owned per `0x99AADE8` entry (~3.5-4.0).
+const SUB_OBJECTS_PER_99AADE8: u32 = 4;
+
+// Nine `title+0x184A330` gate pools (verified build 1.0.2.1). All nine trap
+// with `int3` when free_head == 0x1FFFE.
+const G_99AAD98_GLOBAL: usize = 0x099AAD98;
+const G_99AAD98_ELEM_SIZE: u32 = 0x5E0;
+const G_99AAD98_HASH: (usize, [u8; 6]) = (0x05B1A91D, [0x41, 0xB8, 0x8E, 0x17, 0xB2, 0x21]);
+const G_99AAD98_SIZE: (usize, [u8; 6]) = (0x05B1A97C, [0x41, 0xB8, 0xE0, 0x05, 0x00, 0x00]);
+const G_99AAD98_STORE: (usize, [u8; 7]) = (0x05B1A994, [0x48, 0x89, 0x3D, 0xFD, 0x03, 0xE9, 0x03]);
+const G_99AAD98_TRAP: (usize, [u8; 1]) = (0x007CBC43, [0xCC]);
+const G_99AAD98_PRE: (usize, [u8; 7]) = (0x05B1A916, [0x48, 0x8B, 0x05, 0xD3, 0x45, 0x0A, 0x05]);
+// Double `0x50CEF40` lookup (48 bytes). Single lookup produces identical result.
+const G_99AAD98_HOOK_BYTES: &[u8] = &[
+    0x41, 0xB8, 0x8E, 0x17, 0xB2, 0x21, 0x41, 0xB9, 0x01, 0x00, 0x00, 0x00,
+    0x48, 0x8B, 0x70, 0x08, 0x8B, 0x78, 0x10, 0x48, 0x89, 0xF1, 0x89, 0xFA,
+    0xE8, 0x06, 0x46, 0x5B, 0xFF, 0x48, 0x89, 0xF1, 0x89, 0xFA, 0x41, 0xB8,
+    0x8E, 0x17, 0xB2, 0x21, 0x41, 0x89, 0xC1, 0xE8, 0xF3, 0x45, 0x5B, 0xFF,
+];
+const G_A21B6A0_GLOBAL: usize = 0x0A21B6A0;
+const G_A21B6A0_ELEM_SIZE: u32 = 0xA0;
+const G_A21B6A0_HASH: (usize, [u8; 6]) = (0x05B07EDD, [0x41, 0xB8, 0xBA, 0x79, 0x6B, 0x43]);
+const G_A21B6A0_SIZE: (usize, [u8; 6]) = (0x05B07F24, [0x41, 0xB8, 0xA0, 0x00, 0x00, 0x00]);
+const G_A21B6A0_STORE: (usize, [u8; 7]) = (0x05B07F3C, [0x48, 0x89, 0x3D, 0x5D, 0x37, 0x71, 0x04]);
+const G_A21B6A0_TRAP: (usize, [u8; 1]) = (0x00C58624, [0xCC]);
+const G_A21B6A0_PRE: (usize, [u8; 7]) = (0x05B07ED6, [0x48, 0x8B, 0x05, 0x13, 0x70, 0x0B, 0x05]);
+const G_A21B6A0_HOOK_BYTES: &[u8] = &[
+    0x41, 0xB8, 0xBA, 0x79, 0x6B, 0x43, 0x41, 0xB9, 0x01, 0x00, 0x00, 0x00,
+    0x48, 0x8B, 0x48, 0x08, 0x8B, 0x50, 0x10, 0xE8, 0x4B, 0x70, 0x5C, 0xFF,
+];
+const G_99AADB8_GLOBAL: usize = 0x099AADB8;
+const G_99AADB8_ELEM_SIZE: u32 = 0x218;
+const G_99AADB8_HASH: (usize, [u8; 6]) = (0x05B086BD, [0x41, 0xB8, 0x7D, 0x57, 0x53, 0x52]);
+const G_99AADB8_SIZE: (usize, [u8; 6]) = (0x05B08704, [0x41, 0xB8, 0x18, 0x02, 0x00, 0x00]);
+const G_99AADB8_STORE: (usize, [u8; 7]) = (0x05B0871C, [0x48, 0x89, 0x3D, 0x95, 0x26, 0xEA, 0x03]);
+const G_99AADB8_TRAP: (usize, [u8; 1]) = (0x00765F54, [0xCC]);
+const G_99AADB8_PRE: (usize, [u8; 7]) = (0x05B086B6, [0x48, 0x8B, 0x05, 0x33, 0x68, 0x0B, 0x05]);
+const G_99AADB8_HOOK_BYTES: &[u8] = &[
+    0x41, 0xB8, 0x7D, 0x57, 0x53, 0x52, 0x41, 0xB9, 0x01, 0x00, 0x00, 0x00,
+    0x48, 0x8B, 0x48, 0x08, 0x8B, 0x50, 0x10, 0xE8, 0x6B, 0x68, 0x5C, 0xFF,
+];
+const G_99AADB0_GLOBAL: usize = 0x099AADB0;
+const G_99AADB0_ELEM_SIZE: u32 = 0x108;
+const G_99AADB0_HASH: (usize, [u8; 6]) = (0x05B084FD, [0x41, 0xB8, 0xC3, 0xE3, 0xFD, 0x8C]);
+const G_99AADB0_SIZE: (usize, [u8; 6]) = (0x05B08544, [0x41, 0xB8, 0x08, 0x01, 0x00, 0x00]);
+const G_99AADB0_STORE: (usize, [u8; 7]) = (0x05B0855C, [0x48, 0x89, 0x3D, 0x4D, 0x28, 0xEA, 0x03]);
+const G_99AADB0_TRAP: (usize, [u8; 1]) = (0x00F61024, [0xCC]);
+const G_99AADB0_PRE: (usize, [u8; 7]) = (0x05B084F6, [0x48, 0x8B, 0x05, 0xF3, 0x69, 0x0B, 0x05]);
+const G_99AADB0_HOOK_BYTES: &[u8] = &[
+    0x41, 0xB8, 0xC3, 0xE3, 0xFD, 0x8C, 0x41, 0xB9, 0x01, 0x00, 0x00, 0x00,
+    0x48, 0x8B, 0x48, 0x08, 0x8B, 0x50, 0x10, 0xE8, 0x2B, 0x6A, 0x5C, 0xFF,
+];
+const G_99AAD80_GLOBAL: usize = 0x099AAD80;
+const G_99AAD80_ELEM_SIZE: u32 = 0x2C0;
+const G_99AAD80_HASH: (usize, [u8; 6]) = (0x05B030BD, [0x41, 0xB8, 0x13, 0x49, 0x24, 0x69]);
+const G_99AAD80_SIZE: (usize, [u8; 6]) = (0x05B03104, [0x41, 0xB8, 0xC0, 0x02, 0x00, 0x00]);
+const G_99AAD80_STORE: (usize, [u8; 7]) = (0x05B0311C, [0x48, 0x89, 0x3D, 0x5D, 0x7C, 0xEA, 0x03]);
+const G_99AAD80_TRAP: (usize, [u8; 1]) = (0x00DD7AE5, [0xCC]);
+const G_99AAD80_PRE: (usize, [u8; 7]) = (0x05B030B6, [0x48, 0x8B, 0x05, 0x33, 0xBE, 0x0B, 0x05]);
+const G_99AAD80_HOOK_BYTES: &[u8] = &[
+    0x41, 0xB8, 0x13, 0x49, 0x24, 0x69, 0x41, 0xB9, 0x01, 0x00, 0x00, 0x00,
+    0x48, 0x8B, 0x48, 0x08, 0x8B, 0x50, 0x10, 0xE8, 0x6B, 0xBE, 0x5C, 0xFF,
+];
+const G_99AADE8_GLOBAL: usize = 0x099AADE8;
+const G_99AADE8_ELEM_SIZE: u32 = 0x400;
+const G_99AADE8_HASH: (usize, [u8; 6]) = (0x05B09D7D, [0x41, 0xB8, 0x03, 0x03, 0xB2, 0x0E]);
+const G_99AADE8_SIZE: (usize, [u8; 6]) = (0x05B09DC4, [0x41, 0xB8, 0x00, 0x04, 0x00, 0x00]);
+const G_99AADE8_STORE: (usize, [u8; 7]) = (0x05B09DDC, [0x48, 0x89, 0x3D, 0x05, 0x10, 0xEA, 0x03]);
+const G_99AADE8_TRAP: (usize, [u8; 1]) = (0x005EC474, [0xCC]);
+const G_99AADE8_PRE: (usize, [u8; 7]) = (0x05B09D76, [0x48, 0x8B, 0x05, 0x73, 0x51, 0x0B, 0x05]);
+const G_99AADE8_HOOK_BYTES: &[u8] = &[
+    0x41, 0xB8, 0x03, 0x03, 0xB2, 0x0E, 0x41, 0xB9, 0x01, 0x00, 0x00, 0x00,
+    0x48, 0x8B, 0x48, 0x08, 0x8B, 0x50, 0x10, 0xE8, 0xAB, 0x51, 0x5C, 0xFF,
+];
+const G_A4B9970_GLOBAL: usize = 0x0A4B9970;
+const G_A4B9970_ELEM_SIZE: u32 = 0x58;
+const G_A4B9970_HASH: (usize, [u8; 6]) = (0x05B0895D, [0x41, 0xB8, 0x82, 0x92, 0x38, 0x2D]);
+const G_A4B9970_SIZE: (usize, [u8; 6]) = (0x05B089A4, [0x41, 0xB8, 0x58, 0x00, 0x00, 0x00]);
+const G_A4B9970_STORE: (usize, [u8; 7]) = (0x05B089BC, [0x48, 0x89, 0x3D, 0xAD, 0x0F, 0x9B, 0x04]);
+const G_A4B9970_TRAP: (usize, [u8; 1]) = (0x01747714, [0xCC]);
+const G_A4B9970_PRE: (usize, [u8; 7]) = (0x05B08956, [0x48, 0x8B, 0x05, 0x93, 0x65, 0x0B, 0x05]);
+const G_A4B9970_HOOK_BYTES: &[u8] = &[
+    0x41, 0xB8, 0x82, 0x92, 0x38, 0x2D, 0x41, 0xB9, 0x01, 0x00, 0x00, 0x00,
+    0x48, 0x8B, 0x48, 0x08, 0x8B, 0x50, 0x10, 0xE8, 0xCB, 0x65, 0x5C, 0xFF,
+];
+const G_99AAD68_GLOBAL: usize = 0x099AAD68;
+const G_99AAD68_ELEM_SIZE: u32 = 0x970;
+const G_99AAD68_HASH: (usize, [u8; 6]) = (0x05B08CDD, [0x41, 0xB8, 0x87, 0x9B, 0x1B, 0xC2]);
+const G_99AAD68_SIZE: (usize, [u8; 6]) = (0x05B08D24, [0x41, 0xB8, 0x70, 0x09, 0x00, 0x00]);
+const G_99AAD68_STORE: (usize, [u8; 7]) = (0x05B08D3C, [0x48, 0x89, 0x3D, 0x25, 0x20, 0xEA, 0x03]);
+const G_99AAD68_TRAP: (usize, [u8; 1]) = (0x01526DE4, [0xCC]);
+const G_99AAD68_PRE: (usize, [u8; 7]) = (0x05B08CD6, [0x48, 0x8B, 0x05, 0x13, 0x62, 0x0B, 0x05]);
+const G_99AAD68_HOOK_BYTES: &[u8] = &[
+    0x41, 0xB8, 0x87, 0x9B, 0x1B, 0xC2, 0x41, 0xB9, 0x01, 0x00, 0x00, 0x00,
+    0x48, 0x8B, 0x48, 0x08, 0x8B, 0x50, 0x10, 0xE8, 0x4B, 0x62, 0x5C, 0xFF,
+];
+const G_99AAD78_GLOBAL: usize = 0x099AAD78;
+const G_99AAD78_ELEM_SIZE: u32 = 0x13E0;
+const G_99AAD78_HASH: (usize, [u8; 6]) = (0x05CAE7CD, [0x41, 0xB8, 0x45, 0xC4, 0x5A, 0x97]);
+const G_99AAD78_SIZE: (usize, [u8; 6]) = (0x05CAE814, [0x41, 0xB8, 0xE0, 0x13, 0x00, 0x00]);
+const G_99AAD78_STORE: (usize, [u8; 7]) = (0x05CAE82C, [0x48, 0x89, 0x3D, 0x45, 0xC5, 0xCF, 0x03]);
+const G_99AAD78_TRAP: (usize, [u8; 1]) = (0x05330348, [0xCC]);
+const G_99AAD78_PRE: (usize, [u8; 7]) = (0x05CAE7C6, [0x48, 0x8B, 0x05, 0x23, 0x07, 0xF1, 0x04]);
+const G_99AAD78_HOOK_BYTES: &[u8] = &[
+    0x41, 0xB8, 0x45, 0xC4, 0x5A, 0x97, 0x41, 0xB9, 0x01, 0x00, 0x00, 0x00,
+    0x48, 0x8B, 0x48, 0x08, 0x8B, 0x50, 0x10, 0xE8, 0x5B, 0x07, 0x42, 0xFF,
+];
+
 const CONFIG_LOOKUP_FN: usize = 0x050C_EF40;
 const CONFIG_LOOKUP_BYTES: [u8; 16] = [
     0x85, 0xD2, 0x74, 0x2A, 0x41, 0x89, 0xD2, 0x44, 0x89, 0xC0, 0x31, 0xD2, 0x41, 0xF7, 0xF2, 0x48,
@@ -146,57 +273,210 @@ const POOL_INIT_RESUME_BYTES: [u8; 6] = [0x31, 0xC9, 0xB2, 0x05, 0x89, 0xC6];
 struct PoolRaiseSite {
     name: &'static str,
     global_rva: usize,
+    elem_size: u32,
     pre_rva: usize,
     pre_bytes: [u8; 7],
     hook_rva: usize,
-    hook_bytes: [u8; 24],
+    hook_bytes: &'static [u8],
     resume_rva: usize,
+    size_sig: (usize, [u8; 6]),
+    store_sig: (usize, [u8; 7]),
+    trap_sig: (usize, [u8; 1]),
     hash: u32,
     target_cap: u32,
 }
 
-const POOL_RAISE_SITES: [PoolRaiseSite; 3] = [
+const POOL_RAISE_SITES: [PoolRaiseSite; 12] = [
+    // Level `3` (PR #741 component pools): indices 0..3
     PoolRaiseSite {
         name: "pool_aade0 init lookup",
         global_rva: POOL_AADE0_GLOBAL,
+        elem_size: POOL_AADE0_ELEM_SIZE,
         pre_rva: 0x05B0_8176,
         pre_bytes: [0x48, 0x8B, 0x05, 0x73, 0x6D, 0x0B, 0x05],
         hook_rva: 0x05B0_817D,
-        hook_bytes: [
+        hook_bytes: &[
             0x41, 0xB8, 0xCF, 0xB4, 0xC9, 0x69, 0x41, 0xB9, 0x01, 0x00, 0x00, 0x00,
             0x48, 0x8B, 0x48, 0x08, 0x8B, 0x50, 0x10, 0xE8, 0xAB, 0x6D, 0x5C, 0xFF,
         ],
         resume_rva: 0x05B0_8195,
+        size_sig: P_AADE0_SIZE,
+        store_sig: P_AADE0_STORE,
+        trap_sig: P_AADE0_TRAP,
         hash: 0x69C9_B4CF,
         target_cap: TARGET_CAP_AADE0,
     },
     PoolRaiseSite {
         name: "pool_ab7a8 init lookup",
         global_rva: POOL_AB7A8_GLOBAL,
+        elem_size: POOL_AB7A8_ELEM_SIZE,
         pre_rva: 0x05B1_1536,
         pre_bytes: [0x48, 0x8B, 0x05, 0xB3, 0xD9, 0x0A, 0x05],
         hook_rva: 0x05B1_153D,
-        hook_bytes: [
+        hook_bytes: &[
             0x41, 0xB8, 0xB9, 0x1A, 0x3C, 0x34, 0x41, 0xB9, 0x01, 0x00, 0x00, 0x00,
             0x48, 0x8B, 0x48, 0x08, 0x8B, 0x50, 0x10, 0xE8, 0xEB, 0xD9, 0x5B, 0xFF,
         ],
         resume_rva: 0x05B1_1555,
+        size_sig: P_AB7A8_SIZE,
+        store_sig: P_AB7A8_STORE,
+        trap_sig: P_AB7A8_TRAP,
         hash: 0x343C_1AB9,
         target_cap: TARGET_CAP_AB7A8,
     },
     PoolRaiseSite {
         name: "pool_aada8 init lookup",
         global_rva: POOL_AADA8_GLOBAL,
+        elem_size: POOL_AADA8_ELEM_SIZE,
         pre_rva: 0x05B0_8416,
         pre_bytes: [0x48, 0x8B, 0x05, 0xD3, 0x6A, 0x0B, 0x05],
         hook_rva: 0x05B0_841D,
-        hook_bytes: [
+        hook_bytes: &[
             0x41, 0xB8, 0x3C, 0xBC, 0xAF, 0x15, 0x41, 0xB9, 0x01, 0x00, 0x00, 0x00,
             0x48, 0x8B, 0x48, 0x08, 0x8B, 0x50, 0x10, 0xE8, 0x0B, 0x6B, 0x5C, 0xFF,
         ],
         resume_rva: 0x05B0_8435,
+        size_sig: P_AADA8_SIZE,
+        store_sig: P_AADA8_STORE,
+        trap_sig: P_AADA8_TRAP,
         hash: 0x15AF_BC3C,
         target_cap: TARGET_CAP_AADA8,
+    },
+    // Nine `title+0x184A330` gate pools (level `all`/empty): indices 3..12 (0x99AAD78 is last)
+    PoolRaiseSite {
+        name: "gate_99aad98 init lookup",
+        global_rva: G_99AAD98_GLOBAL,
+        elem_size: G_99AAD98_ELEM_SIZE,
+        pre_rva: G_99AAD98_PRE.0,
+        pre_bytes: G_99AAD98_PRE.1,
+        hook_rva: G_99AAD98_HASH.0,
+        hook_bytes: G_99AAD98_HOOK_BYTES,
+        resume_rva: 0x05B1_A94D,
+        size_sig: G_99AAD98_SIZE,
+        store_sig: G_99AAD98_STORE,
+        trap_sig: G_99AAD98_TRAP,
+        hash: 0x21B2_178E,
+        target_cap: TARGET_CAP_99AAD98,
+    },
+    PoolRaiseSite {
+        name: "gate_a21b6a0 init lookup",
+        global_rva: G_A21B6A0_GLOBAL,
+        elem_size: G_A21B6A0_ELEM_SIZE,
+        pre_rva: G_A21B6A0_PRE.0,
+        pre_bytes: G_A21B6A0_PRE.1,
+        hook_rva: G_A21B6A0_HASH.0,
+        hook_bytes: G_A21B6A0_HOOK_BYTES,
+        resume_rva: 0x05B0_7EF5,
+        size_sig: G_A21B6A0_SIZE,
+        store_sig: G_A21B6A0_STORE,
+        trap_sig: G_A21B6A0_TRAP,
+        hash: 0x436B_79BA,
+        target_cap: TARGET_CAP_A21B6A0,
+    },
+    PoolRaiseSite {
+        name: "gate_99aadb8 init lookup",
+        global_rva: G_99AADB8_GLOBAL,
+        elem_size: G_99AADB8_ELEM_SIZE,
+        pre_rva: G_99AADB8_PRE.0,
+        pre_bytes: G_99AADB8_PRE.1,
+        hook_rva: G_99AADB8_HASH.0,
+        hook_bytes: G_99AADB8_HOOK_BYTES,
+        resume_rva: 0x05B0_86D5,
+        size_sig: G_99AADB8_SIZE,
+        store_sig: G_99AADB8_STORE,
+        trap_sig: G_99AADB8_TRAP,
+        hash: 0x5253_577D,
+        target_cap: TARGET_CAP_99AADB8,
+    },
+    PoolRaiseSite {
+        name: "gate_99aadb0 init lookup",
+        global_rva: G_99AADB0_GLOBAL,
+        elem_size: G_99AADB0_ELEM_SIZE,
+        pre_rva: G_99AADB0_PRE.0,
+        pre_bytes: G_99AADB0_PRE.1,
+        hook_rva: G_99AADB0_HASH.0,
+        hook_bytes: G_99AADB0_HOOK_BYTES,
+        resume_rva: 0x05B0_8515,
+        size_sig: G_99AADB0_SIZE,
+        store_sig: G_99AADB0_STORE,
+        trap_sig: G_99AADB0_TRAP,
+        hash: 0x8CFD_E3C3,
+        target_cap: TARGET_CAP_99AADB0,
+    },
+    PoolRaiseSite {
+        name: "gate_99aad80 init lookup",
+        global_rva: G_99AAD80_GLOBAL,
+        elem_size: G_99AAD80_ELEM_SIZE,
+        pre_rva: G_99AAD80_PRE.0,
+        pre_bytes: G_99AAD80_PRE.1,
+        hook_rva: G_99AAD80_HASH.0,
+        hook_bytes: G_99AAD80_HOOK_BYTES,
+        resume_rva: 0x05B0_30D5,
+        size_sig: G_99AAD80_SIZE,
+        store_sig: G_99AAD80_STORE,
+        trap_sig: G_99AAD80_TRAP,
+        hash: 0x6924_4913,
+        target_cap: TARGET_CAP_99AAD80,
+    },
+    PoolRaiseSite {
+        name: "gate_99aade8 init lookup",
+        global_rva: G_99AADE8_GLOBAL,
+        elem_size: G_99AADE8_ELEM_SIZE,
+        pre_rva: G_99AADE8_PRE.0,
+        pre_bytes: G_99AADE8_PRE.1,
+        hook_rva: G_99AADE8_HASH.0,
+        hook_bytes: G_99AADE8_HOOK_BYTES,
+        resume_rva: 0x05B0_9D95,
+        size_sig: G_99AADE8_SIZE,
+        store_sig: G_99AADE8_STORE,
+        trap_sig: G_99AADE8_TRAP,
+        hash: 0x0EB2_0303,
+        target_cap: TARGET_CAP_99AADE8,
+    },
+    PoolRaiseSite {
+        name: "gate_a4b9970 init lookup",
+        global_rva: G_A4B9970_GLOBAL,
+        elem_size: G_A4B9970_ELEM_SIZE,
+        pre_rva: G_A4B9970_PRE.0,
+        pre_bytes: G_A4B9970_PRE.1,
+        hook_rva: G_A4B9970_HASH.0,
+        hook_bytes: G_A4B9970_HOOK_BYTES,
+        resume_rva: 0x05B0_8975,
+        size_sig: G_A4B9970_SIZE,
+        store_sig: G_A4B9970_STORE,
+        trap_sig: G_A4B9970_TRAP,
+        hash: 0x2D38_9282,
+        target_cap: TARGET_CAP_A4B9970,
+    },
+    PoolRaiseSite {
+        name: "gate_99aad68 init lookup",
+        global_rva: G_99AAD68_GLOBAL,
+        elem_size: G_99AAD68_ELEM_SIZE,
+        pre_rva: G_99AAD68_PRE.0,
+        pre_bytes: G_99AAD68_PRE.1,
+        hook_rva: G_99AAD68_HASH.0,
+        hook_bytes: G_99AAD68_HOOK_BYTES,
+        resume_rva: 0x05B0_8CF5,
+        size_sig: G_99AAD68_SIZE,
+        store_sig: G_99AAD68_STORE,
+        trap_sig: G_99AAD68_TRAP,
+        hash: 0xC21B_9B87,
+        target_cap: TARGET_CAP_99AAD68,
+    },
+    PoolRaiseSite {
+        name: "gate_99aad78 init lookup",
+        global_rva: G_99AAD78_GLOBAL,
+        elem_size: G_99AAD78_ELEM_SIZE,
+        pre_rva: G_99AAD78_PRE.0,
+        pre_bytes: G_99AAD78_PRE.1,
+        hook_rva: G_99AAD78_HASH.0,
+        hook_bytes: G_99AAD78_HOOK_BYTES,
+        resume_rva: 0x05CA_E7E5,
+        size_sig: G_99AAD78_SIZE,
+        store_sig: G_99AAD78_STORE,
+        trap_sig: G_99AAD78_TRAP,
+        hash: 0x975A_C445,
+        target_cap: TARGET_CAP_99AAD78,
     },
 ];
 const RESOLVE: (usize, [u8; 8]) = (
@@ -228,6 +508,10 @@ const RECORD_POOL_MIN_FREE: u32 = 24;
 /// Safety floor for the three component pools (`0x99AADE0`, `0x99AB7A8`, `0x99AADA8`).
 /// All three trap with `int3` at 0 free.
 const COMPONENT_POOL_MIN_FREE: u32 = 24;
+/// Safety floor for the 8 component gate pools (`0x99AAD98`..`0x99AAD68`).
+const GATE_POOL_MIN_FREE: u32 = 24;
+/// Safety floor for `0x99AAD78` (sub-objects of `0x99AADE8`; gate tests `22 * ebx`).
+const GATE_POOL_99AAD78_MIN_FREE: u32 = 96;
 const MODEL_LOAD_TIMEOUT: Duration = Duration::from_secs(10);
 
 // 24 distinct ordinary road car models from apps/sixm-server/resources/peds/vehicles.txt
@@ -271,7 +555,7 @@ pub(crate) enum Cmd {
     Status,
     One,
     OneNoReg,
-    Stress { count: u32, cycle_models: bool },
+    Stress { count: u32, cycle_models: bool, nofloors_gate: bool },
     Clean,
 }
 
@@ -300,6 +584,15 @@ struct CountsSnapshot {
     p_aade0: Option<PoolSlots>,
     p_ab7a8: Option<PoolSlots>,
     p_aada8: Option<PoolSlots>,
+    g_99aad98: Option<PoolSlots>,
+    g_a21b6a0: Option<PoolSlots>,
+    g_99aadb8: Option<PoolSlots>,
+    g_99aadb0: Option<PoolSlots>,
+    g_99aad80: Option<PoolSlots>,
+    g_99aade8: Option<PoolSlots>,
+    g_a4b9970: Option<PoolSlots>,
+    g_99aad68: Option<PoolSlots>,
+    g_99aad78: Option<PoolSlots>,
 }
 
 impl CountsSnapshot {
@@ -313,7 +606,7 @@ impl CountsSnapshot {
             p.map_or_else(|| "?".into(), |s| format!("{}/{} (free {})", s.used, s.capacity, s.free()))
         };
         format!(
-            "pop7={} in_flight={} pop6={} prot={} veh_pool={} drawables={} record_pool={} p_aade0={} p_ab7a8={} p_aada8={}",
+            "pop7={} in_flight={} pop6={} prot={} veh_pool={} drawables={} record_pool={} p_aade0={} p_ab7a8={} p_aada8={} g_99aad98={} g_a21b6a0={} g_99aadb8={} g_99aadb0={} g_99aad80={} g_99aade8={} g_a4b9970={} g_99aad68={} g_99aad78={}",
             opt(self.pop7),
             opt(self.in_flight),
             opt(self.pop6),
@@ -324,12 +617,22 @@ impl CountsSnapshot {
             fmt_pool(self.p_aade0),
             fmt_pool(self.p_ab7a8),
             fmt_pool(self.p_aada8),
+            fmt_pool(self.g_99aad98),
+            fmt_pool(self.g_a21b6a0),
+            fmt_pool(self.g_99aadb8),
+            fmt_pool(self.g_99aadb0),
+            fmt_pool(self.g_99aad80),
+            fmt_pool(self.g_99aade8),
+            fmt_pool(self.g_a4b9970),
+            fmt_pool(self.g_99aad68),
+            fmt_pool(self.g_99aad78),
         )
     }
 }
 
 /// Pure command parser.
 pub(crate) fn parse_command<'a>(mut args: impl Iterator<Item = &'a str>) -> Result<Cmd, String> {
+    let usage = format!("usage: carcount status | one | one_noreg | stress <1..={STRESS_MAX}> [models] [nofloors_gate] | clean");
     let sub = args.next().unwrap_or("status");
     let extra = args.next();
     match sub {
@@ -338,14 +641,15 @@ pub(crate) fn parse_command<'a>(mut args: impl Iterator<Item = &'a str>) -> Resu
         "one_noreg" if extra.is_none() => Ok(Cmd::OneNoReg),
         "clean" if extra.is_none() => Ok(Cmd::Clean),
         "stress" => {
-            let n_str = extra.ok_or_else(|| format!("usage: carcount stress <1..={STRESS_MAX}> [models]"))?;
-            let cycle_models = match args.next() {
-                None => false,
-                Some("models") => true,
-                Some(_) => return Err(format!("usage: carcount stress <1..={STRESS_MAX}> [models]")),
-            };
-            if args.next().is_some() {
-                return Err(format!("usage: carcount stress <1..={STRESS_MAX}> [models]"));
+            let n_str = extra.ok_or_else(|| format!("usage: carcount stress <1..={STRESS_MAX}> [models] [nofloors_gate]"))?;
+            let mut cycle_models = false;
+            let mut nofloors_gate = false;
+            for opt in args {
+                match opt {
+                    "models" if !cycle_models => cycle_models = true,
+                    "nofloors_gate" if !nofloors_gate => nofloors_gate = true,
+                    _ => return Err(format!("usage: carcount stress <1..={STRESS_MAX}> [models] [nofloors_gate]")),
+                }
             }
             let n: u32 = n_str
                 .parse()
@@ -356,9 +660,10 @@ pub(crate) fn parse_command<'a>(mut args: impl Iterator<Item = &'a str>) -> Resu
             Ok(Cmd::Stress {
                 count: n,
                 cycle_models,
+                nofloors_gate,
             })
         }
-        _ => Err(format!("usage: carcount status | one | one_noreg | stress <1..={STRESS_MAX}> [models] | clean")),
+        _ => Err(usage),
     }
 }
 
@@ -468,8 +773,11 @@ fn pool_raise_stub(hash: u32, lookup_fn: usize, target_cap: u32, resume: usize) 
     v
 }
 
-fn pool_raise_site_for_hash_rva(rva: usize) -> Option<&'static PoolRaiseSite> {
-    POOL_RAISE_SITES.iter().find(|s| s.hook_rva == rva)
+static INSTALLED_CAPS: [std::sync::atomic::AtomicU32; 12] =
+    [const { std::sync::atomic::AtomicU32::new(0) }; 12];
+
+fn pool_raise_site_for_hash_rva(rva: usize) -> Option<(usize, &'static PoolRaiseSite)> {
+    POOL_RAISE_SITES.iter().enumerate().find(|(_, s)| s.hook_rva == rva)
 }
 
 fn is_our_pool_raise_site(base: usize, site: &PoolRaiseSite) -> bool {
@@ -480,7 +788,11 @@ fn is_our_pool_raise_site(base: usize, site: &PoolRaiseSite) -> bool {
     ) else {
         return false;
     };
-    let stub = pool_raise_stub(site.hash, lookup, site.target_cap, resume);
+    let installed = pool_raise_site_for_hash_rva(site.hook_rva)
+        .map(|(i, _)| INSTALLED_CAPS[i].load(std::sync::atomic::Ordering::Relaxed))
+        .unwrap_or(0);
+    let cap = if installed != 0 { installed } else { site.target_cap };
+    let stub = pool_raise_stub(site.hash, lookup, cap, resume);
     crate::crashfix::leads_to(at, &stub)
 }
 
@@ -488,115 +800,233 @@ fn matches_code_or_pool_raise(base: usize, rva: usize, expected: &[u8]) -> bool 
     if pool::matches_code(rva, expected) {
         return true;
     }
-    if let Some(site) = pool_raise_site_for_hash_rva(rva) {
+    if let Some((_, site)) = pool_raise_site_for_hash_rva(rva) {
         return is_our_pool_raise_site(base, site);
     }
     false
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PoolRaisePlan {
-    Install,
-    AlreadyInstalled,
+enum PoolRaiseLevel {
+    Off,
+    ThreeOnly,
+    All,
+}
+
+fn parse_pool_raise_marker(content: Option<&str>) -> Result<PoolRaiseLevel, String> {
+    let Some(raw) = content else {
+        return Ok(PoolRaiseLevel::Off);
+    };
+    let trimmed = raw.trim().to_ascii_lowercase();
+    match trimmed.as_str() {
+        "" | "all" => Ok(PoolRaiseLevel::All),
+        "3" => Ok(PoolRaiseLevel::ThreeOnly),
+        other => Err(format!("unrecognized {POOL_RAISE_FILE} level {other:?} (expected empty, 'all', or '3')")),
+    }
+}
+
+/// Safe `0x99AADE8` target when `0x99AAD78` cannot be raised.
+/// Each `0x99AADE8` entry owns about 4 `0x99AAD78` entries; keep room for the
+/// `0x99AAD78` floor (`96`). Returns `None` (leave `0x99AADE8` unraised) when
+/// `0x99AAD78`'s shipped capacity is unreadable.
+fn aade8_cap_without_99aad78(shipped_99aad78_cap: Option<u32>) -> Option<u32> {
+    let cap = shipped_99aad78_cap?;
+    let max_supported = cap.saturating_sub(GATE_POOL_99AAD78_MIN_FREE) / SUB_OBJECTS_PER_99AADE8;
+    (max_supported > 0).then(|| TARGET_CAP_99AADE8.min(max_supported))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PoolRaisePlan {
+    already_installed: bool,
+    /// `(site_index, effective_target_cap)` pairs to patch atomically.
+    entries: Vec<(usize, u32)>,
+    /// Clear explanation when `0x99AAD78` was skipped (and how `0x99AADE8` was adjusted).
+    note_99aad78: Option<String>,
+}
+
+fn validate_pool_raise_site(
+    site: &PoolRaiseSite,
+    check_code: &impl Fn(usize, &[u8]) -> bool,
+    read_ptr: &impl Fn(usize) -> Option<u64>,
+) -> Result<(), String> {
+    if !check_code(site.pre_rva, &site.pre_bytes) {
+        return Err(format!("signature mismatch before {} (title+0x{:x})", site.name, site.pre_rva));
+    }
+    if !check_code(site.hook_rva, site.hook_bytes) {
+        return Err(format!("signature mismatch at {} (title+0x{:x})", site.name, site.hook_rva));
+    }
+    if !check_code(site.resume_rva, &POOL_INIT_RESUME_BYTES) {
+        return Err(format!("signature mismatch after {} (title+0x{:x})", site.name, site.resume_rva));
+    }
+    if !check_code(site.size_sig.0, &site.size_sig.1) {
+        return Err(format!("signature mismatch at {} size (title+0x{:x})", site.name, site.size_sig.0));
+    }
+    if !check_code(site.store_sig.0, &site.store_sig.1) {
+        return Err(format!("signature mismatch at {} store (title+0x{:x})", site.name, site.store_sig.0));
+    }
+    if !check_code(site.trap_sig.0, &site.trap_sig.1) {
+        return Err(format!("signature mismatch at {} trap (title+0x{:x})", site.name, site.trap_sig.0));
+    }
+    match read_ptr(site.global_rva) {
+        Some(0) => Ok(()),
+        Some(ptr) => Err(format!(
+            "pool pointer 0x{:x} already non-null (0x{ptr:x})",
+            site.global_rva
+        )),
+        None => Err(format!("pool pointer 0x{:x} unreadable", site.global_rva)),
+    }
 }
 
 fn validate_pool_raise_with(
+    level: PoolRaiseLevel,
     check_build: impl FnOnce() -> Result<(), String>,
     check_code: impl Fn(usize, &[u8]) -> bool,
     is_ours_patched: impl Fn(&PoolRaiseSite) -> bool,
     read_ptr: impl Fn(usize) -> Option<u64>,
+    read_pool_cap: impl Fn(usize, u32) -> Option<u32>,
 ) -> Result<PoolRaisePlan, String> {
     check_build()?;
+    let active_len = match level {
+        PoolRaiseLevel::Off => return Ok(PoolRaisePlan { already_installed: false, entries: Vec::new(), note_99aad78: None }),
+        PoolRaiseLevel::ThreeOnly => 3,
+        PoolRaiseLevel::All => POOL_RAISE_SITES.len(),
+    };
+    let required_len = if level == PoolRaiseLevel::All { 11 } else { 3 };
     let mut patched_count = 0usize;
-    for site in &POOL_RAISE_SITES {
+    for site in &POOL_RAISE_SITES[..active_len] {
         if is_ours_patched(site) {
             patched_count += 1;
         }
     }
-    if patched_count == POOL_RAISE_SITES.len() {
-        return Ok(PoolRaisePlan::AlreadyInstalled);
+    if patched_count == active_len {
+        return Ok(PoolRaisePlan { already_installed: true, entries: Vec::new(), note_99aad78: None });
     }
     if patched_count > 0 {
-        return Err("partial pool-raise patches detected".into());
+        return Err(format!("partial pool-raise patches detected ({patched_count}/{active_len})"));
     }
     if !check_code(CONFIG_LOOKUP_FN, &CONFIG_LOOKUP_BYTES) {
         return Err(format!("signature mismatch at config lookup (title+0x{CONFIG_LOOKUP_FN:x})"));
     }
-    for (site, size_sig, store_sig, trap_sig) in [
-        (&POOL_RAISE_SITES[0], P_AADE0_SIZE, P_AADE0_STORE, P_AADE0_TRAP),
-        (&POOL_RAISE_SITES[1], P_AB7A8_SIZE, P_AB7A8_STORE, P_AB7A8_TRAP),
-        (&POOL_RAISE_SITES[2], P_AADA8_SIZE, P_AADA8_STORE, P_AADA8_TRAP),
-    ] {
-        if !check_code(site.pre_rva, &site.pre_bytes) {
-            return Err(format!("signature mismatch before {} (title+0x{:x})", site.name, site.pre_rva));
-        }
-        if !check_code(site.hook_rva, &site.hook_bytes) {
-            return Err(format!("signature mismatch at {} (title+0x{:x})", site.name, site.hook_rva));
-        }
-        if !check_code(site.resume_rva, &POOL_INIT_RESUME_BYTES) {
-            return Err(format!("signature mismatch after {} (title+0x{:x})", site.name, site.resume_rva));
-        }
-        if !check_code(size_sig.0, &size_sig.1) {
-            return Err(format!("signature mismatch at {} size (title+0x{:x})", site.name, size_sig.0));
-        }
-        if !check_code(store_sig.0, &store_sig.1) {
-            return Err(format!("signature mismatch at {} store (title+0x{:x})", site.name, store_sig.0));
-        }
-        if !check_code(trap_sig.0, &trap_sig.1) {
-            return Err(format!("signature mismatch at {} trap (title+0x{:x})", site.name, trap_sig.0));
-        }
-        match read_ptr(site.global_rva) {
-            Some(0) => {}
-            Some(ptr) => {
-                return Err(format!(
-                    "pool pointer 0x{:x} already non-null (0x{ptr:x})",
-                    site.global_rva
-                ));
+    for site in &POOL_RAISE_SITES[..required_len] {
+        validate_pool_raise_site(site, &check_code, &read_ptr)?;
+    }
+    let mut entries: Vec<(usize, u32)> = (0..required_len)
+        .map(|i| (i, POOL_RAISE_SITES[i].target_cap))
+        .collect();
+    let mut note_99aad78 = None;
+    if level == PoolRaiseLevel::All {
+        let idx_78 = 11;
+        let idx_e8 = 8; // G_99AADE8
+        match validate_pool_raise_site(&POOL_RAISE_SITES[idx_78], &check_code, &read_ptr) {
+            Ok(()) => {
+                entries.push((idx_78, POOL_RAISE_SITES[idx_78].target_cap));
             }
-            None => {
-                return Err(format!("pool pointer 0x{:x} unreadable", site.global_rva));
+            Err(why) => {
+                let shipped_cap = read_pool_cap(G_99AAD78_GLOBAL, G_99AAD78_ELEM_SIZE);
+                match aade8_cap_without_99aad78(shipped_cap) {
+                    Some(capped) => {
+                        if let Some(e) = entries.iter_mut().find(|(i, _)| *i == idx_e8) {
+                            e.1 = capped;
+                        }
+                        note_99aad78 = Some(format!(
+                            "0x99AAD78 skipped ({why}); 0x99AADE8 capped to {capped} (shipped 0x99AAD78 cap={})",
+                            shipped_cap.unwrap_or(0)
+                        ));
+                    }
+                    None => {
+                        entries.retain(|(i, _)| *i != idx_e8);
+                        note_99aad78 = Some(format!(
+                            "0x99AAD78 skipped ({why}); 0x99AADE8 left unraised (0x99AAD78 cap unreadable)"
+                        ));
+                    }
+                }
             }
         }
     }
-    Ok(PoolRaisePlan::Install)
+    Ok(PoolRaisePlan { already_installed: false, entries, note_99aad78 })
 }
 
 /// Applies the default-off startup pool raise when `raise-car-pools.txt` exists
-/// in the mod's data dir. Must run before the three pools are initialized.
-/// Fail-closed, all three or none.
+/// in the mod's data dir (`empty`/`all` = 3 + 9 gate pools; `3` = 3 pools only).
+/// Must run before the pools are initialized. Fail-closed, all-or-nothing per level
+/// except `0x99AAD78` (separate init chain).
 pub(crate) fn apply_pool_raise(m: &Mod, base: usize) {
-    let requested = format!(
-        "requested aade0={TARGET_CAP_AADE0} ab7a8={TARGET_CAP_AB7A8} aada8={TARGET_CAP_AADA8}"
-    );
-    let enabled = m.data_dir().join(POOL_RAISE_FILE).exists();
-    if !enabled {
+    let marker_path = m.data_dir().join(POOL_RAISE_FILE);
+    let marker_content = if marker_path.exists() {
+        match std::fs::read_to_string(&marker_path) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                m.log(&format!("carcount pool_raise: refused (could not read {POOL_RAISE_FILE}: {e}; nothing changed)"));
+                return;
+            }
+        }
+    } else {
+        None
+    };
+    let level = match parse_pool_raise_marker(marker_content.as_deref()) {
+        Ok(l) => l,
+        Err(e) => {
+            m.log(&format!("carcount pool_raise: refused ({e}; nothing changed)"));
+            return;
+        }
+    };
+    let requested = match level {
+        PoolRaiseLevel::Off | PoolRaiseLevel::All => format!(
+            "aade0={TARGET_CAP_AADE0} ab7a8={TARGET_CAP_AB7A8} aada8={TARGET_CAP_AADA8} \
+             g99aad98={TARGET_CAP_99AAD98} ga21b6a0={TARGET_CAP_A21B6A0} g99aadb8={TARGET_CAP_99AADB8} \
+             g99aadb0={TARGET_CAP_99AADB0} g99aad80={TARGET_CAP_99AAD80} g99aade8={TARGET_CAP_99AADE8} \
+             ga4b9970={TARGET_CAP_A4B9970} g99aad68={TARGET_CAP_99AAD68} g99aad78={TARGET_CAP_99AAD78}"
+        ),
+        PoolRaiseLevel::ThreeOnly => format!(
+            "level=3 aade0={TARGET_CAP_AADE0} ab7a8={TARGET_CAP_AB7A8} aada8={TARGET_CAP_AADA8}"
+        ),
+    };
+    if level == PoolRaiseLevel::Off {
         m.log(&format!(
-            "carcount pool_raise: off ({requested}; create {POOL_RAISE_FILE} in mod data dir to enable)"
+            "carcount pool_raise: off (requested {requested}; create {POOL_RAISE_FILE} in mod data dir to enable)"
         ));
         return;
     }
+    let read_ptr = |global_rva: usize| {
+        let addr = base.checked_add(global_rva)?;
+        let mut raw = [0u8; 8];
+        pool::copy(addr, &mut raw).then(|| u64::from_le_bytes(raw))
+    };
+    let read_pool_cap = |global_rva: usize, elem_size: u32| {
+        let ptr = read_ptr(global_rva)?;
+        if ptr < 0x10000 {
+            return None;
+        }
+        let mut buf = [0u8; 52];
+        pool::copy(ptr as usize, &mut buf)
+            .then(|| parse_std_pool_header(&buf, elem_size))
+            .flatten()
+            .map(|s| s.capacity)
+    };
     let plan = validate_pool_raise_with(
+        level,
         || supported_build(base),
         pool::matches_code,
         |site| is_our_pool_raise_site(base, site),
-        |global_rva| {
-            let addr = base.checked_add(global_rva)?;
-            let mut raw = [0u8; 8];
-            pool::copy(addr, &mut raw).then(|| u64::from_le_bytes(raw))
-        },
+        read_ptr,
+        read_pool_cap,
     );
     match plan {
-        Ok(PoolRaisePlan::AlreadyInstalled) => {
+        Ok(p) if p.already_installed => {
             m.log(&format!("carcount pool_raise: already installed ({requested})"));
         }
-        Ok(PoolRaisePlan::Install) => {
+        Ok(p) => {
+            if let Some(note) = &p.note_99aad78 {
+                m.log(&format!("carcount pool_raise: {note}"));
+            }
             let Some(lookup) = base.checked_add(CONFIG_LOOKUP_FN) else {
                 m.log(&format!("carcount pool_raise: refused (lookup addr overflow; {requested}; nothing changed)"));
                 return;
             };
             let mut built: Vec<(&'static str, usize, &'static [u8], usize, Vec<u8>)> =
-                Vec::with_capacity(POOL_RAISE_SITES.len());
-            for site in &POOL_RAISE_SITES {
+                Vec::with_capacity(p.entries.len());
+            for &(idx, target_cap) in &p.entries {
+                let site = &POOL_RAISE_SITES[idx];
                 let (Some(at), Some(resume)) = (
                     base.checked_add(site.hook_rva),
                     base.checked_add(site.resume_rva),
@@ -604,15 +1034,23 @@ pub(crate) fn apply_pool_raise(m: &Mod, base: usize) {
                     m.log(&format!("carcount pool_raise: refused (hook addr overflow; {requested}; nothing changed)"));
                     return;
                 };
-                let stub = pool_raise_stub(site.hash, lookup, site.target_cap, resume);
-                built.push((site.name, at, &site.hook_bytes, site.hook_bytes.len(), stub));
+                let stub = pool_raise_stub(site.hash, lookup, target_cap, resume);
+                built.push((site.name, at, site.hook_bytes, site.hook_bytes.len(), stub));
             }
             let refs: Vec<(&str, usize, &[u8], usize, &[u8])> = built
                 .iter()
                 .map(|(n, at, exp, len, stub)| (*n, *at, *exp, *len, stub.as_slice()))
                 .collect();
             match crate::crashfix::install_batch(&refs) {
-                Ok(()) => m.log(&format!("carcount pool_raise: applied ({requested})")),
+                Ok(()) => {
+                    for &(idx, target_cap) in &p.entries {
+                        INSTALLED_CAPS[idx].store(target_cap, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    m.log(&format!(
+                        "carcount pool_raise: applied count={} ({requested})",
+                        refs.len()
+                    ));
+                }
                 Err(e) => m.log(&format!(
                     "carcount pool_raise: refused ({e}; {requested}; nothing changed)"
                 )),
@@ -702,8 +1140,12 @@ fn parse_record_pool_header(buf: &[u8; 52]) -> Option<PoolSlots> {
     parse_std_pool_header(buf, RECORD_POOL_ELEM_SIZE)
 }
 
-fn stress_floor_hit(counts: CountsSnapshot, pending_plus_next: u32) -> Option<&'static str> {
-    let checks: &[(Option<PoolSlots>, u32, &'static str, &'static str)] = &[
+fn stress_floor_hit(
+    counts: CountsSnapshot,
+    pending_plus_next: u32,
+    enforce_gate_floors: bool,
+) -> Option<&'static str> {
+    let base_checks: &[(Option<PoolSlots>, u32, &'static str, &'static str)] = &[
         (
             counts.veh_pool,
             VEHICLE_POOL_MIN_FREE,
@@ -741,17 +1183,36 @@ fn stress_floor_hit(counts: CountsSnapshot, pending_plus_next: u32) -> Option<&'
             "pool 0x99AADA8 below safe free margin",
         ),
     ];
-    for &(pool, min_free, unread_msg, low_msg) in checks {
+    for &(pool, min_free, unread_msg, low_msg) in base_checks {
         let Some(s) = pool else { return Some(unread_msg) };
         if s.free() < min_free.saturating_add(pending_plus_next) {
             return Some(low_msg);
         }
     }
+    if enforce_gate_floors {
+        let gate_checks: &[(Option<PoolSlots>, u32, &'static str, &'static str)] = &[
+            (counts.g_99aad98, GATE_POOL_MIN_FREE, "pool 0x99AAD98 unreadable", "pool 0x99AAD98 below safe free margin"),
+            (counts.g_a21b6a0, GATE_POOL_MIN_FREE, "pool 0xA21B6A0 unreadable", "pool 0xA21B6A0 below safe free margin"),
+            (counts.g_99aadb8, GATE_POOL_MIN_FREE, "pool 0x99AADB8 unreadable", "pool 0x99AADB8 below safe free margin"),
+            (counts.g_99aadb0, GATE_POOL_MIN_FREE, "pool 0x99AADB0 unreadable", "pool 0x99AADB0 below safe free margin"),
+            (counts.g_99aad80, GATE_POOL_MIN_FREE, "pool 0x99AAD80 unreadable", "pool 0x99AAD80 below safe free margin"),
+            (counts.g_99aade8, GATE_POOL_MIN_FREE, "pool 0x99AADE8 unreadable", "pool 0x99AADE8 below safe free margin"),
+            (counts.g_a4b9970, GATE_POOL_MIN_FREE, "pool 0xA4B9970 unreadable", "pool 0xA4B9970 below safe free margin"),
+            (counts.g_99aad68, GATE_POOL_MIN_FREE, "pool 0x99AAD68 unreadable", "pool 0x99AAD68 below safe free margin"),
+            (counts.g_99aad78, GATE_POOL_99AAD78_MIN_FREE, "pool 0x99AAD78 unreadable", "pool 0x99AAD78 below safe free margin"),
+        ];
+        for &(pool, min_free, unread_msg, low_msg) in gate_checks {
+            let Some(s) = pool else { return Some(unread_msg) };
+            if s.free() < min_free.saturating_add(pending_plus_next) {
+                return Some(low_msg);
+            }
+        }
+    }
     None
 }
 
-fn stress_should_stop(counts: CountsSnapshot) -> Option<&'static str> {
-    stress_floor_hit(counts, 0)
+fn stress_should_stop(counts: CountsSnapshot, enforce_gate_floors: bool) -> Option<&'static str> {
+    stress_floor_hit(counts, 0, enforce_gate_floors)
 }
 
 fn format_startup_probe_entry(raw_ptr: Option<u64>, slots: Option<PoolSlots>) -> String {
@@ -852,6 +1313,16 @@ fn read_counts() -> CountsSnapshot {
         P_AADA8_STORE,
         P_AADA8_TRAP,
     );
+    let read_gate = |site: &PoolRaiseSite| {
+        read_component_pool(
+            base,
+            site.global_rva,
+            site.elem_size,
+            &[(site.hook_rva, site.hook_bytes[..6].try_into().unwrap()), site.size_sig],
+            site.store_sig,
+            site.trap_sig,
+        )
+    };
     CountsSnapshot {
         pop7,
         in_flight,
@@ -864,6 +1335,15 @@ fn read_counts() -> CountsSnapshot {
         p_aade0,
         p_ab7a8,
         p_aada8,
+        g_99aad98: read_gate(&POOL_RAISE_SITES[3]),
+        g_a21b6a0: read_gate(&POOL_RAISE_SITES[4]),
+        g_99aadb8: read_gate(&POOL_RAISE_SITES[5]),
+        g_99aadb0: read_gate(&POOL_RAISE_SITES[6]),
+        g_99aad80: read_gate(&POOL_RAISE_SITES[7]),
+        g_99aade8: read_gate(&POOL_RAISE_SITES[8]),
+        g_a4b9970: read_gate(&POOL_RAISE_SITES[9]),
+        g_99aad68: read_gate(&POOL_RAISE_SITES[10]),
+        g_99aad78: read_gate(&POOL_RAISE_SITES[11]),
     }
 }
 
@@ -932,8 +1412,28 @@ pub(crate) fn probe_startup_pools(m: &Mod, base: usize, phase: &str) {
     let aade0 = probe_one(POOL_AADE0_GLOBAL, POOL_AADE0_ELEM_SIZE, P_AADE0_STORE, &[P_AADE0_HASH, P_AADE0_SIZE], P_AADE0_TRAP);
     let ab7a8 = probe_one(POOL_AB7A8_GLOBAL, POOL_AB7A8_ELEM_SIZE, P_AB7A8_STORE, &[P_AB7A8_HASH, P_AB7A8_SIZE], P_AB7A8_TRAP);
     let aada8 = probe_one(POOL_AADA8_GLOBAL, POOL_AADA8_ELEM_SIZE, P_AADA8_STORE, &[P_AADA8_HASH, P_AADA8_SIZE], P_AADA8_TRAP);
+    let probe_site = |site: &PoolRaiseSite| {
+        probe_one(
+            site.global_rva,
+            site.elem_size,
+            site.store_sig,
+            &[(site.hook_rva, site.hook_bytes[..6].try_into().unwrap()), site.size_sig],
+            site.trap_sig,
+        )
+    };
+    let g_99aad98 = probe_site(&POOL_RAISE_SITES[3]);
+    let g_a21b6a0 = probe_site(&POOL_RAISE_SITES[4]);
+    let g_99aadb8 = probe_site(&POOL_RAISE_SITES[5]);
+    let g_99aadb0 = probe_site(&POOL_RAISE_SITES[6]);
+    let g_99aad80 = probe_site(&POOL_RAISE_SITES[7]);
+    let g_99aade8 = probe_site(&POOL_RAISE_SITES[8]);
+    let g_a4b9970 = probe_site(&POOL_RAISE_SITES[9]);
+    let g_99aad68 = probe_site(&POOL_RAISE_SITES[10]);
+    let g_99aad78 = probe_site(&POOL_RAISE_SITES[11]);
     m.log(&format!(
-        "carcount startup_probe phase={phase} p_aade0={aade0} p_ab7a8={ab7a8} p_aada8={aada8}"
+        "carcount startup_probe phase={phase} p_aade0={aade0} p_ab7a8={ab7a8} p_aada8={aada8} \
+         g_99aad98={g_99aad98} g_a21b6a0={g_a21b6a0} g_99aadb8={g_99aadb8} g_99aadb0={g_99aadb0} \
+         g_99aad80={g_99aad80} g_99aade8={g_99aade8} g_a4b9970={g_a4b9970} g_99aad68={g_99aad68} g_99aad78={g_99aad78}"
     ));
 }
 
@@ -1155,6 +1655,7 @@ enum Job {
     Stress {
         target: u32,
         cycle_models: bool,
+        nofloors_gate: bool,
         model_cursor: usize,
         model_wait: Option<(usize, Instant)>,
         models_skipped: u32,
@@ -1253,7 +1754,8 @@ pub(crate) fn command<'a>(m: &Mod, args: impl Iterator<Item = &'a str>) -> Resul
         Cmd::Stress {
             count,
             cycle_models,
-        } => start_stress(m, count, cycle_models),
+            nofloors_gate,
+        } => start_stress(m, count, cycle_models, nofloors_gate),
     }
 }
 
@@ -1270,7 +1772,7 @@ fn is_ours(m: &Mod, g: Guid) -> Option<bool> {
     .map(|r| r.bool())
 }
 
-fn ensure_ready_to_spawn(m: &Mod) -> Result<(), String> {
+fn ensure_ready_to_spawn(m: &Mod, enforce_gate_floors: bool) -> Result<(), String> {
     if !story::free(m) {
         return Err("carcount spawn tests are disabled in story mode".into());
     }
@@ -1279,14 +1781,14 @@ fn ensure_ready_to_spawn(m: &Mod) -> Result<(), String> {
     }
     check_call_signatures()?;
     let counts = read_counts();
-    if let Some(reason) = stress_floor_hit(counts, 1) {
+    if let Some(reason) = stress_floor_hit(counts, 1, enforce_gate_floors) {
         return Err(format!("refusing to start: {reason} ({})", counts.fmt_line()));
     }
     Ok(())
 }
 
 fn start_one(m: &Mod) -> Result<String, String> {
-    ensure_ready_to_spawn(m)?;
+    ensure_ready_to_spawn(m, true)?;
     if !with_state(|s| matches!(s.job, Job::Idle)) {
         return Err("a carcount run is already active; run `carcount clean` first".into());
     }
@@ -1312,7 +1814,7 @@ fn start_one(m: &Mod) -> Result<String, String> {
 }
 
 fn start_one_noreg(m: &Mod) -> Result<String, String> {
-    ensure_ready_to_spawn(m)?;
+    ensure_ready_to_spawn(m, true)?;
     if !direct_car::owner_thread_ready() {
         return Err("owner script thread not learnt yet; wait a tick and retry".into());
     }
@@ -1343,8 +1845,8 @@ fn start_one_noreg(m: &Mod) -> Result<String, String> {
     Ok(msg)
 }
 
-fn start_stress(m: &Mod, target: u32, cycle_models: bool) -> Result<String, String> {
-    ensure_ready_to_spawn(m)?;
+fn start_stress(m: &Mod, target: u32, cycle_models: bool, nofloors_gate: bool) -> Result<String, String> {
+    ensure_ready_to_spawn(m, !nofloors_gate)?;
     if !with_state(|s| matches!(s.job, Job::Idle)) {
         return Err("a carcount run is already active; run `carcount clean` first".into());
     }
@@ -1360,6 +1862,7 @@ fn start_stress(m: &Mod, target: u32, cycle_models: bool) -> Result<String, Stri
         s.job = Job::Stress {
             target,
             cycle_models,
+            nofloors_gate,
             model_cursor: 0,
             model_wait: None,
             models_skipped: 0,
@@ -1379,8 +1882,9 @@ fn start_stress(m: &Mod, target: u32, cycle_models: bool) -> Result<String, Stri
             last_log: Instant::now(),
         };
     });
+    let gate_floors = if nofloors_gate { "OFF(test_override)" } else { "24/96" };
     let msg = format!(
-        "carcount stress: starting target={target} cycle_models={cycle_models} pool_floors=[veh:{VEHICLE_POOL_MIN_FREE},draw:{DRAWABLES_MIN_FREE},rec:{RECORD_POOL_MIN_FREE},comp:{COMPONENT_POOL_MIN_FREE}] max_in_flight={MAX_IN_FLIGHT} before=[{}]",
+        "carcount stress: starting target={target} cycle_models={cycle_models} nofloors_gate={nofloors_gate} pool_floors=[veh:{VEHICLE_POOL_MIN_FREE},draw:{DRAWABLES_MIN_FREE},rec:{RECORD_POOL_MIN_FREE},comp:{COMPONENT_POOL_MIN_FREE},gate:{gate_floors}] max_in_flight={MAX_IN_FLIGHT} before=[{}]",
         before.fmt_line()
     );
     m.log(&msg);
@@ -1971,16 +2475,20 @@ fn tick_stress(m: &Mod) {
 
     // 2. Sample pool & counters, stop early before any pool drops below its safe floor.
     let counts = read_counts();
-    let in_flight_now = with_state(|s| s.tracker.pending.len() as u32);
-    let stop_now = stress_should_stop(counts).or_else(|| {
-        let more_to_submit = with_state(|s| match s.job {
-            Job::Stress { target, next_idx, stopped_reason, .. } => {
-                stopped_reason.is_none() && next_idx < target
-            }
-            _ => false,
-        });
+    let (in_flight_now, enforce_gate_floors, more_to_submit) = with_state(|s| {
+        let inflight = s.tracker.pending.len() as u32;
+        match s.job {
+            Job::Stress { target, next_idx, stopped_reason, nofloors_gate, .. } => (
+                inflight,
+                !nofloors_gate,
+                stopped_reason.is_none() && next_idx < target,
+            ),
+            _ => (inflight, true, false),
+        }
+    });
+    let stop_now = stress_should_stop(counts, enforce_gate_floors).or_else(|| {
         if more_to_submit {
-            stress_floor_hit(counts, in_flight_now.saturating_add(1))
+            stress_floor_hit(counts, in_flight_now.saturating_add(1), enforce_gate_floors)
         } else {
             None
         }
@@ -2174,12 +2682,15 @@ mod tests {
         assert_eq!(parse("one"), Ok(Cmd::One));
         assert_eq!(parse("one_noreg"), Ok(Cmd::OneNoReg));
         assert_eq!(parse("clean"), Ok(Cmd::Clean));
-        assert_eq!(parse("stress 1"), Ok(Cmd::Stress { count: 1, cycle_models: false }));
-        assert_eq!(parse("stress 20"), Ok(Cmd::Stress { count: 20, cycle_models: false }));
-        assert_eq!(parse("stress 130"), Ok(Cmd::Stress { count: 130, cycle_models: false }));
-        assert_eq!(parse("stress 250 models"), Ok(Cmd::Stress { count: 250, cycle_models: true }));
-        assert_eq!(parse("stress 350"), Ok(Cmd::Stress { count: 350, cycle_models: false }));
-        assert_eq!(parse("stress 60 models"), Ok(Cmd::Stress { count: 60, cycle_models: true }));
+        assert_eq!(parse("stress 1"), Ok(Cmd::Stress { count: 1, cycle_models: false, nofloors_gate: false }));
+        assert_eq!(parse("stress 20"), Ok(Cmd::Stress { count: 20, cycle_models: false, nofloors_gate: false }));
+        assert_eq!(parse("stress 130"), Ok(Cmd::Stress { count: 130, cycle_models: false, nofloors_gate: false }));
+        assert_eq!(parse("stress 250 models"), Ok(Cmd::Stress { count: 250, cycle_models: true, nofloors_gate: false }));
+        assert_eq!(parse("stress 330 nofloors_gate"), Ok(Cmd::Stress { count: 330, cycle_models: false, nofloors_gate: true }));
+        assert_eq!(parse("stress 330 models nofloors_gate"), Ok(Cmd::Stress { count: 330, cycle_models: true, nofloors_gate: true }));
+        assert_eq!(parse("stress 330 nofloors_gate models"), Ok(Cmd::Stress { count: 330, cycle_models: true, nofloors_gate: true }));
+        assert_eq!(parse("stress 350"), Ok(Cmd::Stress { count: 350, cycle_models: false, nofloors_gate: false }));
+        assert_eq!(parse("stress 60 models"), Ok(Cmd::Stress { count: 60, cycle_models: true, nofloors_gate: false }));
 
         assert!(parse("stress").is_err());
         assert!(parse("stress 0").is_err());
@@ -2188,6 +2699,8 @@ mod tests {
         assert!(parse("stress abc").is_err());
         assert!(parse("stress 10 extra").is_err());
         assert!(parse("stress 10 models extra").is_err());
+        assert!(parse("stress 10 models models").is_err());
+        assert!(parse("stress 10 nofloors_gate nofloors_gate").is_err());
         assert!(parse("one_noreg extra").is_err());
         assert!(parse("status extra").is_err());
         assert!(parse("bogus").is_err());
@@ -2295,38 +2808,58 @@ mod tests {
             p_aade0: Some(PoolSlots { used: 112, capacity: 136 }),
             p_ab7a8: Some(PoolSlots { used: 205, capacity: 229 }),
             p_aada8: Some(PoolSlots { used: 256, capacity: 280 }),
+            g_99aad98: Some(PoolSlots { used: 100, capacity: 550 }),
+            g_a21b6a0: Some(PoolSlots { used: 100, capacity: 550 }),
+            g_99aadb8: Some(PoolSlots { used: 100, capacity: 550 }),
+            g_99aadb0: Some(PoolSlots { used: 100, capacity: 550 }),
+            g_99aad80: Some(PoolSlots { used: 100, capacity: 550 }),
+            g_99aade8: Some(PoolSlots { used: 100, capacity: 550 }),
+            g_a4b9970: Some(PoolSlots { used: 100, capacity: 500 }),
+            g_99aad68: Some(PoolSlots { used: 100, capacity: 550 }),
+            g_99aad78: Some(PoolSlots { used: 100, capacity: 3200 }),
         };
-        assert_eq!(stress_should_stop(ok), None);
-        assert_eq!(stress_should_stop(CountsSnapshot { veh_pool: None, ..ok }), Some("vehicle pool unreadable"));
+        assert_eq!(stress_should_stop(ok, true), None);
+        assert_eq!(stress_should_stop(CountsSnapshot { veh_pool: None, ..ok }, true), Some("vehicle pool unreadable"));
         assert_eq!(
-            stress_should_stop(CountsSnapshot { veh_pool: Some(PoolSlots { used: 261, capacity: 300 }), ..ok }),
+            stress_should_stop(CountsSnapshot { veh_pool: Some(PoolSlots { used: 261, capacity: 300 }), ..ok }, true),
             Some("vehicle pool below safe free margin")
         );
-        assert_eq!(stress_should_stop(CountsSnapshot { drawables: None, ..ok }), Some("drawables pool unreadable"));
+        assert_eq!(stress_should_stop(CountsSnapshot { drawables: None, ..ok }, true), Some("drawables pool unreadable"));
         assert_eq!(
-            stress_should_stop(CountsSnapshot { drawables: Some(PoolSlots { used: 177, capacity: 200 }), ..ok }),
+            stress_should_stop(CountsSnapshot { drawables: Some(PoolSlots { used: 177, capacity: 200 }), ..ok }, true),
             Some("drawables pool below safe free margin")
         );
-        assert_eq!(stress_should_stop(CountsSnapshot { record_pool: None, ..ok }), Some("record pool unreadable"));
+        assert_eq!(stress_should_stop(CountsSnapshot { record_pool: None, ..ok }, true), Some("record pool unreadable"));
         assert_eq!(
-            stress_should_stop(CountsSnapshot { record_pool: Some(PoolSlots { used: 77, capacity: 100 }), ..ok }),
+            stress_should_stop(CountsSnapshot { record_pool: Some(PoolSlots { used: 77, capacity: 100 }), ..ok }, true),
             Some("record pool below safe free margin")
         );
-        assert_eq!(stress_should_stop(CountsSnapshot { p_aade0: None, ..ok }), Some("pool 0x99AADE0 unreadable"));
+        assert_eq!(stress_should_stop(CountsSnapshot { p_aade0: None, ..ok }, true), Some("pool 0x99AADE0 unreadable"));
         assert_eq!(
-            stress_should_stop(CountsSnapshot { p_aade0: Some(PoolSlots { used: 113, capacity: 136 }), ..ok }),
+            stress_should_stop(CountsSnapshot { p_aade0: Some(PoolSlots { used: 113, capacity: 136 }), ..ok }, true),
             Some("pool 0x99AADE0 below safe free margin")
         );
-        assert_eq!(stress_should_stop(CountsSnapshot { p_ab7a8: None, ..ok }), Some("pool 0x99AB7A8 unreadable"));
+        assert_eq!(stress_should_stop(CountsSnapshot { p_ab7a8: None, ..ok }, true), Some("pool 0x99AB7A8 unreadable"));
         assert_eq!(
-            stress_should_stop(CountsSnapshot { p_ab7a8: Some(PoolSlots { used: 206, capacity: 229 }), ..ok }),
+            stress_should_stop(CountsSnapshot { p_ab7a8: Some(PoolSlots { used: 206, capacity: 229 }), ..ok }, true),
             Some("pool 0x99AB7A8 below safe free margin")
         );
-        assert_eq!(stress_should_stop(CountsSnapshot { p_aada8: None, ..ok }), Some("pool 0x99AADA8 unreadable"));
+        assert_eq!(stress_should_stop(CountsSnapshot { p_aada8: None, ..ok }, true), Some("pool 0x99AADA8 unreadable"));
         assert_eq!(
-            stress_should_stop(CountsSnapshot { p_aada8: Some(PoolSlots { used: 257, capacity: 280 }), ..ok }),
+            stress_should_stop(CountsSnapshot { p_aada8: Some(PoolSlots { used: 257, capacity: 280 }), ..ok }, true),
             Some("pool 0x99AADA8 below safe free margin")
         );
+        assert_eq!(stress_should_stop(CountsSnapshot { g_99aad98: None, ..ok }, true), Some("pool 0x99AAD98 unreadable"));
+        assert_eq!(
+            stress_should_stop(CountsSnapshot { g_99aad98: Some(PoolSlots { used: 527, capacity: 550 }), ..ok }, true),
+            Some("pool 0x99AAD98 below safe free margin")
+        );
+        assert_eq!(stress_should_stop(CountsSnapshot { g_99aad78: None, ..ok }, true), Some("pool 0x99AAD78 unreadable"));
+        assert_eq!(
+            stress_should_stop(CountsSnapshot { g_99aad78: Some(PoolSlots { used: 3105, capacity: 3200 }), ..ok }, true),
+            Some("pool 0x99AAD78 below safe free margin")
+        );
+        assert_eq!(stress_should_stop(CountsSnapshot { g_99aad78: None, ..ok }, false), None);
 
         let make_rec = |items: u64, size: u32, cap: u32, used: u32, head: u32, flags: u64, mask: u32| {
             let mut b = [0u8; 52];
@@ -2446,6 +2979,18 @@ mod tests {
 
     #[test]
     fn stress_stop_rule_stops_before_going_below_floor() {
+        let roomy_gates = CountsSnapshot {
+            g_99aad98: Some(PoolSlots { used: 100, capacity: 550 }),
+            g_a21b6a0: Some(PoolSlots { used: 100, capacity: 550 }),
+            g_99aadb8: Some(PoolSlots { used: 100, capacity: 550 }),
+            g_99aadb0: Some(PoolSlots { used: 100, capacity: 550 }),
+            g_99aad80: Some(PoolSlots { used: 100, capacity: 550 }),
+            g_99aade8: Some(PoolSlots { used: 100, capacity: 550 }),
+            g_a4b9970: Some(PoolSlots { used: 100, capacity: 500 }),
+            g_99aad68: Some(PoolSlots { used: 100, capacity: 550 }),
+            g_99aad78: Some(PoolSlots { used: 100, capacity: 3200 }),
+            ..CountsSnapshot::default()
+        };
         let at_24 = CountsSnapshot {
             veh_pool: Some(PoolSlots { used: 260, capacity: 300 }),
             drawables: Some(PoolSlots { used: 176, capacity: 200 }),
@@ -2453,10 +2998,10 @@ mod tests {
             p_aade0: Some(PoolSlots { used: 126, capacity: 150 }),
             p_ab7a8: Some(PoolSlots { used: 226, capacity: 250 }),
             p_aada8: Some(PoolSlots { used: 276, capacity: 300 }),
-            ..CountsSnapshot::default()
+            ..roomy_gates
         };
-        assert_eq!(stress_floor_hit(at_24, 0), None);
-        assert_eq!(stress_floor_hit(at_24, 1), Some("vehicle pool below safe free margin"));
+        assert_eq!(stress_floor_hit(at_24, 0, true), None);
+        assert_eq!(stress_floor_hit(at_24, 1, true), Some("vehicle pool below safe free margin"));
 
         let comp_25 = CountsSnapshot {
             veh_pool: Some(PoolSlots { used: 200, capacity: 300 }),
@@ -2465,91 +3010,203 @@ mod tests {
             p_aade0: Some(PoolSlots { used: 125, capacity: 150 }),
             p_ab7a8: Some(PoolSlots { used: 100, capacity: 250 }),
             p_aada8: Some(PoolSlots { used: 100, capacity: 300 }),
-            ..CountsSnapshot::default()
+            ..roomy_gates
         };
         // With 0 in flight and adding 1 -> lands at 24 free (allowed).
-        assert_eq!(stress_floor_hit(comp_25, 1), None);
+        assert_eq!(stress_floor_hit(comp_25, 1, true), None);
         // With 1 in flight and adding 1 -> would land at 23 free (stop before submitting).
-        assert_eq!(stress_floor_hit(comp_25, 2), Some("pool 0x99AADE0 below safe free margin"));
+        assert_eq!(stress_floor_hit(comp_25, 2, true), Some("pool 0x99AADE0 below safe free margin"));
         // With 0 in flight at 24 free and adding 1 -> would land at 23 free (stop).
         let comp_24 = CountsSnapshot {
             p_aade0: Some(PoolSlots { used: 126, capacity: 150 }),
             ..comp_25
         };
-        assert_eq!(stress_floor_hit(comp_24, 0), None);
-        assert_eq!(stress_floor_hit(comp_24, 1), Some("pool 0x99AADE0 below safe free margin"));
+        assert_eq!(stress_floor_hit(comp_24, 0, true), None);
+        assert_eq!(stress_floor_hit(comp_24, 1, true), Some("pool 0x99AADE0 below safe free margin"));
+
+        // Gate pool floors (24 for 8 component gates, 96 for 0x99AAD78) and nofloors_gate override.
+        let gate_low = CountsSnapshot {
+            g_99aad98: Some(PoolSlots { used: 526, capacity: 550 }), // 24 free
+            ..comp_25
+        };
+        assert_eq!(stress_floor_hit(gate_low, 0, true), None);
+        assert_eq!(stress_floor_hit(gate_low, 1, true), Some("pool 0x99AAD98 below safe free margin"));
+        assert_eq!(stress_floor_hit(gate_low, 1, false), None);
+
+        let sub_low = CountsSnapshot {
+            g_99aad78: Some(PoolSlots { used: 3104, capacity: 3200 }), // 96 free
+            ..comp_25
+        };
+        assert_eq!(stress_floor_hit(sub_low, 0, true), None);
+        assert_eq!(stress_floor_hit(sub_low, 1, true), Some("pool 0x99AAD78 below safe free margin"));
+        assert_eq!(stress_floor_hit(sub_low, 1, false), None);
+
+        // Existing pools remain enforced even when nofloors_gate is set.
+        assert_eq!(stress_floor_hit(comp_24, 1, false), Some("pool 0x99AADE0 below safe free margin"));
+    }
+
+    #[test]
+    fn pool_raise_marker_and_aade8_cap_rule() {
+        assert_eq!(parse_pool_raise_marker(None), Ok(PoolRaiseLevel::Off));
+        assert_eq!(parse_pool_raise_marker(Some("")), Ok(PoolRaiseLevel::All));
+        assert_eq!(parse_pool_raise_marker(Some("  \r\n ")), Ok(PoolRaiseLevel::All));
+        assert_eq!(parse_pool_raise_marker(Some("all")), Ok(PoolRaiseLevel::All));
+        assert_eq!(parse_pool_raise_marker(Some("ALL\n")), Ok(PoolRaiseLevel::All));
+        assert_eq!(parse_pool_raise_marker(Some("3")), Ok(PoolRaiseLevel::ThreeOnly));
+        assert_eq!(parse_pool_raise_marker(Some(" 3 \n")), Ok(PoolRaiseLevel::ThreeOnly));
+        assert!(parse_pool_raise_marker(Some("9")).is_err());
+
+        assert_eq!(aade8_cap_without_99aad78(None), None);
+        assert_eq!(aade8_cap_without_99aad78(Some(96)), None);
+        assert_eq!(aade8_cap_without_99aad78(Some(1600)), Some(376)); // (1600 - 96) / 4
+        assert_eq!(aade8_cap_without_99aad78(Some(3200)), Some(TARGET_CAP_99AADE8));
     }
 
     #[test]
     fn pool_raise_validation_fails_closed_all_or_none() {
-        assert_eq!(
-            validate_pool_raise_with(|| Ok(()), |_, _| true, |_| false, |_| Some(0)),
-            Ok(PoolRaisePlan::Install)
-        );
-        assert_eq!(
-            validate_pool_raise_with(|| Ok(()), |_, _| true, |_| true, |_| Some(0x1234_0000)),
-            Ok(PoolRaisePlan::AlreadyInstalled)
+        // Level 3: raises the 3 PR #741 pools only.
+        let p3 = validate_pool_raise_with(
+            PoolRaiseLevel::ThreeOnly,
+            || Ok(()),
+            |_, _| true,
+            |_| false,
+            |_| Some(0),
+            |_, _| None,
+        )
+        .unwrap();
+        assert!(!p3.already_installed);
+        assert_eq!(p3.entries.len(), 3);
+        assert!(p3.note_99aad78.is_none());
+
+        // Level All: raises all 12 pools when 0x99AAD78 is null and verifies.
+        let pall = validate_pool_raise_with(
+            PoolRaiseLevel::All,
+            || Ok(()),
+            |_, _| true,
+            |_| false,
+            |_| Some(0),
+            |_, _| None,
+        )
+        .unwrap();
+        assert!(!pall.already_installed);
+        assert_eq!(pall.entries.len(), 12);
+        assert!(pall.note_99aad78.is_none());
+
+        // Level All with 0x99AAD78 already non-null (cap=1600): skips 0x99AAD78, caps 0x99AADE8 to 376.
+        let p_no78_cap = validate_pool_raise_with(
+            PoolRaiseLevel::All,
+            || Ok(()),
+            |_, _| true,
+            |_| false,
+            |g| if g == G_99AAD78_GLOBAL { Some(0x2000_0000) } else { Some(0) },
+            |g, _| if g == G_99AAD78_GLOBAL { Some(1600) } else { None },
+        )
+        .unwrap();
+        assert_eq!(p_no78_cap.entries.len(), 11);
+        assert!(!p_no78_cap.entries.iter().any(|(i, _)| *i == 11));
+        assert_eq!(p_no78_cap.entries.iter().find(|(i, _)| *i == 8).map(|e| e.1), Some(376));
+        assert!(p_no78_cap.note_99aad78.is_some());
+
+        // Level All with 0x99AAD78 sig mismatch (cap unreadable): skips both 0x99AAD78 and 0x99AADE8.
+        let p_no78_sig = validate_pool_raise_with(
+            PoolRaiseLevel::All,
+            || Ok(()),
+            |rva, _| rva != G_99AAD78_HASH.0,
+            |_| false,
+            |_| Some(0),
+            |_, _| None,
+        )
+        .unwrap();
+        assert_eq!(p_no78_sig.entries.len(), 10);
+        assert!(!p_no78_sig.entries.iter().any(|(i, _)| *i == 11 || *i == 8));
+        assert!(p_no78_sig.note_99aad78.is_some());
+
+        assert!(
+            validate_pool_raise_with(
+                PoolRaiseLevel::All,
+                || Ok(()),
+                |_, _| true,
+                |_| true,
+                |_| Some(0x1234_0000),
+                |_, _| None,
+            )
+            .unwrap()
+            .already_installed
         );
         assert!(
             validate_pool_raise_with(
+                PoolRaiseLevel::ThreeOnly,
                 || Err("bad build".into()),
                 |_, _| true,
                 |_| false,
-                |_| Some(0)
+                |_| Some(0),
+                |_, _| None,
             )
             .is_err()
         );
         assert!(
             validate_pool_raise_with(
+                PoolRaiseLevel::All,
                 || Ok(()),
                 |_, _| true,
                 |s| s.global_rva == POOL_AADE0_GLOBAL,
-                |_| Some(0)
+                |_| Some(0),
+                |_, _| None,
             )
             .is_err()
         );
         assert!(
             validate_pool_raise_with(
+                PoolRaiseLevel::All,
                 || Ok(()),
                 |rva, _| rva != CONFIG_LOOKUP_FN,
                 |_| false,
-                |_| Some(0)
+                |_| Some(0),
+                |_, _| None,
             )
             .is_err()
         );
         assert!(
             validate_pool_raise_with(
+                PoolRaiseLevel::All,
+                || Ok(()),
+                |rva, _| rva != POOL_RAISE_SITES[3].hook_rva, // 0x99AAD98 (48 B)
+                |_| false,
+                |_| Some(0),
+                |_, _| None,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_pool_raise_with(
+                PoolRaiseLevel::ThreeOnly,
                 || Ok(()),
                 |rva, _| rva != POOL_RAISE_SITES[1].hook_rva,
                 |_| false,
-                |_| Some(0)
+                |_| Some(0),
+                |_, _| None,
             )
             .is_err()
         );
         assert!(
             validate_pool_raise_with(
-                || Ok(()),
-                |rva, _| rva != POOL_RAISE_SITES[2].pre_rva,
-                |_| false,
-                |_| Some(0)
-            )
-            .is_err()
-        );
-        assert!(
-            validate_pool_raise_with(
+                PoolRaiseLevel::ThreeOnly,
                 || Ok(()),
                 |_, _| true,
                 |_| false,
-                |g| if g == POOL_AB7A8_GLOBAL { Some(0x2000_0000) } else { Some(0) }
+                |g| if g == POOL_AB7A8_GLOBAL { Some(0x2000_0000) } else { Some(0) },
+                |_, _| None,
             )
             .is_err()
         );
         assert!(
             validate_pool_raise_with(
+                PoolRaiseLevel::All,
                 || Ok(()),
                 |_, _| true,
                 |_| false,
-                |g| if g == POOL_AADA8_GLOBAL { None } else { Some(0) }
+                |g| if g == G_99AADB8_GLOBAL { None } else { Some(0) },
+                |_, _| None,
             )
             .is_err()
         );
