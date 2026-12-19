@@ -438,7 +438,12 @@ pub fn enroll_driver(m:&Mod,c:&Client,ped:Guid,car:Guid,s:&larp_net::PlayerState
     let Some((request,new))=street_book().request(session,car,s.vehicle) else{return true};
     if c.street_denied(request){return false}
     if new {
-        c.enroll_street(session,request,s.vehicle,s.pos,s.heading);
+        let initial_looks = if c.supports_vehicle_looks() {
+            crate::vehicle_looks::read_initial_share_looks(m, car, s.vehicle)
+        } else {
+            None
+        };
+        c.enroll_street_with_looks(session,request,s.vehicle,s.pos,s.heading,initial_looks);
         crate::stats::event(format!("ev=street_request ticket={request}"));
     }
     true
@@ -920,7 +925,6 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
     if !world::screen_faded_in(m) {
         return;
     }
-    crate::vehicle_looks::begin_frame();
     let began = Instant::now();
     let laps = std::cell::RefCell::new(Vec::new());
     let mut phases = [Duration::ZERO; 3];
@@ -1035,9 +1039,18 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
             let own = original.or(parked_original);
             let slot = promoted.unwrap_or_else(||own.map_or(Slot::None, |guid| Slot::Have { guid, model: net.model }));
             if manual(net) { spawn_event(m, *id, net.owner == me, 0, net.model); }
+            let mut looks_sender = crate::vehicle_looks::LocalVehicleLooksTracker::default();
+            if own.is_some()
+                && let Some(echoed) = net.looks.as_ref()
+            {
+                // Our own Share/EnrollStreet sent this initial version: seed
+                // the tracker so we don't reconcile our native car and send
+                // the full parts snapshot on the next poll interval.
+                looks_sender.seed_shared(*id, net.model, echoed, parked_original.is_some(), Instant::now());
+            }
             Local { settle: None, slot, last_sent: None, asked_take: None, owner: net.owner, doing: "new", parked: false, parked_native:parked_original.is_some(), street_native:original.is_some(), away: false, room_until: None, owner_epoch: net.owner_epoch, granted_at: None, steered: None, copied: Default::default(),
                 received: Instant::now(), waited: false, unconfirmed: false, queue_notice: false, spot_notice: false, bound: false, blocked_until: None, next_paint_read: Instant::now(), paint_playback: Default::default(),
-                looks_sender: Default::default(), looks_receiver: Default::default(), local_sync: Default::default() }
+                looks_sender, looks_receiver: Default::default(), local_sync: Default::default() }
         });
         // Taken by a driver, it is parked no more.
         l.parked = net.tag & larp_net::PARKED_TAG != 0;
@@ -1172,7 +1185,7 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
         if l.copied.far_tier.is_none() && let Some(car) = l.slot.guid() {
             crate::far_cars::forget(m, car);
         }
-        crate::low_fps::span("car_slot", || puppets::drive_slot(m, &mut l.slot, Some(key), net.model, at, heading, None, background));
+        crate::low_fps::span("car_slot", || puppets::drive_slot_with_looks(m, &mut l.slot, Some(key), net.model, at, heading, None, background, net.looks.as_ref()));
         let Some(veh) = l.slot.guid() else {
             l.settle = None;
             if manual(net) && !l.bound

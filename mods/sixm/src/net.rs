@@ -1278,6 +1278,7 @@ fn carried_weapons_are_sent_once_per_change_and_connection() {
 
 pub fn tick(m: &Mod) {
     combat::fall::begin_frame();
+    crate::vehicle_looks::begin_frame();
     if CLEAR_ON_TICK.swap(false, Ordering::AcqRel) { clear_replicas(m); }
     autojoin_tick(m);
     let mut n = net();
@@ -1297,6 +1298,7 @@ pub fn tick(m: &Mod) {
         }
         let events = client.events();
         let view_now = frame_view(client);
+        crate::vehicle_looks::set_session_enabled(view_now.vehicle_looks);
         let empty_world = empty_world(&view_now);
         if empty_world && crate::story::must_switch(m, false)
         {

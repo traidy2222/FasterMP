@@ -163,10 +163,21 @@ const UNCLAIMED_FOR: Duration = Duration::from_secs(20);
 struct Request([u8; 0xC0]);
 
 impl Request {
-    fn new(model: u64, at: [f32; 3], heading: f32) -> Self {
+    /// Builds a `0xC0`-byte creation request. When `preset` is `Some(p)`
+    /// (already validated against `model` in the title's preset catalog), sets
+    /// `+0x46 = 1` and puts `p` at `+0x00`: `0x04AB91F0` resolves the vehicle's
+    /// model from the preset's kit, `0x04AB8920` copies `p` into
+    /// `CVehicleCreationParams + 0x120`, and `veh_init_look` applies it during
+    /// construction before the vehicle's first frame.
+    fn new(model: u64, at: [f32; 3], heading: f32, preset: Option<u32>) -> Self {
         let mut r = Request([0; 0xC0]);
         let mut put = |at: usize, b: &[u8]| r.0[at..at + b.len()].copy_from_slice(b);
-        put(0x00, &model.to_le_bytes());
+        if let Some(p) = preset {
+            put(0x00, &u64::from(p).to_le_bytes());
+            put(0x46, &[1]);
+        } else {
+            put(0x00, &model.to_le_bytes());
+        }
         put(0x1C, &u32::MAX.to_le_bytes());
         for (i, v) in [at[0], at[1], at[2].max(-99.0), 0.0].iter().enumerate() {
             put(0x20 + i * 4, &v.to_le_bytes());
@@ -455,6 +466,20 @@ fn answers<T>(f: impl FnOnce(&mut Answers) -> T) -> T {
 
 /// Asks the title's queue for a car. `Some(id)` when it queued it.
 pub(crate) fn submit(key: Option<crate::puppets::VehicleKey>, model: u64, at: [f32; 3], heading_degrees: f32) -> Option<u32> {
+    submit_with_preset(key, model, at, heading_degrees, None).map(|(id, _)| id)
+}
+
+/// As [`submit`], optionally requesting a catalog-validated `preset` at
+/// creation time. Returns `(request_id, used_preset)`: if a preset request is
+/// rejected by the title's model check (status 3, or status 2 while not full),
+/// retries once as the plain `model` so a bad preset never blocks spawning.
+pub(crate) fn submit_with_preset(
+    key: Option<crate::puppets::VehicleKey>,
+    model: u64,
+    at: [f32; 3],
+    heading_degrees: f32,
+    preset: Option<u32>,
+) -> Option<(u32, Option<u32>)> {
     if !available() || model == 0 || !at.iter().all(|v| v.is_finite())
         || at[0].abs() >= 32_000.0 || at[1].abs() >= 32_000.0 || at[2].abs() >= 2_600.0 { return None; }
     let s = stubs()?;
@@ -466,28 +491,44 @@ pub(crate) fn submit(key: Option<crate::puppets::VehicleKey>, model: u64, at: [f
         Some(Npc(n)) => ("npc",n), Some(Shared(n)) => ("shared",n), Some(Manual(n)) => ("manual",n),
         Some(Player(_)) => ("private",0), None => ("test",0),
     };
-    trace(seq,&format!("asked kind={kind} object={object} model={model:016x} generation={seq}"));
-    let mut r = Request::new(model, at, heading_degrees.to_radians());
-    let list = r.0.as_ptr() as usize + 0x70;
-    r.0[0x68..0x70].copy_from_slice(&(list as u64).to_le_bytes());
     let callbacks: [u64; 12] = [0, s.success as u64, 0, 0, 0, s.failure as u64, 0, 0, 0, s.wanted as u64, 0, 0];
-    let mut status = 0u32;
-    // SAFETY: the entry's code was checked (available); the request and
-    // descriptors are read during the call and copied into the queue.
-    let id = unsafe {
-        let f: extern "system" fn(*mut Request, *const u64, *mut u32) -> u32 = std::mem::transmute(base + SUBMIT);
-        f(&mut r, callbacks.as_ptr(), &mut status)
+    let enqueue = |use_preset: Option<u32>| -> (u32, u32) {
+        let mut r = Request::new(model, at, heading_degrees.to_radians(), use_preset);
+        let list = r.0.as_ptr() as usize + 0x70;
+        r.0[0x68..0x70].copy_from_slice(&(list as u64).to_le_bytes());
+        let mut status = 0u32;
+        // SAFETY: the entry's code was checked (available); the request and
+        // descriptors are read during the call and copied into the queue.
+        let id = unsafe {
+            let f: extern "system" fn(*mut Request, *const u64, *mut u32) -> u32 = std::mem::transmute(base + SUBMIT);
+            f(&mut r, callbacks.as_ptr(), &mut status)
+        };
+        (id, status)
     };
+    let mut used_preset = preset;
+    let (mut id, mut status) = enqueue(used_preset);
+    if used_preset.is_some() && !(status == QUEUED && id != u32::MAX)
+        && (status == 3 || (status == REFUSED && !full()))
+    {
+        crate::stats::event(format!(
+            "ev=direct_car phase=preset_fallback model={model:016x} preset={:08x} status={status}",
+            used_preset.unwrap_or(0)
+        ));
+        used_preset = None;
+        (id, status) = enqueue(None);
+    }
+    trace(seq,&format!("asked kind={kind} object={object} model={model:016x} preset={:08x} generation={seq}", used_preset.unwrap_or(0)));
     let queued = status == QUEUED && id != u32::MAX;
     count(0); if queued { count(1); } else { STATUS[(status as usize).min(6)].fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
     let full = if status == REFUSED { script_cars().map_or(String::new(), |n| format!(" script_cars={n}")) } else { String::new() };
-    crate::stats::event(format!("ev=direct_car phase=submit model={model:016x} status={status} queued={}{full}", u8::from(queued)));
+    let preset_tag = used_preset.map_or(String::new(), |p| format!(" preset={p:08x}"));
+    crate::stats::event(format!("ev=direct_car phase=submit model={model:016x}{preset_tag} status={status} queued={}{full}", u8::from(queued)));
     if !queued { trace(seq,&format!("refused status={status}")); }
     queued.then(|| { answers(|a| {
         let now = Instant::now();
         a.book.ask(id,seq,model,a.got.contains_key(&id),now);
         a.asked.insert(id,now);
-    }); id })
+    }); (id, used_preset) })
 }
 
 /// Moves the ring's answers into [`ANSWERS`]. Game thread, every tick.
@@ -653,8 +694,10 @@ mod tests {
     use super::*;
     #[test]
     fn the_request_has_the_queues_layout() {
-        let r = Request::new(0x1122334455667788, [1.0, 2.0, -500.0], 0.5);
+        let r = Request::new(0x1122334455667788, [1.0, 2.0, -500.0], 0.5, None);
         assert_eq!(u64::from_le_bytes(r.0[0..8].try_into().unwrap()), 0x1122334455667788);
+        assert_eq!(r.0[0x46], 0);
+        assert_eq!(r.0[0x47], 0);
         assert_eq!(f32::from_le_bytes(r.0[0x28..0x2C].try_into().unwrap()), -99.0);
         assert_eq!(f32::from_le_bytes(r.0[0x30..0x34].try_into().unwrap()), 0.5);
         assert_eq!(&r.0[0x38..0x3C], &[1, 1, 0, 0]);
@@ -663,6 +706,13 @@ mod tests {
         assert_eq!(u32::from_le_bytes(r.0[0x60..0x64].try_into().unwrap()), 9);
         assert_eq!(f32::from_le_bytes(r.0[0xA8..0xAC].try_into().unwrap()), 0.5);
         assert_eq!(std::mem::align_of::<Request>(), 16);
+
+        let with_preset = Request::new(0x1122334455667788, [1.0, 2.0, -500.0], 0.5, Some(0xa508_8879));
+        assert_eq!(u64::from_le_bytes(with_preset.0[0..8].try_into().unwrap()), 0xa508_8879);
+        assert_eq!(with_preset.0[0x46], 1);
+        assert_eq!(with_preset.0[0x47], 0);
+        assert_eq!(&with_preset.0[0x08..0x46], &r.0[0x08..0x46]);
+        assert_eq!(&with_preset.0[0x47..], &r.0[0x47..]);
     }
     #[test]
     fn the_stubs_record_answers_in_their_ring() {

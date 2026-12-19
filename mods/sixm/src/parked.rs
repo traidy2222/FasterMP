@@ -201,13 +201,18 @@ pub fn scan(m: &Mod, client: &Client, view: &View, together: bool, quiet: bool, 
         if have >= MOST || added >= NEW_PER_SCAN {
             continue;
         }
+        let initial_looks = if view.vehicle_looks {
+            crate::vehicle_looks::read_initial_share_looks(m, g, model)
+        } else {
+            None
+        };
         let tag = with(|s| {
             s.next_tag = (s.next_tag + 1) & !PARKED_TAG;
             let tag = s.next_tag | PARKED_TAG;
             s.pending.insert(tag, (g, Instant::now(),model,[c.x,c.y,c.z]));
             tag
         });
-        client.share(ObjectKind::Vehicle, model, [c.x, c.y, c.z], world::heading(m, g).unwrap_or(0.0), tag);
+        client.share_with_looks(ObjectKind::Vehicle, model, [c.x, c.y, c.z], world::heading(m, g).unwrap_or(0.0), tag, initial_looks);
         have += 1;
         added += 1;
     }

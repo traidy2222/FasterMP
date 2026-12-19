@@ -1021,11 +1021,15 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
             if actual==0 {continue}
             if actual!=object.model { client.remove_object(*id); continue; }
             with(|s|s.pending.remove(tag));
-            with(|s| s.mine.insert(*id, Mine { driving: false, guid, last_sent: None, dead_since: None, remove_requested: None, looks_sender: Default::default() }));
+            let mut looks_sender = crate::vehicle_looks::LocalVehicleLooksTracker::default();
+            if let Some(echoed) = object.looks.as_ref() {
+                looks_sender.seed_shared(*id, echoed.model, echoed, true, now);
+            }
+            with(|s| s.mine.insert(*id, Mine { driving: false, guid, last_sent: None, dead_since: None, remove_requested: None, looks_sender }));
             continue;
         }
         // Handed to us (its owner left): our clone is the real one now.
-        let (ped, made) = puppets::take_npc(m, *id);
+        let (ped, made, owed_looks) = puppets::take_npc(m, *id);
         let clone = ped.filter(|&guid| world::exists(m, guid));
         match (handed(clone.is_some(), HANDOVER.load(Ordering::Relaxed)), clone) {
             (Handed::Keep, Some(guid)) => {
@@ -1045,8 +1049,10 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
                     world::release(m, car);
                 }
                 world::release(m, guid);
+                let mut looks_sender = crate::vehicle_looks::LocalVehicleLooksTracker::default();
+                looks_sender.carry_owed(owed_looks);
                 with(|s| {
-                    s.mine.insert(*id, Mine { driving: false, guid, last_sent: None, dead_since: None, remove_requested: None, looks_sender: Default::default() });
+                    s.mine.insert(*id, Mine { driving: false, guid, last_sent: None, dead_since: None, remove_requested: None, looks_sender });
                     s.taken += 1;
                 });
                 m.log(&format!("npcs: object {id} handed to us; its clone runs on its own now"));
@@ -1231,7 +1237,7 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
             // The replication budget is not a reason to clear local scenery.
             continue;
         }
-        share(client, g, model, c, world::heading(m, g).unwrap_or(0.0), now);
+        share(client, g, model, c, world::heading(m, g).unwrap_or(0.0), now, None);
         new_foot += 1;
     }
     with(|s| s.local_walkers = walkers);
@@ -1283,19 +1289,33 @@ pub fn tick(m: &Mod, client: &Client, view: &View) {
         if driving >= MAX_TRAFFIC || all >= MAX_ALL || new_moving >= MAX_NEW_MOVING_PER_SCAN {
             continue;
         }
-        share(client, driver, model, c, world::heading(m, car).unwrap_or(0.0), now);
+        let initial_looks = if view.vehicle_looks {
+            world::model_of(m, car)
+                .and_then(|car_model| crate::vehicle_looks::read_initial_share_looks(m, car, car_model))
+        } else {
+            None
+        };
+        share(client, driver, model, c, world::heading(m, car).unwrap_or(0.0), now, initial_looks);
         new_moving += 1;
     }
 }
 
-fn share(client: &Client, g: Guid, model: u64, c: Vector3, heading: f32, now: Instant) {
+fn share(
+    client: &Client,
+    g: Guid,
+    model: u64,
+    c: Vector3,
+    heading: f32,
+    now: Instant,
+    initial_looks: Option<larp_net::VehicleLooks>,
+) {
     let tag = with(|s| {
         s.next_tag = s.next_tag.wrapping_add(1).max(1);
         s.pending.insert(s.next_tag, (g, now, model, [c.x,c.y,c.z]));
         s.shared += 1;
         s.next_tag
     });
-    client.share(ObjectKind::Ped, model, [c.x, c.y, c.z], heading, tag);
+    client.share_with_looks(ObjectKind::Ped, model, [c.x, c.y, c.z], heading, tag, initial_looks);
 }
 
 /// The candidate still has exactly its verified driver. Unreadable seats,

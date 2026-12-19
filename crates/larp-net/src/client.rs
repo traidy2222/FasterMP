@@ -1019,7 +1019,27 @@ impl Client {
         let v=lock(&self.view); v.id.and(v.street_session)
     }
     pub fn enroll_street(&self, session:u64, request:u32, model:u64, pos:[f32;3], heading:f32) {
-        if self.enrollment_session()==Some(session) { let _=self.cmd.send(Cmd::Msg(ClientMsg::EnrollStreet{session,request,model,pos,heading})); }
+        self.enroll_street_with_looks(session, request, model, pos, heading, None);
+    }
+    pub fn enroll_street_with_looks(&self, session:u64, request:u32, model:u64, pos:[f32;3], heading:f32, looks: Option<crate::VehicleLooks>) {
+        let (admitted, vehicle_looks, bits) = {
+            let v = lock(&self.view);
+            (v.id.and(v.street_session) == Some(session), v.vehicle_looks, v.mod_bits)
+        };
+        if !admitted { return; }
+        let looks = if vehicle_looks {
+            looks.and_then(|l| {
+                let mut l = l.canonicalized();
+                l.for_peer(bits);
+                l.checked()
+            })
+        } else {
+            None
+        };
+        let _ = self.cmd.send(Cmd::Msg(ClientMsg::EnrollStreet { session, request, model, pos, heading, looks }));
+    }
+    pub fn supports_vehicle_looks(&self) -> bool {
+        lock(&self.view).vehicle_looks
     }
 
     pub fn gesture(&self, other: u32, token: u64, action: crate::proto::GestureAction) {
@@ -1235,7 +1255,34 @@ impl Client {
     /// Shares an entity our game has (an NPC): it comes back as
     /// [`Event::Object`], ours, with this `tag`.
     pub fn share(&self, kind: ObjectKind, model: u64, pos: [f32; 3], heading: f32, tag: u32) {
-        let _ = self.cmd.send(Cmd::Msg(ClientMsg::Share { kind, model, pos, heading, tag }));
+        self.share_with_looks(kind, model, pos, heading, tag, None);
+    }
+
+    /// As [`Self::share`], carrying an initial [`crate::VehicleLooks`] (typically
+    /// a version-only preset) so observers receive it on the first `Object`
+    /// announcement before creating their copy.
+    pub fn share_with_looks(
+        &self,
+        kind: ObjectKind,
+        model: u64,
+        pos: [f32; 3],
+        heading: f32,
+        tag: u32,
+        looks: Option<crate::VehicleLooks>,
+    ) {
+        let looks = looks.and_then(|l| {
+            let (ok, bits) = {
+                let v = lock(&self.view);
+                (v.vehicle_looks, v.mod_bits)
+            };
+            if !ok {
+                return None;
+            }
+            let mut l = l.canonicalized();
+            l.for_peer(bits);
+            l.checked()
+        });
+        let _ = self.cmd.send(Cmd::Msg(ClientMsg::Share { kind, model, pos, heading, tag, looks }));
     }
 
     /// Asks for object `object` to be ours.
