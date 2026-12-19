@@ -2696,6 +2696,24 @@ fn point_in_angled_area_checks_width_length_and_optional_z() {
 }
 
 #[test]
+fn vehicle_neon_lights_and_colour_round_trip() {
+    let (vm, _) = vm_with("vneon", false, &Info::default(), None, |vm, _| {
+        vm.load("mocks", "__fivem.game = { PlayerPedId = function() return 1 end }").unwrap();
+    });
+    vm.load_fivem(
+        "vneon.lua",
+        r#"
+        local e0 = IsVehicleNeonLightEnabled(44, 2)
+        SetVehicleNeonLightEnabled(44, 2, true)
+        local e1 = IsVehicleNeonLightEnabled(44, 2)
+        SetVehicleNeonLightsColour(44, 10, 200, 300)
+        local r, g, b = GetVehicleNeonLightsColour(44)
+        GOT = { e0, e1, r, g, b }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([false, true, 10, 200, 255]));
+
 fn flush_resource_kvp_is_callable_after_nosync_writes() {
     let store: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, String>>> = Default::default();
     let s1 = store.clone();
