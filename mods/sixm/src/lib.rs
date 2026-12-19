@@ -456,7 +456,7 @@ fn main(m: Mod, provider: *const ()) {
         story::tick(&ticker);
         protect_story(&ticker);
         #[cfg(windows)]
-        own_models::tick(&ticker);
+        timed(&ticker, "own_models", || own_models::tick(&ticker));
         if modeswitch::tick(&ticker) {
             protection::tick(&ticker);
             #[cfg(windows)]

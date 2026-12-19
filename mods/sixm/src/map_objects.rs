@@ -267,6 +267,7 @@ struct Placer {
     /// Entry indices by cell ([`CELL`]), and the farthest any entry is wanted from (m).
     grid: std::collections::HashMap<(i32, i32), Vec<u32>>,
     reach: f32,
+    model_keys: Option<std::sync::Arc<[u64]>>,
     /// Entries in play: asked for, loading, shown, leaving or waiting.
     live: Vec<usize>,
     /// The entries changed (added or removed): the grid and the live list are made again.
@@ -412,6 +413,7 @@ pub fn load<'a>(m: &Mod, owner: &str, files: impl IntoIterator<Item = (&'a Strin
         if !specs.is_empty() {
             m.log(&format!("map objects: [{owner}] {} objects", specs.len()));
         }
+        p.model_keys = None;
         p.entries.extend(specs.into_iter().map(|spec| Entry { owner: owner.to_owned(), generation, spec, state: State::Away }));
         p.dirty = true;
     });
@@ -770,12 +772,14 @@ fn settle(m: &Mod, g: Guid, s: &Spec, model_held: bool) {
 }
 
 /// The models map files place, each once.
-pub(crate) fn models() -> Vec<u64> {
+pub(crate) fn models() -> std::sync::Arc<[u64]> {
     with(|p| {
-        let mut out: Vec<u64> = p.entries.iter().map(|e| e.spec.model).collect();
-        out.sort_unstable();
-        out.dedup();
-        out
+        p.model_keys.get_or_insert_with(|| {
+            let mut keys: Vec<_> = p.entries.iter().map(|e| e.spec.model).collect();
+            keys.sort_unstable();
+            keys.dedup();
+            keys.into()
+        }).clone()
     })
 }
 
@@ -920,7 +924,10 @@ fn look(m: &Mod, p: &mut Placer, now: Instant) {
             }
             false
         });
-        p.dirty |= p.entries.len() != before;
+        if p.entries.len() != before {
+            p.model_keys = None;
+            p.dirty = true;
+        }
         p.leaving.retain(|l| {
             let l = std::slice::from_ref(l);
             p.entries.iter().any(|e| leaves(l, &e.owner, e.generation))
