@@ -80,3 +80,54 @@ For a more reliable wildlife census, catalogued entity predicates `GET_IS_ANIMAL
 - At `title+0x31088C0`, the road disable path deduplicates its context ID and stores it with two flags in eight-byte slots; the packed header at `title+0x7F4AC78` holds capacity (low 32 bits) and count (high 32 bits). Flags at `title+0x7F563AE` and `title+0x7F563AD` participate. `title+0x3108C00` removes that context's entry, restoring affected flags only when no other requesting entry requires them. This is evidence for *script-context-scoped requests with shared state*, not a geographical road-volume mask. In an offline check, capture list count, both flags and per-class birth rates before disable, after repeated disable in the same context and after release; repeat with two contexts, releasing one at a time. Begin from a known baseline with no other script changing these controls; never use this path solely to veto one cell without proof it is geographically limited.
 - The spawnpoint start wrapper `title+0x4BDC280 -> title+0x4BDE870` forwards mixed arguments; result `title+0x4BDC0A0 -> title+0x4BDE920` forwards a u32 result index and three qwords; count `title+0x4BDC140 -> title+0x4BDE900`. This supports the search API, not identity of the main ambient selection loop. Still unproven: ambient manager RNG/seed, animal/flock generation, each manager's spawn scoring and budget, exact cull/LOD thresholds, and a complete geographically scoped veto.
 - Across the three scrubbed files above, **200 of 293** coverage reports had at least one lane with `ready < expected`; **99** had moving suppression active while moving replicas were incomplete (53/152, 7/35, 39/106 reports respectively). These report on changes as well as periodic samples; they do **not** estimate the fraction of time, vehicles or players affected.
+
+## Ambient spawn-site probe findings (build 195)
+
+A single-game read-only `spawnprobe` capture on FasterMP **build 195** (title fingerprint `b99f876b74d4a77f`, `game_scarlett_master.exe` 1.0.2.1) hooked 9 of 9 candidate creation sites across a 9.1 min capture (545.0 s, 13,840 hits, 160 refusals, 0 dropped) plus a 36.6 s re-arm check (2,318 hits, 24 refusals, 0 dropped) with ~0.00 ms/tick measured overhead.
+
+**Threading:** all 9 sites ran roughly evenly across an **8-thread job-system worker pool**, and the thread running the mod's tick itself changed between the two captures in the same process. Four additional script/worker threads called only `veh_create` and `ped_create` (for native script `pop=7, src=0x6` and the `pop=0, src=0x21` player respawn). Any future veto hook must be lock-free and thread-safe across arbitrary worker threads rather than assuming a single main thread.
+
+### Nine hooked sites and verified calling conventions
+
+Verified against `.pdata` and full disassembly of build `b99f876b74d4a77f` (see `mods/sixm/src/spawn_probe.rs`). None of the nine sites takes XMM register arguments; only `ped_create` reads stack arguments.
+
+| Site | RVA | Role | Verified ABI (args & return) | Live capture (545 s) |
+|---|---|---|---|---|
+| `veh_create` | `title+0x792150` | **Leaf creator** (single vehicle) | 4 GPRs (`rcx`, `rdx`, `r8`=veh req, `r9`), 0 stack, 0 XMM; `i32` in `EAX` (`-1` refused). Reached via push-free `sub rsp, 0x88` wrappers `title+0x792100` / `0x7920B0` (copy three 32-byte value structs onto `[rsp+0x20/0x40/0x60]`). | 2,067 calls (80.1% of 2,580 unique vehicles), 0 refused. |
+| `batch_veh` | `title+0x12B9DE0` | **Leaf creator** (batch vehicle; tail-jumps to `title+0x12B9E20`) | 2 GPRs (`rcx`=batch handle, `rdx`=veh req matching `veh_create` `r8`), 0 stack, 0 XMM; `i32` in `EAX` (`-1` refused). | 513 calls (19.9% of vehicles, 0 handle overlap with `veh_create`), 0 refused. |
+| `ped_create` | `title+0xC4FF40` | **Leaf creator** (single ped) | 6 args: 4 GPRs (`rcx`, `rdx`, `r8`, `r9`=ped req) + **2 stack args** (`[entry_rsp+0x28]` u16, `[entry_rsp+0x30]` u64), 0 XMM; `i32` in `EAX` (`-1` refused). | 4,924 calls (98.7% of 4,988 unique peds), 0 refused. |
+| `batch_ped` | `title+0x9AB5E0` | **Leaf creator** (batch ped; tail-jumps to `title+0x9AB630`) | 3 GPRs (`rcx`=batch handle, `rdx`=ped req matching `ped_create` `r9`, `r8d`=u16 tag/flags), 0 stack, 0 XMM; `i32` in `EAX` (`-1` refused). | 64 calls (1.3% of peds, 0 handle overlap with `ped_create`), 0 refused. |
+| `car_gen` | `title+0x30FF2F0` | **Upstream gate** (car generators) | 2 GPRs (`rcx`=generator, `dl`=flag), 0 stack, 0 XMM; `bool` in `AL` (`0` refused). | 1,406 calls (160 refused, 11.4%); upstream of `veh_create`/`batch_veh` `(5, 0xa)` (741 of 1,246 ok calls emitted no `0xa` vehicle on that thread within 50 ms). |
+| `traffic_occ` | `title+0x1978B10` | **Outer wrapper / gate** (vehicle occupants) | 4 GPRs (`rcx`=occupant desc, `rdx`, `r8`, `r9`), 0 stack, 0 XMM; `i32` in `EAX` (`-1` refused). | 535 calls (0 refused), 100% nested 1-to-1 into `ped_create` (`caller=0x19791d0`). |
+| `ambient_ped` | `title+0x3B5E050` | **Outer wrapper / dispatcher** | 2 GPRs (`rcx`=ambient ped desc, `rdx`), 0 stack, 0 XMM; `i32` in `EAX`. | 366 calls, 100% nested into `ped_create(5, 0x7)` (347) + `batch_veh`/`batch_ped` `(5, 0x7)` (19 pairs). |
+| `ped_req_wrap` | `title+0x75E9B0` | **Outer wrapper** | 4 GPRs (`rcx`=ped req, `rdx`, `r8`, `r9`), 0 stack, 0 XMM; `i32` in `EAX`. | 3,671 calls, 100% nested into `ped_create(3, 0x10)` (`caller=0x75ef9a`). |
+| `ped_desc` | `title+0x3B587B0` | **Outer wrapper** | 1 GPR (`rcx`=desc), 0 stack, 0 XMM; `i32` in `EAX`. | 294 calls, 100% nested into `ped_create(5, 0x1a)` (`caller=0x3b58c2d`). |
+
+Together, the four non-overlapping leaf creators (`veh_create` + `batch_veh` and `ped_create` + `batch_ped`) covered **100.0% of vehicle handles** (2,580/2,580 contiguous) and **99.84% of ped handles** (4,988/4,996 span; 8 missing across 7 gaps). Hooking only `veh_create` + `ped_create` misses 19.9% of vehicles (all truck+trailer combos, trains/transit, 12% of car-gen, mounted vehicles, and 100% of wanted police cars) and 100% of wanted police cops.
+
+### Live `(pop, src)` classification (build 195)
+
+Leaf request structs carry the **raw internal** `pop_type` (`0` unset/player, `3` -> native `4` scenario, `4` -> native `5` parked/transit, `5` -> native `6` random ambient, `7` -> native `8` mission/script), mapped to the native enum by `title+0x3C2FD60` (`title+0x6536C64` table `[1, 3, 4, 5, 6, 7, 8, 9]`).
+
+| Leaf site(s) | Raw `pop` | `src` | Observed calls | Meaning | Confidence |
+|---|---:|---:|---:|---|---|
+| `veh_create` + `batch_veh` | 5 | `0xe` | 1,088 + 364 | Ambient moving road traffic (`batch_veh`: 177 lead tractors + 187 attached trailers with `pos=(0,0,0)` on the same thread/tick). | **High** |
+| `veh_create` + `batch_veh` | 5 | `0xa` | 437 + 60 | Parked cars from car generators (`tag=0xc`, fed by `car_gen`). | **High** |
+| `veh_create` | 5 | `0xc` | 124 | Streamed parked cars (0 while stationary, 8 walking, 108 during area stream-in, `z` up to 14.9 m). | **High** |
+| `veh_create` | 5 | `0xb` | 30 | Roadside/scenario parked cars (steady low rate; caller adjacent to `car_gen`). | **Medium** |
+| `veh_create` | 5 | `0x8` | 182 | Regional/route vehicles (5 models near start, 0 near police station). | **Medium** |
+| `veh_create` | 5 | `0x3` | 144 | Ambient boats (`z` p10–p90 `0.2–0.3 m`). | **High** |
+| `veh_create` | 5 | `0x1f` | 53 | Ambient aircraft (`z` `50–1,960 m`). | **High** |
+| `batch_veh` / `batch_ped` | 4 / 5 | `0x16` | 65 / 35 | Elevated rail / Metromover (`z=12.3 m`) and scheduled transit. | **High** |
+| `batch_veh` / `batch_ped` | 5 | `0x7` | 19 / 19 | Mounted/rider vehicle+ped pairs dispatched from `ambient_ped`. | **High** |
+| `batch_veh` / `batch_ped` | 5 | `0x1b` | 5 / 10 | Police dispatch during active `wanted=3` (0 outside active wanted; 1 car + 2 cops at identical coords ~300 m away; raw `pop=5` / native `POPTYPE=6`). | **Very high** |
+| `ped_create` | 3 | `0x10` | 3,671 | Pavement/scenario pedestrians via `ped_req_wrap` (141 models). | **High** |
+| `ped_create` | 5 | `0x7` | 347 | Ground-level ambient street pedestrians via `ambient_ped` (`z=2.4–4.0 m`, 75 models). | **High** |
+| `ped_create` | 5 | `0x1d` | 68 | Ground-level streaming/scenario pedestrians (`z=2.4–4.4 m`; 36 walking, 28 stream-in, ~0 standing). | **Medium-high** |
+| `ped_create` | 5 | `0x1a` | 294 | High-altitude / bird / rooftop ambient peds via `ped_desc` (9 models, `z` median 25.4 m, max 206.2 m). | **Medium-high** |
+| `ped_create` | 5 | `0x9`, `0x8`, `0x3` | 468, 30, 2 | Drivers and passengers placed into ambient traffic (`traffic_occ` native `pop=6`; 100% 1-to-1 handle match). | **Very high** |
+| `ped_create` | 5 | `0x6` | 35 | Occupants of `pop8` mission vehicles (`traffic_occ` native `pop=8`). | **Very high** |
+| `veh_create` / `ped_create` | 7 | `0x6` | 9 / 8 | Mod spawns (`car`/`share`/`spawn`/`walker`: 4 veh + 4 ped at 3–12 m) **shared with native game scripts** (5 veh + 4 ped pre-Phase 5 on script threads). | **Very high** (shared with scripts) |
+| `ped_create` | 0 | `0x21` | 1 | Player respawn after bust (`dist=0.0 m`). | **Very high** |
+
+**Still unproven after this capture:** synthetic refusal (`-1`) safety and caller retry behavior on all four leaf creators (all four had 0.0% natural refusal, including whether refusing a lead `batch_veh` suppresses its `pos=(0,0,0)` trailers); two-player proxy spawns; high-speed driving stream rates; rural wildlife; explicit multi-level car parks; the 8 missing ped handles (0.16%); and hot-reload/unload drain under active load.
