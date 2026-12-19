@@ -2651,4 +2651,30 @@ fn is_vehicle_seat_free_checks_ped_in_seat() {
     });
     vm.load_fivem("seat.lua", "GOT = { IsVehicleSeatFree(0x40000000 + 10, -1), IsVehicleSeatFree(0x40000000 + 10, 0) }").unwrap();
     assert_eq!(vm.eval("return GOT").unwrap(), json!([false, true]));
+
+fn flush_resource_kvp_is_callable_after_nosync_writes() {
+    let store: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, String>>> = Default::default();
+    let s1 = store.clone();
+    let s2 = store.clone();
+    let (vm, _) = vm_with("kvp", true, &Info::default(), None, move |vm, _| {
+        let s1 = s1.clone();
+        let s2 = s2.clone();
+        vm.function("__fivem", "kvp_set", move |_, (k, v): (String, Option<String>)| {
+            if let Some(v) = v { s1.borrow_mut().insert(k, v); } else { s1.borrow_mut().remove(&k); }
+            Ok(())
+        }).unwrap();
+        vm.function("__fivem", "kvp_get", move |_, k: String| {
+            Ok(s2.borrow().get(&k).cloned())
+        }).unwrap();
+    });
+    vm.load_fivem(
+        "kvp.lua",
+        r#"
+        SetResourceKvpNoSync("k", "v")
+        FlushResourceKvp()
+        GOT = GetResourceKvpString("k")
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!("v"));
 }
