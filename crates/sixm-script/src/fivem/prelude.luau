@@ -1424,6 +1424,10 @@ if SIDE_SERVER then
         for _, p in sixm_players() do table.insert(out, 0x10000 + p.id) end
         return out
     end
+    function GetEntityModel(e)
+        local o = car_of(e)
+        return if o and o.model ~= nil then (tonumber(o.model) or 0) else 0
+    end
     function DeleteEntity(e)
         if car_of(e) and sixm_remove then sixm_remove(e - VEHICLE) end
     end
