@@ -108,6 +108,8 @@ fn validate(text: &str) -> Result<usize, String> {
 struct Named {
     version: u8,
     name: String,
+    #[serde(default)]
+    picture: Option<String>,
     parts: Vec<NamedPart>,
 }
 
@@ -116,7 +118,9 @@ struct Named {
 struct NamedPart {
     #[serde(default)]
     lod: u8,
-    corners: Vec<[f32; 6]>,
+    #[serde(default)]
+    picture: Option<String>,
+    corners: Vec<Vec<f32>>,
     faces: Vec<[u32; 3]>,
 }
 
@@ -142,8 +146,50 @@ impl Named {
         if lods.len() != n.parts.len() {
             return Err("a lod listed twice".into());
         }
+        let picture = n.picture_path()?;
+        for p in &n.parts {
+            if picture.is_some() {
+                let corners: Vec<[f32; 8]> = p.corners.iter().map(|v| v.as_slice().try_into())
+                    .collect::<Result<_, _>>().map_err(|_| "every pictured corner needs both U and V")?;
+                sixm_script::model_picture::split(&corners, &p.faces)
+                    .map_err(|e| format!("lod {}: {e}", p.lod))?;
+            } else if p.corners.iter().any(|v| v.len() != 6) {
+                return Err("UV corners require a picture".into());
+            }
+        }
         Ok(Some(n))
     }
+    fn picture_path(&self) -> Result<Option<&str>, String> {
+        let mut paths = self.parts.iter().map(|p| p.picture.as_deref().or(self.picture.as_deref()));
+        let picture = paths.next().flatten();
+        if paths.any(|p| p != picture) {
+            return Err("one keyed drawable can use only one picture across its detail levels".into());
+        }
+        if picture.is_some_and(|p| !p.ends_with(".png") || !sixm_script::nui::valid_path(p)) {
+            return Err("picture must name a PNG beside the model or in its resource".into());
+        }
+        Ok(picture)
+    }
+
+    fn at_lod(&self, lod: u8) -> Option<&NamedPart> {
+        self.parts.iter().filter(|p| p.lod <= lod).max_by_key(|p| p.lod)
+            .or_else(|| self.parts.iter().min_by_key(|p| p.lod))
+    }
+
+    fn sidecar(&self, donor: &super::names::Donor, key: u64, png: String) -> Result<String, String> {
+        use sixm_script::model_picture::{Sidecar, PartUv, MAX_SIDECAR_BYTES};
+        let uv = donor.parts.iter().filter_map(|d| {
+            let first = donor.parts.iter().filter(|o| o.lod == d.lod).map(|o| o.part).min() == Some(d.part);
+            let p = first.then(|| self.at_lod(d.lod)).flatten()?;
+            Some(PartUv { part: d.part, lod: d.lod, uv: p.corners.iter().map(|c| [c[6], c[7]]).collect() })
+        }).collect();
+        let wire = serde_json::to_string(&Sidecar { key, png, uv }).map_err(|e| e.to_string())?;
+        if wire.len() > MAX_SIDECAR_BYTES {
+            return Err("picture plus UV data exceeds 12 MiB encoded".into());
+        }
+        Ok(wire)
+    }
+
     /// The box of its finest part.
     #[cfg(test)]
     fn shape(&self) -> ([f32; 3], [f32; 3]) {
@@ -167,12 +213,10 @@ impl Named {
             .map(|d| {
                 let first = donor.parts.iter().filter(|o| o.lod == d.lod).map(|o| o.part).min() == Some(d.part);
                 let shape = first.then(|| {
-                    self.parts
-                        .iter()
-                        .filter(|p| p.lod <= d.lod)
-                        .max_by_key(|p| p.lod)
-                        .or_else(|| self.parts.iter().min_by_key(|p| p.lod))
-                        .map(|p| (p.corners.clone(), p.faces.clone()))
+                    self.at_lod(d.lod).map(|p| {
+                            let corners = p.corners.iter().map(|c| std::array::from_fn(|i| c[i])).collect();
+                            (corners, p.faces.clone())
+                        })
                 });
                 let (corners, faces) = shape.flatten().unwrap_or_else(|| nothing.clone());
                 serde_json::json!({
@@ -234,9 +278,36 @@ pub(super) fn load(resource: &str, dir: &Path, m: &Manifest) -> Result<(BTreeMap
     let mut names = BTreeMap::new();
     if !named.is_empty() {
         let like = template()?;
+        let mut sidecar_bytes = 0usize;
         for (p, n) in &named {
-            let key = own_key(resource, &n.name, &n.for_donor(like));
-            let text = keyed(&n.for_donor(like), key, like.key());
+            let shape = n.for_donor(like);
+            let picture = if let Some(name) = n.picture_path()? {
+                use base64::Engine as _;
+                use sixm_script::model_picture as pic;
+                let relative = if name.starts_with("models/") { name.to_owned() } else {
+                    format!("{}/{name}", p.rsplit_once('/').ok_or("missing model folder")?.0)
+                };
+                let bytes = super::bounded_file(dir, &relative, pic::MAX_PNG_BYTES, "picture exceeds 8 MiB")
+                    .map_err(|e| format!("{relative}: {e}"))?;
+                pic::picture(&bytes).map_err(|e| format!("{relative}: {e}"))?;
+                Some(base64::engine::general_purpose::STANDARD.encode(bytes))
+            } else { None };
+            // Mix UV and image content into the key. Republishing a name with
+            // different pixels must not pick up a previous process-owned texture.
+            let key = if let Some(png) = picture.as_ref() {
+                let uv_png = n.sidecar(like, 1, png.clone())?;
+                let digest = larp_net::update::sha256_hex(uv_png.as_bytes());
+                own_key(resource, &n.name, &format!("{shape}\0{digest}"))
+            } else { own_key(resource, &n.name, &shape) };
+            if let Some(png) = picture {
+                let wire = n.sidecar(like, key, png)?;
+                sidecar_bytes += wire.len();
+                if sidecar_bytes > MAX_BYTES {
+                    return Err("model pictures exceed 16 MiB encoded per resource".into());
+                }
+                files.insert(sixm_script::model_picture::sidecar_for(p), wire);
+            }
+            let text = keyed(&shape, key, like.key());
             validate(&text).map_err(|e| format!("{p}: {e}"))?;
             if text.len() > MAX_BYTES {
                 return Err(format!("{p}: models exceed 16 MiB per resource"));
@@ -287,6 +358,15 @@ mod tests {
         format!(r#"{{"version":1,"parts":[{{"part":0,"lod":0,"low":[-1,-1,0],"high":[1,1,2],
             "points":[2400,"{SHA}"],"triangles":[672,"{SHA}"],
             "corners":[[0,0,0,0,0,1],[1,0,0,0,0,1],[0,1,2,0,0,1]],"faces":[[0,1,2]]}}]}}"#)
+    }
+
+    #[test]
+    fn named_pictures_require_uvs_on_every_corner_and_a_resource_png() {
+        let text = r#"{"version":1,"name":"tile","picture":"models/tile.png","parts":[
+            {"corners":[[0,0,0,0,0,1,-1,0],[2,0,0,0,0,1,1,0],[0,1,0,0,0,1,-1,1]],"faces":[[0,1,2]]}]}"#;
+        assert!(Named::read(text).unwrap().is_some());
+        assert!(Named::read(&text.replace("models/tile.png", "../tile.png")).is_err());
+        assert!(Named::read(&text.replace(",-1,0]", "]")).is_err());
     }
 
     #[test]

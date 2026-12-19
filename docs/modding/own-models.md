@@ -220,3 +220,28 @@ something people can walk through.
 
 All of this was tested together in the game: placed kiosks with the server's shape on them, next to
 hides of stock parts.
+
+## Pictures on named models
+
+For a named model, put your own PNG beside the model and give it a
+part field such as `"picture": "tile.png"` (or use a model-level
+default). Use one image per keyed drawable across its detail levels.
+Each pictured corner is `[x,y,z,nx,ny,nz,u,v]`. UVs wrap freely within the
+supported authoring range of -64 to +64. Both client UV planes use
+signed 16-bit coordinates with 8192 per unit; U is the low word and V
+is the high word, without a vertical flip. The converter shifts each
+triangle by whole repeats and only splits it where an axis spans more
+than four units. Shared corners with different shifts and any split
+seams count against the existing corner, face and cluster limits. PNG sides must be powers of two from 16 to
+2048; animated PNGs are refused. A changed picture or UV layout makes
+a new model key.
+
+Older clients receive or keep the ordinary untextured geometry.
+A checked runner/build mismatch leaves the diffuse slot unchanged.
+`mod sixm models status` reports created pictures, uploaded bytes,
+view bindings and refusals.
+
+One mip with sRGB RGBA8 is the default for colour art. The developer
+environment variable `SIXM_OWN_TEXTURE_MODE` supports `rgba8`,
+`srgb-mips` and `rgba8-mips` for comparison. The mip-chain variants
+are experimental and off by default.

@@ -723,10 +723,17 @@ fn bounded_file(resource: &Path, path: &str, remaining: usize, limit: &str) -> R
 fn legacy_bundle(bundle: &Bundle, manifest: &Manifest, named: bool) -> Option<Bundle> {
     const OLD_MODEL_BYTES: usize = 2 * 1024 * 1024;
     let models: usize = manifest.models.iter().filter_map(|p| bundle.files.get(p)).map(String::len).sum();
-    if bundle.size() <= larp_net::proto::LEGACY_BUNDLE && models <= OLD_MODEL_BYTES && manifest.models.len() <= 8 {
+    let prefix = sixm_script::model_picture::SIDECAR_PREFIX;
+    let has_pictures = bundle.files.keys().any(|p| p.starts_with(prefix));
+    if bundle.size() <= larp_net::proto::LEGACY_BUNDLE && models <= OLD_MODEL_BYTES && manifest.models.len() <= 8 && !has_pictures {
         return None;
     }
     let mut files = bundle.files.clone();
+    files.retain(|p, _| !p.starts_with(prefix));
+    if has_pictures && models <= OLD_MODEL_BYTES && manifest.models.len() <= 8 {
+        let fallback = Bundle::new(&bundle.name, bundle.scripts.clone(), files.clone());
+        if fallback.size() <= larp_net::proto::LEGACY_BUNDLE { return Some(fallback); }
+    }
     let mut kept = sixm_script::content::Declared { maps: manifest.maps.clone(), models: Vec::new() };
     for p in &manifest.models {
         files.remove(p);
@@ -758,7 +765,10 @@ fn keyless_bundle(bundle: &Bundle, manifest: &Manifest) -> Option<Bundle> {
     let keys: std::collections::HashSet<_> = keyed.iter().map(|(_, key)| key.as_str()).collect();
     let mut files = bundle.files.clone();
     let mut kept = sixm_script::content::Declared { maps: Vec::new(), models: manifest.models.clone() };
-    for (p, _) in &keyed { files.remove(p); }
+    for (p, _) in &keyed {
+        files.remove(p);
+        files.remove(&sixm_script::model_picture::sidecar_for(p));
+    }
     kept.models.retain(|p| files.contains_key(p));
     for p in &manifest.maps {
         let Some(text) = files.get(p) else { continue };
@@ -828,6 +838,7 @@ fn client_bundle_picked(
             s.eq_ignore_ascii_case(nui::INDEX)
                 || s.eq_ignore_ascii_case(sixm_script::fivem::INDEX)
                 || s.eq_ignore_ascii_case(sixm_script::content::INDEX)
+                || s.to_ascii_lowercase().starts_with(sixm_script::model_picture::SIDECAR_PREFIX)
         })
     {
         return Err("reserved NUI metadata filename".into());
