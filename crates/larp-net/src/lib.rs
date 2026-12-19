@@ -44,6 +44,8 @@ pub mod station;
 pub mod streams;
 pub mod update;
 pub mod tls;
+/// M15b51m: what this client is, sent in Hello as `client` when set (the PS5 bridge sets it; the game doesn't).
+pub static CLIENT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 /// The FasterMP build shipped with this server and its bot, not the wire version.
 /// Keep in step with the mod's update::BUILD (checked by the mod's tests).
@@ -1486,6 +1488,29 @@ mod tests {
         handle.stop_resource("big");
         events(&a, 100);
 
+        // Key support is independent of whether the client accepts large bundles.
+        let keyless = Bundle::new("keys", vec![], Default::default());
+        let keyed = Bundle::new("keys", vec![], [("models/key.model.json".into(), "{}".into())].into());
+        handle.start_resource_variants(keyed.clone(), None, Some(keyless.clone()));
+        let join = |name, bits| Client::connect_with_mod_bits(&server.addr.to_string(), name, Identity::generate().unwrap(), Some(bits)).unwrap();
+        let old = join("keyless", world::BIG_BUNDLES);
+        let new = join("keyed", world::KEYED_MODELS);
+        for (peer, expected, other) in [(&old, &keyless, &keyed), (&new, &keyed, &keyless)] {
+            let mut seen = events(peer, 300);
+            peer.fetch("keys");
+            for _ in 0..20 {
+                seen.extend(events(peer, 100));
+                if seen.iter().any(|e| matches!(e, Event::Bundle(_))) { break; }
+            }
+            assert!(seen.iter().any(|e| matches!(e, Event::Resources(r) if r.contains(&expected.reference()))), "{seen:?}");
+            assert!(seen.iter().any(|e| matches!(e, Event::Bundle(b) if b.hash == expected.hash)), "{seen:?}");
+            assert!(!seen.iter().any(|e| matches!(e, Event::Bundle(b) if b.hash == other.hash)), "{seen:?}");
+        }
+        old.close();
+        new.close();
+        handle.stop_resource("keys");
+        events(&a, 100);
+
         // A changed resource and a stopped one reach those in.
         let mut files = bundle.files.clone();
         files.insert("client.luau".into(), "print('changed')".into());
@@ -2280,6 +2305,43 @@ mod tests {
     }
 
     #[test]
+    fn carried_weapons_reach_games_that_agreed_on_change_late_join_and_zone_return() {
+        let (_rt, server, addr) = serve();
+        let a = Client::connect(&addr, "Alice", Identity::generate().unwrap()).unwrap();
+        let b = Client::connect(&addr, "Bob", Identity::generate().unwrap()).unwrap();
+        // A game that didn't agree to carried weapons: never told, and can't tell.
+        let old = Client::connect_with_mod_bits(&addr, "Old", Identity::generate().unwrap(), Some(world::SHOVE)).unwrap();
+        let ia = wait_for(&a, |v| v.players.len() == 2).id.unwrap();
+        let ib = wait_for(&b, |v| v.players.len() == 2).id.unwrap();
+        wait_for(&old, |v| v.players.len() == 2);
+        let expect = |client: &Client, who: u32, weapons: &[u32]| {
+            let view = wait_for(client, |v| v.carried.get(&who).map(Vec::as_slice) == Some(weapons));
+            assert_eq!(view.carried.get(&who).map(Vec::as_slice), Some(weapons));
+        };
+        // Sorted, without zeros, each once.
+        assert!(a.carried(vec![22, 0, 11, 22]));
+        expect(&b, ia, &[11, 22]);
+        assert!(!old.carried(vec![5]), "nothing is sent without the feature");
+        // A late joiner gets what is already carried.
+        let c = Client::connect(&addr, "Cara", Identity::generate().unwrap()).unwrap();
+        expect(&c, ia, &[11, 22]);
+        // Another zone hears nothing, and is told again on its way back.
+        assert!(server.handle().set_zone(ib, 5));
+        wait_for(&b, |v| !v.players.contains_key(&ia));
+        assert!(!b.view().carried.contains_key(&ia), "a player gone takes their weapons");
+        assert!(a.carried(vec![33]));
+        expect(&c, ia, &[33]);
+        assert!(server.handle().set_zone(ib, 0));
+        expect(&b, ia, &[33]);
+        // An empty list is a list: nothing carried.
+        assert!(a.carried(vec![]));
+        expect(&b, ia, &[]);
+        old.command("carried_barrier");
+        assert!(event(&old, |e| matches!(e, Event::Notice(t) if t == "this server runs no resources")).is_some());
+        assert!(old.view().carried.is_empty());
+    }
+
+    #[test]
     fn people_left_behind_go_to_whoever_is_by_them() {
         let (_rt, server, addr) = serve();
         let a = Client::connect(&addr, "a", Identity::generate().unwrap()).unwrap();
@@ -2948,11 +3010,11 @@ mod tests {
         let server = rt.block_on(server::start(options, |l| eprintln!("server: {l}"))).unwrap();
         let addr = server.addr.to_string();
         // Legacy Build 193 client (no WANTED bit): SHARED_WANTED is stripped so police stay off.
-        let legacy_offer = world::offer().unwrap() & !world::WANTED;
+        let legacy_offer = world::offer_without(world::WANTED | world::KEYED_MODELS).unwrap();
         let legacy = Client::connect_with_mod_bits(&addr, "legacy-off", Identity::generate().unwrap(), Some(legacy_offer)).unwrap();
         let lv = wait_for(&legacy, |v| v.id.is_some());
         assert_eq!(lv.mod_bits & world::SHARED_WANTED, 0, "legacy game keeps the police away");
-        assert_eq!(lv.mod_bits, world::SHOVE | world::COMPACT_POSE | world::COMPACT_STATE | world::CAR_LOOKS | world::LARGE_LOOKS | world::COMPACT_VOICE | world::RADIO_VOICE | world::RADIO2_VOICE | world::EMPTY_WORLD | world::STATION_AUDIO | world::PHONE_HELD | world::LOCAL_POPULATION | world::GRAPPLE | world::GRAPPLE_RENEW | world::GESTURES | world::GESTURE_READY | world::VOICE_EFFECTS | world::BIG_BUNDLES, "the other features stay");
+        assert_eq!(lv.mod_bits, world::SHOVE | world::COMPACT_POSE | world::COMPACT_STATE | world::CAR_LOOKS | world::LARGE_LOOKS | world::COMPACT_VOICE | world::RADIO_VOICE | world::RADIO2_VOICE | world::EMPTY_WORLD | world::STATION_AUDIO | world::PHONE_HELD | world::LOCAL_POPULATION | world::GRAPPLE | world::GRAPPLE_RENEW | world::GESTURES | world::GESTURE_READY | world::VOICE_EFFECTS | world::BIG_BUNDLES | world::CARRIED_WEAPONS, "the other features stay");
 
         // Build 194+ client (offers WANTED): keeps SHARED_WANTED negotiated so dynamic wanted
         // enabling or leaving a quiet start zone can still share vehicle stars; World::wanted=false
