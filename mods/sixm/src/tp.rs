@@ -2,6 +2,7 @@
 //! stationary ground pose until a verified landing. A rider follows a single
 //! correction of the exact shared car, never another player's airborne pose.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -383,6 +384,7 @@ pub fn go(m: &Mod, who: &str) -> Result<String, String> {
 
 // Resource calls already hold NET. Only use their snapshot, not a name lookup.
 pub(crate) fn visit(m: &Mod, v: &View, id: u32, notice: String, admin: bool, group: Option<(u8, [f32; 3])>) -> Result<String, String> {
+    if moves_off() { return Err(MOVES_OFF.into()); }
     let player = v.players.get(&id).ok_or("That player is no longer visible.")?;
     let (s, received) = v.states.get(&id).ok_or("Their position isn't known yet. Try again in a moment.")?;
     if busy() { return Err("still teleporting".into()); }
@@ -410,6 +412,7 @@ pub(crate) fn visit(m: &Mod, v: &View, id: u32, notice: String, admin: bool, gro
 
 
 fn start(m: &Mod, to: Vector3, what: &str, probe: bool, direct: bool, admin: Option<&View>) -> Result<(), String> {
+    if moves_off() { return Err(MOVES_OFF.into()); }
     if busy() { return Err("still teleporting".into()); }
     let me = game::player_ped(m).ok_or("no player")?;
     if admin.is_none() {
@@ -454,7 +457,32 @@ fn stationary(mut s: PlayerState, time: u32) -> PlayerState {
 
 const WAIT_GROUND: &str = "wait for loaded ground";
 
+/// What a teleport answers once the move native is blocked for the run (#671),
+/// instead of "could not confirm teleport; returning".
+const MOVES_OFF: &str = "Teleports are off until you restart the game";
+/// The move native answered with nothing: it faulted (the host blocks a native that
+/// faulted for the rest of the run), was blocked already, or this build has no stub for
+/// it. Never cleared: a new run starts a new process.
+static MOVE_BLOCKED: AtomicBool = AtomicBool::new(false);
+
+/// Checked before `busy()` everywhere, so this message shows also while a trip returns.
+fn moves_off() -> bool {
+    MOVE_BLOCKED.load(Ordering::Relaxed)
+}
+
+/// `SET_ENTITY_COORDS_NO_OFFSET`. None is final for the run: the call runs on the game
+/// thread in a tick where the natives before it answered, so the native itself gave
+/// nothing, and a teleport cannot place the body either way.
+fn move_no_offset(m: &Mod, entity: Guid, to: Vector3) -> Option<()> {
+    let moved = world::set_coords_no_offset(m, entity, to);
+    if moved.is_none() {
+        MOVE_BLOCKED.store(true, Ordering::Relaxed);
+    }
+    moved
+}
+
 fn depart(m: &Mod, me: Guid, route: Route, to: Vector3, probe: bool, direct: bool) -> Result<(), String> {
+    if moves_off() { return Err(MOVES_OFF.into()); }
     let rider = route.grant().is_some_and(|s| s.seat >= 0);
     let g = route.car().unwrap_or(me);
     let from = game::coords(m, g).ok_or("no position")?;
@@ -517,7 +545,8 @@ fn depart(m: &Mod, me: Guid, route: Route, to: Vector3, probe: bool, direct: boo
     // readback failed may still need undoing at the verified origin.
     if !freeze(m, g, true) || !place(m, g, first) {
         if !finish(m, &mut h, true) { *held() = Some(h); }
-        return Err("could not confirm teleport; returning".into());
+        let why = if moves_off() { MOVES_OFF } else { "could not confirm teleport; returning" };
+        return Err(why.into());
     }
     crate::ride::clear_pending();
     // Others stay in sight while the player does; they go once they leave.
@@ -547,6 +576,8 @@ pub(crate) fn public_state(m: &Mod, time: u32, client: Option<&Client>) -> Optio
 /// Only the exact shared object has a ground-only stream on the previous
 /// build. Its driver's player stream may show all the airborne stages.
 pub fn watch(m: &Mod, view: &View) {
+    // Nothing can be placed: do not offer the out-of-sync hint.
+    if moves_off() { return; }
     let current = (|| {
         let me = game::player_ped(m)?;
         let (seat, fresh) = Seat::evidence(m, view, me).filter(|(s, _)| s.seat >= 0)?;
@@ -655,6 +686,7 @@ pub fn ask_exact(m: &Mod, x: f32, y: f32, z: f32, from: &str) {
 /// [`ask_exact`]: `Ok(false)` while still getting out of a car that can't
 /// come along (a passenger, or other players on board).
 fn jump(m: &Mod, to: Vector3) -> Result<bool, String> {
+    if moves_off() { return Err(MOVES_OFF.into()); }
     // A trip under way holds the player and would put them back.
     if busy() { return Err("still teleporting".into()); }
     let me = game::player_ped(m).ok_or("no player")?;
@@ -671,7 +703,7 @@ fn jump(m: &Mod, to: Vector3) -> Result<bool, String> {
     }
     request(m, to);
     world::set_velocity(m, body, Vector3::default());
-    world::set_coords_no_offset(m, body, to).ok_or("could not move")?;
+    move_no_offset(m, body, to).ok_or(MOVES_OFF)?;
     m.log(&format!("tp: straight to {to}"));
     Ok(true)
 }
@@ -680,6 +712,7 @@ fn jump(m: &Mod, to: Vector3) -> Result<bool, String> {
 /// player is in any seat (a passenger leaving first must not turn it into a
 /// move of the whole car), and moves only the player once they're on foot.
 fn on_foot_only(m: &Mod, to: Vector3) -> Result<bool, String> {
+    if moves_off() { return Err(MOVES_OFF.into()); }
     // A trip under way holds the player and would put them back.
     if busy() { return Err("still teleporting".into()); }
     if !exit_done(game::in_any_vehicle(m, game::player_ped(m).ok_or("no player")?)) {
@@ -688,7 +721,7 @@ fn on_foot_only(m: &Mod, to: Vector3) -> Result<bool, String> {
     let me = game::player_ped(m).ok_or("no player")?;
     request(m, to);
     world::set_velocity(m, me, Vector3::default());
-    world::set_coords_no_offset(m, me, to).ok_or("could not move")?;
+    move_no_offset(m, me, to).ok_or(MOVES_OFF)?;
     m.log(&format!("tp: straight to {to} (on foot)"));
     Ok(true)
 }
@@ -1108,7 +1141,7 @@ fn close(read: Option<Vector3>, target: Vector3) -> bool {
 fn place(m: &Mod, g: Guid, at: Vector3) -> bool {
     request(m, at);
     world::set_velocity(m, g, Vector3::default());
-    world::set_coords_no_offset(m, g, at).is_some() && close(game::coords(m, g), at)
+    move_no_offset(m, g, at).is_some() && close(game::coords(m, g), at)
 }
 
 /// At an offset beside a player the road or beach isn't necessarily at the
@@ -1617,5 +1650,159 @@ mod exit_tests {
         assert!(!exit_done(Some(true)));
         assert!(!exit_done(None));
         assert!(exit_done(Some(false)));
+    }
+}
+
+#[cfg(test)]
+mod blocked_move_tests {
+    use super::*;
+    use larp_mod_api::{Api, CommandFn, RawPad, RawRow, ScriptStartFn, TickFn};
+    use std::cell::RefCell;
+    use std::ffi::{c_char, c_void};
+
+    #[derive(Default)]
+    struct Host {
+        /// The move native faults: the host blocks it from then on.
+        move_faults: bool,
+        frozen: bool,
+        calls: Vec<u64>,
+    }
+    thread_local! { static HOST: RefCell<Host> = RefCell::new(Host::default()); }
+
+    extern "C" fn invoke(hash: u64, args: *const u64, count: u32, out: *mut u64) -> bool {
+        HOST.with_borrow_mut(|h| {
+            h.calls.push(hash);
+            // SAFETY: the ABI gives `count` argument words and four result words.
+            unsafe { std::ptr::write_bytes(out, 0, 4); }
+            let arg = |i: usize| if i < count as usize { unsafe { *args.add(i) } } else { 0 };
+            match hash {
+                n::PLAYER_PED_ID => unsafe { out.write(100); out.add(1).write(200); },
+                n::SET_ENTITY_COORDS_NO_OFFSET if h.move_faults => return false,
+                n::DOES_ENTITY_EXIST | n::HAS_COLLISION_LOADED_AROUND_ENTITY => unsafe { out.write(1); },
+                n::GET_ENTITY_MODEL => unsafe { out.write(0x1234_0000); },
+                n::GET_ENTITY_COORDS => unsafe {
+                    let (x, y, z) = (10.0f32, 20.0f32, 1.0f32);
+                    out.write(u64::from(x.to_bits()) | (u64::from(y.to_bits()) << 32));
+                    out.add(1).write(u64::from(z.to_bits()));
+                },
+                n::_IS_ENTITY_FROZEN => unsafe { out.write(u64::from(h.frozen)); },
+                n::FREEZE_ENTITY_POSITION => h.frozen = arg(2) != 0,
+                _ => {}
+            }
+            true
+        })
+    }
+    extern "C" fn log(_: *const c_char, _: *const c_char) {}
+    extern "C" fn native(_: u64) -> bool { false }
+    macro_rules! unused {
+        ($name:ident($($arg:ident: $ty:ty),*) -> $result:ty) => {
+            extern "C" fn $name($($arg: $ty),*) -> $result { unreachable!("unexpected host callback") }
+        };
+    }
+    unused!(register(_tick: TickFn, _user: *mut c_void) -> ());
+    unused!(key(_key: u32) -> bool);
+    unused!(ticks() -> u64);
+    unused!(command(_name: *const c_char, _command: CommandFn, _user: *mut c_void) -> ());
+    unused!(reply(_text: *const c_char) -> ());
+    unused!(panel(_surface: u32, _columns: u16, _rows: *const RawRow, _count: u32) -> bool);
+    unused!(hide(_surface: u32) -> ());
+    unused!(notify(_text: *const c_char, _ms: u32) -> ());
+    unused!(toggle(_on: bool) -> ());
+    unused!(pad(_out: *mut RawPad) -> bool);
+    unused!(data() -> *const c_char);
+    unused!(seconds() -> f64);
+    unused!(script(_filter: ScriptStartFn, _user: *mut c_void) -> ());
+    unused!(typed(_out: *mut u32, _max: u32) -> u32);
+    static API: Api = Api {
+        size: std::mem::size_of::<Api>() as u32, version: larp_mod_api::VERSION, log, on_tick: register,
+        invoke, key_pressed: key, key_down: key, native_exists: native, tick_count: ticks,
+        on_command: command, reply, show_panel: panel, hide_panel: hide, notify,
+        capture_input: toggle, pad, pad_pressed: key, data_dir: data, on_unload: register,
+        seconds, on_script_start: script, bare_content: toggle, want_text: toggle, typed,
+    };
+
+    /// The latch is the process's: these tests take turns, and put it back.
+    static ONE: Mutex<()> = Mutex::new(());
+    struct Run;
+    impl Run {
+        fn start(move_faults: bool) -> Self {
+            MOVE_BLOCKED.store(false, Ordering::Relaxed);
+            HOST.with_borrow_mut(|h| *h = Host { move_faults, ..Host::default() });
+            Run
+        }
+    }
+    impl Drop for Run {
+        fn drop(&mut self) {
+            MOVE_BLOCKED.store(false, Ordering::Relaxed);
+        }
+    }
+    fn calls() -> usize {
+        HOST.with_borrow(|h| h.calls.len())
+    }
+    fn lock() -> std::sync::MutexGuard<'static, ()> {
+        ONE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[test]
+    fn a_failed_move_native_turns_teleports_off_for_the_run() {
+        let _one = lock();
+        let _run = Run::start(true);
+        assert_eq!(MOVES_OFF, "Teleports are off until you restart the game");
+        let m = Mod::new(&API, "tp-test").unwrap();
+        let to = Vector3::new(10., 20., 5.);
+        // An exact move calls the move native straight away; it gives nothing.
+        assert_eq!(jump(&m, to).unwrap_err(), MOVES_OFF);
+        assert!(moves_off());
+        // Every later teleport says so without trying a native again.
+        let before = calls();
+        assert_eq!(jump(&m, to).unwrap_err(), MOVES_OFF);
+        assert_eq!(on_foot_only(&m, to).unwrap_err(), MOVES_OFF);
+        assert_eq!(depart(&m, Guid::NONE, Route::Foot, to, false, false).unwrap_err(), MOVES_OFF);
+        assert_eq!(start(&m, to, "a place", false, false, None).unwrap_err(), MOVES_OFF);
+        assert_eq!(visit(&m, &View::default(), 1, String::new(), false, None).unwrap_err(), MOVES_OFF);
+        assert_eq!(calls(), before);
+        // The follow watch stays quiet instead of hinting at a car out of sync.
+        watch(&m, &View::default());
+        assert_eq!(calls(), before);
+    }
+
+    #[test]
+    fn a_failed_place_turns_teleports_off() {
+        let _one = lock();
+        let _run = Run::start(true);
+        let m = Mod::new(&API, "tp-test").unwrap();
+        assert!(!place(&m, Guid { low: 1, high: 2 }, Vector3::new(0., 0., 0.)));
+        assert!(moves_off());
+    }
+
+    #[test]
+    fn a_failed_move_on_foot_turns_teleports_off() {
+        let _one = lock();
+        let _run = Run::start(true);
+        let m = Mod::new(&API, "tp-test").unwrap();
+        assert_eq!(on_foot_only(&m, Vector3::new(1., 2., 3.)).unwrap_err(), MOVES_OFF);
+        assert!(moves_off());
+    }
+
+    #[test]
+    fn a_working_move_native_keeps_teleports_on() {
+        let _one = lock();
+        let _run = Run::start(false);
+        let m = Mod::new(&API, "tp-test").unwrap();
+        assert_eq!(jump(&m, Vector3::new(10., 20., 5.)), Ok(true));
+        assert!(place(&m, Guid { low: 1, high: 2 }, Vector3::new(10., 20., 1.)));
+        assert!(!moves_off());
+    }
+
+    #[test]
+    fn a_departure_whose_first_place_fails_says_teleports_are_off() {
+        let _one = lock();
+        let _run = Run::start(true);
+        let m = Mod::new(&API, "tp-test").unwrap();
+        let me = Guid { low: 100, high: 200 };
+        let to = Vector3::new(50., 60., 1.);
+        assert_eq!(depart(&m, me, Route::Foot, to, false, false).unwrap_err(), MOVES_OFF);
+        assert!(moves_off());
+        assert!(!busy(), "no trip is left held");
     }
 }
