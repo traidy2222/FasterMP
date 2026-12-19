@@ -1946,6 +1946,26 @@ fn controls_are_their_keyboard_keys() {
     vm.fire("tick", &[]);
     assert_eq!(logged(&said), both, "no second release");
 
+    // SetPlayerControl off holds its blocks across frames, a per-frame
+    // block of the same control doesn't let it go, and on gives them back.
+    said.borrow_mut().clear();
+    vm.load("t", "SetPlayerControl(PlayerId() + 1, false) SetPlayerControl(PlayerId(), false) SetPlayerControl(PlayerId(), 0)").unwrap();
+    let locked = ["INPUT_MOVE_UD", "INPUT_MOVE_LR", "INPUT_MOVE_UP_ONLY", "attack", "aim", "punch", "jump", "enter"];
+    let blocks = |on: bool| locked.iter().map(|n| ("input.block".to_string(), vec![json!(n), json!(on)])).collect::<Vec<_>>();
+    assert_eq!(logged(&said), blocks(true), "once, for the player's own id only");
+    off();
+    vm.fire("tick", &[]);
+    shut();
+    vm.fire("tick", &[]);
+    vm.load("t", "EnableControlAction(0, 24)").unwrap();
+    vm.fire("tick", &[]);
+    assert_eq!(logged(&said), blocks(true), "held while control is off");
+    assert_eq!(vm.eval("return { IsPlayerControlOn(PlayerId()), IsPlayerControlOn(PlayerId() + 1) }").unwrap(), json!([false, true]));
+    said.borrow_mut().clear();
+    vm.load("t", "SetPlayerControl(PlayerId(), true)").unwrap();
+    assert_eq!(logged(&said), blocks(false));
+    assert_eq!(vm.eval("return IsPlayerControlOn(PlayerId())").unwrap(), json!(true));
+
     press("e");
     assert_eq!(
         vm.eval("return { GetControlNormal(0, 38), GetDisabledControlNormal(0, 38), GetControlUnboundNormal(0, 38), GetDisabledControlUnboundNormal(0, 38), GetControlNormal(0, 24), GetDisabledControlNormal(0, 999) }").unwrap(),

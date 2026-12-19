@@ -1874,7 +1874,7 @@ do
         -- Only the controls sixm can block; the rest stay on.
         local BLOCKS = { [22] = "jump", [23] = "enter", [24] = "attack", [25] = "aim", [140] = "punch", [141] = "punch",
             [142] = "punch", [257] = "attack", [263] = "punch", [264] = "punch", [37] = "wheel" }
-        local blocked, asked = {}, {}
+        local blocked, asked, kept = {}, {}, {}
         if sixm_input.block then
             -- `disable` false (a menu passing whether it is open) asks for
             -- nothing: a block it made goes a frame later as usual.
@@ -1890,14 +1890,43 @@ do
             end
             function EnableControlAction(_, control)
                 local name = BLOCKS[tonumber(control) or -1]
-                if name and blocked[name] then
+                if name and blocked[name] and not kept[name] then
                     blocked[name], asked[name] = nil, nil
                     sixm_input.block(name, false)
                 end
             end
+            -- `SetPlayerControl(PlayerId(), false)`: walking, attacking,
+            -- aiming, jumping and getting into cars stay blocked until it is
+            -- given back with true, whatever the per-frame blocks do.
+            local LOCKED = { "INPUT_MOVE_UD", "INPUT_MOVE_LR", "INPUT_MOVE_UP_ONLY", "attack", "aim", "punch", "jump", "enter" }
+            local locked = false
+            function SetPlayerControl(player, on)
+                if tonumber(player) ~= PlayerId() then return end
+                local off = not (on == true or on == 1)
+                if off == locked then return end
+                locked = off
+                for _, name in LOCKED do
+                    if off then
+                        kept[name] = true
+                        if not blocked[name] then
+                            blocked[name] = true
+                            sixm_input.block(name, true)
+                        end
+                    else
+                        kept[name] = nil
+                        if blocked[name] and not asked[name] then
+                            blocked[name] = nil
+                            sixm_input.block(name, false)
+                        end
+                    end
+                end
+            end
+            function IsPlayerControlOn(player)
+                return not (locked and tonumber(player) == PlayerId())
+            end
             sixm_on("tick", function()
                 for name in next, blocked do
-                    if not asked[name] then
+                    if not asked[name] and not kept[name] then
                         blocked[name] = nil
                         sixm_input.block(name, false)
                     end
