@@ -132,6 +132,11 @@ pub fn running() -> Vec<(u32, Guid)> {
     with(|s| s.mine.iter().filter(|(_, x)| x.dead_since.is_none() && x.remove_requested.is_none()).map(|(id, x)| (*id, x.guid)).collect())
 }
 
+/// Snapshot of our shared NPCs for the census: `(object_id, ped, driving)`.
+pub(crate) fn owned_snapshot() -> Vec<(u32, Guid, bool)> {
+    with(|s| s.mine.iter().map(|(&id, x)| (id, x.guid, x.driving)).collect())
+}
+
 struct Mine {
     /// It was driving when last sent.
     driving: bool,

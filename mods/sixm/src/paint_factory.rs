@@ -4,6 +4,8 @@
 //! from the renderer or while already holding the script-native lock.
 //! Do not use the factory selector byte alone to overwrite any replica's appearance.
 
+use std::sync::OnceLock;
+
 use larp_mod_api::Guid;
 
 const RESOLVE: usize = 0x00d3_5050;
@@ -226,13 +228,20 @@ pub(super) struct ModCompSnapshot {
     pub parts_complete: bool,
 }
 
+fn looks_supported_for(base: usize) -> bool {
+    static OK: OnceLock<bool> = OnceLock::new();
+    *OK.get_or_init(|| {
+        supported(base)
+            && base.checked_add(0x0124_4e09).and_then(bytes::<8>)
+                == Some([0x49, 0x8b, 0x45, 0x10, 0x8b, 0x48, 0x0c, 0xe8])
+    })
+}
+
 /// Whether this running image matches the verified 1.0.2.1 `CVehicleModComp`
 /// reader and item-slot metadata layout (`0x04e6_8150` + `0x0124_4e09`).
 pub(super) fn looks_supported() -> bool {
     let Some(base) = crate::pool::title() else { return false };
-    supported(base)
-        && base.checked_add(0x0124_4e09).and_then(bytes::<8>)
-            == Some([0x49, 0x8b, 0x45, 0x10, 0x8b, 0x48, 0x0c, 0xe8])
+    looks_supported_for(base)
 }
 
 /// Whether the preset worker (title+0x3815BE0) is the one that was read: it
@@ -367,7 +376,7 @@ pub(super) fn inspect_mod_comp(car: Guid) -> Option<ModCompSnapshot> {
         return None;
     }
     let base = crate::pool::title()?;
-    if !looks_supported() {
+    if !looks_supported_for(base) {
         return None;
     }
     let words = GuidWords([car.low, car.high]);
@@ -403,9 +412,115 @@ pub(super) fn inspect_mod_comp(car: Guid) -> Option<ModCompSnapshot> {
     })
 }
 
+fn read_version_at(base: usize, entity: usize) -> Option<(u32, u32)> {
+    if bytes::<1>(entity.checked_add(OFF_ENTITY_TYPE)?)? != [2] {
+        return None;
+    }
+    let class_byte = bytes::<1>(entity.checked_add(OFF_VEH_CLASS_BYTE)?)?[0];
+    let veh_type = ptr(entity.checked_add(OFF_ENTITY_MODEL_INFO)?)
+        .and_then(|mi| mi.checked_add(OFF_MODEL_INFO_VEH_TYPE))
+        .and_then(bytes::<1>)
+        .map(|b| b[0]);
+    if !is_road_or_bike_raw(veh_type, Some(class_byte)) {
+        return None;
+    }
+    let id = u32::from_le_bytes(bytes(entity.checked_add(OFF_ENTITY_ID)?)?);
+    let stride = u32::from_le_bytes(bytes(base.checked_add(0x0abb_dfe4)?)?);
+    let map = ptr(base.checked_add(0x0abb_dff0)?)?;
+    let slot = index_in_map(id, stride)?.checked_mul(2)?;
+    let idx = u16::from_le_bytes(bytes(map.checked_add(slot)?)?);
+    if idx == u16::MAX {
+        return None;
+    }
+    let desc = ptr(base.checked_add(0x0abb_e000)?)?;
+    let array = ptr(desc.checked_add(0x1e0)?)?;
+    let size = usize::from_le_bytes(bytes(desc.checked_add(0x1e8)?)?);
+    if size < MOD_COMP_MIN_SIZE {
+        return None;
+    }
+    let comp = array.checked_add((idx as usize).checked_mul(size)?)?;
+    let kit = u32::from_le_bytes(bytes(comp.checked_add(OFF_MOD_COMP_KIT)?)?);
+    let preset = u32::from_le_bytes(bytes(comp.checked_add(OFF_MOD_COMP_PRESET)?)?);
+    Some((preset, kit))
+}
+
+/// Cheap read-only `(preset, kit)` for a slice of road/bike vehicles under one
+/// acquisition of the title's native lock, skipping the fitted parts array.
+/// Writes one entry per vehicle into `out` (`None` on unsupported builds,
+/// non-road vehicles, or vehicles without a mod component).
+pub(super) fn vehicle_versions(cars: &[Guid], out: &mut [Option<(u32, u32)>]) {
+    let n = cars.len().min(out.len());
+    for slot in &mut out[..n] {
+        *slot = None;
+    }
+    if n == 0 || cars[..n].iter().all(|c| c.low == 0) {
+        return;
+    }
+    let Some(base) = crate::pool::title() else {
+        return;
+    };
+    if !looks_supported_for(base) {
+        return;
+    }
+    let (Some(lock_at), Some(unlock_at), Some(resolve_at), Some(token)) = (
+        base.checked_add(LOCK),
+        base.checked_add(UNLOCK),
+        base.checked_add(RESOLVE),
+        base.checked_add(NATIVE_LOCK),
+    ) else {
+        return;
+    };
+    // Same native lock and Guid-by-reference resolver as `inspect_mod_comp`.
+    // Zero heap allocation, logging, or callbacks under lock.
+    unsafe {
+        let lock: extern "system" fn(usize) = std::mem::transmute(lock_at);
+        let unlock: extern "system" fn(usize) = std::mem::transmute(unlock_at);
+        let resolve: extern "system" fn(*const GuidWords) -> usize =
+            std::mem::transmute(resolve_at);
+        lock(token);
+        for (&car, slot) in cars[..n].iter().zip(&mut out[..n]) {
+            if car.low == 0 {
+                continue;
+            }
+            let words = GuidWords([car.low, car.high]);
+            let entity = resolve(&words);
+            if entity >= 0x10000 {
+                *slot = read_version_at(base, entity);
+            }
+        }
+        unlock(token);
+    }
+}
+
+/// Cheap read-only `(preset, kit)` for a road/bike vehicle's `CVehicleModComp`,
+/// skipping the fitted parts array. Returns `None` on unsupported builds,
+/// non-road vehicles, or vehicles without a mod component.
+#[allow(dead_code)]
+pub(super) fn vehicle_version(car: Guid) -> Option<(u32, u32)> {
+    if car.low == 0 {
+        return None;
+    }
+    let mut out = [None];
+    vehicle_versions(&[car], &mut out);
+    out[0]
+}
+
 #[cfg(test)]
 mod looks_class_tests {
-    use super::is_road_or_bike_raw;
+    use larp_mod_api::Guid;
+
+    use super::{is_road_or_bike_raw, vehicle_versions};
+
+    #[test]
+    fn vehicle_versions_clears_output_for_empty_and_zero_guids() {
+        let mut out = [Some((1, 2)), Some((3, 4))];
+        vehicle_versions(&[], &mut out);
+        assert_eq!(out, [Some((1, 2)), Some((3, 4))]);
+
+        let zeros = [Guid { low: 0, high: 0 }, Guid { low: 0, high: 9 }];
+        vehicle_versions(&zeros, &mut out);
+        assert_eq!(out, [None, None]);
+    }
 
     #[test]
     fn road_and_bike_gate_rejects_aircraft_boats_and_unknown_classes() {
