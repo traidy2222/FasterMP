@@ -2432,3 +2432,37 @@ fn the_games_dead_or_dying_wins_over_the_alias() {
     vm.load_fivem("d.lua", "GOT = { IsPedDeadOrDying(PlayerPedId(), true), IsPlayerDead(PlayerId()) }").unwrap();
     assert_eq!(vm.eval("return GOT").unwrap(), json!([true, false]));
 }
+
+#[test]
+fn get_closest_object_of_type_finds_nearest_matching_model() {
+    let (vm, _) = vm_with("cobj", false, &Info::default(), None, |vm, _| {
+        vm.load(
+            "mocks",
+            r#"
+            __fivem.game = {
+                PlayerPedId = function() return 1 end,
+                _objects = function() return { 10, 20, 30 } end,
+                GetEntityCoords = function(o)
+                    if o == 10 then return 2, 0, 0 end
+                    if o == 20 then return 5, 0, 0 end
+                    return 50, 0, 0
+                end,
+                GetEntityModel = function(o) return o == 10 and 111 or 222 end,
+            }
+            "#,
+        )
+        .unwrap();
+    });
+    vm.load_fivem(
+        "cobj.lua",
+        r#"
+        GOT = {
+            GetClosestObjectOfType(0, 0, 0, 10, 0, false, false, false),
+            GetClosestObjectOfType(0, 0, 0, 10, 222, false, false, false),
+            GetClosestObjectOfType(0, 0, 0, 1, 0, false, false, false),
+        }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([10, 20, 0]));
+}
