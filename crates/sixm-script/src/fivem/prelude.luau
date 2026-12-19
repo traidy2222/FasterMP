@@ -400,6 +400,9 @@ do
             local hi, lo
             hi, i = read_u32(s, i, len)
             lo, i = read_u32(s, i, len)
+            if hi > 0x200000 or (hi == 0x200000 and lo ~= 0) then
+                error("msgpack: 64-bit integer exceeds exact 53-bit precision", 0)
+            end
             return hi * 4294967296 + lo, i
         elseif b == 0xd0 then
             if i > len then error("msgpack: truncated int8", 0) end
@@ -418,6 +421,9 @@ do
             hi, i = read_u32(s, i, len)
             lo, i = read_u32(s, i, len)
             if hi >= 2147483648 then hi -= 4294967296 end
+            if hi > 0x200000 or (hi == 0x200000 and lo ~= 0) or hi < -0x200000 then
+                error("msgpack: 64-bit integer exceeds exact 53-bit precision", 0)
+            end
             return hi * 4294967296 + lo, i
         elseif b == 0xca then
             if i + 3 > len then error("msgpack: truncated float32", 0) end

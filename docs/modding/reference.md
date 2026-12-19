@@ -640,7 +640,7 @@ KVP is separate from `store`. Keep the serialized map within 1 MiB. NoSync names
 | `json.encode` | `value` | JSON string, compatibility cleanup to 32 table levels. Nonfinite numbers become null. | `json.encode({n=1})` |
 | `json.decode` | `text` | Value or nil on failure; pure coordinate tables can become vectors. | `json.decode("[1]")` |
 | `msgpack.pack` | `value` | Both. MessagePack binary string for `nil`, booleans, numbers, strings, arrays and maps (up to 32 table levels). | `msgpack.pack({a=1})` |
-| `msgpack.unpack` | `data` | Both. Decoded value from a MessagePack string (up to 4 MiB); raises on malformed input. | `msgpack.unpack(bytes)` |
+| `msgpack.unpack` | `data` | Both. Decoded value from a MessagePack string (up to 4 MiB); rejects 64-bit integers outside exact 53-bit precision (`±2^53`) and malformed input. | `msgpack.unpack(bytes)` |
 | `math.tointeger` | `value` | Integral number or nil. | `math.tointeger("2")` |
 | `math.type` | `value` | String integer or float, nil for nonnumber. | `math.type(2)` |
 | `debug.traceback` | `message?` | Just message string or empty string. | `debug.traceback("here")` |

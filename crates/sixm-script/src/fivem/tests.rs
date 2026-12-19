@@ -1690,6 +1690,13 @@ fn msgpack_round_trips_values_and_rejects_bad_inputs() {
             local cycle = {}
             cycle.self = cycle
             local cycle_ok = pcall(msgpack.pack, cycle)
+
+            local u64_exact = msgpack.unpack("\xcf\x00\x20\x00\x00\x00\x00\x00\x00")
+            local u64_over_ok = pcall(msgpack.unpack, "\xcf\x00\x20\x00\x00\x00\x00\x00\x01")
+            local i64_pos_exact = msgpack.unpack("\xd3\x00\x20\x00\x00\x00\x00\x00\x00")
+            local i64_pos_over_ok = pcall(msgpack.unpack, "\xd3\x00\x20\x00\x00\x00\x00\x00\x01")
+            local i64_neg_exact = msgpack.unpack("\xd3\xff\xe0\x00\x00\x00\x00\x00\x00")
+            local i64_neg_over_ok = pcall(msgpack.unpack, "\xd3\xff\xdf\xff\xff\xff\xff\xff\xff")
             return {
                 type(packed) == "string",
                 back.a,
@@ -1705,10 +1712,16 @@ fn msgpack_round_trips_values_and_rejects_bad_inputs() {
                 nil_ok,
                 trunc_ok,
                 cycle_ok,
+                u64_exact == 9007199254740992,
+                u64_over_ok,
+                i64_pos_exact == 9007199254740992,
+                i64_pos_over_ok,
+                i64_neg_exact == -9007199254740992,
+                i64_neg_over_ok,
             }
             "#
         )
         .unwrap(),
-        json!([true, 1, -33, 70000, -70000, 3.25, "hello world", true, false, 10, "x", true, false, false])
+        json!([true, 1, -33, 70000, -70000, 3.25, "hello world", true, false, 10, "x", true, false, false, true, false, true, false, true, false])
     );
 }
