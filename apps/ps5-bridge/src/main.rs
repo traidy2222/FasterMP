@@ -173,6 +173,8 @@ static NO_SOUNDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 /// The one server we could only join without its sounds (it insisted on other files, or its download failed).
 /// Another server still gets its sounds; this one gets them again after the bridge restarts.
 static NO_SOUNDS_AT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+/// `--no-inject`: don't send the game side this bridge carries (a Duo sent by hand, or a test).
+static NO_INJECT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 fn sounds_for(server: &str) -> bool {
     !NO_SOUNDS.load(std::sync::atomic::Ordering::Relaxed)
         && NO_SOUNDS_AT.lock().unwrap_or_else(|e| e.into_inner()).as_deref() != Some(server)
@@ -206,6 +208,7 @@ fn args() -> Result<Args, String> {
             "--ps5-voice" => a.ps5_voice = true,
             "--ps5-keyboard" => a.ps5_keyboard = true, // it stops the game while it is up
             "--no-sounds" => NO_SOUNDS.store(true, std::sync::atomic::Ordering::Relaxed), // M15b75
+            "--no-inject" => NO_INJECT.store(true, std::sync::atomic::Ordering::Relaxed), // the game side is loaded another way
             "--list" => a.list = val()?,
             "--cache" => a.cache = val()?.into(),
             "--loader" => a.loader = Some(val()?),
@@ -265,6 +268,7 @@ fn own_ip() -> Option<std::net::IpAddr> {
 }
 
 mod self_update;
+mod game_side; // one ELF: the bridge carries and installs the game side
 
 /// Logged once when no game has linked 20 s after the start.
 const NOT_LINKED_HINT: &str = "PS5 not linked: the bridge runs, but nothing has come from the game. The game side isn't running in GTA. \
@@ -392,6 +396,15 @@ fn main() {
     sock.set_nonblocking(true).ok();
     watchdog();
     log!("SXB1 listening on {} for the PS5", a.listen);
+    // One ELF: the game side goes into GTA from here; nothing else to send.
+    match a.loader.clone() {
+        Some(loader) if game_side::carried() && !NO_INJECT.load(std::sync::atomic::Ordering::Relaxed) => {
+            log!("game side: sending it to the ELF loader at {loader}");
+            game_side::install(loader, |text| log!("{text}"));
+        }
+        _ if game_side::carried() => log!("game side: not sent (--no-inject, or no ELF loader)"),
+        _ => {}
+    }
 
     // Joins the server, retrying every 3 s (the server may be down or restarting).
     let join = |a: &Args, server: &str, fp: Option<&str>| -> Client {

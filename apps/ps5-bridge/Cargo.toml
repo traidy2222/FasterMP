@@ -35,3 +35,6 @@ sim-ps5-unwind = []
 ps5-voice = ["ps5", "voice-link"]
 # That voice over SXB1 without the PS5 runtime: for testing it on a computer with a fake console.
 voice-link = ["dep:nnnoiseless"]
+# One ELF: the bridge carries the game side (LeonidaLoader.elf built from apps/ps5-bridge/game, its path in
+# SIXM_GAME_SIDE_ELF at build time) and sends it to the ELF loader at start. See src/game_side.rs.
+game-side = []
