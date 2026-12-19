@@ -2432,3 +2432,37 @@ fn the_games_dead_or_dying_wins_over_the_alias() {
     vm.load_fivem("d.lua", "GOT = { IsPedDeadOrDying(PlayerPedId(), true), IsPlayerDead(PlayerId()) }").unwrap();
     assert_eq!(vm.eval("return GOT").unwrap(), json!([true, false]));
 }
+
+#[test]
+fn get_closest_vehicle_finds_nearest_matching_model() {
+    let (vm, _) = vm_with("cveh", false, &Info::default(), None, |vm, _| {
+        vm.load(
+            "mocks",
+            r#"
+            __fivem.game = {
+                PlayerPedId = function() return 1 end,
+                _vehicles = function() return { 10, 20, 30 } end,
+                GetEntityCoords = function(v)
+                    if v == 10 then return 2, 0, 0 end
+                    if v == 20 then return 5, 0, 0 end
+                    return 50, 0, 0
+                end,
+                GetEntityModel = function(v) return v == 10 and 111 or 222 end,
+            }
+            "#,
+        )
+        .unwrap();
+    });
+    vm.load_fivem(
+        "cveh.lua",
+        r#"
+        GOT = {
+            GetClosestVehicle(0, 0, 0, 10, 0, 70),
+            GetClosestVehicle(0, 0, 0, 10, 222, 70),
+            GetClosestVehicle(0, 0, 0, 1, 0, 70),
+        }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([10, 20, 0]));
+}

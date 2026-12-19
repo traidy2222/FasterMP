@@ -2186,6 +2186,24 @@ function GetGamePool(name)
     local f = POOLS[name] and game[POOLS[name]]
     return if f then f() else {}
 end
+if not game.GetClosestVehicle then
+    function GetClosestVehicle(x, y, z, radius, model_hash)
+        local r = tonumber(radius) or 0
+        if r <= 0 or not host.env.GetEntityCoords then return 0 end
+        local best, best_d2 = 0, r * r
+        local want = tonumber(model_hash) or 0
+        for _, v in GetGamePool("CVehicle") do
+            if want == 0 or (host.env.GetEntityModel and host.env.GetEntityModel(v) == want) then
+                local c = host.env.GetEntityCoords(v)
+                local d2 = (c.x - x) ^ 2 + (c.y - y) ^ 2 + (c.z - z) ^ 2
+                if d2 <= best_d2 then
+                    best, best_d2 = v, d2
+                end
+            end
+        end
+        return best
+    end
+end
 local walks = {}
 local function walk(pool)
     local function first()
