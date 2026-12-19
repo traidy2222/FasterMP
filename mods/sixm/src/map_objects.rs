@@ -13,6 +13,13 @@
 //! Check soon after dispatch. Do not issue a second create at an unresolved site.
 //! Sites that are no longer wanted keep a separate search for cleanup.
 //!
+//! A resource's client script can drop one of its objects in this game ([`drop_object`]): it
+//! shakes for a moment, falls, and is taken away, and it is not made again until the script
+//! restores it ([`restore`]) or the resource restarts. Each game drops only what its own script
+//! asks, so a server that wants every player to see a drop tells every game (`net.emit`). The
+//! fall is moved by us frame by frame, not left to the game's physics: a placed object has no
+//! physics of its own (see `own_models::collision`), so letting it go would leave it hanging.
+//!
 //! A hide entry takes the game's own parts of that model out of a sphere. The
 //! game's hide acts only on the parts loaded when it is made (one made far away,
 //! or before the place streams out and in again, takes nothing: tested
@@ -70,6 +77,14 @@ const LATE_A_LOOK: usize = 8;
 const ACTIVE_A_LOOK: usize = 16;
 /// How many shown objects are checked for still being there in one look.
 const CHECK_A_LOOK: usize = 32;
+
+/// A dropped object shakes at most this long before it falls.
+pub(crate) const MOST_WARN: Duration = Duration::from_secs(5);
+/// How long a dropped object falls before it is taken away.
+const FALL_FOR: Duration = Duration::from_secs(3);
+/// How far a shaking object moves to each side (m).
+const SHAKE: f32 = 0.05;
+const GRAVITY: f32 = 9.81;
 
 /// The most hide entries in this game at once.
 const HIDES_MAX: usize = 1024;
@@ -140,11 +155,38 @@ enum State {
     Loading(Instant),
     Asked(Pending),
     Shown(Guid),
+    /// Dropped by its resource's script: shaking, then falling, then taken away.
+    Falling(Guid, Fall),
     Leaving(Guid),
     /// No handle after the deadline. Do not dispatch a duplicate for this entry.
     Lost,
     /// The game has no such model: never asked for.
     Refused,
+}
+
+/// A drop under way: it shakes for `warn` from `since`, then falls.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Fall {
+    since: Instant,
+    warn: Duration,
+}
+
+/// Where a dropped object at `pos` is at `now`, or `None` once its fall is over. While it
+/// shakes it moves a little to and fro (the side changes every 50 ms); then it falls as anything
+/// let go does.
+pub(crate) fn fall_place(f: Fall, pos: [f32; 3], now: Instant) -> Option<[f32; 3]> {
+    let t = now.saturating_duration_since(f.since);
+    if t < f.warn {
+        let side = if (t.as_millis() / 50) % 2 == 0 { SHAKE } else { -SHAKE };
+        let turn = if (t.as_millis() / 100) % 2 == 0 { side } else { 0.0 };
+        return Some([pos[0] + side, pos[1] + turn, pos[2]]);
+    }
+    let fell = t - f.warn;
+    if fell >= FALL_FOR {
+        return None;
+    }
+    let s = fell.as_secs_f32();
+    Some([pos[0], pos[1], pos[2] - 0.5 * GRAVITY * s * s])
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -186,6 +228,18 @@ struct Entry {
     generation: u64,
     spec: Spec,
     state: State,
+    at: Place,
+}
+
+/// Which object of its resource an entry is, as its script names it, and whether the script
+/// dropped it.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Place {
+    /// The map file, as resource.toml lists it.
+    file: std::sync::Arc<str>,
+    /// Its number in that file, from 1.
+    num: u32,
+    dropped: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -383,7 +437,10 @@ pub fn load<'a>(m: &Mod, owner: &str, files: impl IntoIterator<Item = (&'a Strin
     for (path, text) in files {
         match parse(text) {
             Some((s, h)) => {
-                specs.extend(s);
+                let file: std::sync::Arc<str> = path.as_str().into();
+                specs.extend(s.into_iter().enumerate().map(|(k, spec)| {
+                    (spec, Place { file: file.clone(), num: k as u32 + 1, dropped: false })
+                }));
                 hides.extend(h);
             }
             None => m.log(&format!("map objects: [{owner}] {path} is not a map file this game takes")),
@@ -412,7 +469,7 @@ pub fn load<'a>(m: &Mod, owner: &str, files: impl IntoIterator<Item = (&'a Strin
         if !specs.is_empty() {
             m.log(&format!("map objects: [{owner}] {} objects", specs.len()));
         }
-        p.entries.extend(specs.into_iter().map(|spec| Entry { owner: owner.to_owned(), generation, spec, state: State::Away }));
+        p.entries.extend(specs.into_iter().map(|(spec, at)| Entry { owner: owner.to_owned(), generation, spec, state: State::Away, at }));
         p.dirty = true;
     });
 }
@@ -461,7 +518,7 @@ fn dispatch_final_deletes(
     let mut seen = HashSet::new();
     let mut out = FinalDeletes::default();
     let live = entries.iter().filter_map(|e| match e.state {
-        State::Shown(g) | State::Leaving(g) => Some(g),
+        State::Shown(g) | State::Falling(g, _) | State::Leaving(g) => Some(g),
         _ => None, // An asynchronous create with no handle cannot be deleted here.
     });
     for g in live.chain(pending.into_iter().map(|d| d.guid)) {
@@ -489,7 +546,7 @@ fn clear_map(m: &Mod, final_unload: bool) {
         let mut models = Vec::new();
         for e in &p.entries {
             match e.state {
-                State::Shown(g) if !final_unload => begin_delete(&mut p.deletions, g, now),
+                State::Shown(g) | State::Falling(g, _) if !final_unload => begin_delete(&mut p.deletions, g, now),
                 State::Asked(mut pending) => {
                     if pending.model_held { models.push(e.spec.model); }
                     pending.model_held = false;
@@ -782,8 +839,9 @@ pub(crate) fn models() -> Vec<u64> {
 
 
 fn taken(p: &Placer) -> Vec<Guid> {
-    p.live.iter().filter_map(|&i| {
-        if let State::Shown(g) = p.entries[i].state { Some(g) } else { None }
+    p.live.iter().filter_map(|&i| match p.entries[i].state {
+        State::Shown(g) | State::Falling(g, _) => Some(g),
+        _ => None,
     }).chain(p.deletions.iter().map(|d| d.guid)).collect()
 }
 
@@ -842,6 +900,7 @@ fn reconcile_late(late: &mut VecDeque<Late>, now: Instant, mut matched: impl FnM
 /// Looks at the entries every [`LOOK_EVERY`]: makes, finds, keeps and removes.
 pub fn tick(m: &Mod, now: Instant) {
     with(|p| {
+        fall(m, p, now);
         if p.looked.is_some_and(|at| now.saturating_duration_since(at) < LOOK_EVERY) {
             catch_early(m, p, now);
             return;
@@ -850,6 +909,109 @@ pub fn tick(m: &Mod, now: Instant) {
         p.looked = Some(now);
         look(m, p, now);
     });
+}
+
+/// Every frame: dropped objects shake and fall; one whose fall is over is taken away. It stays
+/// dropped, so it is not made again.
+fn fall(m: &Mod, p: &mut Placer, now: Instant) {
+    if p.dirty {
+        return;
+    }
+    for &i in &p.live {
+        let e = &mut p.entries[i];
+        let State::Falling(g, f) = e.state else { continue };
+        match fall_place(f, e.spec.pos, now) {
+            Some(at) => {
+                m.call(n::SET_ENTITY_COORDS_NO_OFFSET, &Args::new().guid(g).vector(v3(at)).bool(false).bool(false).bool(false));
+            }
+            None => {
+                begin_delete(&mut p.deletions, g, now);
+                e.state = State::Leaving(g);
+            }
+        }
+    }
+}
+
+/// Whether an entry may be made now: not on its way out with its resource, and not dropped.
+fn makeable(e: &Entry, leaving: &[(String, u64)]) -> bool {
+    matches!(e.state, State::Away | State::Loading(_)) && !e.at.dropped && !leaves(leaving, &e.owner, e.generation)
+}
+
+/// The entries of `owner` (not on their way out) that `file` and `num` name: one, or with no
+/// `num` all of that file's, or with no `file` all of the resource's.
+fn named<'a>(p: &'a mut Placer, owner: &'a str, file: Option<&'a str>, num: Option<u32>) -> impl Iterator<Item = &'a mut Entry> + 'a {
+    let leaving = &p.leaving;
+    p.entries.iter_mut().filter(move |e| {
+        e.owner == owner && !leaves(leaving, &e.owner, e.generation)
+            && file.is_none_or(|f| &*e.at.file == f) && num.is_none_or(|n| e.at.num == n)
+    })
+}
+
+/// Why a drop was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DropRefused {
+    /// The resource's map files have no such object.
+    NoSuch,
+    Already,
+}
+
+impl DropRefused {
+    pub(crate) fn why(self) -> &'static str {
+        match self {
+            DropRefused::NoSuch => "no such object",
+            DropRefused::Already => "already dropped",
+        }
+    }
+}
+
+/// A resource's script drops object `num` of its map `file` in this game: it shakes for `warn`,
+/// falls and goes, and is not made again until [`restore`]. One not in the game now just isn't
+/// made.
+pub fn drop_object(owner: &str, file: &str, num: u32, warn: Duration, now: Instant) -> Result<(), DropRefused> {
+    with(|p| drop_in(p, owner, file, num, warn.min(MOST_WARN), now))
+}
+
+fn drop_in(p: &mut Placer, owner: &str, file: &str, num: u32, warn: Duration, now: Instant) -> Result<(), DropRefused> {
+    let Some(e) = named(p, owner, Some(file), Some(num)).next() else { return Err(DropRefused::NoSuch) };
+    if e.at.dropped {
+        return Err(DropRefused::Already);
+    }
+    e.at.dropped = true;
+    if let State::Shown(g) = e.state {
+        e.state = State::Falling(g, Fall { since: now, warn });
+    }
+    Ok(())
+}
+
+/// A resource's script brings back its dropped objects in this game: one (`file` and `num`),
+/// a file's, or all of them. One still falling goes first and is made again after. How many.
+pub fn restore(owner: &str, file: Option<&str>, num: Option<u32>, now: Instant) -> usize {
+    with(|p| restore_in(p, owner, file, num, now))
+}
+
+fn restore_in(p: &mut Placer, owner: &str, file: Option<&str>, num: Option<u32>, now: Instant) -> usize {
+    let mut gone = Vec::new();
+    let mut count = 0;
+    for e in named(p, owner, file, num) {
+        if !e.at.dropped {
+            continue;
+        }
+        e.at.dropped = false;
+        count += 1;
+        if let State::Falling(g, _) = e.state {
+            gone.push(g);
+            e.state = State::Leaving(g);
+        }
+    }
+    for g in gone {
+        begin_delete(&mut p.deletions, g, now);
+    }
+    count
+}
+
+/// Whether the resource's script dropped that object in this game; `None` for no such object.
+pub fn dropped(owner: &str, file: &str, num: u32) -> Option<bool> {
+    with(|p| named(p, owner, Some(file), Some(num)).next().map(|e| e.at.dropped))
 }
 
 fn look(m: &Mod, p: &mut Placer, now: Instant) {
@@ -904,7 +1066,7 @@ fn look(m: &Mod, p: &mut Placer, now: Instant) {
                 return true;
             }
             match e.state {
-                State::Shown(g) => {
+                State::Shown(g) | State::Falling(g, _) => {
                     begin_delete(&mut p.deletions, g, now);
                     e.state = State::Leaving(g);
                     return true;
@@ -953,7 +1115,7 @@ fn look(m: &Mod, p: &mut Placer, now: Instant) {
         }
     }
     let Some(me) = me else {
-        p.shown = p.live.iter().filter(|&&i| matches!(p.entries[i].state, State::Shown(_))).count();
+        p.shown = p.live.iter().filter(|&&i| matches!(p.entries[i].state, State::Shown(_) | State::Falling(..))).count();
         p.waiting_rows = 0;
         return;
     };
@@ -1030,10 +1192,10 @@ fn look(m: &Mod, p: &mut Placer, now: Instant) {
             _ => {}
         }
     }
-    p.shown = look.iter().filter(|&&i| matches!(p.entries[i].state, State::Shown(_))).count();
+    p.shown = look.iter().filter(|&&i| matches!(p.entries[i].state, State::Shown(_) | State::Falling(..))).count();
     let occupied = p.shown + p.deletions.len();
     let wanted: Vec<(usize, f32)> = look.iter().map(|&i| (i, &p.entries[i]))
-        .filter(|(_, e)| matches!(e.state, State::Away | State::Loading(_)) && !leaves(&leaving, &e.owner, e.generation))
+        .filter(|(_, e)| makeable(e, &leaving))
         .map(|(i, e)| (i, dist(e.spec.pos, me)))
         .filter(|&(i, d)| in_reach(d, p.entries[i].spec.distance, false))
         .filter(|&(i, _)| {
@@ -1133,16 +1295,17 @@ fn look(m: &Mod, p: &mut Placer, now: Instant) {
 /// What `mod sixm maps` shows: entries and objects in the game, by resource.
 pub fn status() -> String {
     with(|p| {
-        // entries, shown, loading, asked, waiting, refused, hides, leaving, lost
-        let mut by: std::collections::BTreeMap<&str, [usize; 9]> = Default::default();
+        // entries, shown, loading, asked, waiting, refused, hides, leaving, lost, dropped
+        let mut by: std::collections::BTreeMap<&str, [usize; 10]> = Default::default();
         for h in &p.hides {
             by.entry(h.owner.as_str()).or_default()[6] += usize::from(h.made.is_some());
         }
         for e in &p.entries {
             let c = by.entry(e.owner.as_str()).or_default();
             c[0] += 1;
+            c[9] += usize::from(e.at.dropped);
             c[match e.state {
-                State::Shown(_) => 1,
+                State::Shown(_) | State::Falling(..) => 1,
                 State::Leaving(_) => 7,
                 State::Loading(_) => 2,
                 State::Asked(_) => 3,
@@ -1157,7 +1320,7 @@ pub fn status() -> String {
         }
         by.iter()
             .map(|(o, c)| {
-                format!("map objects: [{o}] {} entries, {} in the game, {} loading, {} asked for, {} waiting, {} refused, {} leaving, {} lost; {} hides in the game", c[0], c[1], c[2], c[3], c[4], c[5], c[7], c[8], c[6])
+                format!("map objects: [{o}] {} entries, {} in the game, {} loading, {} asked for, {} waiting, {} refused, {} leaving, {} lost, {} dropped; {} hides in the game", c[0], c[1], c[2], c[3], c[4], c[5], c[7], c[8], c[9], c[6])
             })
             .collect::<Vec<_>>()
             .join("\n")
@@ -1197,6 +1360,60 @@ mod tests {
     }
 
     #[test]
+    fn a_dropped_object_shakes_in_place_then_falls_and_ends() {
+        let t = Instant::now();
+        let f = Fall { since: t, warn: Duration::from_millis(1000) };
+        let pos = [10.0, 20.0, 500.0];
+        for ms in [0, 60, 120, 990] {
+            let at = fall_place(f, pos, t + Duration::from_millis(ms)).unwrap();
+            assert_eq!(at[2], 500.0, "no drop while it shakes ({ms} ms)");
+            assert!((at[0] - 10.0).abs() <= SHAKE + 1e-4 && (at[1] - 20.0).abs() <= SHAKE + 1e-4);
+        }
+        let a = fall_place(f, pos, t + Duration::from_millis(0)).unwrap();
+        let b = fall_place(f, pos, t + Duration::from_millis(60)).unwrap();
+        assert_ne!(a[0], b[0], "it moves to and fro");
+        let one = fall_place(f, pos, t + Duration::from_millis(2000)).unwrap();
+        assert_eq!([one[0], one[1]], [10.0, 20.0]);
+        assert!((500.0 - one[2] - 0.5 * GRAVITY).abs() < 0.01, "a second of free fall: {}", one[2]);
+        assert!(fall_place(f, pos, t + Duration::from_millis(1000) + FALL_FOR).is_none());
+        let at_once = Fall { since: t, warn: Duration::ZERO };
+        assert!(fall_place(at_once, pos, t + Duration::from_millis(500)).unwrap()[2] < 500.0);
+    }
+
+    #[test]
+    fn a_script_drops_and_restores_only_its_own_objects() {
+        let t = Instant::now();
+        let spec = Spec { model: 1, pos: [0.0; 3], rotation: [0.0; 3], solid: true, frozen: true, distance: 10.0 };
+        let file: std::sync::Arc<str> = "maps/deck.map.json".into();
+        let place = |num| Place { file: file.clone(), num, dropped: false };
+        let g = Guid { low: 9, high: 1 };
+        let mut p = Placer::default();
+        p.entries.push(Entry { owner: "arena".into(), generation: 1, spec, state: State::Shown(g), at: place(1) });
+        p.entries.push(Entry { owner: "arena".into(), generation: 1, spec, state: State::Away, at: place(2) });
+        p.entries.push(Entry { owner: "other".into(), generation: 2, spec, state: State::Away, at: place(3) });
+        let warn = Duration::from_millis(800);
+        assert_eq!(drop_in(&mut p, "arena", "maps/deck.map.json", 1, warn, t), Ok(()));
+        assert_eq!(p.entries[0].state, State::Falling(g, Fall { since: t, warn }));
+        assert_eq!(drop_in(&mut p, "arena", "maps/deck.map.json", 2, warn, t), Ok(()));
+        assert_eq!(p.entries[1].state, State::Away, "one not in the game is just not made");
+        assert!(!makeable(&p.entries[1], &p.leaving));
+        assert_eq!(drop_in(&mut p, "arena", "maps/deck.map.json", 2, warn, t), Err(DropRefused::Already));
+        assert_eq!(drop_in(&mut p, "arena", "maps/deck.map.json", 9, warn, t), Err(DropRefused::NoSuch));
+        assert_eq!(drop_in(&mut p, "arena", "maps/deck.map.json", 3, warn, t), Err(DropRefused::NoSuch), "another resource's");
+        assert_eq!(drop_in(&mut p, "arena", "maps/other.map.json", 1, warn, t), Err(DropRefused::NoSuch));
+        assert_eq!(restore_in(&mut p, "arena", Some("maps/deck.map.json"), Some(2), t), 1);
+        assert!(makeable(&p.entries[1], &p.leaving), "restored, it is made again");
+        assert_eq!(restore_in(&mut p, "arena", None, None, t), 1);
+        assert_eq!(p.entries[0].state, State::Leaving(g), "a falling one goes first, then is made again");
+        assert_eq!(p.deletions.iter().map(|d| d.guid).collect::<Vec<_>>(), vec![g]);
+        assert!(!p.entries[0].at.dropped);
+        assert_eq!(restore_in(&mut p, "arena", None, None, t), 0);
+        // A restart: the old generation is on its way out and can't be named.
+        p.leaving.push(("arena".into(), 1));
+        assert_eq!(drop_in(&mut p, "arena", "maps/deck.map.json", 2, warn, t), Err(DropRefused::NoSuch));
+    }
+
+    #[test]
     fn the_nearest_wanted_are_asked_for_within_room_and_budget() {
         let wanted = vec![(0, 50.0), (1, 5.0), (2, 20.0), (3, 1.0)];
         assert_eq!(pick(wanted.clone(), 10, 2), vec![3, 1]);
@@ -1231,7 +1448,7 @@ mod tests {
         let t = Instant::now();
         let g = Guid { low: 7, high: 1 };
         let spec = Spec {model:1, pos:[0.0;3], rotation:[0.0;3], solid:true, frozen:true, distance:10.0};
-        let mut e = Entry { owner: "map".into(), generation: 1, spec, state: State::Leaving(g) };
+        let mut e = Entry { owner: "map".into(), generation: 1, spec, state: State::Leaving(g), at: Place::default() };
         let mut q = VecDeque::new();
         begin_delete(&mut q, g, t);
         let mut calls = 0;
@@ -1258,7 +1475,7 @@ mod tests {
         let now = Instant::now();
         let g = |low| Guid { low, high: 1 };
         let spec = Spec { model: 1, pos: [0.0; 3], rotation: [0.0; 3], solid: true, frozen: true, distance: 10.0 };
-        let entry = |state| Entry { owner: "map".into(), generation: 1, spec, state };
+        let entry = |state| Entry { owner: "map".into(), generation: 1, spec, state, at: Place::default() };
         let mut entries: Vec<_> = (1..=21).map(|i| entry(State::Shown(g(i)))).collect();
         entries.extend([entry(State::Leaving(g(22))), entry(State::Asked(Pending { since: now, model_held: true, height: 2.0, offset: 0 }))]);
         let mut pending = VecDeque::new();
@@ -1320,7 +1537,7 @@ mod tests {
         let now = Instant::now();
         let spec = Spec { model: 4, pos: [0.0;3], rotation: [0.0;3], solid: true, frozen: true, distance: 150.0 };
         let pending = Pending { since: now, model_held: false, height: 5.0, offset: 0 };
-        let entry = Entry { owner: "map".into(), generation: 1, spec, state: State::Away };
+        let entry = Entry { owner: "map".into(), generation: 1, spec, state: State::Away, at: Place::default() };
         let mut late = VecDeque::from([Late { spec, pending }]);
         assert_eq!(reconcile_late(&mut late, now + MAKE_FOR, |_| false), 0);
         assert!(crowded_in(std::slice::from_ref(&entry), &[0], &late, 0, 2.0));
@@ -1401,7 +1618,7 @@ mod tests {
     #[test]
     fn a_restart_replaces_and_a_stop_removes_only_what_was_there() {
         let spec = Spec { model: 1, pos: [0.0; 3], rotation: [0.0; 3], solid: true, frozen: true, distance: 10.0 };
-        let entry = |owner: &str, generation| Entry { owner: owner.into(), generation, spec, state: State::Away };
+        let entry = |owner: &str, generation| Entry { owner: owner.into(), generation, spec, state: State::Away, at: Place::default() };
         let mut p = Placer { entries: vec![entry("a", 1), entry("a", 2), entry("b", 1)], ..Default::default() };
         // Stopped: what "a" has now goes.
         retire(&mut p, "a");
@@ -1418,7 +1635,7 @@ mod tests {
     fn neighbours_of_one_model_go_in_turn() {
         let now = Instant::now();
         let spec = |x: f32, model: u64| Spec { model, pos: [x, 0.0, 0.0], rotation: [0.0; 3], solid: true, frozen: true, distance: 100.0 };
-        let entry = |x: f32, model: u64, state: State| Entry { owner: "r".into(), generation: 1, spec: spec(x, model), state };
+        let entry = |x: f32, model: u64, state: State| Entry { owner: "r".into(), generation: 1, spec: spec(x, model), state, at: Place::default() };
         // Two loading side by side: whichever is nearest can dispatch first.
         let e = vec![entry(0.0, 7, State::Loading(now)), entry(1.0, 7, State::Loading(now))];
         assert!(!crowded_in(&e, &(0..e.len()).collect::<Vec<_>>(), &VecDeque::new(), 0, 2.0));
@@ -1440,7 +1657,7 @@ mod tests {
         let mut p = Placer::default();
         // A 100 km line of entries 50 m apart: 2001 of them.
         for k in 0..=2000 {
-            p.entries.push(Entry { owner: "a".into(), generation: 1, spec: at(k as f32 * 50.0, 0.0), state: State::Away });
+            p.entries.push(Entry { owner: "a".into(), generation: 1, spec: at(k as f32 * 50.0, 0.0), state: State::Away, at: Place::default() });
         }
         // One shown far behind the player: still looked at, to be taken away.
         p.entries[2000].state = State::Shown(Guid::default());
