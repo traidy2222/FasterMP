@@ -95,6 +95,23 @@ enum HeaderKind {
     VehiclePool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PoolKind {
+    /// Consumes a slot (or `per_car_cost` slots) per mod-created car.
+    PerCar,
+    /// Consumed when a new model is loaded (and by peds), not per car copy.
+    PerModel,
+}
+
+impl PoolKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            PoolKind::PerCar => "car",
+            PoolKind::PerModel => "model",
+        }
+    }
+}
+
 pub(crate) struct BudgetPoolDef {
     pub(crate) name: &'static str,
     pub(crate) global_rva: usize,
@@ -102,6 +119,10 @@ pub(crate) struct BudgetPoolDef {
     pub(crate) floor: u32,
     pub(crate) resume: u32,
     pub(crate) enforced: bool,
+    pub(crate) kind: PoolKind,
+    /// Slots consumed per mod-created car (`4` for `aad78`, `1` elsewhere).
+    /// Ignored when `kind == PoolKind::PerModel`.
+    pub(crate) per_car_cost: u32,
     max_cap: u32,
     header_kind: HeaderKind,
     signatures: &'static [Sig],
@@ -119,6 +140,8 @@ pub(crate) const BUDGET_POOLS: [BudgetPoolDef; POOL_COUNT] = [
         floor: 24,
         resume: 32,
         enforced: true,
+        kind: PoolKind::PerCar,
+        per_car_cost: 1,
         max_cap: STD_POOL_EMPTY,
         header_kind: HeaderKind::StrictStd,
         signatures: &[
@@ -135,6 +158,8 @@ pub(crate) const BUDGET_POOLS: [BudgetPoolDef; POOL_COUNT] = [
         floor: 24,
         resume: 32,
         enforced: true,
+        kind: PoolKind::PerCar,
+        per_car_cost: 1,
         max_cap: STD_POOL_EMPTY,
         header_kind: HeaderKind::StrictStd,
         signatures: &[
@@ -151,6 +176,8 @@ pub(crate) const BUDGET_POOLS: [BudgetPoolDef; POOL_COUNT] = [
         floor: 24,
         resume: 32,
         enforced: true,
+        kind: PoolKind::PerCar,
+        per_car_cost: 1,
         max_cap: STD_POOL_EMPTY,
         header_kind: HeaderKind::StrictStd,
         signatures: &[
@@ -168,6 +195,8 @@ pub(crate) const BUDGET_POOLS: [BudgetPoolDef; POOL_COUNT] = [
         floor: 40,
         resume: 52,
         enforced: true,
+        kind: PoolKind::PerCar,
+        per_car_cost: 1,
         max_cap: VEHICLE_POOL_MAX_CAP,
         header_kind: HeaderKind::VehiclePool,
         signatures: &[
@@ -184,6 +213,8 @@ pub(crate) const BUDGET_POOLS: [BudgetPoolDef; POOL_COUNT] = [
         floor: 24,
         resume: 32,
         enforced: true,
+        kind: PoolKind::PerCar,
+        per_car_cost: 1,
         max_cap: STD_POOL_EMPTY,
         header_kind: HeaderKind::StrictStd,
         signatures: &[
@@ -200,6 +231,10 @@ pub(crate) const BUDGET_POOLS: [BudgetPoolDef; POOL_COUNT] = [
         floor: 24,
         resume: 32,
         enforced: true,
+        // Per-model (and ped) pool: excluded from budget_free's per-car minimum,
+        // but hitting its floor still sets admit=0 (fail closed).
+        kind: PoolKind::PerModel,
+        per_car_cost: 1,
         max_cap: STD_POOL_EMPTY,
         header_kind: HeaderKind::StrictStd,
         signatures: &[
@@ -217,6 +252,8 @@ pub(crate) const BUDGET_POOLS: [BudgetPoolDef; POOL_COUNT] = [
         floor: 24,
         resume: 32,
         enforced: true,
+        kind: PoolKind::PerCar,
+        per_car_cost: 1,
         max_cap: STD_POOL_EMPTY,
         header_kind: HeaderKind::StrictStd,
         signatures: &[
@@ -233,6 +270,8 @@ pub(crate) const BUDGET_POOLS: [BudgetPoolDef; POOL_COUNT] = [
         floor: 24,
         resume: 32,
         enforced: true,
+        kind: PoolKind::PerCar,
+        per_car_cost: 1,
         max_cap: STD_POOL_EMPTY,
         header_kind: HeaderKind::StrictStd,
         signatures: &[
@@ -249,6 +288,8 @@ pub(crate) const BUDGET_POOLS: [BudgetPoolDef; POOL_COUNT] = [
         floor: 24,
         resume: 32,
         enforced: true,
+        kind: PoolKind::PerCar,
+        per_car_cost: 1,
         max_cap: STD_POOL_EMPTY,
         header_kind: HeaderKind::StrictStd,
         signatures: &[
@@ -265,6 +306,8 @@ pub(crate) const BUDGET_POOLS: [BudgetPoolDef; POOL_COUNT] = [
         floor: 24,
         resume: 32,
         enforced: true,
+        kind: PoolKind::PerCar,
+        per_car_cost: 1,
         max_cap: STD_POOL_EMPTY,
         header_kind: HeaderKind::StrictStd,
         signatures: &[
@@ -281,6 +324,10 @@ pub(crate) const BUDGET_POOLS: [BudgetPoolDef; POOL_COUNT] = [
         floor: 24,
         resume: 32,
         enforced: true,
+        // Allocated per car when the vehicle model meets the predicate (~38% of
+        // cars in the 24-model live test); classified PerCar conservatively.
+        kind: PoolKind::PerCar,
+        per_car_cost: 1,
         max_cap: STD_POOL_EMPTY,
         header_kind: HeaderKind::StrictStd,
         signatures: &[
@@ -297,6 +344,8 @@ pub(crate) const BUDGET_POOLS: [BudgetPoolDef; POOL_COUNT] = [
         floor: 24,
         resume: 32,
         enforced: true,
+        kind: PoolKind::PerCar,
+        per_car_cost: 1,
         max_cap: STD_POOL_EMPTY,
         header_kind: HeaderKind::StrictStd,
         signatures: &[
@@ -306,7 +355,8 @@ pub(crate) const BUDGET_POOLS: [BudgetPoolDef; POOL_COUNT] = [
             Sig::new(0x0184_A5DC, &[0x48, 0x8B, 0x05, 0x85, 0x07, 0x16, 0x08]),
         ],
     },
-    // Sub-object pool owned by 0x99AADE8: gate checks 22 free per car created.
+    // Sub-object pool owned by 0x99AADE8: gate checks 22 free per car created,
+    // and live runs used ~3.9-4.0 entries per car.
     BudgetPoolDef {
         name: "aad78",
         global_rva: 0x099A_AD78,
@@ -314,6 +364,8 @@ pub(crate) const BUDGET_POOLS: [BudgetPoolDef; POOL_COUNT] = [
         floor: 96,
         resume: 128,
         enforced: true,
+        kind: PoolKind::PerCar,
+        per_car_cost: 4,
         max_cap: STD_POOL_EMPTY,
         header_kind: HeaderKind::StrictStd,
         signatures: &[
@@ -331,6 +383,8 @@ pub(crate) const BUDGET_POOLS: [BudgetPoolDef; POOL_COUNT] = [
         floor: 0,
         resume: 0,
         enforced: false,
+        kind: PoolKind::PerCar,
+        per_car_cost: 1,
         max_cap: STD_POOL_EMPTY,
         header_kind: HeaderKind::StrictStd,
         signatures: &[
@@ -347,6 +401,8 @@ pub(crate) const BUDGET_POOLS: [BudgetPoolDef; POOL_COUNT] = [
         floor: 0,
         resume: 0,
         enforced: false,
+        kind: PoolKind::PerCar,
+        per_car_cost: 1,
         max_cap: STD_POOL_EMPTY,
         header_kind: HeaderKind::StrictStd,
         signatures: &[
@@ -425,8 +481,14 @@ pub(crate) struct PoolEval {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct BudgetSnapshot {
     pub(crate) pools: [PoolEval; POOL_COUNT],
+    /// Conservative count of additional cars allowed by enforced `PerCar` pools.
     pub(crate) budget_free: u32,
     pub(crate) tightest: Option<&'static str>,
+    /// True iff every enforced pool (`PerCar` and `PerModel`) is `Admitting`
+    /// and no enforced pool is unreadable (`!degraded`).
+    pub(crate) admitting: bool,
+    /// First pool currently holding admission (unreadable enforced pool first).
+    pub(crate) holding: Option<&'static str>,
     pub(crate) degraded: bool,
     pub(crate) in_flight: u32,
     pub(crate) counters: ScriptCarCounters,
@@ -510,7 +572,9 @@ impl SampleCache {
 
 /// Pure per-pool hysteresis transition.
 ///
-/// `effective_free = max(0, free - in_flight)`.
+/// `effective_free = max(0, free - in_flight * per_car_cost)` for `PerCar` pools
+/// (and `max(0, free - in_flight)` for `PerModel` pools, keeping a 1-slot buffer
+/// per in-flight spawn without treating the whole pool as 1:1 per car).
 /// - `Admitting -> Held` when `effective_free <= floor`.
 /// - `Held -> Admitting` when `effective_free >= resume`.
 /// - Unreadable enforced pools are always `Held` (fail-closed).
@@ -527,7 +591,11 @@ fn next_pool_state(
     let Some(slots) = reading.slots() else {
         return PoolState::Held;
     };
-    let eff_free = slots.free().saturating_sub(in_flight);
+    let reserved = match def.kind {
+        PoolKind::PerCar => in_flight.saturating_mul(def.per_car_cost),
+        PoolKind::PerModel => in_flight,
+    };
+    let eff_free = slots.free().saturating_sub(reserved);
     if eff_free <= def.floor {
         PoolState::Held
     } else if eff_free >= def.resume {
@@ -541,9 +609,14 @@ fn next_pool_state(
 
 /// Pure aggregate budget computation across all pools.
 ///
-/// `budget_free = min over enforced pools of max(0, free - floor - in_flight)`.
-/// Any unreadable enforced pool marks `degraded = true` and yields `budget_free = 0`
-/// with `tightest = Some(unreadable_pool_name)`.
+/// - `budget_free` (count of additional cars) =
+///   `min over enforced PerCar pools of max(0, (free - floor) / per_car_cost - in_flight)`.
+///   `PerModel` pools are excluded from this minimum.
+/// - `admitting` = every enforced pool (`PerCar` and `PerModel`) is `Admitting`
+///   and nothing is degraded.
+/// - Any unreadable enforced pool marks `degraded = true`, `admitting = false`,
+///   and names that pool in `holding`. If a `PerCar` pool is unreadable,
+///   `budget_free` is forced to `0` and `tightest` names it.
 fn evaluate_budget(
     readings: &[PoolReading; POOL_COUNT],
     prev_states: &[PoolState; POOL_COUNT],
@@ -557,7 +630,9 @@ fn evaluate_budget(
     }; POOL_COUNT];
 
     let mut min_headroom: Option<(u32, &'static str)> = None;
-    let mut first_unreadable: Option<&'static str> = None;
+    let mut first_unreadable_any: Option<&'static str> = None;
+    let mut first_unreadable_car: Option<&'static str> = None;
+    let mut first_held: Option<&'static str> = None;
 
     for i in 0..POOL_COUNT {
         let def = &BUDGET_POOLS[i];
@@ -565,16 +640,24 @@ fn evaluate_budget(
         let state = next_pool_state(def, prev_states[i], reading, in_flight);
         let headroom = if def.enforced {
             match reading.slots() {
-                Some(s) => {
-                    let h = s.free().saturating_sub(def.floor).saturating_sub(in_flight);
-                    if min_headroom.is_none_or(|(cur, _)| h < cur) {
-                        min_headroom = Some((h, def.name));
+                Some(s) => match def.kind {
+                    PoolKind::PerCar => {
+                        let cost = def.per_car_cost.max(1);
+                        let cars_free = (s.free().saturating_sub(def.floor) / cost)
+                            .saturating_sub(in_flight);
+                        if min_headroom.is_none_or(|(cur, _)| cars_free < cur) {
+                            min_headroom = Some((cars_free, def.name));
+                        }
+                        Some(cars_free)
                     }
-                    Some(h)
-                }
+                    PoolKind::PerModel => None,
+                },
                 None => {
-                    if first_unreadable.is_none() {
-                        first_unreadable = Some(def.name);
+                    if first_unreadable_any.is_none() {
+                        first_unreadable_any = Some(def.name);
+                    }
+                    if def.kind == PoolKind::PerCar && first_unreadable_car.is_none() {
+                        first_unreadable_car = Some(def.name);
                     }
                     None
                 }
@@ -582,6 +665,9 @@ fn evaluate_budget(
         } else {
             None
         };
+        if def.enforced && state == PoolState::Held && first_held.is_none() {
+            first_held = Some(def.name);
+        }
         pools[i] = PoolEval {
             reading,
             state,
@@ -589,18 +675,23 @@ fn evaluate_budget(
         };
     }
 
-    let (budget_free, tightest, degraded) = if let Some(name) = first_unreadable {
-        (0, Some(name), true)
+    let degraded = first_unreadable_any.is_some() || min_headroom.is_none();
+    let (budget_free, tightest) = if let Some(name) = first_unreadable_car {
+        (0, Some(name))
     } else if let Some((h, name)) = min_headroom {
-        (h, Some(name), false)
+        (h, Some(name))
     } else {
-        (0, None, true)
+        (0, None)
     };
+    let holding = first_unreadable_any.or(first_held);
+    let admitting = !degraded && first_held.is_none();
 
     BudgetSnapshot {
         pools,
         budget_free,
         tightest,
+        admitting,
+        holding,
         degraded,
         in_flight,
         counters,
@@ -680,9 +771,11 @@ fn format_status(snap: &BudgetSnapshot, breaker_rem: Duration) -> String {
     } else {
         format!("paused({:.1}s)", breaker_rem.as_secs_f32())
     };
+    let held = snap.holding.unwrap_or("none");
     lines.push(format!(
-        "copybudget: budget_free={} tightest={tight} degraded={} pop7={} pop6={} mgr_pending={} in_flight={} prot={} breaker={breaker}",
+        "copybudget: budget_free={} tightest={tight} admit={} held={held} degraded={} pop7={} pop6={} mgr_pending={} in_flight={} prot={} breaker={breaker}",
         snap.budget_free,
+        u8::from(snap.admitting),
         u8::from(snap.degraded),
         opt_u32(snap.counters.pop7),
         opt_u32(snap.counters.pop6),
@@ -696,6 +789,10 @@ fn format_status(snap: &BudgetSnapshot, breaker_rem: Duration) -> String {
         } else {
             "-".to_owned()
         };
+        let cost_text = match def.kind {
+            PoolKind::PerCar => def.per_car_cost.to_string(),
+            PoolKind::PerModel => "-".to_owned(),
+        };
         let (cap, used, free, stale) = match ev.reading {
             PoolReading::Fresh(s) => (s.capacity.to_string(), s.used.to_string(), s.free().to_string(), ""),
             PoolReading::Stale(s) => (
@@ -707,8 +804,9 @@ fn format_status(snap: &BudgetSnapshot, breaker_rem: Duration) -> String {
             PoolReading::Unreadable => ("na".to_owned(), "na".to_owned(), "na".to_owned(), ""),
         };
         lines.push(format!(
-            "  {:<6} cap={cap} used={used} free={free} floor={floor_text} state={}{stale}",
+            "  {:<6} kind={:<5} cap={cap} used={used} free={free} floor={floor_text} cost={cost_text} state={}{stale}",
             def.name,
+            def.kind.as_str(),
             ev.state.as_str(),
         ));
     }
@@ -719,9 +817,11 @@ fn format_status(snap: &BudgetSnapshot, breaker_rem: Duration) -> String {
 /// Splits into two lines if all fields would not fit on one line.
 fn format_stats_lines(snap: &BudgetSnapshot) -> Vec<String> {
     let header = format!(
-        "ev=copy_budget budget_free={} tightest={} degraded={} pop7={} pop6={} in_flight={} prot={}",
+        "ev=copy_budget budget_free={} tightest={} admit={} held={} degraded={} pop7={} pop6={} in_flight={} prot={}",
         snap.budget_free,
         snap.tightest.unwrap_or("none"),
+        u8::from(snap.admitting),
+        snap.holding.unwrap_or("none"),
         u8::from(snap.degraded),
         opt_u32(snap.counters.pop7),
         opt_u32(snap.counters.pop6),
@@ -848,6 +948,10 @@ fn read_pool_live(base: usize, def: &BudgetPoolDef) -> Option<PoolSlots> {
     let global = base.checked_add(def.global_rva)?;
     let p = read_usize(global)?;
     let mut buf = [0u8; STD_POOL_HEADER_LEN];
+    // Re-read the global pointer after copying the header: if the engine
+    // concurrently recreated or swapped the pool on another thread, discard the
+    // read so we never combine a stale pointer with a new header (matches
+    // pool::header and drawable_health::read_slots).
     if !pool::copy(p, &mut buf) || read_usize(global) != Some(p) {
         return None;
     }
@@ -1093,12 +1197,15 @@ mod tests {
         }
         let enforced = BUDGET_POOLS.iter().filter(|p| p.enforced).count();
         let log_only = BUDGET_POOLS.iter().filter(|p| !p.enforced).count();
-        assert_eq!((enforced, log_only), (13, 2));
-        // Spot-check maintainer floors/resumes.
+        let per_model = BUDGET_POOLS.iter().filter(|p| p.kind == PoolKind::PerModel).count();
+        assert_eq!((enforced, log_only, per_model), (13, 2, 1));
+        // Spot-check maintainer floors/resumes/kinds/costs.
         let by_name = |n| BUDGET_POOLS.iter().find(|p| p.name == n).unwrap();
-        assert_eq!((by_name("veh").floor, by_name("veh").resume), (40, 52));
-        assert_eq!((by_name("aad78").floor, by_name("aad78").resume), (96, 128));
-        assert_eq!((by_name("aad98").floor, by_name("aad98").resume), (24, 32));
+        assert_eq!((by_name("veh").floor, by_name("veh").resume, by_name("veh").per_car_cost), (40, 52, 1));
+        assert_eq!((by_name("aad78").floor, by_name("aad78").resume, by_name("aad78").per_car_cost), (96, 128, 4));
+        assert_eq!((by_name("aad98").floor, by_name("aad98").resume, by_name("aad98").per_car_cost), (24, 32, 1));
+        assert_eq!(by_name("draw").kind, PoolKind::PerModel);
+        assert_eq!(by_name("b9970").kind, PoolKind::PerCar);
         assert!(!by_name("aad80").enforced && !by_name("aade8").enforced);
     }
 
@@ -1187,43 +1294,107 @@ mod tests {
         let log_only = BUDGET_POOLS.iter().find(|p| p.name == "aad80").unwrap();
         assert_eq!(next_pool_state(log_only, PoolState::LogOnly, fresh(0), 10), PoolState::LogOnly);
         assert_eq!(next_pool_state(log_only, PoolState::LogOnly, PoolReading::Unreadable, 0), PoolState::LogOnly);
+
+        // aad78 multiplies in_flight by per_car_cost (4).
+        let aad78 = BUDGET_POOLS.iter().find(|p| p.name == "aad78").unwrap(); // 96 / 128, cost 4
+        let f78 = |free: u32| PoolReading::Fresh(PoolSlots { used: 1600 - free, capacity: 1600 });
+        assert_eq!(next_pool_state(aad78, PoolState::Admitting, f78(104), 2), PoolState::Held); // 104 - 8 == 96
+        assert_eq!(next_pool_state(aad78, PoolState::Admitting, f78(105), 2), PoolState::Admitting); // 105 - 8 == 97
+        assert_eq!(next_pool_state(aad78, PoolState::Held, f78(135), 2), PoolState::Held); // 135 - 8 == 127
+        assert_eq!(next_pool_state(aad78, PoolState::Held, f78(136), 2), PoolState::Admitting); // 136 - 8 == 128
     }
 
     #[test]
-    fn aggregate_budget_picks_tightest_enforced_pool_and_handles_degraded() {
+    fn aggregate_budget_uses_per_car_cost_excludes_per_model_and_tracks_admitting() {
+        // Testpools Run 1 shipped baseline: draw=85 (PerModel) must NOT shrink
+        // budget_free below aade0's 128 - 24 = 104.
+        let baseline: [(&str, u32, u32); POOL_COUNT] = [
+            ("aade0", 22, 150),
+            ("ab7a8", 27, 250),
+            ("aada8", 26, 300),
+            ("veh", 309, 700),
+            ("rec", 4, 400),
+            ("draw", 115, 200),
+            ("aad98", 4, 167),
+            ("a21b6", 4, 167),
+            ("aadb8", 4, 169),
+            ("aadb0", 4, 173),
+            ("b9970", 4, 196),
+            ("aad68", 4, 193),
+            ("aad78", 16, 1536),
+            ("aad80", 4, 211),
+            ("aade8", 4, 240),
+        ];
+        let mut readings = [PoolReading::Unreadable; POOL_COUNT];
+        for (name, used, cap) in baseline {
+            let idx = BUDGET_POOLS.iter().position(|p| p.name == name).unwrap();
+            readings[idx] = PoolReading::Fresh(PoolSlots { used, capacity: cap });
+        }
+        let snap = evaluate_budget(&readings, &all_admitting_states(), 0, ScriptCarCounters::default());
+        assert!(!snap.degraded);
+        assert!(snap.admitting);
+        assert_eq!(snap.holding, None);
+        assert_eq!(snap.tightest, Some("aade0"));
+        assert_eq!(snap.budget_free, 104); // 128 - 24 (NOT draw's 85 - 24 = 61)
+
+        // Drawables hitting its floor (24 free) sets admit=0 and holding=draw
+        // without changing budget_free or tightest.
+        let i_draw = BUDGET_POOLS.iter().position(|p| p.name == "draw").unwrap();
+        readings[i_draw] = PoolReading::Fresh(PoolSlots { used: 176, capacity: 200 });
+        let snap = evaluate_budget(&readings, &all_admitting_states(), 0, ScriptCarCounters::default());
+        assert!(!snap.degraded);
+        assert!(!snap.admitting);
+        assert_eq!(snap.holding, Some("draw"));
+        assert_eq!(snap.tightest, Some("aade0"));
+        assert_eq!(snap.budget_free, 104);
+
+        // Unreadable PerModel pool (draw) degrades and blocks admission, leaving
+        // PerCar budget_free intact.
+        readings[i_draw] = PoolReading::Unreadable;
+        let snap = evaluate_budget(&readings, &all_admitting_states(), 0, ScriptCarCounters::default());
+        assert!(snap.degraded);
+        assert!(!snap.admitting);
+        assert_eq!(snap.holding, Some("draw"));
+        assert_eq!(snap.budget_free, 104);
+
+        // Restore draw; now test aad78 cost=4: 150 free => (150 - 96) / 4 - 2 = 13 - 2 = 11 cars.
         let mut readings = healthy_readings(200);
-        // Set log-only aad80 to 0 free: must NOT affect budget_free or degraded.
         let i_aad80 = BUDGET_POOLS.iter().position(|p| p.name == "aad80").unwrap();
         readings[i_aad80] = PoolReading::Fresh(PoolSlots { used: 200, capacity: 200 });
-
-        // Make aad78 (floor 96) have 150 free => headroom 54 - in_flight.
         let i_aad78 = BUDGET_POOLS.iter().position(|p| p.name == "aad78").unwrap();
         readings[i_aad78] = PoolReading::Fresh(PoolSlots { used: 1450, capacity: 1600 });
-
         let snap = evaluate_budget(&readings, &all_admitting_states(), 2, ScriptCarCounters::default());
         assert!(!snap.degraded);
+        assert!(snap.admitting);
         assert_eq!(snap.tightest, Some("aad78"));
-        assert_eq!(snap.budget_free, 52); // 150 - 96 - 2
+        assert_eq!(snap.budget_free, 11); // (150 - 96) / 4 - 2
 
-        // Make aad98 (floor 24) tighter: 50 free => 50 - 24 - 2 = 24.
+        // aad78 with 95 free gives 0 cars and holds admission.
+        readings[i_aad78] = PoolReading::Fresh(PoolSlots { used: 1505, capacity: 1600 });
+        let snap = evaluate_budget(&readings, &all_admitting_states(), 0, ScriptCarCounters::default());
+        assert!(!snap.admitting);
+        assert_eq!(snap.holding, Some("aad78"));
+        assert_eq!(snap.tightest, Some("aad78"));
+        assert_eq!(snap.budget_free, 0);
+
+        // Restore aad78; unreadable log-only pool does NOT degrade or hold.
+        readings[i_aad78] = PoolReading::Fresh(PoolSlots { used: 1000, capacity: 1600 });
+        readings[i_aad80] = PoolReading::Unreadable;
         let i_aad98 = BUDGET_POOLS.iter().position(|p| p.name == "aad98").unwrap();
         readings[i_aad98] = PoolReading::Fresh(PoolSlots { used: 150, capacity: 200 });
         let snap = evaluate_budget(&readings, &all_admitting_states(), 2, ScriptCarCounters::default());
         assert!(!snap.degraded);
+        assert!(snap.admitting);
         assert_eq!(snap.tightest, Some("aad98"));
-        assert_eq!(snap.budget_free, 24);
+        assert_eq!(snap.budget_free, 24); // (50 - 24) / 1 - 2
 
-        // Unreadable log-only pool does NOT degrade.
-        readings[i_aad80] = PoolReading::Unreadable;
-        let snap = evaluate_budget(&readings, &all_admitting_states(), 2, ScriptCarCounters::default());
-        assert!(!snap.degraded);
-        assert_eq!(snap.budget_free, 24);
-
-        // Unreadable enforced pool marks degraded and zeroes budget_free.
+        // Unreadable enforced PerCar pool degrades, zeroes budget_free, and holds.
         let i_aadb8 = BUDGET_POOLS.iter().position(|p| p.name == "aadb8").unwrap();
         readings[i_aadb8] = PoolReading::Unreadable;
         let snap = evaluate_budget(&readings, &all_admitting_states(), 2, ScriptCarCounters::default());
         assert!(snap.degraded);
+        assert!(!snap.admitting);
+        assert_eq!(snap.holding, Some("aadb8"));
         assert_eq!(snap.budget_free, 0);
         assert_eq!(snap.tightest, Some("aadb8"));
         assert_eq!(snap.pools[i_aadb8].state, PoolState::Held);
@@ -1284,6 +1455,8 @@ mod tests {
         }
         assert!(lines[0].contains("budget_free="));
         assert!(lines[0].contains("tightest="));
+        assert!(lines[0].contains("admit="));
+        assert!(lines[0].contains("held="));
         assert!(lines[0].contains("degraded="));
         assert!(lines[0].contains("pop7="));
         assert!(lines[0].contains("pop6="));
@@ -1313,6 +1486,7 @@ mod tests {
         let lines: Vec<&str> = out.lines().collect();
         assert_eq!(lines.len(), POOL_COUNT + 1);
         assert!(lines[0].contains("budget_free="));
+        assert!(lines[0].contains("admit=1 held=none"));
         assert!(lines[0].contains("breaker=paused(10.0s)"));
         for def in &BUDGET_POOLS {
             assert!(out.contains(def.name), "missing pool {}", def.name);
