@@ -1241,6 +1241,40 @@ pub(crate) fn pending_player_ped(g:Guid,model:u64,at:Vector3)->bool {
         || model_swap::has_pending_player_ped(p, g, model, at)
     }) || model_swap::orphan_pending_player_ped(g, model, at)
 }
+/// True if `p` may own `g` as an unbound incoming NPC copy (`Slot::Asked`) or a
+/// recently unresolved spawn (e.g. `Choice::Ambiguous`) near its recorded spawn
+/// site within [`NPC_PROOF_WINDOW`]. Never blocks the whole map or outlives
+/// `NPC_PROOF_WINDOW`.
+fn npc_ped_pending(p: &Puppet, g: Guid, model: u64, at: Vector3, now: Instant) -> bool {
+    match p.ped {
+        Slot::Asked { model: m, at: there, before, since } => {
+            m == model
+                && now.saturating_duration_since(since) <= NPC_PROOF_WINDOW
+                && before != Some(g)
+                && !p.npc_spawn.before.contains(&g)
+                && ped_spawn_distance(there, at).is_some_and(|(d, _)| d < FIND_RADIUS)
+        }
+        Slot::None => {
+            p.npc_spawn.unresolved_model == Some(model)
+                && p.npc_spawn.unresolved_site.is_some_and(|(there, since)| {
+                    now.saturating_duration_since(since) <= NPC_PROOF_WINDOW
+                        && ped_spawn_distance(there, at).is_some_and(|(d, _)| d < FIND_RADIUS)
+                })
+        }
+        _ => false,
+    }
+}
+
+/// True if `g` may be an unbound incoming player or NPC copy (`Slot::Asked`),
+/// a recently unresolved NPC spawn near its spawn site, or an in-flight model swap.
+/// Prevents exporting or retiring a replica before its first bind probe.
+pub(crate) fn pending_ped(g: Guid, model: u64, at: Vector3) -> bool {
+    if pending_player_ped(g, model, at) {
+        return true;
+    }
+    let now = Instant::now();
+    puppets().by_object.values().any(|p| npc_ped_pending(p, g, model, at, now))
+}
 #[cfg(test)]
 mod player_spawn_recovery_tests {
     use super::*;
@@ -4487,6 +4521,9 @@ struct NpcSpawnProof {
     failed: Option<(u64, Vector3)>,
     // A successful dispatch with an unknown outcome must not be repeated for a moving owner.
     unresolved_model: Option<u64>,
+    // Recorded spawn site and submission time for `unresolved_model` so `pending_ped`
+    // protects only near the site and only for `NPC_PROOF_WINDOW`.
+    unresolved_site: Option<(Vector3, Instant)>,
 }
 
 const NPC_PROOF_WINDOW: Duration = Duration::from_secs(12);
@@ -4559,8 +4596,10 @@ fn drive_npc_ped(m: &Mod, p: &mut Puppet, model: u64, at: Vector3, heading: f32)
             ped_admission::returned(asked, model, at, true);
             if asked {
                 crate::create_line::asked(turn == crate::create_line::Turn::Trickle);
+                let since = Instant::now();
                 p.npc_spawn.unresolved_model = Some(model);
-                p.ped = Slot::Asked { model, at, before: None, since: Instant::now() };
+                p.npc_spawn.unresolved_site = Some((at, since));
+                p.ped = Slot::Asked { model, at, before: None, since };
             } else {
                 p.npc_spawn.failed = Some((model, at));
                 p.npc_spawn.before.clear();
@@ -4604,6 +4643,7 @@ fn drive_npc_ped(m: &Mod, p: &mut Puppet, model: u64, at: Vector3, heading: f32)
                     crate::create_line::found();
                     ped_admission::npc_evidence(4);
                     p.npc_spawn.unresolved_model = None;
+                    p.npc_spawn.unresolved_site = None;
                     p.npc_spawn.before.clear();
                     if !npc_can_place(origin.distance(at)) {
                         // The original body was identified, but its owner
@@ -4675,6 +4715,72 @@ mod npc_discovery_tests {
         assert!(!npc_probe_due(submit, submit, None));
         assert!(!npc_probe_due(after, submit, Some(after)));
         assert!(npc_probe_due(after, submit, None));
+    }
+
+    #[test]
+    fn pending_ped_bounds_inflight_timeout_ambiguous_and_resolved_spawns() {
+        let now = Instant::now();
+        let model = 0xe0d2_27a4_4387_b3e9;
+        let other_model = 0x32ed_cfd0_1740_03e8;
+        let site = Vector3::new(100.0, 200.0, 10.0);
+        let near = Vector3::new(101.0, 200.0, 10.0);
+        let far = Vector3::new(300.0, 200.0, 10.0);
+        let candidate = Guid { low: 715_001, high: 1 };
+        let existing = Guid { low: 715_002, high: 1 };
+
+        // 1. In flight (Slot::Asked): protects new ped near site, not pre-existing or far or other model.
+        let mut in_flight = Puppet::new();
+        in_flight.npc_spawn.before.insert(existing);
+        in_flight.npc_spawn.unresolved_model = Some(model);
+        in_flight.npc_spawn.unresolved_site = Some((site, now));
+        in_flight.ped = Slot::Asked { model, at: site, before: None, since: now };
+        assert!(npc_ped_pending(&in_flight, candidate, model, near, now), "in flight near");
+        assert!(!npc_ped_pending(&in_flight, existing, model, near, now), "in flight pre-existing handle");
+        assert!(!npc_ped_pending(&in_flight, candidate, model, far, now), "in flight far");
+        assert!(!npc_ped_pending(&in_flight, candidate, other_model, near, now), "in flight other model");
+
+        // 2. Timed out (past NPC_PROOF_WINDOW, both while still Asked and after returning to Slot::None).
+        let after_timeout = now + NPC_PROOF_WINDOW + Duration::from_secs(1);
+        assert!(!npc_ped_pending(&in_flight, candidate, model, near, after_timeout), "timed out Asked near");
+        let mut timed_out = Puppet::new();
+        timed_out.npc_spawn.unresolved_model = Some(model);
+        timed_out.npc_spawn.unresolved_site = Some((site, now));
+        timed_out.npc_spawn.failed = Some((model, site));
+        timed_out.ped = Slot::None;
+        assert!(!npc_ped_pending(&timed_out, candidate, model, near, after_timeout), "timed out None near");
+        assert!(!npc_ped_pending(&timed_out, candidate, model, far, after_timeout), "timed out None far");
+
+        // 3. Ambiguous (Slot::None with unresolved_model still set): protected ONLY near site within window.
+        let mut ambiguous = Puppet::new();
+        ambiguous.npc_spawn.unresolved_model = Some(model);
+        ambiguous.npc_spawn.unresolved_site = Some((site, now));
+        ambiguous.npc_spawn.failed = Some((model, site));
+        ambiguous.ped = Slot::None;
+        assert!(npc_ped_pending(&ambiguous, candidate, model, near, now), "ambiguous near within window");
+        assert!(!npc_ped_pending(&ambiguous, candidate, model, far, now), "ambiguous far must NOT block whole map");
+        assert!(!npc_ped_pending(&ambiguous, candidate, model, near, after_timeout), "ambiguous expires after window");
+
+        // 4. Resolved (Choice::Unique): Slot::Have, unresolved cleared -> never pending.
+        let mut resolved = Puppet::new();
+        resolved.ped = Slot::Have { guid: existing, model };
+        resolved.npc_spawn.unresolved_model = None;
+        resolved.npc_spawn.unresolved_site = None;
+        assert!(!npc_ped_pending(&resolved, candidate, model, near, now), "resolved near");
+        assert!(!npc_ped_pending(&resolved, candidate, model, far, now), "resolved far");
+
+        // 5. End-to-end check through `pending_ped` with a timed-out entry in `puppets().by_object`.
+        let obj_id = u32::MAX - 715;
+        let old = Instant::now() - NPC_PROOF_WINDOW - Duration::from_secs(2);
+        let mut stale = Puppet::new();
+        stale.npc_spawn.unresolved_model = Some(model);
+        stale.npc_spawn.unresolved_site = Some((site, old));
+        stale.ped = Slot::None;
+        puppets().by_object.insert(obj_id, stale);
+        let stale_near = pending_ped(candidate, model, near);
+        let stale_far = pending_ped(candidate, model, far);
+        puppets().by_object.remove(&obj_id);
+        assert!(!stale_near, "timed-out object must not poison pending_ped near site");
+        assert!(!stale_far, "timed-out object must not poison pending_ped far from site");
     }
 }
 

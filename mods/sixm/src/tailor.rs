@@ -561,12 +561,13 @@ pub(crate) fn asking() -> bool {
     })
 }
 
-/// Our hidden stand-ins are not of the crowd.
+/// Our hidden stand-ins (bound or still arriving) are not of the crowd.
 pub(crate) fn is_helper(g: Guid) -> bool {
     shop().as_ref().is_some_and(|s| {
-        s.helpers
-            .iter()
-            .any(|h| matches!(h.state, HelperState::Here { ped, .. } if ped == g))
+        s.helpers.iter().any(|h| match &h.state {
+            HelperState::Here { ped, .. } => *ped == g,
+            HelperState::Asked { before, .. } => !before.contains(&g),
+        })
     })
 }
 
@@ -1703,5 +1704,38 @@ mod tests {
         assert!(std::env::var_os(left_name(1)).is_none() && std::env::var_os(left_name(2)).is_none());
         set_left(&[]);
         assert_eq!(left(), None);
+    }
+
+    #[test]
+    fn asked_helper_protects_new_peds_but_not_preexisting_ones() {
+        let pre = Guid { low: 715_10, high: 1 };
+        let arriving = Guid { low: 715_11, high: 1 };
+        let bound = Guid { low: 715_12, high: 1 };
+        let now = Instant::now();
+        {
+            let mut lock = shop();
+            let s = lock.get_or_insert_default();
+            let mut before = HashSet::new();
+            before.insert(pre);
+            s.helpers.push(Helper {
+                model: 42,
+                used: now,
+                state: HelperState::Asked { at: Vector3::default(), before, since: now },
+            });
+            s.helpers.push(Helper {
+                model: 43,
+                used: now,
+                state: HelperState::Here { ped: bound, since: now },
+            });
+        }
+        assert!(is_helper(bound), "bound helper must match");
+        assert!(is_helper(arriving), "new ped while helper is Asked must be treated as helper");
+        assert!(!is_helper(pre), "ped present before helper request is not the asked helper");
+        {
+            let mut lock = shop();
+            if let Some(s) = lock.as_mut() {
+                s.helpers.retain(|h| h.model != 42 && h.model != 43);
+            }
+        }
     }
 }

@@ -119,6 +119,18 @@ pub fn is_own(g: Guid) -> bool {
     state().active.is_some_and(|s| s.own == g) || crate::tailor::is_helper(g)
 }
 
+/// Whether `g` is our own hidden/borrowed skin character, a tailor helper, or
+/// may be the ped created for an in-flight skin swap of `model`.
+pub(crate) fn is_skin_ped_or_pending(g: Guid, model: u64) -> bool {
+    if crate::tailor::is_helper(g) {
+        return true;
+    }
+    let s = state();
+    s.active.is_some_and(|a| a.own == g || a.borrowed == g)
+        || s.pending.as_ref().is_some_and(|p| p.model == model)
+        || matches!(s.asked, Some(Ask::Become(m, _)) if m == model)
+}
+
 /// Whether `g` is our own character, hidden here (unseen, no collision,
 /// held still) while we play another. Not once we are in it again, even
 /// before the skin is tidied up: then it is shown and moves as ever.

@@ -295,10 +295,38 @@ pub(crate) fn is_ours(g: Guid) -> bool {
     state().spawned.iter().any(|s| s.guid == g)
 }
 
+/// Whether `g` is owned by the local console (`spawn`/`car`/`find`) or may be
+/// an in-flight console ped spawn waiting for model load or handle binding.
+pub(crate) fn is_ours_or_pending_ped(g: Guid, model: u64, at: Vector3) -> bool {
+    let s = state();
+    s.spawned.iter().any(|e| e.guid == g)
+        || s.pending.iter().any(|p| p.kind == Kind::Ped && p.model == model)
+        || s.made.iter().any(|d| {
+            d.kind == Kind::Ped
+                && d.model == model
+                && d.before != Some(g)
+                && d.at.distance(at) < 8.0
+        })
+}
+
+/// Whether `g` is owned by the local console (`car`) or may be an in-flight
+/// console vehicle spawn waiting for model load or handle binding.
+pub(crate) fn is_ours_or_pending_vehicle(g: Guid, model: u64, at: Vector3) -> bool {
+    let s = state();
+    s.spawned.iter().any(|e| e.guid == g)
+        || s.pending.iter().any(|p| p.kind == Kind::Vehicle && p.model == model)
+        || s.made.iter().any(|d| {
+            d.kind == Kind::Vehicle
+                && d.model == model
+                && d.before != Some(g)
+                && d.at.distance(at) < 12.0
+        })
+}
+
 const HELP: &str = "sixm: menu (the server browser, F8) | connect <ip> | servers | join <n> | join <host:port> <fingerprint> | site [url] | ui size [percent] | disconnect | streams [download CODE|without CODE|cancel] | name [n] | rules | players | things [watch 1..60] | anim play <dict> <clip> [flags] [ms <n>] [move]|stop|clear|state|keys (a clip on your own ped) | gamephone [status|held [log on|off]|held <#id> [put|task|create <state>|destroy]|home|grid|add <name> <words>|remove <name>|hide <app>|show <app>|log on|off|events|take <app>|give <app>] (the game phone's home screen) | gametext [status|get <label>|set <label> <words>|clear <label>] (the game's texts) | settings | voice [on|off|hotmic [on/off]|status|diag|mute <id>|unmute <id>] (hold N to talk nearby) | serverradio [on|off|status] (a server's own radio station in cars; off keeps it off) | sounds [on|off|status|volume 0..100] (sounds a server's scripts play; off keeps them off) | tp <name or #id> (also /tp in chat) | ride (H beside another player's car) | bind [menu|console|ride <key>] | ping <id>|all | resources | quit | nui [status|release] | console [open|close] (F9 in game) | execute <command line> (as a resource command, the chat's /...) | spawn [model] [ahead m] | walker [ahead m] (spawn + walk 15 m on) | car [model] [ahead m] | \
 walk <id> <x> <y> <z> [speed] | walk <id> here|ahead <m> [speed] | stop <id> | health <id> [hp] | del <id>|all | list | \
 model (the player's) | obey <id> | puppets [on|off] | record <name>|stop | find [radius] (adopt a ped) | cars [radius] (models of vehicles near) | \
-update [now] (this build; load a newer one) | nameplates [perf] (names shown, and what they cost) | story [on|off] (switch between story mode and online; your last save loads) | share [model] [ahead m] (a shared car) | models [on|off|watch seconds] | objects | npcs (the shared population) | handover [off] (NPCs your game culls go on in another game that sees them) | traffic (cars by distance, empty ones, drivers, ghost cars taken away) | ghosts [off] (take away empty cars moving near you) | doorprobe [metres] | dooropen [ratio] | iplnear [metres] | crashcam (the crash camera, kept off online) | slowtime (menus, scripts, focus and Wasted don't slow time online) | drop <id> | fights | spawnpoint [clear] | pause [status|trace] (the game's pause flags; who asked for a pause) | skycam [on|off|test|sound|clear|stop] (the sky camera for long teleports and server switches) | killcam [on|off|status|test] (the view turns to whoever killed you) | fxtrace start|stop (records the natives the game calls, for developers)";
+update [now] (this build; load a newer one) | nameplates [perf] (names shown, and what they cost) | story [on|off] (switch between story mode and online; your last save loads) | share [model] [ahead m] (a shared car) | models [on|off|watch seconds] | objects | npcs (the shared population) | handover [off] (NPCs your game culls go on in another game that sees them) | policedispatch [on|off] (share a wanted player's pursuing police cars and officers across games; off by default) | traffic (cars by distance, empty ones, drivers, ghost cars taken away) | ghosts [off] (take away empty cars moving near you) | doorprobe [metres] | dooropen [ratio] | iplnear [metres] | crashcam (the crash camera, kept off online) | slowtime (menus, scripts, focus and Wasted don't slow time online) | drop <id> | fights | spawnpoint [clear] | pause [status|trace] (the game's pause flags; who asked for a pause) | skycam [on|off|test|sound|clear|stop] (the sky camera for long teleports and server switches) | killcam [on|off|status|test] (the view turns to whoever killed you) | fxtrace start|stop (records the natives the game calls, for developers)";
 
 /// Every command in [`HELP`]: its name and how it is used (a command with
 /// two forms is there twice).
@@ -961,6 +989,12 @@ pub(crate) fn command(m: &Mod, line: &str) -> Result<String, String> {
         "traffic" => Ok(npcs::traffic_report(m)),
         "ghosts" => Ok(npcs::set_ghosts(w.next() != Some("off"))),
         "handover" => Ok(npcs::set_handover(w.next() != Some("off"))),
+        "policedispatch" => Ok(match w.next() {
+            Some("on") => npcs::set_dispatch_sync(true),
+            Some("off") => npcs::set_dispatch_sync(false),
+            None => npcs::set_dispatch_sync(true),
+            Some(_) => "policedispatch [on|off]".into(),
+        }),
         "peds" => Ok(parked::peds_report(m)),
         "riders" => Ok(npcs::riders(m)),
         "copprobe" => npcs::cop_probe(m, w.next()),
