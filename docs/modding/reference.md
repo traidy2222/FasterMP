@@ -930,6 +930,8 @@ Only with the [client game bindings](../../mods/sixm/src/fivem.rs). Use returned
 | `GetVehicleFuelLevel` | `v` | Local resource value for a known car, starts at 100; returns 0 for an invalid handle. Not engine fuel. | `GetVehicleFuelLevel(v)` |
 | `SetVehicleFuelLevel` | `v, level` | Updates this resource's value, clamped to 0-100; no wire update or fuel consumption. | `SetVehicleFuelLevel(v, 42.5)` |
 | `IsVehiclePreviouslyOwnedByPlayer` | `v` | Fixed false. | `IsVehiclePreviouslyOwnedByPlayer(v)` |
+| `SetVehicleXenonLightsColor` | `v, colorIndex` | Client. Stores per-resource xenon colour index (`-1..255`); does not change game rendering or sync. | `SetVehicleXenonLightsColor(v, 8)` |
+| `GetVehicleXenonLightsColor` | `v` | Client. Returns xenon colour index stored by this resource (`255` if unset). | `GetVehicleXenonLightsColor(v)` |
 | `AddBlipForCoord` | `x, y, z` | Point marker; returns a resource-local handle or 0. | `AddBlipForCoord(1, 2, 3)` |
 | `AddBlipForRadius` | `x, y, z, radius` | Unsupported filled circle; returns 0, not a point substitute. | `AddBlipForRadius(1, 2, 3, 100)` |
 | `DoesBlipExist` | `id` | Checks a marker owned by this resource. | `DoesBlipExist(id)` |

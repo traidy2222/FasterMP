@@ -2487,6 +2487,21 @@ do
             return if h then h.body * 1000 else 1000.0
         end
     end
+    do
+        local xenon = {}
+        if not game.SetVehicleXenonLightsColor then
+            function SetVehicleXenonLightsColor(veh, color_index)
+                if veh ~= nil and veh ~= 0 then
+                    xenon[veh] = math.clamp(math.floor(tonumber(color_index) or 255), -1, 255)
+                end
+            end
+        end
+        if not game.GetVehicleXenonLightsColor then
+            function GetVehicleXenonLightsColor(veh)
+                return if xenon[veh] ~= nil then xenon[veh] else 255
+            end
+        end
+    end
 
     -- Doors: FiveM numbers them front left, front right, rear left, rear
     -- right, hood, boot; sixm names them. The car you are in, or a shared
