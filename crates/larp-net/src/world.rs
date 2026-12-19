@@ -91,6 +91,8 @@ pub fn local_population_owner(at: [f32; 3], sources: impl Iterator<Item = (u32, 
 // Reserve the message bits without enabling them in either handshake.
 pub const PATROL_RETURN: u32 = 65536;
 pub const EMERGENCY_VEHICLES: u32 = 262144;
+/// Receive NPC pose sequences assigned by the relay across ownership changes.
+pub const ORDERED_NPC_POSE: u32 = 1 << 31;
 const ENABLED: u32 = SHOVE
     | COMPACT_POSE
     | COMPACT_STATE
@@ -112,7 +114,8 @@ const ENABLED: u32 = SHOVE
     | GESTURE_READY
     | WANTED | VOICE_EFFECTS | BIG_BUNDLES | KEYED_MODELS | LARGE_MODEL_PACKS | CARRIED_WEAPONS; // MAP stays off
 /// Every feature, MAP too. A new one goes here as well.
-const FEATURES: [u32; 28] = [
+const FEATURES: [u32; 29] = [
+    ORDERED_NPC_POSE,
     CARRIED_WEAPONS,
     BIG_BUNDLES,
     KEYED_MODELS,
@@ -206,7 +209,7 @@ const _: () = {
         all |= FEATURES[i];
         i += 1;
     }
-    assert!(all == MAP | ENABLED | PATROL_RETURN | EMERGENCY_VEHICLES, "a feature missing from FEATURES");
+    assert!(all == MAP | ENABLED | PATROL_RETURN | EMERGENCY_VEHICLES | ORDERED_NPC_POSE, "a feature missing from FEATURES");
     assert!(all & CLAIMED == 0, "a feature on a bit other work has taken");
 };
 fn negotiate(local: u32, peer: Option<u32>) -> Option<u32> {
@@ -392,6 +395,13 @@ mod tests {
                     | WANTED | VOICE_EFFECTS | BIG_BUNDLES | KEYED_MODELS | LARGE_MODEL_PACKS | CARRIED_WEAPONS
             )
         );
+    }
+    #[test]
+    fn ordered_npc_pose_is_reserved_until_relay_enables_it() {
+        assert_eq!(offer().unwrap() & ORDERED_NPC_POSE, 0);
+        assert_eq!(offer_without(0).unwrap() & ORDERED_NPC_POSE, 0);
+        assert_eq!(accepted(Some(ORDERED_NPC_POSE)), None);
+        assert_eq!(accepted(Some(ORDERED_NPC_POSE | SHOVE)), Some(SHOVE));
     }
     #[test]
     fn response_links_are_reserved_until_both_ends_can_use_them() {
