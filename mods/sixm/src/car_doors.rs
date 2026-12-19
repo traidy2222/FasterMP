@@ -100,6 +100,12 @@ pub fn obj_id(v: &Value) -> Result<Option<u32>, String> {
     }
 }
 
+/// The optional `car` argument of another call that takes a shared car's id as
+/// `car.door` does: the same reading, the mistake named for `call`.
+pub fn car_id(v: &Value, call: &str) -> Result<Option<u32>, String> {
+    obj_id(v).map_err(|_| format!("{call}: car is a shared car's id, or nil for the car you drive"))
+}
+
 /// `car.door([car,] door, open)`: the arguments as given. With two, they are
 /// the door and `open`; with three, the car first. `open` is a real boolean:
 /// Lua counts "off", 0 and nothing at all as an answer too, and a mistyped

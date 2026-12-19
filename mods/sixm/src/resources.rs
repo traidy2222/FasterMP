@@ -4389,28 +4389,29 @@ impl Runtime {
 /// The widest circle `car.clear_street` clears (m).
 const STREET_REACH: f64 = 100.0;
 
-/// `car.repair()` and `car.flip()` for the car you drive, and `car.health()`
-/// and `car.handling()` for the car you are in. A call that cannot be done
-/// answers false and why.
+/// `car.repair(car?)` and `car.flip(car?)` for the car you drive, or from
+/// beside a shared car by its id, and `car.health(car?)` and `car.handling()`
+/// for the car you are in. A call that cannot be done answers false and why.
 /// No request is kept, so nothing is given back when the resource stops or
 /// fails to start. `car.unlock_keys()` and `car.lock_keys()` too, by the same
 /// rules (see `car_keys`): they keep only the clears after an unlock, which
 /// go when the resource stops.
 fn car_functions(vm: &Vm, shared: &Rc<RefCell<Shared>>, m: &Mod) -> Result<(), String> {
-    let act = |action: &'static str| {
+    let act = |name: &'static str, action: &'static str| {
         let (shared, m) = (shared.clone(), m.clone());
-        move |_: &mlua::Lua, ()| {
+        move |_: &mlua::Lua, car: Option<Value>| {
+            let car = crate::car_doors::car_id(&car.unwrap_or(Value::Nil), name).map_err(mlua::Error::runtime)?;
             let sh = shared.borrow();
             Ok(
-                match crate::damage::tools::act(&m, sh.view.as_deref(), action) {
+                match crate::damage::tools::act(&m, sh.view.as_deref(), action, car) {
                     Ok(()) => (true, None),
                     Err(why) => (false, Some(why)),
                 },
             )
         }
     };
-    vm.function("car", "repair", act("fix"))?;
-    vm.function("car", "flip", act("flip"))?;
+    vm.function("car", "repair", act("car.repair", "fix"))?;
+    vm.function("car", "flip", act("car.flip", "flip"))?;
     // The game's key lock on the car we drive, by `car.repair`'s rules for
     // whose car it is. Nothing is held but the two clears after an unlock,
     // which go when the resource stops.
@@ -4491,9 +4492,14 @@ fn car_functions(vm: &Vm, shared: &Rc<RefCell<Shared>>, m: &Mod) -> Result<(), S
         let m = m.clone();
         vm.function("car", "model", move |_, ()| Ok(crate::damage::tools::model(&m)))?;
     }
-    let m = m.clone();
-    vm.function("car", "health", move |lua, ()| {
-        let Some((body, parts)) = crate::damage::tools::health(&m) else {
+    let (sh, m) = (shared.clone(), m.clone());
+    vm.function("car", "health", move |lua, car: Option<Value>| {
+        let car = crate::car_doors::car_id(&car.unwrap_or(Value::Nil), "car.health").map_err(mlua::Error::runtime)?;
+        let read = match car {
+            None => crate::damage::tools::health(&m),
+            Some(id) => crate::damage::tools::health_of(&m, sh.borrow().view.as_deref(), id),
+        };
+        let Some((body, parts)) = read else {
             return Ok(None);
         };
         let t = lua.create_table()?;

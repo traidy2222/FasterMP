@@ -26,6 +26,9 @@ struct Game {
     body: f32,
     broken_windows: Vec<u64>,
     broken_doors: Vec<u64>,
+    /// When set, a repair mends the body, the doors and every window but
+    /// these, which the model does not have. Unset, a repair mends nothing.
+    mends_but: Option<Vec<u64>>,
     /// The natives that change the car.
     changes: Vec<u64>,
     /// The car the player is in, and who sits in its driver's seat.
@@ -33,6 +36,11 @@ struct Game {
     driver: [u64; 2],
     speed: f32,
     at: [f32; 3],
+    /// Where the player's ped stands and how fast it moves.
+    ped_at: [f32; 3],
+    ped_speed: f32,
+    /// The ped in this seat (0 up) of the car, when there is one.
+    passenger: Option<i32>,
     /// Degrees, rolled onto its side or roof when past 60.
     roll: f32,
     /// The ammo type of any weapon (0: it takes none), how much the player
@@ -48,11 +56,15 @@ impl Default for Game {
             body: 0.0,
             broken_windows: vec![],
             broken_doors: vec![],
+            mends_but: None,
             changes: vec![],
             car: [20, 2],
             driver: ME,
             speed: 0.0,
             at: [100.0, 200.0, 30.0],
+            ped_at: [100.0, 200.0, 30.0],
+            ped_speed: 0.0,
+            passenger: None,
             roll: 0.0,
             ammo: (0, 0, 0),
         }
@@ -79,15 +91,19 @@ extern "C" fn invoke(hash: u64, args: *const u64, count: u32, out: *mut u64) -> 
             n::GET_VEHICLE_PED_IS_USING => out[..2].copy_from_slice(&g.car),
             n::GET_ENTITY_MODEL => out[0] = MODEL,
             n::GET_PED_IN_VEHICLE_SEAT => {
-                if args[2] as u32 as i32 == -1 {
+                let seat = args[2] as u32 as i32;
+                if seat == -1 {
                     out[..2].copy_from_slice(&g.driver);
+                } else if g.passenger == Some(seat) {
+                    out[..2].copy_from_slice(&[40, 1]);
                 }
             }
+            n::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS => out[0] = 3,
             // A car that is not a mission entity.
             n::IS_ENTITY_A_MISSION_ENTITY => {}
-            n::GET_ENTITY_SPEED => out[0] = g.speed.to_bits().into(),
+            n::GET_ENTITY_SPEED => out[0] = if args[..2] == ME { g.ped_speed } else { g.speed }.to_bits().into(),
             n::GET_ENTITY_COORDS => {
-                let [x, y, z] = g.at.map(f32::to_bits);
+                let [x, y, z] = if args[..2] == ME { g.ped_at } else { g.at }.map(f32::to_bits);
                 (out[0], out[1]) = (u64::from(x) | u64::from(y) << 32, z.into());
             }
             n::GET_ENTITY_ROTATION => out[0] = u64::from(g.roll.to_radians().to_bits()) << 32,
@@ -101,7 +117,13 @@ extern "C" fn invoke(hash: u64, args: *const u64, count: u32, out: *mut u64) -> 
             // SAFETY: the caller passes a place for one whole number.
             n::GET_MAX_AMMO => unsafe { *(args[2] as *mut i32) = g.ammo.2 },
             n::SET_PED_AMMO_BY_TYPE => g.ammo.1 = g.ammo.1.max((args[3] as u32 as i32).min(g.ammo.2)),
-            n::SET_VEHICLE_FIXED => g.changes.push(hash),
+            n::SET_VEHICLE_FIXED => {
+                g.changes.push(hash);
+                if let Some(lacks) = g.mends_but.clone() {
+                    g.broken_windows.retain(|w| lacks.contains(w));
+                    (g.broken_doors, g.body) = (vec![], 1.0);
+                }
+            }
             n::SET_VEHICLE_ON_GROUND_PROPERLY => {
                 g.changes.push(hash);
                 out[0] = 1;
@@ -527,6 +549,257 @@ fn a_shared_car_is_the_drivers_only_while_it_is_theirs() {
         [n::SET_VEHICLE_FIXED, n::SET_VEHICLE_ON_GROUND_PROPERLY]
     );
     crate::objects::unbind_for_test(9020);
+}
+
+/// The shared car 9021 this game has bound, which the server says is `owner`'s,
+/// with the player on foot 3 m from its centre and nobody in it.
+fn beside_set_up(shared: &Rc<RefCell<Shared>>, owner: u32) {
+    let object = NetObject {
+        auto_place: false,
+        id: 9021,
+        owner,
+        kind: ObjectKind::Vehicle,
+        model: MODEL,
+        pos: [0.0; 3],
+        heading: 0.0,
+        tag: 0,
+        parked_source: None,
+        street: None,
+        paint_epoch: None,
+        paint: None,
+        owner_epoch: 0,
+        looks: None,
+    };
+    connected(shared);
+    let mut s = shared.borrow_mut();
+    let view = std::sync::Arc::make_mut(s.view.as_mut().unwrap());
+    view.objects.insert(9021, object.clone());
+    crate::objects::bind_for_test(&object, Guid { low: 9021, high: 2 });
+    GAME.with_borrow_mut(|g| {
+        (g.in_car, g.car, g.driver, g.body) = (false, [9021, 2], [0, 0], 0.5);
+        g.ped_at = [103.0, 200.0, 30.0];
+    });
+    crate::damage::tools::forget_outside_use();
+}
+
+const REPAIR_BY: &str = "car.repair(9021)";
+const FLIP_BY: &str = "car.flip(9021)";
+
+#[test]
+fn a_player_on_foot_repairs_and_turns_a_car_their_game_runs_from_beside_it() {
+    let _roam = Roam::new("beside-car", Some("free"));
+    let (vm, shared, _m) = script("garage");
+    beside_set_up(&shared, 1);
+    // An undamaged car costs the game nothing, however often it is asked.
+    GAME.with_borrow_mut(|g| g.body = 1.0);
+    for _ in 0..3 {
+        assert_eq!(call(&vm, REPAIR_BY), (false, Some("The car is not damaged.".into())));
+    }
+    assert!(changes().is_empty(), "an undamaged car was repaired");
+    // A damaged one is repaired once, then the player waits.
+    GAME.with_borrow_mut(|g| g.body = 0.5);
+    assert_eq!(call(&vm, REPAIR_BY), (true, None));
+    assert_eq!(changes(), [n::SET_VEHICLE_FIXED]);
+    for _ in 0..3 {
+        assert_eq!(call(&vm, REPAIR_BY), (false, Some("Wait a moment.".into())));
+    }
+    assert!(changes().is_empty(), "a repeat reached the game inside the wait");
+    // 3.9 m from the centre is beside it; the wait is over.
+    crate::damage::tools::forget_outside_use();
+    GAME.with_borrow_mut(|g| g.ped_at = [103.9, 200.0, 30.0]);
+    assert_eq!(call(&vm, REPAIR_BY), (true, None));
+    assert_eq!(changes(), [n::SET_VEHICLE_FIXED]);
+    // On its roof it is stood up, in place, and that waits too.
+    crate::damage::tools::forget_outside_use();
+    GAME.with_borrow_mut(|g| g.roll = 180.0);
+    assert_eq!(call(&vm, FLIP_BY), (true, None));
+    assert_eq!(changes(), [n::SET_VEHICLE_ON_GROUND_PROPERLY]);
+    assert_eq!(call(&vm, FLIP_BY), (false, Some("Wait a moment.".into())));
+    assert!(changes().is_empty());
+    // A refusal that costs the game nothing does not use up the wait.
+    crate::damage::tools::forget_outside_use();
+    GAME.with_borrow_mut(|g| g.roll = 0.0);
+    assert_eq!(call(&vm, FLIP_BY), (false, Some("The car needs to be on its side or roof.".into())));
+    GAME.with_borrow_mut(|g| g.roll = 180.0);
+    assert_eq!(call(&vm, FLIP_BY), (true, None));
+    assert_eq!(changes(), [n::SET_VEHICLE_ON_GROUND_PROPERLY]);
+    crate::objects::unbind_for_test(9021);
+}
+
+#[test]
+fn a_car_without_two_windows_is_repaired_once_and_then_reads_as_whole() {
+    let _roam = Roam::new("beside-lacks", Some("free"));
+    let (vm, shared, _m) = script("garage");
+    beside_set_up(&shared, 1);
+    let car = Guid { low: 9021, high: 2 };
+    crate::damage::tools::forget_unrepairable(car);
+    // A whole body whose windows 4 and 5 read broken at once, and still do
+    // after the game's repair (the model has none): windows 4 and 5.
+    GAME.with_borrow_mut(|g| (g.body, g.broken_windows, g.mends_but) = (1.0, vec![4, 5], Some(vec![4, 5])));
+    assert_eq!(call(&vm, REPAIR_BY), (true, None), "nothing yet says they are not damage");
+    assert_eq!(changes(), [n::SET_VEHICLE_FIXED]);
+    // Now they are the car's own: it reads as whole, however often asked.
+    crate::damage::tools::forget_outside_use();
+    for _ in 0..3 {
+        assert_eq!(call(&vm, REPAIR_BY), (false, Some("The car is not damaged.".into())));
+    }
+    assert!(changes().is_empty(), "a whole car was repaired");
+    // A window it does have, or a door, broken on top of those is damage.
+    GAME.with_borrow_mut(|g| g.broken_windows = vec![1, 4, 5]);
+    assert_eq!(call(&vm, REPAIR_BY), (true, None), "a window 1 broken");
+    assert_eq!(changes(), [n::SET_VEHICLE_FIXED]);
+    // The game mended window 1 and no more: back to whole.
+    assert_eq!(GAME.with_borrow(|g| g.broken_windows.clone()), [4, 5]);
+    crate::damage::tools::forget_outside_use();
+    assert_eq!(call(&vm, REPAIR_BY), (false, Some("The car is not damaged.".into())));
+    GAME.with_borrow_mut(|g| g.broken_doors = vec![2]);
+    crate::damage::tools::forget_outside_use();
+    assert_eq!(call(&vm, REPAIR_BY), (true, None), "a door");
+    assert_eq!(changes(), [n::SET_VEHICLE_FIXED]);
+    // A repair that left the body dented learns nothing: the windows may be
+    // damage the game has not mended yet.
+    GAME.with_borrow_mut(|g| (g.body, g.broken_doors, g.mends_but) = (0.5, vec![], None));
+    crate::damage::tools::forget_unrepairable(car);
+    crate::damage::tools::forget_outside_use();
+    assert_eq!(call(&vm, REPAIR_BY), (true, None));
+    changes();
+    GAME.with_borrow_mut(|g| (g.body, g.broken_windows) = (1.0, vec![4]));
+    crate::damage::tools::forget_outside_use();
+    assert_eq!(call(&vm, REPAIR_BY), (true, None), "window 4 was not learned as the car's own");
+    changes();
+    crate::damage::tools::forget_unrepairable(car);
+    crate::objects::unbind_for_test(9021);
+}
+
+#[test]
+fn from_beside_a_car_is_changed_only_when_every_rule_holds() {
+    let roam = Roam::new("beside-refused", Some("free"));
+    let (vm, shared, _m) = script("garage");
+    beside_set_up(&shared, 1);
+    GAME.with_borrow_mut(|g| g.roll = 180.0);
+    // Both calls are refused with the reason, and the game is not called.
+    let refused = |what: &str, why: &str| {
+        for code in [REPAIR_BY, FLIP_BY] {
+            assert_eq!(call(&vm, code), (false, Some(why.into())), "{what}");
+        }
+        assert!(changes().is_empty(), "{what}: the car was changed");
+    };
+    let beside = "Stand beside the car on foot in free roam.";
+    // 4.1 m from the centre is too far; back at 3.9 it can be done.
+    GAME.with_borrow_mut(|g| g.ped_at = [104.1, 200.0, 30.0]);
+    refused("4.1 m away", "Too far from the car.");
+    GAME.with_borrow_mut(|g| g.ped_at = [100.0, 203.0, 38.0]);
+    refused("above the car", "Too far from the car.");
+    GAME.with_borrow_mut(|g| g.ped_at = [103.9, 200.0, 30.0]);
+    // Standing still, and the car too.
+    GAME.with_borrow_mut(|g| g.ped_speed = 3.0);
+    refused("the player moves", "Stop first.");
+    GAME.with_borrow_mut(|g| (g.ped_speed, g.speed) = (0.0, 3.0));
+    refused("the car moves", "Stop first.");
+    GAME.with_borrow_mut(|g| g.speed = 0.0);
+    // Not from a seat of a car, and nobody in the driver's seat.
+    GAME.with_borrow_mut(|g| g.in_car = true);
+    refused("in a car", "Get out of the car first.");
+    GAME.with_borrow_mut(|g| g.in_car = false);
+    GAME.with_borrow_mut(|g| g.driver = [30, 1]);
+    refused("a driver", "Someone is in the car.");
+    GAME.with_borrow_mut(|g| g.driver = [0, 0]);
+    // A rider anywhere stops a flip, not a repair.
+    GAME.with_borrow_mut(|g| g.passenger = Some(2));
+    assert_eq!(call(&vm, FLIP_BY), (false, Some("Someone is in the car.".into())));
+    assert!(changes().is_empty(), "a car with a rider was turned");
+    assert_eq!(call(&vm, REPAIR_BY), (true, None));
+    changes();
+    crate::damage::tools::forget_outside_use();
+    GAME.with_borrow_mut(|g| g.passenger = None);
+    // Our game runs it: a car the server gave another player is theirs.
+    shared.borrow_mut().view.as_mut().map(std::sync::Arc::make_mut).unwrap().objects.get_mut(&9021).unwrap().owner = 2;
+    refused("another player's car", "not yours");
+    shared.borrow_mut().view.as_mut().map(std::sync::Arc::make_mut).unwrap().objects.get_mut(&9021).unwrap().owner = 1;
+    // Not a car this game knows, or a wreck.
+    for code in ["car.repair(9999)", "car.flip(9999)"] {
+        assert_eq!(call(&vm, code), (false, Some("no car".into())), "{code}");
+    }
+    GAME.with_borrow_mut(|g| g.dead = true);
+    refused("a wreck", "no car");
+    GAME.with_borrow_mut(|g| g.dead = false);
+    // Alive, in free roam.
+    GAME.with_borrow_mut(|g| g.ped_dead = true);
+    refused("a dead player", beside);
+    GAME.with_borrow_mut(|g| g.ped_dead = false);
+    roam.note(Some("story"));
+    refused("story mode", beside);
+    roam.note(None);
+    refused("a mode that is not known", beside);
+    roam.note(Some("free"));
+    assert_eq!(call(&vm, FLIP_BY), (true, None), "the set-up lost its car");
+    // Without a connection there is no shared car.
+    shared.borrow_mut().view = None;
+    assert_eq!(call(&vm, REPAIR_BY), (false, Some("Not connected to a server.".into())));
+    crate::objects::unbind_for_test(9021);
+}
+
+#[test]
+fn another_player_close_to_the_car_stops_a_flip_from_beside_it() {
+    let _roam = Roam::new("beside-flip", Some("free"));
+    let (vm, shared, _m) = script("garage");
+    beside_set_up(&shared, 1);
+    GAME.with_borrow_mut(|g| g.roll = 180.0);
+    let near = |metres: f32| {
+        let mut s = shared.borrow_mut();
+        let view = std::sync::Arc::make_mut(s.view.as_mut().unwrap());
+        let state = PlayerState { pos: [100.0 + metres, 200.0, 30.0], ..PlayerState::default() };
+        view.players.insert(2, PlayerInfo { id: 2, name: "Sam".into(), key: "ab".into(), fluxer: None });
+        view.states.insert(2, (state, Instant::now()));
+    };
+    near(2.0);
+    assert_eq!(call(&vm, FLIP_BY), (false, Some("Another player is too close. Give them room first.".into())));
+    assert!(changes().is_empty(), "a car was turned onto a player");
+    near(10.0);
+    assert_eq!(call(&vm, FLIP_BY), (true, None));
+    crate::objects::unbind_for_test(9021);
+}
+
+#[test]
+fn without_a_car_the_calls_keep_their_rules_and_a_bad_car_is_a_mistake() {
+    let _roam = Roam::new("beside-none", Some("free"));
+    let (vm, shared, _m) = script("garage");
+    beside_set_up(&shared, 1);
+    // On foot, with no car or nil: today's answer for the driver's seat.
+    for code in ["car.repair()", "car.repair(nil)", "car.flip()", "car.flip(nil)"] {
+        assert_eq!(
+            call(&vm, code),
+            (false, Some("Stop in the driver's seat of your own car in free roam.".into())),
+            "{code}"
+        );
+    }
+    assert!(changes().is_empty());
+    for bad in ["'x'", "1.5", "-1", "true", "{}", "2^40"] {
+        for name in ["repair", "flip", "health"] {
+            let err = vm.load("bad", &format!("car.{name}({bad})")).unwrap_err().to_string();
+            assert!(err.contains(&format!("car.{name}: car is a shared car's id")), "{name}({bad}): {err}");
+        }
+    }
+    crate::objects::unbind_for_test(9021);
+}
+
+#[test]
+fn health_reads_any_shared_car_bound_here_by_its_id() {
+    let _roam = Roam::new("beside-health", Some("free"));
+    let (vm, shared, _m) = script("garage");
+    beside_set_up(&shared, 2);
+    GAME.with_borrow_mut(|g| {
+        g.body = 0.75;
+        (g.broken_windows, g.broken_doors) = (vec![1], vec![2]);
+        // Far off, in no car: it is read all the same, and it is another player's.
+        g.ped_at = [500.0, 200.0, 30.0];
+    });
+    vm.load("read", "local h = car.health(9021); assert(h.body == 0.75 and h.parts == 2 + 1024)").unwrap();
+    vm.load("none", "assert(car.health(9999) == nil); assert(car.health() == nil)").unwrap();
+    GAME.with_borrow_mut(|g| g.dead = true);
+    vm.load("wreck", "assert(car.health(9021) == nil)").unwrap();
+    assert!(changes().is_empty(), "a read changed the car");
+    crate::objects::unbind_for_test(9021);
 }
 
 #[test]

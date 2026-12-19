@@ -71,6 +71,9 @@ struct Car {
     /// A copy: the health it was last brought to, as the game reads it back.
     body: Option<f32>,
     broken: u32,
+    /// Our car: the windows it still reads broken straight after a repair, so
+    /// ones it does not have. A fresh car of some models reads two (`tools`).
+    unrepairable: u32,
     direct: Option<u64>,
     whole: Option<Window>,
     incoming: Option<Frame>,
