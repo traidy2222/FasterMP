@@ -375,6 +375,7 @@ function RegisterNetEvent(name, f)
     return nil
 end
 RegisterServerEvent = RegisterNetEvent
+RegisterClientEvent = RegisterNetEvent
 
 -- FiveM's chat, as sixm's chat box shows it.
 local function chat_line(name, ...)
@@ -1496,6 +1497,12 @@ for _, name in { "GetEntityCoords", "GetEntityVelocity", "GetEntityRotation", "G
             local x, y, z = f(...)
             return vector3(x, y, z)
         end
+    end
+end
+if game.IsEntityDead then
+    function IsPedDeadOrDying(ped) return game.IsEntityDead(ped) end
+    if game.PlayerPedId then
+        function IsPlayerDead(player) return if player == PlayerId() then game.IsEntityDead(game.PlayerPedId()) else false end
     end
 end
 if game.GetModelDimensions then

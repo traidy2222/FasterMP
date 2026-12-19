@@ -1730,3 +1730,31 @@ fn controls_are_their_keyboard_keys() {
     vm.fire("tick", &[]);
     assert_eq!(logged(&said), both, "no second release");
 }
+
+#[test]
+fn register_client_event_and_ped_player_dead_aliases() {
+    let (vm, _) = vm_with("radar", false, &Info::default(), None, |vm, _| {
+        vm.load(
+            "mocks",
+            "__fivem.game = { PlayerPedId = function() return 77 end, IsEntityDead = function(e) return e == 77 end }",
+        )
+        .unwrap();
+    });
+    vm.load_fivem(
+        "ev.lua",
+        r#"
+        local seen
+        RegisterClientEvent("demo:ping", function(v) seen = v end)
+        TriggerEvent("demo:ping", 42)
+        GOT = {
+            seen,
+            IsPedDeadOrDying(PlayerPedId(), true),
+            IsPedDeadOrDying(88, true),
+            IsPlayerDead(PlayerId()),
+            IsPlayerDead(PlayerId() + 1),
+        }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([42, true, false, true, false]));
+}

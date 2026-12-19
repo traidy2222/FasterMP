@@ -580,6 +580,7 @@ Use `AddEventHandler`. No return expected. Start events fire in the order below,
 | `RemoveEventHandler` | `handler` | Void. Remove matching callback. | `RemoveEventHandler(handler)` |
 | `RegisterNetEvent` | `name, fn?` | Enables incoming name; handler record with callback, nil without. Both aliases on either side. | `RegisterNetEvent("demo:ready",fn)` |
 | `RegisterServerEvent` | `name, fn?` | Enables incoming name; handler record with callback, nil without. Both aliases on either side. | `RegisterServerEvent("demo:ready",fn)` |
+| `RegisterClientEvent` | `name, fn?` | Alias of `RegisterNetEvent`. | `RegisterClientEvent("demo:ready",fn)` |
 | `TriggerEvent` | `name, ...` | Boolean, false if cancelled. Also forwards to other resources; cancellation does not retract that send. | `TriggerEvent("ready",1)` |
 | `CancelEvent` | none | Void. Sets this VM's cancellation flag. | `CancelEvent()` |
 | `WasEventCanceled` | none | Boolean cancellation flag since last local trigger. | `WasEventCanceled()` |
@@ -826,6 +827,8 @@ Only with the [client game bindings](../../mods/sixm/src/fivem.rs). Use returned
 | `GetEntityMaxHealth` | `e` | Integer maximum health the game gives the entity; 0 for no entity. | `GetEntityHealth(e) / GetEntityMaxHealth(e)` |
 | `GetPedMaxHealth` | `ped` | Integer maximum health of a ped; 0 when it is not a ped. | `GetPedMaxHealth(PlayerPedId())` |
 | `IsEntityDead` | `e, ignored?` | Boolean dead flag. | `IsEntityDead(e,false)` |
+| `IsPedDeadOrDying` | `ped, check?` | Client, alias of `IsEntityDead`. | `IsPedDeadOrDying(PlayerPedId(),true)` |
+| `IsPlayerDead` | `player` | Client, boolean dead flag for `PlayerId()`, false for others. | `IsPlayerDead(PlayerId())` |
 | `GetEntityModel` | `e` | Numeric low-53-bit token, not full model hash. | `GetEntityModel(e)` |
 | `GetOffsetFromEntityInWorldCoords` | `e, x, y, z` | World vector3 from local offset; each component finite and below 100000 in magnitude. | `GetOffsetFromEntityInWorldCoords(e,0,1,0)` |
 | `HasEntityClearLosToEntity` | `a, b, flags?` | Boolean visibility, flags default 17. | `HasEntityClearLosToEntity(a,b,17)` |
