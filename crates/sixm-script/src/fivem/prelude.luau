@@ -1301,6 +1301,10 @@ if SIDE_SERVER then
         for _, p in sixm_players() do table.insert(out, 0x10000 + p.id) end
         return out
     end
+    function GetEntityModel(e)
+        local o = car_of(e)
+        return if o and o.model ~= nil then (tonumber(o.model) or 0) else 0
+    end
     function DeleteEntity(e)
         if car_of(e) and sixm_remove then sixm_remove(e - VEHICLE) end
     end
@@ -2165,6 +2169,9 @@ if game.GetModelDimensions then
         local a, b, c, x, y, z = game.GetModelDimensions(model)
         return vector3(a, b, c), vector3(x, y, z)
     end
+end
+if not game.GetEntityModel then
+    function GetEntityModel() return 0 end
 end
 if game.StartShapeTestRay and not game.StartShapeTestLosProbe then
     function StartShapeTestLosProbe(x1, y1, z1, x2, y2, z2, radius, mask, e)

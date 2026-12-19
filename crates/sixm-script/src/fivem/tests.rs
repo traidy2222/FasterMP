@@ -2432,3 +2432,16 @@ fn the_games_dead_or_dying_wins_over_the_alias() {
     vm.load_fivem("d.lua", "GOT = { IsPedDeadOrDying(PlayerPedId(), true), IsPlayerDead(PlayerId()) }").unwrap();
     assert_eq!(vm.eval("return GOT").unwrap(), json!([true, false]));
 }
+
+#[test]
+fn get_entity_model_reads_shared_car_and_falls_back_to_zero() {
+    let (vm, _) = vm_with("mdl", true, &Info::default(), None, |vm, _| {
+        vm.load(
+            "objs",
+            "object = function(id) return id == 5 and { id = 5, kind = 'vehicle', model = 123456 } or nil end",
+        )
+        .unwrap();
+    });
+    vm.load_fivem("mdl.lua", "GOT = { GetEntityModel(0x40000000 + 5), GetEntityModel(999) }").unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([123456, 0]));
+}
