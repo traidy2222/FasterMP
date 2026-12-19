@@ -2380,7 +2380,7 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<std::sync::Arc<View>>
         if client.is_none() && !rt.running.is_empty() {
             let names: Vec<String> = rt.running.keys().cloned().collect();
             for n in names {
-                rt.stop(m, &n);
+                rt.stop_one(m, &n, false);
             }
             rt.wanted.clear();
             // Withdraw the map now; the placement tick keeps confirming deletes after disconnect.
@@ -6217,6 +6217,39 @@ mod input_tests {
         rt.finish_change(|rt, name| rt.stop_one(&m, name, false));
 
         assert!(rt.running.is_empty());
+        assert_eq!(a_vm.eval("return { own, other }").unwrap(), serde_json::json!([1, 0]));
+        assert_eq!(b_vm.eval("return { own, other }").unwrap(), serde_json::json!([1, 0]));
+    }
+
+    #[test]
+    fn disconnect_tick_teardown_skips_cross_resource_stop_events() {
+        use super::{with_rt, Runtime};
+        let m = larp_mod_api::Mod::new(&bare_host::API, "disconnect-tick-test").unwrap();
+        let bundle = |name: &str, code: &str| {
+            larp_net::Bundle::new(
+                name,
+                vec!["main.luau".into()],
+                [("main.luau".to_owned(), code.to_owned())].into(),
+            )
+        };
+        let (a_vm, b_vm) = with_rt(|rt| {
+            *rt = Runtime::default();
+            rt.start(&m, bundle("res-a", r#"
+                own, other = 0, 0
+                on("resource_stopping", function() own = own + 1 end)
+                on("other_resource_stopping", function() other = other + 1 end)
+            "#));
+            rt.start(&m, bundle("res-b", r#"
+                own, other = 0, 0
+                on("resource_stopping", function() own = own + 1 end)
+                on("other_resource_stopping", function() other = other + 1 end)
+            "#));
+            (rt.running["res-a"].vm.clone(), rt.running["res-b"].vm.clone())
+        });
+
+        super::tick(&m, None, None, false);
+
+        with_rt(|rt| assert!(rt.running.is_empty()));
         assert_eq!(a_vm.eval("return { own, other }").unwrap(), serde_json::json!([1, 0]));
         assert_eq!(b_vm.eval("return { own, other }").unwrap(), serde_json::json!([1, 0]));
     }
