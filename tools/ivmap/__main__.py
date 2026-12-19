@@ -183,7 +183,7 @@ def pack(root: Path | None, catalog, instances, native=None) -> tuple[dict[str, 
     return files, dict(counts)
 
 
-def district(stem, catalog, instances, native, caps):
+def district(stem, catalog, instances, native, caps, offset=(0.0, 0.0, 0.0)):
     """Every placed model of the sector as named models (one per picture), packed into
     resources within `caps` (district.resources)."""
     from .district import models_for, resources
@@ -208,11 +208,13 @@ def district(stem, catalog, instances, native, caps):
             counts["source models not found or refused"] += 1
             continue
         counts["source models"] += 1
-        made = models_for(key, definition, mesh, placed, counts, pictures)
+        made = models_for(key, definition, mesh, placed, counts, pictures, offset)
         counts["named models"] += len(made)
         models.extend(made)
     files = resources(stem, models, pictures, caps, counts)
     for name, bound in native.world_bounds.items():
+        if any(offset):
+            bound = dict(bound, vertices=[[v[i] + offset[i] for i in range(3)] for v in bound["vertices"]])
         files[f"collision/{name}.collision.json"] = dump(bound).encode()
         counts["world collision"] += 1
     counts["pictures"] = len(pictures)
@@ -241,6 +243,8 @@ def main(argv=None) -> int:
             p.add_argument("--parts-per-resource", type=int, default=caps.parts)
             p.add_argument("--model-mib-per-resource", type=float, default=caps.model_bytes / (1 << 20))
             p.add_argument("--picture-mib-per-resource", type=float, default=caps.picture_bytes / (1 << 20))
+            p.add_argument("--offset", default="0,0,0", metavar="X,Y,Z",
+                           help="metres added to every placement and world collision point (move the sector)")
             p.add_argument("--running-resources", type=int, default=caps.running,
                            help="how many resources with models a server runs at once (report only)")
     a = sub.add_parser("list")
@@ -371,7 +375,13 @@ def main(argv=None) -> int:
                         model_bytes=int(args.model_mib_per_resource * (1 << 20)),
                         picture_bytes=int(args.picture_mib_per_resource * (1 << 20)),
                         running=args.running_resources)
-            files, counts = district(ide.stem.lower(), catalog, placed, native, caps)
+            try:
+                offset = tuple(float(v) for v in args.offset.split(","))
+            except ValueError:
+                offset = ()
+            if len(offset) != 3 or not all(math.isfinite(v) and abs(v) <= 100_000 for v in offset):
+                raise Refused("--offset takes three numbers X,Y,Z in metres")
+            files, counts = district(ide.stem.lower(), catalog, placed, native, caps, offset)
         files["missing.md"] = ("# Conversion counts\n\n"
             + "\n".join(f"- {k}: {v}" for k,v in sorted(counts.items())) + "\n").encode()
         publish(out, files)

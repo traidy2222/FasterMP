@@ -270,14 +270,15 @@ class Model:
     placements: list
 
 
-def models_for(key: int, definition, mesh, instances, counts: Counter, pictures: dict) -> list[Model]:
+def models_for(key: int, definition, mesh, instances, counts: Counter, pictures: dict,
+               offset=(0.0, 0.0, 0.0)) -> list[Model]:
     """The named models for one source model: one per picture, each with every placement."""
     shape, used, _, bound = mesh
     groups: dict[str | None, list] = {}
     for part in shape["parts"]:
         groups.setdefault(part.get("picture"), []).append(part)
     reach = max(1.0, min(definition.distance or 150.0, MOST_REACH))
-    turned = [(inst.pos, rotation(inst.quaternion)) for inst in instances]
+    turned = [([inst.pos[i] + offset[i] for i in range(3)], rotation(inst.quaternion)) for inst in instances]
     out = []
     for picture in sorted(groups, key=lambda p: (p is None, p or "")):
         corners, faces = [], []
@@ -326,6 +327,8 @@ def models_for(key: int, definition, mesh, instances, counts: Counter, pictures:
             text = dump({"version": 1, "name": name, "parts": [part]})
             place = [{"model": name, "pos": [round(v, 4) for v in pos], "rotation": rot, "distance": reach,
                       "solid": True, "frozen": True} for pos, rot in turned]
+            if any(abs(v) > 100_000 for pos, _ in turned for v in pos):
+                raise Refused("a placement lies past the map's +-100000 m")
             out.append(Model(name, text, path, size, None, place))
             counts["corners"] += len(corners_i)
             counts["triangles"] += len(faces_i)

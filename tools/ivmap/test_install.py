@@ -212,6 +212,9 @@ class Packing(unittest.TestCase):
         self.assertLess(district.closed_signed_volume(part["corners"], part["faces"]), 0)
         self.assertEqual(len(part["corners"][0]), 6)  # no picture: no UV
         self.assertEqual(counts["parts reversed to clockwise"], 1)
+        [moved] = district.models_for(7, d, ({"parts": [{"corners": corners, "faces": faces}]}, {}, 12, None),
+                                      [inst], district.Counter(), {}, (100, -50, 2))
+        self.assertEqual(moved.placements[0]["pos"], [101, -48, 5])
         # Already clockwise: left alone.
         corners, faces = cube(outward_ccw=False)
         counts = district.Counter()
