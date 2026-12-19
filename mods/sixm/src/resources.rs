@@ -396,6 +396,7 @@ impl Shared {
     fn release_failed_start(&mut self, owner: &str) {
         self.release_input(owner);
         self.map_marks.remove(owner);
+        crate::map_icons::release(owner);
         self.release_peds(owner);
 
         crate::labels::release(owner);
@@ -665,6 +666,33 @@ fn ctrl_v_types_the_clipboard_and_nothing_else_reads_it() {
     assert_eq!(with_paste("a\u{16}b".into(), clip("é ok")), "aé okb", "in its place");
     assert_eq!(with_paste("\u{16}\u{16}".into(), clip("x")), "xx", "twice");
     assert_eq!(with_paste("a\u{16}".into(), || None), "a", "no text there");
+}
+
+/// Register a PNG declared in this resource's files. Returns a sprite for
+/// map.marks, or nil and a reason so the caller can use a built-in sprite.
+fn map_icon(vm: &Vm, files: std::collections::BTreeMap<String, String>, supported: bool) -> Result<(), String> {
+    let owner = vm.name().to_owned();
+    vm.function("map", "icon", move |_, (name, path): (String, Option<String>)| {
+        use base64::Engine as _;
+        let Some(path) = path else {
+            crate::map_icons::remove(&owner, &name);
+            return Ok((None, None));
+        };
+        if !supported { return Ok((None, Some("map icons are unavailable".to_owned()))); }
+        if !path.to_ascii_lowercase().ends_with(".png") || path.contains("..") || path.contains(':') || path.starts_with('/') || path.contains('\\') {
+            return Ok((None, Some("use a declared resource PNG path".to_owned())));
+        }
+        let Some(data) = files.get(&path) else { return Ok((None, Some("PNG is not in this resource's files".to_owned()))); };
+        if data.len() > 409_600 { return Ok((None, Some("PNG exceeds 300 KiB".to_owned()))); }
+        let bytes = match base64::engine::general_purpose::STANDARD.decode(data) {
+            Ok(bytes) => bytes,
+            Err(_) => return Ok((None, Some("invalid PNG encoding".to_owned()))),
+        };
+        match crate::map_icons::set(&owner, &name, &bytes) {
+            Ok(sprite) => Ok((Some(sprite), None)),
+            Err(why) => Ok((None, Some(why))),
+        }
+    })
 }
 
 /// `map.marks(list)`: this resource's marks on the map, a list of
@@ -2408,8 +2436,15 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<std::sync::Arc<View>>
             let s = rt.shared.borrow();
             let enabled = s.player_blips && rt.running.contains_key(crate::playerblips::RESOURCE);
             crate::low_fps::span("blips", || rt.player_blips.tick(m, enabled, s.view.as_deref()));
-            rt.race_marks.tick(m, rt.running.contains_key(crate::race::RESOURCE), &s.race_marks);
-            let mine = crate::race::merged(&s.map_marks);
+            crate::map_icons::tick(m);
+            let mut race_marks = s.race_marks.clone();
+            crate::map_icons::resolve(crate::race::RESOURCE, &mut race_marks);
+            rt.race_marks.tick(m, rt.running.contains_key(crate::race::RESOURCE), &race_marks);
+            let mut by_resource = s.map_marks.clone();
+            for (owner, marks) in &mut by_resource {
+                crate::map_icons::resolve(owner, marks);
+            }
+            let mine = crate::race::merged(&by_resource);
             rt.map_marks.tick(m, !mine.is_empty(), &mine);
             if !std::mem::replace(&mut rt.looks_adopted, true) {
                 crate::tailor::adopt(m);
@@ -2572,6 +2607,7 @@ pub fn stop_all(m: &Mod) {
         rt.player_blips.clear(m);
         rt.race_marks.clear(m);
         rt.map_marks.clear(m);
+        crate::map_icons::release_all();
         crate::labels::release_all();
 
         rt.shared.borrow_mut().markers.release_all();
@@ -2620,6 +2656,7 @@ pub fn stop_all(m: &Mod) {
 /// FasterMP unloading: every resource stopped, and nothing left for a next tick.
 pub fn unload(m: &Mod) {
     stop_all(m);
+    crate::map_icons::finish(m);
     with_rt(|rt| {
         rt.race_organizers.unload(m);
         rt.placed_peds.unload(m);
@@ -3038,6 +3075,7 @@ impl Runtime {
         }
         // Its map marks go with it; the next tick takes them off the map.
         s.map_marks.remove(name);
+        crate::map_icons::release(name);
         // So do the people it placed: those that have stood their time at
         // once, the rest as they come.
         s.release_peds(name);
@@ -3914,6 +3952,10 @@ impl Runtime {
         })?;
 
         map_marks(vm, &self.shared, crate::race::supported(m))?;
+        // Only the PNGs: a bundle can also carry megabytes of models.
+        let pngs = b.files.iter().filter(|(p, _)| p.to_ascii_lowercase().ends_with(".png")).map(|(p, d)| (p.clone(), d.clone())).collect();
+        map_icon(vm, pngs, crate::race::supported(m)
+            && crate::MAP_ICON_HOST_SUPPORTED.load(std::sync::atomic::Ordering::Acquire))?;
         placed_peds(vm, &self.shared, crate::race::supported(m))?;
 
         label_calls(vm)?;
@@ -8589,4 +8631,72 @@ fn a_death_tells_the_player_and_the_killer_only_when_named() {
     let (_, death) = rt.death_args(4, None, 0);
     assert_eq!(death, serde_json::json!({"weapon": 0}));
     assert!(matches!(&death, Json::Object(o) if !o.contains_key("killer")));
+}
+
+#[cfg(test)]
+mod map_icon_api_tests {
+    use super::{map_icon, Limits, Vm};
+    use base64::Engine as _;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn resource_files_are_required_and_bad_images_fail() {
+        let files = BTreeMap::from([
+            ("bad.png".into(), "bm90IGEgcG5n".into()),
+            ("large.png".into(), "A".repeat(409_601)),
+        ]);
+        let vm = Vm::new("map-api-validation-test", Limits::CLIENT, |_| {}).unwrap();
+        map_icon(&vm, files, true).unwrap();
+        vm.load("test", r#"
+            local function rejected(path)
+                local sprite, why = map.icon("test", path)
+                assert(sprite == nil and type(why) == "string")
+            end
+            rejected("https://example.invalid/icon.png")
+            rejected("../icon.png")
+            rejected("missing.png")
+            rejected("bad.png")
+            rejected("large.png")
+        "#).unwrap();
+    }
+
+    #[test]
+    fn declared_png_registers_and_can_be_removed() {
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut bytes, 2, 2);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder.write_header().unwrap().write_image_data(&[255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255]).unwrap();
+        }
+        let files = BTreeMap::from([("icons/test.png".into(), base64::engine::general_purpose::STANDARD.encode(bytes))]);
+        let _turn = crate::map_icons::TEST_TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let vm = Vm::new("map-api-register-test", Limits::CLIENT, |_| {}).unwrap();
+        map_icon(&vm, files, true).unwrap();
+        vm.load("test", r#"
+            local icon, why = map.icon("test", "icons/test.png")
+            assert(type(icon) == "string" and why == nil)
+            assert(map.icon("test", "icons/test.png") == icon)
+            assert(map.icon("test", nil) == nil)
+        "#).unwrap();
+        crate::map_icons::wait_made("map-api-register-test");
+        crate::map_icons::release("map-api-register-test");
+    }
+
+    #[test]
+    fn guarded_example_uses_native_sprite_on_old_clients() {
+        let vm = Vm::new("map-api-legacy-test", Limits::CLIENT, |_| {}).unwrap();
+        vm.load("old client", r#"
+            map = {}
+            local icon = map.icon and map.icon("meet", "icons/meet.png")
+            assert((icon or "blip_race") == "blip_race")
+        "#).unwrap();
+    }
+
+    #[test]
+    fn unavailable_api_returns_a_reason() {
+        let vm = Vm::new("map-api-old-test", Limits::CLIENT, |_| {}).unwrap();
+        map_icon(&vm, BTreeMap::new(), false).unwrap();
+        vm.load("test", r#"local icon, why = map.icon("test", "test.png"); assert(icon == nil and why)"#).unwrap();
+    }
 }
