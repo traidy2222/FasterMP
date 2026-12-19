@@ -2696,6 +2696,20 @@ fn point_in_angled_area_checks_width_length_and_optional_z() {
 }
 
 #[test]
+fn is_vehicle_seat_free_checks_ped_in_seat() {
+    let (vm, _) = vm_with("seat", true, &Info::default(), None, |vm, _| {
+        vm.load(
+            "objs",
+            r#"
+            object = function(id) return id == 10 and { id = 10, kind = 'vehicle', owner = 1 } or nil end
+            players = function() return { { id = 1, name = 'a', car = { object = 10, driver = true } } } end
+            "#,
+        )
+        .unwrap();
+    });
+    vm.load_fivem("seat.lua", "GOT = { IsVehicleSeatFree(0x40000000 + 10, -1), IsVehicleSeatFree(0x40000000 + 10, 0) }").unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([false, true]));
+
 fn flush_resource_kvp_is_callable_after_nosync_writes() {
     let store: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, String>>> = Default::default();
     let s1 = store.clone();

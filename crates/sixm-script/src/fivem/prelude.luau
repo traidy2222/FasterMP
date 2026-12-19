@@ -1413,6 +1413,7 @@ if SIDE_SERVER then
         end
         return 0
     end
+    function IsVehicleSeatFree(veh, seat) return GetPedInVehicleSeat(veh, seat) == 0 end
     function GetAllVehicles()
         local out = {}
         for _, o in (if sixm_objects then sixm_objects() else {}) do

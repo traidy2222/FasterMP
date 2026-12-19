@@ -743,6 +743,7 @@ A player's state bag is their [player data](#server): `Player(id).state` and `Lo
 | `NetworkGetEntityOwner` | `e` | Server. The player whose game runs it: a car's owner, a ped's own player; -1 for none. | `NetworkGetEntityOwner(veh)` |
 | `GetVehiclePedIsIn` | `ped, last?` | Server. The shared car the player is in by the seat their game last reported (`player(id).car`), or 0; a car taken away since is 0; no last vehicle. | `GetVehiclePedIsIn(GetPlayerPed(src), false)` |
 | `GetPedInVehicleSeat` | `veh, seat` | Server. For seat -1, the ped of the player driving that shared car, else 0: the server keeps no other seat numbers. | `GetPedInVehicleSeat(veh, -1)` |
+| `IsVehicleSeatFree` | `veh, seat` | Server. True when `GetPedInVehicleSeat(veh, seat) == 0`. | `IsVehicleSeatFree(veh, -1)` |
 | `GetAllVehicles` | none | Server. Every shared car, all zones, as entities: a snapshot from `objects`, so not every tick. | `for _, v in ipairs(GetAllVehicles()) do end` |
 | `GetAllPeds` | none | Server. Every player's ped. The game's own people are not entities here. | `GetAllPeds()` |
 | `DeleteEntity` | `e` | Server. Takes a shared car away (`remove_object`); other entities are left. | `DeleteEntity(veh)` |
