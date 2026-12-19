@@ -2338,6 +2338,21 @@ do
             return if h then h.body * 1000 else 1000.0
         end
     end
+    do
+        local dirt = {}
+        if not game.SetVehicleDirtLevel then
+            function SetVehicleDirtLevel(veh, level)
+                if veh ~= nil and veh ~= 0 then
+                    dirt[veh] = math.clamp(tonumber(level) or 0.0, 0.0, 15.0)
+                end
+            end
+        end
+        if not game.GetVehicleDirtLevel then
+            function GetVehicleDirtLevel(veh)
+                return dirt[veh] or 0.0
+            end
+        end
+    end
 
     -- Doors: FiveM numbers them front left, front right, rear left, rear
     -- right, hood, boot; sixm names them. The car you are in, or a shared
