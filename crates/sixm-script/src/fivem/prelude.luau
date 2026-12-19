@@ -2348,6 +2348,17 @@ if game.GetModelDimensions then
         return vector3(a, b, c), vector3(x, y, z)
     end
 end
+do
+    local function exists(e)
+        return e ~= nil and e ~= 0 and (if host.env.DoesEntityExist then host.env.DoesEntityExist(e) == true else true)
+    end
+    if not game.NetworkHasControlOfEntity then
+        function NetworkHasControlOfEntity(e) return exists(e) end
+    end
+    if not game.NetworkRequestControlOfEntity then
+        function NetworkRequestControlOfEntity(e) return exists(e) end
+    end
+end
 if game.StartShapeTestRay and not game.StartShapeTestLosProbe then
     function StartShapeTestLosProbe(x1, y1, z1, x2, y2, z2, radius, mask, e)
         return game.StartShapeTestRay(x1, y1, z1, x2, y2, z2, radius, mask, e)

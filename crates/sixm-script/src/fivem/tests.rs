@@ -2696,6 +2696,28 @@ fn point_in_angled_area_checks_width_length_and_optional_z() {
 }
 
 #[test]
+fn network_control_of_entity_checks_existence() {
+    let (vm, _) = vm_with("nctl", false, &Info::default(), None, |vm, _| {
+        vm.load(
+            "mocks",
+            "__fivem.game = { PlayerPedId = function() return 1 end, DoesEntityExist = function(e) return e == 15 end }",
+        )
+        .unwrap();
+    });
+    vm.load_fivem(
+        "nctl.lua",
+        r#"
+        GOT = {
+            NetworkHasControlOfEntity(15),
+            NetworkRequestControlOfEntity(15),
+            NetworkHasControlOfEntity(99),
+            NetworkRequestControlOfEntity(0),
+        }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([true, true, false, false]));
+
 fn flush_resource_kvp_is_callable_after_nosync_writes() {
     let store: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, String>>> = Default::default();
     let s1 = store.clone();
