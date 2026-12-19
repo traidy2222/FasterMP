@@ -2265,7 +2265,7 @@ if not game then return end
 for name, f in game do
     if name:sub(1, 1) ~= "_" then host.env[name] = f end
 end
-for _, name in { "GetEntityCoords", "GetEntityVelocity", "GetEntityRotation", "GetOffsetFromEntityInWorldCoords", "GetEntityForwardVector",
+for _, name in { "GetEntityCoords", "GetEntityVelocity", "GetEntitySpeedVector", "GetEntityRotation", "GetOffsetFromEntityInWorldCoords", "GetEntityForwardVector",
         "GetGameplayCamCoord", "GetGameplayCamRot", "GetFinalRenderedCamCoord", "GetFinalRenderedCamRot" } do
     local f = game[name]
     if f then
@@ -2273,6 +2273,27 @@ for _, name in { "GetEntityCoords", "GetEntityVelocity", "GetEntityRotation", "G
             local x, y, z = f(...)
             return vector3(x, y, z)
         end
+    end
+end
+if not host.env.GetEntitySpeedVector and host.env.GetEntityVelocity then
+    function GetEntitySpeedVector(e, relative)
+        local v = host.env.GetEntityVelocity(e)
+        if not relative then return v end
+        local rot = if host.env.GetEntityRotation then host.env.GetEntityRotation(e, 2)
+            elseif host.env.GetEntityHeading then vector3(0, 0, host.env.GetEntityHeading(e))
+            else vector3(0, 0, 0)
+        local rx, ry, rz = math.rad(rot.x), math.rad(rot.y), math.rad(rot.z)
+        local cx, sx = math.cos(rx), math.sin(rx)
+        local cy, sy = math.cos(ry), math.sin(ry)
+        local cz, sz = math.cos(rz), math.sin(rz)
+        local forward = vector3(-cx * sz, cx * cz, sx)
+        local right = vector3(cy * cz - sx * sy * sz, cy * sz + sx * sy * cz, -cx * sy)
+        local up = vector3(sy * cz + sx * cy * sz, sy * sz - sx * cy * cz, cx * cy)
+        return vector3(
+            v.x * right.x + v.y * right.y + v.z * right.z,
+            v.x * forward.x + v.y * forward.y + v.z * forward.z,
+            v.x * up.x + v.y * up.y + v.z * up.z
+        )
     end
 end
 if game.IsEntityDead then

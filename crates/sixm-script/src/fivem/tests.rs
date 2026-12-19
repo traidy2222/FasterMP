@@ -2696,6 +2696,32 @@ fn point_in_angled_area_checks_width_length_and_optional_z() {
 }
 
 #[test]
+fn entity_speed_vector_world_and_relative() {
+    let (vm, _) = vm_with("spd", false, &Info::default(), None, |vm, _| {
+        vm.load(
+            "mocks",
+            r#"
+            __fivem.game = {
+                GetEntityVelocity = function() return -10, 4, 2 end,
+                GetEntityRotation = function() return 0, 0, 90 end,
+            }
+            "#,
+        )
+        .unwrap();
+    });
+    vm.load_fivem(
+        "spd.lua",
+        r#"
+        local w = GetEntitySpeedVector(1, false)
+        local r = GetEntitySpeedVector(1, true)
+        local function close(a, b) return math.abs(a - b) < 1e-5 end
+        assert(close(w.x, -10) and close(w.y, 4) and close(w.z, 2))
+        -- Heading 90: forward=(-1,0,0) -> 10, right=(0,1,0) -> 4, up=(0,0,1) -> 2
+        assert(close(r.x, 4) and close(r.y, 10) and close(r.z, 2))
+        "#,
+    )
+    .unwrap();
+
 fn flush_resource_kvp_is_callable_after_nosync_writes() {
     let store: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, String>>> = Default::default();
     let s1 = store.clone();
