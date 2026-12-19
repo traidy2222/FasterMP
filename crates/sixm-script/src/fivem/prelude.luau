@@ -1696,6 +1696,41 @@ do
         end
     end
 
+    -- Doors: FiveM numbers them front left, front right, rear left, rear
+    -- right, hood, boot; sixm names them. The car you are in, or a shared
+    -- car by its network ID; another is said once.
+    if sixm_car and sixm_car.door then
+        local DOOR = { [0] = "front_left", "front_right", "rear_left", "rear_right", "hood", "boot" }
+        local function which(veh, what)
+            if in_car(veh) then return true, nil end
+            local id = if to_net and veh ~= nil and veh ~= 0 then to_net(veh) else 0
+            if id and id > 0 then return true, id end
+            in_car(veh, what)
+            return false
+        end
+        local function door(what, veh, index, open)
+            local name = DOOR[tonumber(index) or -1]
+            if not name then return end
+            local ok, id = which(veh, what)
+            if ok then sixm_car.door(id, name, open) end
+        end
+        function SetVehicleDoorOpen(veh, index) door("SetVehicleDoorOpen", veh, index, true) end
+        function SetVehicleDoorShut(veh, index) door("SetVehicleDoorShut", veh, index, false) end
+        function SetVehicleDoorsShut(veh)
+            for i = 0, 5 do door("SetVehicleDoorsShut", veh, i, false) end
+        end
+        if sixm_car.doors then
+            -- 1.0 for a door the game reads open, else 0.0: sixm tells open
+            -- from shut, not how far.
+            function GetVehicleDoorAngleRatio(veh, index)
+                local name = DOOR[tonumber(index) or -1]
+                local ok, id = which(veh)
+                local open = if name and ok then sixm_car.doors(id) else nil
+                return if open and table.find(open, name) then 1.0 else 0.0
+            end
+        end
+    end
+
     -- Weapons: sixm names one as hex text, FiveM as a number.
     local function hex(hash)
         hash = tonumber(hash)

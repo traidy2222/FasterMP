@@ -1492,7 +1492,8 @@ waypoint = function() if wp then return 10, 20, 30 end return nil end
 weapon = { current = function() return "362c337e" end, remove = log("weapon.remove") }
 ammo = { count = function() return 12, 250 end, fill = log("ammo.fill") }
 health = { set = log("health.set"), revive = function(...) __log("health.revive", ...) return false end }
-car = { engine = log("car.engine"), repair = log("car.repair"), health = function() return if car_body then { body = car_body, parts = 0 } else nil end }
+car = { engine = log("car.engine"), repair = log("car.repair"), health = function() return if car_body then { body = car_body, parts = 0 } else nil end,
+    door = function(...) __log("car.door", ...) return true end, doors = function(id) return if id == nil then open_doors or {} else { "boot" } end }
 anim = { play = function(dict, ...) if dict == "" then error("bad dictionary") end __log("anim.play", dict, ...) end,
     stop = log("anim.stop"), playing = function() return true end,
     is = function(dict, clip) return (anim_state or {})[dict .. "/" .. clip] end }
@@ -1594,6 +1595,35 @@ fn ped_holds_go_through_sixms_ped_functions() {
             ("ped.set".into(), vec![json!({"invincible": true})]),
             ("ped.set".into(), vec![json!({"invincible": false})]),
             ("ped.face".into(), vec![json!(90.5)]),
+        ]
+    );
+}
+
+/// FiveM's door numbers reach `car.door` as sixm's names, for the car the
+/// player is in or a shared car by its network ID; another car is left.
+#[test]
+fn doors_go_through_sixms_car_door() {
+    let (vm, said) = game_vm();
+    vm.load_fivem(
+        "c.lua",
+        r#"
+        in_car, open_doors = 33, { "front_right", "hood" }
+        SetVehicleDoorOpen(33, 1, false, false)
+        SetVehicleDoorShut(33, 2, false)
+        SetVehicleDoorOpen(22, 5, false, false)
+        SetVehicleDoorOpen(44, 0)
+        SetVehicleDoorOpen(33, 9)
+        got = { GetVehicleDoorAngleRatio(33, 1), GetVehicleDoorAngleRatio(33, 0), GetVehicleDoorAngleRatio(22, 5), GetVehicleDoorAngleRatio(44, 4) }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return got").unwrap(), json!([1, 0, 1, 0]));
+    assert_eq!(
+        logged(&said),
+        vec![
+            ("car.door".into(), vec![Json::Null, json!("front_right"), json!(true)]),
+            ("car.door".into(), vec![Json::Null, json!("rear_left"), json!(false)]),
+            ("car.door".into(), vec![json!(900), json!("boot"), json!(true)]),
         ]
     );
 }
