@@ -1269,7 +1269,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_loaded_dll_makes_way_for_the_new_one() {
-        use windows_sys::Win32::System::LibraryLoader::{FreeLibrary, LoadLibraryW};
+        use windows_sys::Win32::{Foundation::FreeLibrary, System::LibraryLoader::LoadLibraryW};
         let t = tempfile::tempdir().unwrap();
         let dll = t.path().join("sixm.dll");
         let system = PathBuf::from(env::var_os("SystemRoot").unwrap()).join("System32/version.dll");
