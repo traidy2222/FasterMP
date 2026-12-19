@@ -2349,6 +2349,23 @@ if game.GetModelDimensions then
         return vector3(a, b, c), vector3(x, y, z)
     end
 end
+do
+    local hidden, noted = {}, false
+    if not game.SetEntityVisible and not game.IsEntityVisible then
+        function SetEntityVisible(e, toggle)
+            if not noted then
+                noted = true
+                sixm_print("SetEntityVisible: sixm remembers visibility per resource only; nothing changes in the game")
+            end
+            if e ~= nil and e ~= 0 then
+                hidden[e] = if (toggle == false or toggle == 0) then true else nil
+            end
+        end
+        function IsEntityVisible(e)
+            return not hidden[e]
+        end
+    end
+end
 if game.StartShapeTestRay and not game.StartShapeTestLosProbe then
     function StartShapeTestLosProbe(x1, y1, z1, x2, y2, z2, radius, mask, e)
         return game.StartShapeTestRay(x1, y1, z1, x2, y2, z2, radius, mask, e)
