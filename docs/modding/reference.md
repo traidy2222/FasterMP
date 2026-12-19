@@ -834,6 +834,10 @@ Only with the [client game bindings](../../mods/sixm/src/fivem.rs). Use returned
 | `IsModelAVehicle` | `m` | Boolean model test. Unknown tokens return false. | `IsModelAVehicle(m)` |
 | `IsPedInAnyVehicle` | `p, ignored?` | Boolean, currently riding. | `IsPedInAnyVehicle(p,false)` |
 | `GetVehiclePedIsIn` | `p, ignored?` | Current vehicle handle or 0, no last vehicle lookup. | `GetVehiclePedIsIn(p,false)` |
+| `SetVehicleEngineOn` | `veh, on, instantly?, noAutoStart?` | Client. For the car you drive, `car.engine(on)`: off is held, so the driver can't start it again until `true` (or the resource stops). Another car is left as it is, said once in the console. | `SetVehicleEngineOn(veh, false, true, true)` |
+| `SetVehicleFixed` | `veh` | Client. For the car you drive, `car.repair()`, with its limits (standing still, your own car). Another car is left as it is, said once in the console. | `SetVehicleFixed(GetVehiclePedIsIn(PlayerPedId(), false))` |
+| `SetVehicleDeformationFixed` | `veh` | Client. The same as `SetVehicleFixed`: `car.repair()` fixes the body too. | `SetVehicleDeformationFixed(veh)` |
+| `GetVehicleBodyHealth` | `veh` | Client. 0 to 1000 as on FiveM, from `car.health().body`, for the car you are in (any seat); 1000 for any other car, whose body this game can't read. | `if GetVehicleBodyHealth(veh) < 300 then end` |
 | `GetVehiclePedIsUsing` | `p` | Vehicle in use or 0. | `GetVehiclePedIsUsing(p)` |
 | `GetVehiclePedIsEntering` | `p` | Vehicle being entered or 0. | `GetVehiclePedIsEntering(p)` |
 | `IsPedGettingIntoAVehicle` | `p` | Boolean entry in progress. | `IsPedGettingIntoAVehicle(p)` |
