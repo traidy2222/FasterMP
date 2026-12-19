@@ -1304,6 +1304,9 @@ if SIDE_SERVER then
     function DeleteEntity(e)
         if car_of(e) and sixm_remove then sixm_remove(e - VEHICLE) end
     end
+    function IsEntityAVehicle(e) return car_of(e) ~= nil end
+    function IsEntityAPed(e) return ped_of(e) ~= nil end
+    function IsEntityAnObject() return false end
     -- FiveM's entityCreated and entityRemoved, for the shared cars the
     -- server's entities are: sixm follows its objects only once a handler
     -- for either is added.
@@ -2185,6 +2188,18 @@ local POOLS = { CVehicle = "_vehicles", CPed = "_peds", CObject = "_objects" }
 function GetGamePool(name)
     local f = POOLS[name] and game[POOLS[name]]
     return if f then f() else {}
+end
+do
+    local function in_pool(pool, e)
+        if e == nil or e == 0 then return false end
+        for _, v in GetGamePool(pool) do
+            if v == e then return true end
+        end
+        return false
+    end
+    if not game.IsEntityAVehicle then function IsEntityAVehicle(e) return in_pool("CVehicle", e) end end
+    if not game.IsEntityAPed then function IsEntityAPed(e) return in_pool("CPed", e) end end
+    if not game.IsEntityAnObject then function IsEntityAnObject(e) return in_pool("CObject", e) end end
 end
 local walks = {}
 local function walk(pool)

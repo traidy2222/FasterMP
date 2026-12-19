@@ -739,6 +739,9 @@ A player's state bag is their [player data](#server): `Player(id).state` and `Lo
 | `GetAllVehicles` | none | Server. Every shared car, all zones, as entities: a snapshot from `objects`, so not every tick. | `for _, v in ipairs(GetAllVehicles()) do end` |
 | `GetAllPeds` | none | Server. Every player's ped. The game's own people are not entities here. | `GetAllPeds()` |
 | `DeleteEntity` | `e` | Server. Takes a shared car away (`remove_object`); other entities are left. | `DeleteEntity(veh)` |
+| `IsEntityAVehicle` | `e` | True if `e` is a vehicle (server: shared car; client: in `CVehicle` pool). | `IsEntityAVehicle(e)` |
+| `IsEntityAPed` | `e` | True if `e` is a ped (server: player ped; client: in `CPed` pool). | `IsEntityAPed(e)` |
+| `IsEntityAnObject` | `e` | True if `e` is an object (client: in `CObject` pool; server: `false`). | `IsEntityAnObject(e)` |
 | `SetPlayerRoutingBucket` | `id, bucket` | Void. `set_zone(id, bucket)`: players in one zone see and hear only each other. Nobody for an id that is no player. A bucket that is no whole number from 0 raises, and nobody moves. | `SetPlayerRoutingBucket(id, 5)` |
 | `GetPlayerRoutingBucket` | `id` | The player's zone, 0 for no such player. | `GetPlayerRoutingBucket(id)` |
 | `SetEntityRoutingBucket` | `e, bucket` | Void. For a player's ped (`GetPlayerPed`) as `SetPlayerRoutingBucket`; other entities aren't the server's here. A bad bucket raises as there. | `SetEntityRoutingBucket(GetPlayerPed(id), 5)` |
