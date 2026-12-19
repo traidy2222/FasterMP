@@ -1542,6 +1542,8 @@ FindFirstObject, FindNextObject, EndFindObject = walk("CObject")
 do
     local sixm_teleport, sixm_seat, sixm_weapon, sixm_ammo, sixm_health = teleport, seat, weapon, ammo, health
     local sixm_car = car
+    local sixm_ped = if raw_type(ped) == "table" then ped else nil
+    local own_player = PlayerId
     local player_ped, to_net = game.PlayerPedId, game.VehToNet
     local ped_in, in_seat = game.GetVehiclePedIsIn, game.GetPedInVehicleSeat
     local said = {}
@@ -1576,6 +1578,33 @@ do
         end
         function SetEntityHealth(ped, n)
             if mine(ped, "SetEntityHealth") then sixm_health.set(math.clamp(tonumber(n) or 0, 0, 100000)) end
+        end
+    end
+
+    if sixm_ped then
+        -- Held still, kept from harm and turned: sixm's own holds,
+        -- given back when the resource stops.
+        local function on(v) return v == true or v == 1 end
+        if sixm_ped.set then
+            function FreezeEntityPosition(ped, frozen)
+                if mine(ped, "FreezeEntityPosition") then sixm_ped.set({ frozen = on(frozen) }) end
+            end
+            function SetEntityInvincible(ped, yes)
+                if mine(ped, "SetEntityInvincible") then sixm_ped.set({ invincible = on(yes) }) end
+            end
+            function SetPlayerInvincible(player, yes)
+                if player == -1 or player == own_player() then
+                    sixm_ped.set({ invincible = on(yes) })
+                else
+                    only_mine("SetPlayerInvincible")
+                end
+            end
+        end
+        if sixm_ped.face then
+            function SetEntityHeading(ped, heading)
+                local h = tonumber(heading)
+                if h and mine(ped, "SetEntityHeading") then sixm_ped.face(h % 360) end
+            end
         end
     end
 

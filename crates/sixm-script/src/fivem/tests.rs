@@ -1499,6 +1499,8 @@ anim = { play = function(dict, ...) if dict == "" then error("bad dictionary") e
 screen = { fade = function(...) __log("screen.fade", ...) return fade_ok ~= false end,
     faded = function() local c = cover or { 0, 0 } return c[1], c[2] end }
 wanted = { get = function() return 2 end, set = log("wanted.set"), clear = log("wanted.clear"), set_max = log("wanted.set_max") }
+ped = { set = log("ped.set"), face = log("ped.face") }
+me = function() return { id = 3 } end
 input.block = log("input.block")
 __fivem.game = {
     PlayerPedId = function() return 11 end,
@@ -1559,6 +1561,39 @@ fn car_calls_go_through_sixms_car_functions() {
             ("car.engine".into(), vec![json!(false)]),
             ("car.engine".into(), vec![json!(true)]),
             ("car.repair".into(), vec![]),
+        ]
+    );
+}
+
+/// Freezing, invincibility and heading of the player's own character go
+/// through `ped.set` and `ped.face`; another entity or player is left as it
+/// is. `PlayerId()` is the prelude's own, from the host's `me`.
+#[test]
+fn ped_holds_go_through_sixms_ped_functions() {
+    let (vm, said) = game_vm();
+    vm.load_fivem(
+        "c.lua",
+        r#"
+        local me = PlayerPedId()
+        FreezeEntityPosition(me, true)
+        FreezeEntityPosition(99, true)
+        SetEntityInvincible(me, false)
+        SetPlayerInvincible(PlayerId(), 1)
+        SetPlayerInvincible(5, true)
+        SetPlayerInvincible(-1, false)
+        SetEntityHeading(me, 450.5)
+        SetEntityHeading(99, 10)
+        "#,
+    )
+    .unwrap();
+    assert_eq!(
+        logged(&said),
+        vec![
+            ("ped.set".into(), vec![json!({"frozen": true})]),
+            ("ped.set".into(), vec![json!({"invincible": false})]),
+            ("ped.set".into(), vec![json!({"invincible": true})]),
+            ("ped.set".into(), vec![json!({"invincible": false})]),
+            ("ped.face".into(), vec![json!(90.5)]),
         ]
     );
 }
