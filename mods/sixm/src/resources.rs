@@ -2910,7 +2910,7 @@ impl Runtime {
                 let names: Vec<String> =
                     self.running.keys().filter(|n| !list.iter().any(|r| &r.name == *n)).cloned().collect();
                 for n in names {
-                    self.stop_one(m, &n, false);
+                    self.stop(m, &n);
                 }
                 self.wanted.clear();
                 for r in list {
