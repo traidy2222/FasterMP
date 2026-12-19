@@ -1499,6 +1499,8 @@ anim = { play = function(dict, ...) if dict == "" then error("bad dictionary") e
 screen = { fade = function(...) __log("screen.fade", ...) return fade_ok ~= false end,
     faded = function() local c = cover or { 0, 0 } return c[1], c[2] end }
 wanted = { get = function() return 2 end, set = log("wanted.set"), clear = log("wanted.clear"), set_max = log("wanted.set_max") }
+ped = { set = log("ped.set"), face = log("ped.face") }
+me = function() return { id = 3 } end
 input.block = log("input.block")
 __fivem.game = {
     PlayerPedId = function() return 11 end,
@@ -1559,6 +1561,39 @@ fn car_calls_go_through_sixms_car_functions() {
             ("car.engine".into(), vec![json!(false)]),
             ("car.engine".into(), vec![json!(true)]),
             ("car.repair".into(), vec![]),
+        ]
+    );
+}
+
+/// Freezing, invincibility and heading of the player's own character go
+/// through `ped.set` and `ped.face`; another entity or player is left as it
+/// is. `PlayerId()` is the prelude's own, from the host's `me`.
+#[test]
+fn ped_holds_go_through_sixms_ped_functions() {
+    let (vm, said) = game_vm();
+    vm.load_fivem(
+        "c.lua",
+        r#"
+        local me = PlayerPedId()
+        FreezeEntityPosition(me, true)
+        FreezeEntityPosition(99, true)
+        SetEntityInvincible(me, false)
+        SetPlayerInvincible(PlayerId(), 1)
+        SetPlayerInvincible(5, true)
+        SetPlayerInvincible(-1, false)
+        SetEntityHeading(me, 450.5)
+        SetEntityHeading(99, 10)
+        "#,
+    )
+    .unwrap();
+    assert_eq!(
+        logged(&said),
+        vec![
+            ("ped.set".into(), vec![json!({"frozen": true})]),
+            ("ped.set".into(), vec![json!({"invincible": false})]),
+            ("ped.set".into(), vec![json!({"invincible": true})]),
+            ("ped.set".into(), vec![json!({"invincible": false})]),
+            ("ped.face".into(), vec![json!(90.5)]),
         ]
     );
 }
@@ -1770,6 +1805,115 @@ fn controls_are_their_keyboard_keys() {
 }
 
 #[test]
+fn does_player_exist_and_is_ped_a_player_on_server() {
+    let (vm, _) = vm(true, &Info::default());
+    assert_eq!(
+        vm.eval(
+            r#"
+            local ped = GetPlayerPed(3)
+            return {
+                DoesPlayerExist(3),
+                DoesPlayerExist("3"),
+                DoesPlayerExist(0),
+                DoesPlayerExist(99),
+                DoesPlayerExist("nope"),
+                DoesPlayerExist(nil),
+                IsPedAPlayer(ped),
+                IsPedAPlayer(0),
+                IsPedAPlayer(0x10000 + 99),
+                IsPedAPlayer(nil),
+            }
+            "#
+        )
+        .unwrap(),
+        json!([true, true, false, false, false, false, true, false, false, false])
+    );
+}
+
+#[test]
+fn msgpack_round_trips_values_and_rejects_bad_inputs() {
+    let (vm, _) = vm(true, &Info::default());
+    assert_eq!(
+        vm.eval(
+            r#"
+            local t = {
+                a = 1,
+                b = -33,
+                c = 70000,
+                d = -70000,
+                f = 3.25,
+                s = "hello world",
+                ok = true,
+                no = false,
+                arr = { 10, 20, "x" },
+            }
+            local packed = msgpack.pack(t)
+            local back = msgpack.unpack(packed)
+            local nil_ok = msgpack.unpack(msgpack.pack(nil)) == nil
+            local trunc_ok = pcall(msgpack.unpack, "\x92\x01")
+            local cycle = {}
+            cycle.self = cycle
+            local cycle_ok = pcall(msgpack.pack, cycle)
+
+            local u64_exact = msgpack.unpack("\xcf\x00\x20\x00\x00\x00\x00\x00\x00")
+            local u64_over_ok = pcall(msgpack.unpack, "\xcf\x00\x20\x00\x00\x00\x00\x00\x01")
+            local i64_pos_exact = msgpack.unpack("\xd3\x00\x20\x00\x00\x00\x00\x00\x00")
+            local i64_pos_over_ok = pcall(msgpack.unpack, "\xd3\x00\x20\x00\x00\x00\x00\x00\x01")
+            local i64_neg_exact = msgpack.unpack("\xd3\xff\xe0\x00\x00\x00\x00\x00\x00")
+            local i64_neg_over_ok = pcall(msgpack.unpack, "\xd3\xff\xdf\xff\xff\xff\xff\xff\xff")
+            return {
+                type(packed) == "string",
+                back.a,
+                back.b,
+                back.c,
+                back.d,
+                back.f,
+                back.s,
+                back.ok,
+                back.no,
+                back.arr[1],
+                back.arr[3],
+                nil_ok,
+                trunc_ok,
+                cycle_ok,
+                u64_exact == 9007199254740992,
+                u64_over_ok,
+                i64_pos_exact == 9007199254740992,
+                i64_pos_over_ok,
+                i64_neg_exact == -9007199254740992,
+                i64_neg_over_ok,
+            }
+            "#
+        )
+        .unwrap(),
+        json!([true, 1, -33, 70000, -70000, 3.25, "hello world", true, false, 10, "x", true, false, false, true, false, true, false, true, false])
+    );
+}
+
+#[test]
+fn heading_and_angle_from_2d_vectors() {
+    let (vm, _) = vm(true, &Info::default());
+    assert_eq!(
+        vm.eval(
+            r#"
+            return {
+                GetHeadingFromVector_2d(0, 1),
+                GetHeadingFromVector_2d(-1, 0),
+                GetHeadingFromVector_2d(0, -1),
+                GetHeadingFromVector_2d(1, 0),
+                GetHeadingFromVector_2d(0, 0),
+                math.abs(GetAngleBetween_2dVectors(1, 0, 0, 1) - 90) < 1e-6,
+                math.abs(GetAngleBetween_2dVectors(1, 0, -1, 0) - 180) < 1e-6,
+                GetAngleBetween_2dVectors(0, 0, 1, 0),
+            }
+            "#
+        )
+        .unwrap(),
+        json!([0, 90, 180, 270, 0, true, true, 0])
+    );
+}
+
+#[test]
 fn cloud_posix_utc_and_local_time_return_valid_components() {
     let (vm, _) = vm(true, &Info::default());
     assert_eq!(
@@ -1822,4 +1966,32 @@ fn shape_test_los_probe_and_material_aliases() {
         .unwrap(),
         json!([42, 2, 1, 10, 20, 30, 1, 0, 99])
     );
+}
+
+#[test]
+fn register_client_event_and_ped_player_dead_aliases() {
+    let (vm, _) = vm_with("radar", false, &Info::default(), None, |vm, _| {
+        vm.load(
+            "mocks",
+            "__fivem.game = { PlayerPedId = function() return 77 end, IsEntityDead = function(e) return e == 77 end }",
+        )
+        .unwrap();
+    });
+    vm.load_fivem(
+        "ev.lua",
+        r#"
+        local seen
+        RegisterClientEvent("demo:ping", function(v) seen = v end)
+        TriggerEvent("demo:ping", 42)
+        GOT = {
+            seen,
+            IsPedDeadOrDying(PlayerPedId(), true),
+            IsPedDeadOrDying(88, true),
+            IsPlayerDead(PlayerId()),
+            IsPlayerDead(PlayerId() + 1),
+        }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([42, true, false, true, false]));
 }

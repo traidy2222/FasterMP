@@ -248,6 +248,242 @@ json = {
     null = host.null,
 }
 
+-- MessagePack encoding/decoding for FiveM scripts (`msgpack.pack` / `msgpack.unpack`).
+do
+    local fbuf = buffer.create(8)
+    local function u16be(n)
+        return string.char(bit32.band(bit32.rshift(n, 8), 0xff), bit32.band(n, 0xff))
+    end
+    local function u32be(n)
+        return string.char(
+            bit32.band(bit32.rshift(n, 24), 0xff),
+            bit32.band(bit32.rshift(n, 16), 0xff),
+            bit32.band(bit32.rshift(n, 8), 0xff),
+            bit32.band(n, 0xff)
+        )
+    end
+    local function pack_val(out, v, depth)
+        local t = raw_type(v)
+        if t == "nil" then
+            table.insert(out, "\xc0")
+        elseif t == "boolean" then
+            table.insert(out, if v then "\xc3" else "\xc2")
+        elseif t == "number" then
+            if v == v and v ~= math.huge and v ~= -math.huge and v % 1 == 0 and v >= -2147483648 and v <= 4294967295 then
+                if v >= 0 and v <= 127 then
+                    table.insert(out, string.char(v))
+                elseif v >= -32 and v < 0 then
+                    table.insert(out, string.char(256 + v))
+                elseif v >= 128 and v <= 255 then
+                    table.insert(out, "\xcc" .. string.char(v))
+                elseif v >= 256 and v <= 65535 then
+                    table.insert(out, "\xcd" .. u16be(v))
+                elseif v >= 65536 then
+                    table.insert(out, "\xce" .. u32be(v))
+                elseif v >= -128 then
+                    table.insert(out, "\xd0" .. string.char(256 + v))
+                elseif v >= -32768 then
+                    table.insert(out, "\xd1" .. u16be(65536 + v))
+                else
+                    table.insert(out, "\xd2" .. u32be(4294967296 + v))
+                end
+            else
+                buffer.writef64(fbuf, 0, v)
+                table.insert(out, "\xcb" .. string.char(
+                    buffer.readu8(fbuf, 7), buffer.readu8(fbuf, 6),
+                    buffer.readu8(fbuf, 5), buffer.readu8(fbuf, 4),
+                    buffer.readu8(fbuf, 3), buffer.readu8(fbuf, 2),
+                    buffer.readu8(fbuf, 1), buffer.readu8(fbuf, 0)
+                ))
+            end
+        elseif t == "string" then
+            local len = #v
+            if len <= 31 then
+                table.insert(out, string.char(0xa0 + len))
+            elseif len <= 255 then
+                table.insert(out, "\xd9" .. string.char(len))
+            elseif len <= 65535 then
+                table.insert(out, "\xda" .. u16be(len))
+            else
+                table.insert(out, "\xdb" .. u32be(len))
+            end
+            table.insert(out, v)
+        elseif t == "table" then
+            depth = (depth or 0) + 1
+            if depth > 32 then error("msgpack: value nests too deep (or holds itself)", 0) end
+            local count, is_array = 0, true
+            local n = #v
+            for k in next, v do
+                count += 1
+                if raw_type(k) ~= "number" or k < 1 or k > n or k % 1 ~= 0 then
+                    is_array = false
+                end
+            end
+            if is_array and count == n then
+                if n <= 15 then
+                    table.insert(out, string.char(0x90 + n))
+                elseif n <= 65535 then
+                    table.insert(out, "\xdc" .. u16be(n))
+                else
+                    table.insert(out, "\xdd" .. u32be(n))
+                end
+                for i = 1, n do pack_val(out, rawget(v, i), depth) end
+            else
+                if count <= 15 then
+                    table.insert(out, string.char(0x80 + count))
+                elseif count <= 65535 then
+                    table.insert(out, "\xde" .. u16be(count))
+                else
+                    table.insert(out, "\xdf" .. u32be(count))
+                end
+                for k, val in next, v do
+                    pack_val(out, k, depth)
+                    pack_val(out, val, depth)
+                end
+            end
+        else
+            error(`msgpack: cannot pack {t}`, 0)
+        end
+    end
+
+    local function read_u16(s, i, len)
+        if i + 1 > len then error("msgpack: truncated input", 0) end
+        local a, b = string.byte(s, i, i + 1)
+        return a * 256 + b, i + 2
+    end
+    local function read_u32(s, i, len)
+        if i + 3 > len then error("msgpack: truncated input", 0) end
+        local a, b, c, d = string.byte(s, i, i + 3)
+        return ((a * 256 + b) * 256 + c) * 256 + d, i + 4
+    end
+    local function unpack_val(s, i, len, depth)
+        if i > len then error("msgpack: truncated input", 0) end
+        depth = (depth or 0) + 1
+        if depth > 64 then error("msgpack: nesting too deep", 0) end
+        local b = string.byte(s, i)
+        i += 1
+        if b <= 0x7f then
+            return b, i
+        elseif b >= 0xe0 then
+            return b - 256, i
+        elseif b >= 0xa0 and b <= 0xbf then
+            local n = b - 0xa0
+            if i + n - 1 > len then error("msgpack: truncated string", 0) end
+            return string.sub(s, i, i + n - 1), i + n
+        elseif b >= 0x90 and b <= 0x9f then
+            local n, arr = b - 0x90, {}
+            for idx = 1, n do arr[idx], i = unpack_val(s, i, len, depth) end
+            return arr, i
+        elseif b >= 0x80 and b <= 0x8f then
+            local n, map = b - 0x80, {}
+            for _ = 1, n do
+                local k, val
+                k, i = unpack_val(s, i, len, depth)
+                val, i = unpack_val(s, i, len, depth)
+                if k ~= nil then map[k] = val end
+            end
+            return map, i
+        elseif b == 0xc0 then
+            return nil, i
+        elseif b == 0xc2 then
+            return false, i
+        elseif b == 0xc3 then
+            return true, i
+        elseif b == 0xcc then
+            if i > len then error("msgpack: truncated uint8", 0) end
+            return string.byte(s, i), i + 1
+        elseif b == 0xcd then
+            return read_u16(s, i, len)
+        elseif b == 0xce then
+            return read_u32(s, i, len)
+        elseif b == 0xcf then
+            local hi, lo
+            hi, i = read_u32(s, i, len)
+            lo, i = read_u32(s, i, len)
+            if hi > 0x200000 or (hi == 0x200000 and lo ~= 0) then
+                error("msgpack: 64-bit integer exceeds exact 53-bit precision", 0)
+            end
+            return hi * 4294967296 + lo, i
+        elseif b == 0xd0 then
+            if i > len then error("msgpack: truncated int8", 0) end
+            local v = string.byte(s, i)
+            return (if v >= 128 then v - 256 else v), i + 1
+        elseif b == 0xd1 then
+            local v
+            v, i = read_u16(s, i, len)
+            return (if v >= 32768 then v - 65536 else v), i
+        elseif b == 0xd2 then
+            local v
+            v, i = read_u32(s, i, len)
+            return (if v >= 2147483648 then v - 4294967296 else v), i
+        elseif b == 0xd3 then
+            local hi, lo
+            hi, i = read_u32(s, i, len)
+            lo, i = read_u32(s, i, len)
+            if hi >= 2147483648 then hi -= 4294967296 end
+            if hi > 0x200000 or (hi == 0x200000 and lo ~= 0) or hi < -0x200000 then
+                error("msgpack: 64-bit integer exceeds exact 53-bit precision", 0)
+            end
+            return hi * 4294967296 + lo, i
+        elseif b == 0xca then
+            if i + 3 > len then error("msgpack: truncated float32", 0) end
+            for k = 0, 3 do buffer.writeu8(fbuf, 3 - k, string.byte(s, i + k)) end
+            return buffer.readf32(fbuf, 0), i + 4
+        elseif b == 0xcb then
+            if i + 7 > len then error("msgpack: truncated float64", 0) end
+            for k = 0, 7 do buffer.writeu8(fbuf, 7 - k, string.byte(s, i + k)) end
+            return buffer.readf64(fbuf, 0), i + 8
+        elseif b == 0xd9 or b == 0xc4 then
+            if i > len then error("msgpack: truncated len", 0) end
+            local n = string.byte(s, i)
+            i += 1
+            if i + n - 1 > len then error("msgpack: truncated bytes", 0) end
+            return string.sub(s, i, i + n - 1), i + n
+        elseif b == 0xda or b == 0xc5 then
+            local n
+            n, i = read_u16(s, i, len)
+            if i + n - 1 > len then error("msgpack: truncated bytes", 0) end
+            return string.sub(s, i, i + n - 1), i + n
+        elseif b == 0xdb or b == 0xc6 then
+            local n
+            n, i = read_u32(s, i, len)
+            if i + n - 1 > len then error("msgpack: truncated bytes", 0) end
+            return string.sub(s, i, i + n - 1), i + n
+        elseif b == 0xdc or b == 0xdd then
+            local n
+            if b == 0xdc then n, i = read_u16(s, i, len) else n, i = read_u32(s, i, len) end
+            local arr = {}
+            for idx = 1, n do arr[idx], i = unpack_val(s, i, len, depth) end
+            return arr, i
+        elseif b == 0xde or b == 0xdf then
+            local n
+            if b == 0xde then n, i = read_u16(s, i, len) else n, i = read_u32(s, i, len) end
+            local map = {}
+            for _ = 1, n do
+                local k, val
+                k, i = unpack_val(s, i, len, depth)
+                val, i = unpack_val(s, i, len, depth)
+                if k ~= nil then map[k] = val end
+            end
+            return map, i
+        end
+        error(`msgpack: unsupported tag {b}`, 0)
+    end
+
+    msgpack = {}
+    function msgpack.pack(v)
+        local out = {}
+        pack_val(out, v, 0)
+        return table.concat(out)
+    end
+    function msgpack.unpack(s)
+        if raw_type(s) ~= "string" then error("msgpack.unpack: string expected", 2) end
+        if #s > 4 * 1024 * 1024 then error("msgpack.unpack: payload too large", 2) end
+        local val = unpack_val(s, 1, #s, 0)
+        return val
+    end
+end
+
 -- threads -----------------------------------------------------------------
 
 local WAITING = {}
@@ -375,6 +611,7 @@ function RegisterNetEvent(name, f)
     return nil
 end
 RegisterServerEvent = RegisterNetEvent
+RegisterClientEvent = RegisterNetEvent
 
 -- FiveM's chat, as sixm's chat box shows it.
 local function chat_line(name, ...)
@@ -627,6 +864,17 @@ function Vdist2(x1, y1, z1, x2, y2, z2)
     numbers("Vdist2", x1, y1, z1, x2, y2, z2)
     return (x2 - x1) ^ 2 + (y2 - y1) ^ 2 + (z2 - z1) ^ 2
 end
+function GetHeadingFromVector_2d(dx, dy)
+    numbers("GetHeadingFromVector_2d", dx, dy)
+    if dx == 0 and dy == 0 then return 0 end
+    return math.deg(math.atan2(-dx, dy)) % 360
+end
+function GetAngleBetween_2dVectors(x1, y1, x2, y2)
+    numbers("GetAngleBetween_2dVectors", x1, y1, x2, y2)
+    local m1, m2 = math.sqrt(x1 * x1 + y1 * y1), math.sqrt(x2 * x2 + y2 * y2)
+    if m1 == 0 or m2 == 0 then return 0 end
+    return math.deg(math.acos(math.clamp((x1 * x2 + y1 * y2) / (m1 * m2), -1, 1)))
+end
 -- An empty range (`b <= a`) gives `a`, not an error.
 function GetRandomIntInRange(a, b)
     numbers("GetRandomIntInRange", a, b)
@@ -864,6 +1112,9 @@ if SIDE_SERVER then
         local n = player_id(id)
         return if n then sixm_player(n) else nil
     end
+    function DoesPlayerExist(id)
+        return who(id) ~= nil
+    end
     function GetPlayerName(id)
         local p = who(id)
         return if p then p.name else nil
@@ -901,6 +1152,7 @@ if SIDE_SERVER then
     -- A player's ped, as the server knows it: where they are.
     function GetPlayerPed(id) return if who(id) then 0x10000 + tonumber(id) else 0 end
     function DoesEntityExist(e) return e ~= nil and e > 0x10000 and who(e - 0x10000) ~= nil end
+    function IsPedAPlayer(e) return DoesEntityExist(e) end
     function GetEntityCoords(e)
         local p = who((e or 0) - 0x10000)
         return if p and p.pos then vector3(p.pos.x, p.pos.y, p.pos.z) else vector3(0, 0, 0)
@@ -1519,6 +1771,12 @@ for _, name in { "GetEntityCoords", "GetEntityVelocity", "GetEntityRotation", "G
         end
     end
 end
+if game.IsEntityDead then
+    function IsPedDeadOrDying(ped) return game.IsEntityDead(ped) end
+    if game.PlayerPedId then
+        function IsPlayerDead(player) return if player == PlayerId() then game.IsEntityDead(game.PlayerPedId()) else false end
+    end
+end
 if game.GetModelDimensions then
     function GetModelDimensions(model)
         local a, b, c, x, y, z = game.GetModelDimensions(model)
@@ -1572,6 +1830,8 @@ FindFirstObject, FindNextObject, EndFindObject = walk("CObject")
 do
     local sixm_teleport, sixm_seat, sixm_weapon, sixm_ammo, sixm_health = teleport, seat, weapon, ammo, health
     local sixm_car = car
+    local sixm_ped = if raw_type(ped) == "table" then ped else nil
+    local own_player = PlayerId
     local player_ped, to_net = game.PlayerPedId, game.VehToNet
     local ped_in, in_seat = game.GetVehiclePedIsIn, game.GetPedInVehicleSeat
     local said = {}
@@ -1606,6 +1866,33 @@ do
         end
         function SetEntityHealth(ped, n)
             if mine(ped, "SetEntityHealth") then sixm_health.set(math.clamp(tonumber(n) or 0, 0, 100000)) end
+        end
+    end
+
+    if sixm_ped then
+        -- Held still, kept from harm and turned: sixm's own holds,
+        -- given back when the resource stops.
+        local function on(v) return v == true or v == 1 end
+        if sixm_ped.set then
+            function FreezeEntityPosition(ped, frozen)
+                if mine(ped, "FreezeEntityPosition") then sixm_ped.set({ frozen = on(frozen) }) end
+            end
+            function SetEntityInvincible(ped, yes)
+                if mine(ped, "SetEntityInvincible") then sixm_ped.set({ invincible = on(yes) }) end
+            end
+            function SetPlayerInvincible(player, yes)
+                if player == -1 or player == own_player() then
+                    sixm_ped.set({ invincible = on(yes) })
+                else
+                    only_mine("SetPlayerInvincible")
+                end
+            end
+        end
+        if sixm_ped.face then
+            function SetEntityHeading(ped, heading)
+                local h = tonumber(heading)
+                if h and mine(ped, "SetEntityHeading") then sixm_ped.face(h % 360) end
+            end
         end
     end
 
