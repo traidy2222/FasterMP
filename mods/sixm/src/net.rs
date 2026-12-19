@@ -812,8 +812,10 @@ fn clear_replicas(m: &Mod) {
     npcs::release_population(m);
     npcs::clear();
     crate::puppets::forget_requests();
-    crate::direct_car::forget_session();
+    // Run end_session while direct_car's asked/leases maps are still intact so
+    // `in_flight_left` reports leaked requests and `was_created` sees live leases.
     crate::copy_budget::end_session(m);
+    crate::direct_car::forget_session();
     combat::reset();
     crate::things::stop();
     combat::disconnected(m);

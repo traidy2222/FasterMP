@@ -63,11 +63,12 @@ pub(crate) const PROT_LOW_FREE_WARN: u32 = 32;
 const PROT_WARN_EVERY: Duration = Duration::from_secs(30);
 const ORPHAN_AUDIT_EVERY: Duration = Duration::from_secs(30);
 const RETRO_LOG_EVERY: Duration = Duration::from_secs(2);
+const RETRO_IDLE_LOG_EVERY: Duration = Duration::from_secs(30);
 const HANDLE_HISTORY_MAX: usize = 2048;
 const PROMOTE_WARN_EVERY: Duration = Duration::from_secs(5);
-/// Max pre-existing eligible type-7 background copies converted per tick when
-/// `copybudget on` is enabled mid-session (converts ~60 cars/s at 20 fps).
-pub(crate) const RETRO_CONVERT_PER_TICK: usize = 3;
+/// Wall-clock spacing for mid-session retro-conversion (~20 cars/s max regardless
+/// of 20/60/120 fps, preventing burst scaling with frame rate).
+pub(crate) const RETRO_CONVERT_EVERY: Duration = Duration::from_millis(50);
 
 // Lifted from origin/probe/script-car-live:mods/sixm/src/car_count.rs (build 1.0.2.1).
 const SET_POP_TYPE: usize = 0x00CB_6F80;
@@ -1374,6 +1375,8 @@ struct ConvertedMeta {
 struct RetroProgress {
     done_total: u64,
     last_log: Option<Instant>,
+    last_convert: Option<Instant>,
+    last_logged_tick: Option<(u64, RetroTickStats)>,
     finished_logged: bool,
     saw_work: bool,
 }
@@ -1383,15 +1386,42 @@ impl RetroProgress {
         Self {
             done_total: 0,
             last_log: None,
+            last_convert: None,
+            last_logged_tick: None,
             finished_logged: false,
             saw_work: false,
         }
     }
 }
 
+/// Terminal `last_action` values after which a `history` entry must never be
+/// treated as our live orphan if the game later reuses that `Guid`.
+fn is_terminal_meta_action(action: &str) -> bool {
+    matches!(
+        action,
+        "delete_ack" | "foreign_handle" | "model_swap_foreign" | "promoted" | "already_pop7"
+    )
+}
+
 /// Pure ownership predicate for orphan `raw_pop = 6` cars found outside `converted`.
-pub(crate) fn is_ours_orphan(ours_script: bool, from_direct_car: bool, had_meta: bool) -> bool {
-    ours_script || from_direct_car || had_meta
+/// For `had_meta`, ignores terminal actions and requires `live_model == Some(meta_model)`
+/// (when `meta_model != 0`) so a game-reused handle is never retired as ours.
+pub(crate) fn is_ours_orphan(
+    ours_script: bool,
+    from_direct_car: bool,
+    meta: Option<(&str, u64)>,
+    live_model: Option<u64>,
+) -> bool {
+    if ours_script || from_direct_car {
+        return true;
+    }
+    let Some((action, meta_model)) = meta else {
+        return false;
+    };
+    if is_terminal_meta_action(action) {
+        return false;
+    }
+    meta_model == 0 || live_model == Some(meta_model)
 }
 
 /// Pure retro-conversion gate check (switch active, breaker open, pool floor admitting).
@@ -1720,17 +1750,17 @@ pub(crate) fn forget_session() {
     BREAKER.lock().unwrap_or_else(|e| e.into_inner()).reset();
 }
 
-/// Read-only audit walking the vehicle pool for any `raw_pop = 6` vehicle that
-/// is not tracked in `converted`. Each orphan is logged once as
-/// `ev=copy_budget_orphan`. When `sweep_ours` is true (session end), orphans
-/// we created (`ours_script || from_direct_car || had_meta`) are retired
-/// through `puppets::retire_car`; foreign orphans are logged and left alone.
+/// Single-lock audit walking `pool::vehicle_pop_snapshot()` for any `raw_pop = 6`
+/// vehicle not tracked in `converted`. Each orphan is logged once as
+/// `ev=copy_budget_orphan` (capped at `HANDLE_HISTORY_MAX`). When `sweep_ours`
+/// is true (session end), orphans we created are retired through
+/// `puppets::retire_car`; foreign orphans are logged and left alone.
 /// Returns `(orphan_count, swept_orphan_count)`.
 pub(crate) fn audit_orphans(m: &Mod, sweep_ours: bool) -> (usize, usize) {
     if verified().is_none() {
         return (0, 0);
     }
-    let Some(vehicles) = pool::vehicle_snapshot() else {
+    let Some(vehicles) = pool::vehicle_pop_snapshot() else {
         return (0, 0);
     };
     let now = Instant::now();
@@ -1738,11 +1768,8 @@ pub(crate) fn audit_orphans(m: &Mod, sweep_ours: bool) -> (usize, usize) {
     let mut swept = 0usize;
     let mut to_log = Vec::new();
     let mut to_retire = Vec::new();
-    for g in vehicles {
-        if crate::world::existence(m, g) != Some(true) {
-            continue;
-        }
-        if read_raw_pop(m, g) != Some(TARGET_RAW_POP) {
+    for (g, raw_pop) in vehicles {
+        if raw_pop != TARGET_RAW_POP {
             continue;
         }
         let (tracked, meta) = {
@@ -1754,6 +1781,7 @@ pub(crate) fn audit_orphans(m: &Mod, sweep_ours: bool) -> (usize, usize) {
         if tracked {
             continue;
         }
+        let live_model = crate::world::model_of(m, g);
         let ours_script = m
             .call(
                 larp_mod_api::natives::DOES_ENTITY_BELONG_TO_THIS_SCRIPT,
@@ -1761,17 +1789,26 @@ pub(crate) fn audit_orphans(m: &Mod, sweep_ours: bool) -> (usize, usize) {
             )
             .is_some_and(|r| r.bool());
         let from_dc = crate::direct_car::was_created(g);
-        let ours = is_ours_orphan(ours_script, from_dc, meta.is_some());
+        let ours = is_ours_orphan(
+            ours_script,
+            from_dc,
+            meta.map(|cm| (cm.last_action, cm.model)),
+            live_model,
+        );
         orphans += 1;
         let first_seen = {
             let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
-            st.seen_orphans.get_or_insert_with(HashSet::new).insert(g)
+            let seen = st.seen_orphans.get_or_insert_with(HashSet::new);
+            if seen.len() < HANDLE_HISTORY_MAX {
+                seen.insert(g)
+            } else {
+                false
+            }
         };
         if first_seen {
-            let model = meta
-                .map(|cm| cm.model)
+            let model = live_model
                 .filter(|&mo| mo != 0)
-                .or_else(|| crate::world::model_of(m, g))
+                .or_else(|| meta.map(|cm| cm.model))
                 .unwrap_or(0);
             let pos = crate::game::coords(m, g)
                 .map(|v| [v.x, v.y, v.z])
@@ -1795,8 +1832,15 @@ pub(crate) fn audit_orphans(m: &Mod, sweep_ours: bool) -> (usize, usize) {
     (orphans, swept)
 }
 
+/// Captures `in_flight_left` while `direct_car::asked` is still intact (used by
+/// `end_session` and unit tests verifying `net::clear_replicas` ordering).
+fn capture_in_flight_left() -> u32 {
+    crate::direct_car::in_flight_count()
+}
+
 /// Last-resort session-end sweep called from `net::clear_replicas` after
-/// `puppets::purge_streamed`, `objects::clear`, and `npcs::clear`.
+/// `puppets::purge_streamed`, `objects::clear`, `npcs::clear`, and
+/// `puppets::forget_requests`, and **before** `direct_car::forget_session()`.
 /// Sweeps any vehicle still tracked in `converted` AND any orphan `raw_pop = 6`
 /// vehicle we created (foreign orphans are logged and left alone). Emits
 /// `ev=copy_budget_end` when the switch was active or any state/ops existed.
@@ -1819,13 +1863,26 @@ pub(crate) fn end_session(m: &Mod) {
         if read_raw_pop(m, g) != Some(TARGET_RAW_POP) {
             continue;
         }
-        let ours = m
+        let meta = STATE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .history
+            .as_ref()
+            .and_then(|h| h.get(&g).copied());
+        let live_model = crate::world::model_of(m, g);
+        let ours_script = m
             .call(
                 larp_mod_api::natives::DOES_ENTITY_BELONG_TO_THIS_SCRIPT,
                 &larp_mod_api::Args::new().guid(g).bool(false),
             )
             .is_some_and(|r| r.bool());
-        if ours {
+        let from_dc = crate::direct_car::was_created(g);
+        if is_ours_orphan(
+            ours_script,
+            from_dc,
+            meta.map(|cm| (cm.last_action, cm.model)),
+            live_model,
+        ) {
             crate::puppets::retire_car(m, g);
             swept += 1;
         }
@@ -1840,7 +1897,7 @@ pub(crate) fn end_session(m: &Mod) {
         (0, 0)
     };
     swept += orphan_swept;
-    let in_flight_left = crate::direct_car::in_flight_count();
+    let in_flight_left = capture_in_flight_left();
     let was_active = was_used || in_flight_left > 0 || orphans > 0;
     if was_active {
         let counters = verified().map_or_else(ScriptCarCounters::default, read_counters_live);
@@ -2251,32 +2308,62 @@ pub(crate) fn retro_gate_ok() -> Result<(), RetroSkip> {
     retro_gate_decision(is_active, paused, admitting)
 }
 
-/// Logs `ev=copy_budget_retro` periodically while work remains, and once
-/// immediately when `left` reaches 0 after retro-conversion ran.
+/// Wall-clock pacing check for mid-session retro-conversion.
+/// Allows at most one retro-conversion every [`RETRO_CONVERT_EVERY`] (50 ms).
+pub(crate) fn retro_slot_ready(now: Instant) -> bool {
+    let st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    retro_due(st.retro.last_convert, now)
+}
+
+fn retro_due(last: Option<Instant>, now: Instant) -> bool {
+    last.is_none_or(|t| now.saturating_duration_since(t) >= RETRO_CONVERT_EVERY)
+}
+
+fn note_retro_attempt(now: Instant) {
+    let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    st.retro.last_convert = Some(now);
+}
+
+fn should_log_retro(
+    p: &mut RetroProgress,
+    tick: &RetroTickStats,
+    now: Instant,
+) -> Option<String> {
+    if tick.done > 0 {
+        p.done_total += tick.done;
+        p.saw_work = true;
+        p.finished_logged = false;
+    }
+    let has_activity = tick.left > 0 || tick.done > 0 || tick.total_skipped() > 0;
+    let finished_now = tick.left == 0 && p.saw_work && !p.finished_logged;
+    let snapshot = (p.done_total, *tick);
+    let changed = p.last_logged_tick != Some(snapshot);
+    let elapsed = p.last_log.map(|t| now.saturating_duration_since(t));
+    let active_due = has_activity
+        && tick.done > 0
+        && elapsed.is_none_or(|d| d >= RETRO_LOG_EVERY);
+    let idle_due = has_activity
+        && tick.done == 0
+        && (changed && elapsed.is_none_or(|d| d >= RETRO_LOG_EVERY)
+            || elapsed.is_none_or(|d| d >= RETRO_IDLE_LOG_EVERY));
+    if finished_now || active_due || idle_due {
+        p.last_log = Some(now);
+        p.last_logged_tick = Some(snapshot);
+        if finished_now {
+            p.finished_logged = true;
+        }
+        Some(format_retro_stats(p.done_total, tick))
+    } else {
+        None
+    }
+}
+
+/// Logs `ev=copy_budget_retro` every 2 s while making progress, every 30 s (or on
+/// change) while idle/held, and once immediately when `left` reaches 0 after work.
 pub(crate) fn record_retro_tick(m: &Mod, tick: &RetroTickStats, now: Instant) {
     let line = {
         let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
-        if tick.done > 0 {
-            st.retro.done_total += tick.done;
-            st.retro.saw_work = true;
-            st.retro.finished_logged = false;
-        }
-        let has_activity = tick.left > 0 || tick.done > 0 || tick.total_skipped() > 0;
-        let finished_now = tick.left == 0 && st.retro.saw_work && !st.retro.finished_logged;
-        let periodic = has_activity
-            && st
-                .retro
-                .last_log
-                .is_none_or(|t| now.saturating_duration_since(t) >= RETRO_LOG_EVERY);
-        if finished_now || periodic {
-            st.retro.last_log = Some(now);
-            if finished_now {
-                st.retro.finished_logged = true;
-            }
-            Some(format_retro_stats(st.retro.done_total, tick))
-        } else {
-            None
-        }
+        should_log_retro(&mut st.retro, tick, now)
     };
     if let Some(l) = line {
         m.log(&l);
@@ -2291,6 +2378,7 @@ pub(crate) fn record_retro_tick(m: &Mod, tick: &RetroTickStats, now: Instant) {
 /// Does not trip the creation circuit breaker on refusal.
 pub(crate) fn convert_existing_to_pop6(m: &Mod, guid: Guid) -> Result<(), RetroSkip> {
     retro_gate_ok()?;
+    note_retro_attempt(Instant::now());
     let ours = m
         .call(
             larp_mod_api::natives::DOES_ENTITY_BELONG_TO_THIS_SCRIPT,
@@ -3194,10 +3282,21 @@ mod tests {
 
     #[test]
     fn orphan_ownership_and_retro_gate_decisions() {
-        assert!(!is_ours_orphan(false, false, false));
-        assert!(is_ours_orphan(true, false, false));
-        assert!(is_ours_orphan(false, true, false));
-        assert!(is_ours_orphan(false, false, true));
+        assert!(!is_ours_orphan(false, false, None, None));
+        assert!(is_ours_orphan(true, false, None, None));
+        assert!(is_ours_orphan(false, true, None, None));
+        // Non-terminal metadata matches only when live model matches (or meta model unknown).
+        assert!(is_ours_orphan(false, false, Some(("converted", 0xABC)), Some(0xABC)));
+        assert!(!is_ours_orphan(false, false, Some(("converted", 0xABC)), Some(0xDEF)));
+        assert!(!is_ours_orphan(false, false, Some(("converted", 0xABC)), None));
+        assert!(is_ours_orphan(false, false, Some(("converted", 0)), Some(0xDEF)));
+        // Terminal actions never claim a later game-reused handle.
+        for terminal in ["delete_ack", "foreign_handle", "model_swap_foreign", "promoted", "already_pop7"] {
+            assert!(
+                !is_ours_orphan(false, false, Some((terminal, 0xABC)), Some(0xABC)),
+                "{terminal} should not claim reused handle"
+            );
+        }
 
         assert_eq!(retro_gate_decision(true, false, true), Ok(()));
         assert_eq!(retro_gate_decision(false, false, true), Err(RetroSkip::Other));
@@ -3212,6 +3311,40 @@ mod tests {
         assert_eq!(st.sk_not_dc, 1);
         assert_eq!(st.sk_police, 1);
         assert_eq!(st.sk_floor, 1);
+    }
+
+    #[test]
+    fn retro_pacing_and_idle_log_backoff() {
+        let t0 = Instant::now();
+        assert!(retro_due(None, t0));
+        assert!(!retro_due(Some(t0), t0 + Duration::from_millis(49)));
+        assert!(retro_due(Some(t0), t0 + RETRO_CONVERT_EVERY));
+
+        let mut p = RetroProgress::new();
+        let occ = RetroTickStats { left: 1, sk_occ: 1, ..RetroTickStats::default() };
+        assert!(should_log_retro(&mut p, &occ, t0).is_some());
+        // Unchanged idle skip does NOT spam every 2 s.
+        assert!(should_log_retro(&mut p, &occ, t0 + Duration::from_secs(2)).is_none());
+        assert!(should_log_retro(&mut p, &occ, t0 + Duration::from_secs(29)).is_none());
+        assert!(should_log_retro(&mut p, &occ, t0 + RETRO_IDLE_LOG_EVERY).is_some());
+        // Active progress logs at 2 s cadence and immediately on completion.
+        let done = RetroTickStats { done: 1, left: 1, ..RetroTickStats::default() };
+        assert!(should_log_retro(&mut p, &done, t0 + Duration::from_secs(32)).is_some());
+        let finished = RetroTickStats::default();
+        assert!(should_log_retro(&mut p, &finished, t0 + Duration::from_secs(33)).is_some());
+        assert!(should_log_retro(&mut p, &finished, t0 + Duration::from_secs(65)).is_none());
+    }
+
+    #[test]
+    fn session_end_in_flight_left_reports_live_asked_before_forget() {
+        let id = 999_123u32;
+        crate::direct_car::seed_asked_for_test(id);
+        let left = capture_in_flight_left();
+        assert!(left >= 1, "expected live asked entry before forget_session");
+        let end = format_session_end(0, left, 0, 0, ScriptCarCounters::default());
+        assert!(end.contains(&format!("in_flight_left={left}")));
+        crate::direct_car::cancel(id);
+        assert_eq!(capture_in_flight_left(), 0);
     }
 
     #[test]

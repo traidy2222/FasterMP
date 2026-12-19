@@ -749,6 +749,13 @@ fn test_tick(m: &larp_mod_api::Mod) {
 }
 
 #[cfg(test)]
+pub(crate) fn seed_asked_for_test(id: u32) {
+    answers(|a| {
+        a.asked.insert(id, Instant::now());
+    });
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]

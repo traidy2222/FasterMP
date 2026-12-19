@@ -2252,13 +2252,28 @@ pub(crate) fn bound_npc_guids() -> Vec<(u32, Guid, Option<Guid>)> {
 pub fn take_npc(m: &Mod, id: u32) -> (Option<Guid>, Option<Guid>) {
     let Some(mut p) = puppets().by_object.remove(&id) else { return (None, None) };
     let (ped, car) = (p.ped.guid(), p.vehicle.guid());
-    if let Slot::VerifyVehicle { guid, .. } = p.vehicle {
-        let _ = crate::copy_budget::release_converted(
-            m,
-            guid,
-            "take_npc",
-            crate::copy_budget::ReleaseAction::PromoteForHandoff,
-        );
+    if let Slot::VerifyVehicle { guid, model: had, .. } = p.vehicle {
+        match classify_verify_model(had, world::model_of(m, guid)) {
+            VerifyModel::Same => {
+                let _ = crate::copy_budget::release_converted(
+                    m,
+                    guid,
+                    "take_npc",
+                    crate::copy_budget::ReleaseAction::PromoteForHandoff,
+                );
+            }
+            VerifyModel::Foreign => {
+                let _ = crate::copy_budget::release_converted(
+                    m,
+                    guid,
+                    "take_npc_foreign",
+                    crate::copy_budget::ReleaseAction::ForeignHandle,
+                );
+            }
+            VerifyModel::Unreadable => {
+                // Keep tracked in `converted` rather than promoting an unreadable handle.
+            }
+        }
     }
     if let Some(g) = ped {
         crate::outfit::retire_look(g);
@@ -2271,7 +2286,9 @@ pub fn take_npc(m: &Mod, id: u32) -> (Option<Guid>, Option<Guid>) {
             "take_npc",
             crate::copy_budget::ReleaseAction::PromoteForHandoff,
         );
-        p.lights.stop_horn_and_reset(m, g);
+        if world::existence(m, g) == Some(true) {
+            p.lights.stop_horn_and_reset(m, g);
+        }
         crate::drive::release(m, g, false);
         crate::vehicle_lights::forget_vehicle(g);
     }
@@ -2326,22 +2343,33 @@ fn remove_object(m: &Mod, p: &mut Puppet) {
     if let Some(g) = p.ped.guid() { retire(m, g); }
     match p.vehicle {
         Slot::Have { guid: g, .. } if crate::story::free(m) || story_car(m, g) => {
-            p.lights.stop_horn_and_reset(m, g);
+            if world::existence(m, g) == Some(true) {
+                p.lights.stop_horn_and_reset(m, g);
+            }
             retire_car(m, g);
         }
         Slot::VerifyVehicle { guid: g, model: had, .. }
             if crate::story::free(m) || story_car(m, g) =>
         {
-            if world::model_of(m, g) == Some(had) {
-                p.lights.stop_horn_and_reset(m, g);
-                retire_car(m, g);
-            } else {
-                let _ = crate::copy_budget::release_converted(
-                    m,
-                    g,
-                    "remove_foreign",
-                    crate::copy_budget::ReleaseAction::ForeignHandle,
-                );
+            match classify_verify_model(had, world::model_of(m, g)) {
+                VerifyModel::Same => {
+                    if world::existence(m, g) == Some(true) {
+                        p.lights.stop_horn_and_reset(m, g);
+                    }
+                    retire_car(m, g);
+                }
+                VerifyModel::Foreign => {
+                    let _ = crate::copy_budget::release_converted(
+                        m,
+                        g,
+                        "remove_foreign",
+                        crate::copy_budget::ReleaseAction::ForeignHandle,
+                    );
+                }
+                VerifyModel::Unreadable => {
+                    // Never treat unreadable model as foreign handle reuse: leave
+                    // `g` tracked in `converted` so session-end audit retries it.
+                }
             }
         }
         _ => {}
@@ -2541,8 +2569,9 @@ pub(crate) fn retire_car(m: &Mod, car: Guid) {
     crate::drive::release(m, car, false);
     crate::vehicle_lights::forget_vehicle(car);
     if retired(car) { return; }
-    if !world::exists(m, car) {
-        if crate::world::existence(m, car) == Some(false) {
+    match world::existence(m, car) {
+        Some(true) => {}
+        Some(false) => {
             let _ = crate::copy_budget::release_converted(
                 m,
                 car,
@@ -2552,11 +2581,13 @@ pub(crate) fn retire_car(m: &Mod, car: Guid) {
             crate::direct_car::disposition(car,"retirement_missing",true);
             return;
         }
-        // Unreadable existence on a converted car: still queue it so `bury()`
-        // retries deletion instead of silently leaking a raw_pop=6 handle.
-        if !crate::copy_budget::is_converted(car) {
-            crate::direct_car::disposition(car,"retirement_missing",true);
-            return;
+        None => {
+            // Unreadable existence on a converted car: still queue it so `bury()`
+            // retries deletion instead of silently leaking a raw_pop=6 handle.
+            if !crate::copy_budget::is_converted(car) {
+                crate::direct_car::disposition(car,"retirement_missing",true);
+                return;
+            }
         }
     }
     let hidden = if car_is_clear(m, car) {
@@ -2638,6 +2669,14 @@ pub(crate) fn finish_unload(m: &Mod) {
 
 fn same_retirement(old: Option<(u64,u64)>, live: Option<(u64,u64)>) -> bool {
     old.is_some() && old == live
+}
+
+#[test]
+fn classify_verify_model_never_treats_unreadable_as_foreign() {
+    // Covers both remove_object (VerifyVehicle) and drive_slot (ModelSwap).
+    assert_eq!(classify_verify_model(0x1111, Some(0x1111)), VerifyModel::Same);
+    assert_eq!(classify_verify_model(0x1111, Some(0x2222)), VerifyModel::Foreign);
+    assert_eq!(classify_verify_model(0x1111, None), VerifyModel::Unreadable);
 }
 
 #[test]
@@ -2726,12 +2765,17 @@ fn bury(m: &Mod, unloading: bool) {
                 if unloading && clear == Some(true) {
                     if !car { world::block_events(m, g, false); }
                     if car {
-                        let _ = crate::copy_budget::release_converted(
+                        let released = crate::copy_budget::release_converted(
                             m,
                             g,
                             "unload_restore",
                             crate::copy_budget::ReleaseAction::PromoteForHandoff,
                         );
+                        if !released {
+                            m.log(&format!(
+                                "copybudget: unload restore leaving {g} at raw_pop=6 (promote refused; recorded in leftovers)"
+                            ));
+                        }
                     }
                     crate::leftovers::note(m, g, car);
                     world::release(m, g);
@@ -4337,6 +4381,21 @@ fn fight(m: &Mod, p: &mut Puppet, ped: Guid, s: &PlayerState, npc: bool, on_foot
 /// model swaps and transient unreadable existence reads (`None`), so vanish
 /// recovery never misclassifies or leaks live type-6 handles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VerifyModel {
+    Same,
+    Foreign,
+    Unreadable,
+}
+
+fn classify_verify_model(had: u64, live: Option<u64>) -> VerifyModel {
+    match live {
+        Some(cur) if cur == had => VerifyModel::Same,
+        Some(_) => VerifyModel::Foreign,
+        None => VerifyModel::Unreadable,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DriveOutcome {
     Unchanged,
     ConfirmedGone(Guid),
@@ -4472,17 +4531,33 @@ fn drive_slot_with_player(m:&Mod,slot:&mut Slot,key:Option<VehicleKey>,model:u64
             match classify_vehicle_slot_change(had, model, ex) {
                 VehicleSlotAction::Keep => {}
                 VehicleSlotAction::ModelSwap => {
-                    if world::model_of(m,guid)==Some(had){retire_car(m,guid);}
-                    else {
-                        let _ = crate::copy_budget::release_converted(
-                            m,
-                            guid,
-                            "model_swap_foreign",
-                            crate::copy_budget::ReleaseAction::ForeignHandle,
-                        );
+                    match classify_verify_model(had, world::model_of(m, guid)) {
+                        VerifyModel::Same => {
+                            retire_car(m, guid);
+                            *slot = Slot::None;
+                            set_out(outcome.as_deref_mut(), DriveOutcome::ModelChanged(guid));
+                        }
+                        VerifyModel::Foreign => {
+                            let _ = crate::copy_budget::release_converted(
+                                m,
+                                guid,
+                                "model_swap_foreign",
+                                crate::copy_budget::ReleaseAction::ForeignHandle,
+                            );
+                            *slot = Slot::None;
+                            set_out(outcome.as_deref_mut(), DriveOutcome::ModelChanged(guid));
+                        }
+                        VerifyModel::Unreadable => {
+                            // Unreadable model is not proof of handle reuse: keep
+                            // verifying and keep `guid` in `copy_budget::converted`.
+                            *slot = Slot::VerifyVehicle {
+                                guid,
+                                model: had,
+                                next: Instant::now() + Duration::from_millis(500),
+                            };
+                            set_out(outcome.as_deref_mut(), DriveOutcome::Unreadable(guid));
+                        }
                     }
-                    *slot=Slot::None;
-                    set_out(outcome.as_deref_mut(),DriveOutcome::ModelChanged(guid));
                 }
                 VehicleSlotAction::Gone => {
                     let _ = crate::copy_budget::release_converted(
@@ -5444,7 +5519,7 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
                 let raw_pop = if crate::copy_budget::is_converted(old) {
                     Some(6)
                 } else {
-                    crate::copy_budget::read_raw_pop(m, old)
+                    None
                 };
                 let dist = game::player_ped(m)
                     .and_then(|mp| game::coords(m, mp))
@@ -5458,7 +5533,6 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
                 );
                 crate::far_cars::forget(m, old);
                 crate::vehicle_lights::forget_vehicle(old);
-                p.lights.stop_horn_and_reset(m, old);
                 p.vehicle = Slot::None;
                 p.doors = 0;
                 p.engine = None;
@@ -5495,7 +5569,6 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
             );
             crate::far_cars::forget(m, old);
             crate::vehicle_lights::forget_vehicle(old);
-            p.lights.stop_horn_and_reset(m, old);
             p.doors = 0;
             p.engine = None;
             p.lights.reset();

@@ -913,7 +913,9 @@ pub fn clear(m: &Mod) {
             if let Some(had) = expected_model && world::model_of(m, g) != Some(had) {
                 continue;
             }
-            l.copied.stop_horn_and_reset_lights(m, g);
+            if world::existence(m, g) == Some(true) {
+                l.copied.stop_horn_and_reset_lights(m, g);
+            }
             crate::vehicle_lights::forget_vehicle(g);
             if !l.street_native && !(l.parked_native && l.parked && l.doing == "ours") {
                 crate::puppets::retire_car(m, g);
@@ -1663,7 +1665,9 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
     for mut l in gone {
         if let Some(g) = l.slot.guid() {
             if !crate::story::free(m) && !puppets::story_car(m,g) { continue; }
-            l.copied.stop_horn_and_reset_lights(m, g);
+            if world::existence(m, g) == Some(true) {
+                l.copied.stop_horn_and_reset_lights(m, g);
+            }
             crate::vehicle_lights::forget_vehicle(g);
             if !l.street_native && !(l.parked_native && l.parked && l.owner == me) {
                 crate::puppets::retire_car(m, g);
@@ -1799,11 +1803,8 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
     phases[1] = began.elapsed();
     let queued = queue.len();
     let (mut traffic_wait_budget, mut traffic_wait_create) = (0u64, 0u64);
-    let mut retro_budget = if crate::copy_budget::active() {
-        crate::copy_budget::RETRO_CONVERT_PER_TICK
-    } else {
-        0
-    };
+    let mut retro_ready = crate::copy_budget::active()
+        && crate::copy_budget::retro_slot_ready(Instant::now());
     let mut retro_stats = crate::copy_budget::RetroTickStats::default();
     let retro_gate = if crate::copy_budget::active() {
         crate::copy_budget::retro_gate_ok()
@@ -1931,7 +1932,9 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
                 && let Some(g) = l.slot.guid()
                 && puppets::car_is_clear(m, g)
             {
-                l.copied.stop_horn_and_reset_lights(m, g);
+                if world::existence(m, g) == Some(true) {
+                    l.copied.stop_horn_and_reset_lights(m, g);
+                }
                 puppets::retire_car(m, g);
                 l.slot = Slot::None;
                 // The next one is a new car, made for us: nothing is on it yet.
@@ -1983,7 +1986,7 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
                 let raw_pop = if crate::copy_budget::is_converted(g) {
                     Some(6)
                 } else {
-                    crate::copy_budget::read_raw_pop(m, g)
+                    None
                 };
                 let dist = here.zip(l.vanish.last_pos).map(|(a, b)| a.distance(b));
                 if traffic_remote && slot_uses_traffic_budget(l.slot) {
@@ -2357,7 +2360,7 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
                 } else if remote_occupant_alive(view, *id) {
                     retro_stats.left += 1;
                     retro_stats.note_skip(crate::copy_budget::RetroSkip::RemoteOccupied);
-                } else if retro_budget == 0 {
+                } else if !retro_ready {
                     retro_stats.left += 1;
                 } else {
                     let entering_state = if driving {
@@ -2392,7 +2395,7 @@ fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {
                                 false,
                                 false,
                             ) {
-                                retro_budget -= 1;
+                                retro_ready = false;
                                 match crate::copy_budget::convert_existing_to_pop6(m, veh) {
                                     Ok(()) => {
                                         l.retro_tried = true;
