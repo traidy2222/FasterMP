@@ -2696,6 +2696,29 @@ fn point_in_angled_area_checks_width_length_and_optional_z() {
 }
 
 #[test]
+fn ped_armour_and_max_armour_set_and_get() {
+    let (vm, _) = vm_with("arm", false, &Info::default(), None, |vm, _| {
+        vm.load("mocks", "__fivem.game = { PlayerPedId = function() return 77 end, PlayerId = function() return 0 end }").unwrap();
+    });
+    vm.load_fivem(
+        "arm.lua",
+        r#"
+        local a = GetPlayerMaxArmour(PlayerId())
+        SetPlayerMaxArmour(PlayerId(), 150)
+        SetPedArmour(PlayerPedId(), 125)
+        local b = GetPedArmour(PlayerPedId())
+        SetPedArmour(PlayerPedId(), 300)
+        local c = GetPedArmour(PlayerPedId())
+        SetPlayerMaxArmour(PlayerId(), 0 / 0)
+        SetPedArmour(PlayerPedId(), 0 / 0)
+        local d = GetPlayerMaxArmour(PlayerId())
+        local e = GetPedArmour(PlayerPedId())
+        GOT = { a, b, c, d, e }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([100, 125, 150, 100, 0]));
+
 fn flush_resource_kvp_is_callable_after_nosync_writes() {
     let store: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, String>>> = Default::default();
     let s1 = store.clone();
