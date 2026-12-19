@@ -36,6 +36,7 @@ cc = "1"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread"] }
+larp-game.workspace = true
 
 [lints]
 workspace = true
