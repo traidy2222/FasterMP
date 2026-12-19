@@ -2432,3 +2432,31 @@ fn the_games_dead_or_dying_wins_over_the_alias() {
     vm.load_fivem("d.lua", "GOT = { IsPedDeadOrDying(PlayerPedId(), true), IsPlayerDead(PlayerId()) }").unwrap();
     assert_eq!(vm.eval("return GOT").unwrap(), json!([true, false]));
 }
+
+#[test]
+fn entity_speed_vector_world_and_relative() {
+    let (vm, _) = vm_with("spd", false, &Info::default(), None, |vm, _| {
+        vm.load(
+            "mocks",
+            r#"
+            __fivem.game = {
+                GetEntityVelocity = function() return -10, 4, 2 end,
+                GetEntityRotation = function() return 0, 0, 90 end,
+            }
+            "#,
+        )
+        .unwrap();
+    });
+    vm.load_fivem(
+        "spd.lua",
+        r#"
+        local w = GetEntitySpeedVector(1, false)
+        local r = GetEntitySpeedVector(1, true)
+        local function close(a, b) return math.abs(a - b) < 1e-5 end
+        assert(close(w.x, -10) and close(w.y, 4) and close(w.z, 2))
+        -- Heading 90: forward=(-1,0,0) -> 10, right=(0,1,0) -> 4, up=(0,0,1) -> 2
+        assert(close(r.x, 4) and close(r.y, 10) and close(r.z, 2))
+        "#,
+    )
+    .unwrap();
+}
