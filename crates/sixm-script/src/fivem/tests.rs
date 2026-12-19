@@ -428,6 +428,8 @@ fn buckets_commands_and_deaths_on_the_server() {
         SetRoutingBucketPopulationEnabled(7, false)
         SetGameType("race")
         SetMapName("city")
+        SetConvarServerInfo("tags", "rp")
+        later = { #GetPlayerTokens(3), GetGameBuildNumber() }
         got = { GetPlayerRoutingBucket(3), GetPlayerRoutingBucket(9), GetEntityRoutingBucket(GetPlayerPed(3)), GetNumPlayerTokens(3),
             GetPlayerToken(3, 0) == nil, GetPlayerGuid(3), GetSelectedPedWeapon(GetPlayerPed(3)), GetSelectedPedWeapon(0),
             GetRegisteredCommands()[1].name }
@@ -437,6 +439,7 @@ fn buckets_commands_and_deaths_on_the_server() {
     )
     .unwrap();
     assert_eq!(vm.eval("return got").unwrap(), json!([4, 0, 4, 0, true, "ab", 908866430, 0, "car"]));
+    assert_eq!(vm.eval("return later").unwrap(), json!([0, 0]), "no tokens, no GTA V build");
     assert_eq!(vm.eval("return refused").unwrap(), json!([false, false, false, false, false]), "a bucket that is no whole number moves nobody");
     assert!(vm.fire("player_died", &[json!({"id": 3, "name": "p"}), json!({"weapon": 5, "killer": 4})]).is_empty());
     assert!(vm.fire("player_died", &[json!({"id": 3, "name": "p"}), json!({"weapon": 0})]).is_empty());
@@ -1487,12 +1490,20 @@ const GAME_MOCKS: &str = r#"
 local function log(name) return function(...) __log(name, ...) end end
 teleport = { to = log("teleport.to"), busy = function() return false end }
 seat = { put = log("seat.put"), leave = log("seat.leave") }
+marker = {
+    set = function(id, spot)
+        if spot.x > 1e5 then error("marker.set: x is past 100000") end
+        __log("marker.set", id, spot.x, spot.kind, spot.colour, spot.scale, spot.alpha) return true
+    end,
+    clear = log("marker.clear"),
+}
 map = { load = log("map.load"), unload = log("map.unload"), loaded = function(n) return n == "shown" end, waypoint = log("map.waypoint") }
 waypoint = function() if wp then return 10, 20, 30 end return nil end
 weapon = { current = function() return "362c337e" end, remove = log("weapon.remove") }
 ammo = { count = function() return 12, 250 end, fill = log("ammo.fill") }
 health = { set = log("health.set"), revive = function(...) __log("health.revive", ...) return false end }
-car = { engine = log("car.engine"), repair = log("car.repair"), health = function() return if car_body then { body = car_body, parts = 0 } else nil end }
+car = { engine = log("car.engine"), repair = log("car.repair"), health = function() return if car_body then { body = car_body, parts = 0 } else nil end,
+    door = function(...) __log("car.door", ...) return true end, doors = function(id) return if id == nil then open_doors or {} else { "boot" } end }
 anim = { play = function(dict, ...) if dict == "" then error("bad dictionary") end __log("anim.play", dict, ...) end,
     stop = log("anim.stop"), playing = function() return true end,
     is = function(dict, clip) return (anim_state or {})[dict .. "/" .. clip] end }
@@ -1594,6 +1605,35 @@ fn ped_holds_go_through_sixms_ped_functions() {
             ("ped.set".into(), vec![json!({"invincible": true})]),
             ("ped.set".into(), vec![json!({"invincible": false})]),
             ("ped.face".into(), vec![json!(90.5)]),
+        ]
+    );
+}
+
+/// FiveM's door numbers reach `car.door` as sixm's names, for the car the
+/// player is in or a shared car by its network ID; another car is left.
+#[test]
+fn doors_go_through_sixms_car_door() {
+    let (vm, said) = game_vm();
+    vm.load_fivem(
+        "c.lua",
+        r#"
+        in_car, open_doors = 33, { "front_right", "hood" }
+        SetVehicleDoorOpen(33, 1, false, false)
+        SetVehicleDoorShut(33, 2, false)
+        SetVehicleDoorOpen(22, 5, false, false)
+        SetVehicleDoorOpen(44, 0)
+        SetVehicleDoorOpen(33, 9)
+        got = { GetVehicleDoorAngleRatio(33, 1), GetVehicleDoorAngleRatio(33, 0), GetVehicleDoorAngleRatio(22, 5), GetVehicleDoorAngleRatio(44, 4) }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return got").unwrap(), json!([1, 0, 1, 0]));
+    assert_eq!(
+        logged(&said),
+        vec![
+            ("car.door".into(), vec![Json::Null, json!("front_right"), json!(true)]),
+            ("car.door".into(), vec![Json::Null, json!("rear_left"), json!(false)]),
+            ("car.door".into(), vec![json!(900), json!("boot"), json!(true)]),
         ]
     );
 }
@@ -1802,6 +1842,87 @@ fn controls_are_their_keyboard_keys() {
     shut();
     vm.fire("tick", &[]);
     assert_eq!(logged(&said), both, "no second release");
+
+    press("e");
+    assert_eq!(
+        vm.eval("return { GetControlNormal(0, 38), GetDisabledControlNormal(0, 38), GetControlUnboundNormal(0, 38), GetDisabledControlUnboundNormal(0, 38), GetControlNormal(0, 24), GetDisabledControlNormal(0, 999) }").unwrap(),
+        json!([1, 1, 1, 1, 0, 0])
+    );
+}
+
+/// `DrawMarker`, called each frame, keeps sixm's markers: the same ones again
+/// change nothing, and one not drawn again goes at the next frame.
+#[test]
+fn draw_marker_keeps_sixms_markers_while_drawn() {
+    let (vm, said) = game_vm();
+    vm.load_fivem(
+        "c.lua",
+        r#"
+        near = true
+        CreateThread(function()
+            while true do
+                DrawMarker(1, 10.0, 20.0, 30.0, 0, 0, 0, 0, 0, 0, 1.5, 1.5, 1.0, 0, 150, 255, 100, false, true, 2, false)
+                if near then DrawMarker(2, 1, 2, 3, 0, 0, 0, 0, 180.0, 0, 0.3, 0.2, 0.15, 255, 255, 0, 255) end
+                Wait(0)
+            end
+        end)
+        "#,
+    )
+    .unwrap();
+    let e = run_for(&vm, 5);
+    assert!(e.is_empty(), "{e:?}");
+    let sets: Vec<_> = logged(&said).into_iter().filter(|(n, _)| n.starts_with("marker")).collect();
+    assert_eq!(
+        sets[..2],
+        [
+            ("marker.set".into(), vec![json!("fivem:1"), json!(10), json!("cylinder"), json!("blue"), json!(1.5), json!(100.0 / 255.0)]),
+            ("marker.set".into(), vec![json!("fivem:2"), json!(1), json!("chevron"), json!("yellow"), json!(0.3), json!(1)]),
+        ]
+    );
+    vm.load("t", "near = false").unwrap();
+    assert!(run_for(&vm, 5).is_empty());
+    let clears: Vec<_> = logged(&said).into_iter().filter(|(n, _)| n == "marker.clear").collect();
+    assert_eq!(clears, [("marker.clear".into(), vec![json!("fivem:2")])], "only the one not drawn again, once");
+}
+
+/// Markers that move every frame keep their last place until their turn:
+/// at most two changes go out a frame, the longest waiting first, so none is
+/// left behind. A refused draw takes the marker before it down.
+#[test]
+fn moving_markers_take_turns_and_a_refused_one_goes() {
+    let (vm, said) = game_vm();
+    vm.load_fivem("c.lua", "function draw(f) for i = 1, 5 do DrawMarker(1, f * 10 + i, 0, 0) end end").unwrap();
+    let sets = |said: &Said| logged(said).into_iter().filter(|(n, _)| n == "marker.set").collect::<Vec<_>>();
+    let mut before = 0;
+    let mut per_slot = [0usize; 5];
+    for f in 0..12 {
+        vm.load("t", &format!("draw({f})")).unwrap();
+        assert!(vm.fire("tick", &[]).is_empty());
+        let now = sets(&said);
+        let new = &now[before..];
+        if f == 0 {
+            assert_eq!(new.len(), 5, "new places stand at once");
+        } else {
+            assert_eq!(new.len(), 2, "frame {f}: two changes a frame");
+        }
+        for (_, args) in new {
+            let slot: usize = args[0].as_str().unwrap()["fivem:".len()..].parse().unwrap();
+            per_slot[slot - 1] += 1;
+        }
+        before = now.len();
+    }
+    let (low, high) = (per_slot.iter().min().unwrap(), per_slot.iter().max().unwrap());
+    assert!(*low >= 4 && high - low <= 3, "each in turn: {per_slot:?}");
+    assert!(logged(&said).iter().all(|(n, _)| n != "marker.clear"), "nothing taken down while drawn");
+
+    // A place sixm refuses: the marker before it goes, and it is said once.
+    for _ in 0..5 {
+        vm.load("t", "DrawMarker(1, 200000, 0, 0)").unwrap();
+        assert!(vm.fire("tick", &[]).is_empty());
+    }
+    let clears: Vec<_> = logged(&said).into_iter().filter(|(n, _)| n == "marker.clear").collect();
+    assert_eq!(clears[0], ("marker.clear".into(), vec![json!("fivem:1")]));
+    assert_eq!(clears.iter().filter(|(_, a)| a[0] == json!("fivem:1")).count(), 1, "{clears:?}");
 }
 
 #[test]
@@ -1969,6 +2090,63 @@ fn shape_test_los_probe_and_material_aliases() {
 }
 
 #[test]
+fn promise_all_catch_and_json_encode_options() {
+    let (vm, _) = vm(true, &Info::default());
+    vm.load_fivem(
+        "promise_test.lua",
+        r#"
+        local p1 = promise.resolved("a")
+        local p2 = promise.new()
+        SetTimeout(5, function() p2:resolve("b") end)
+        local all_res
+        promise.all({ p1, p2, "c" }):next(function(v) all_res = v end)
+
+        local caught
+        promise.rejected("boom"):catch(function(err) caught = err end)
+
+        local empty_ok
+        promise.all({}):next(function(v) empty_ok = (#v == 0) end)
+
+        local reject_err
+        promise.all({ promise.resolved(1), promise.rejected("bad") }):catch(function(e) reject_err = e end)
+
+        CreateThread(function()
+            Wait(25)
+            local pretty = json.encode({ b = 2, a = { 1, 2 } }, { indent = true, sort_keys = true })
+            local sorted = json.encode({ b = 2, a = 1 }, { sort_keys = true })
+            local empty_same = json.encode({}, { indent = true }) == json.encode({})
+            local nan_fmt = json.encode({ x = 0/0 }, { indent = true }) == "{\n  \"x\": null\n}"
+            local deep = {}
+            local cur = deep
+            for _ = 1, 33 do cur.n = {}; cur = cur.n end
+            local plain_ok = pcall(json.encode, deep)
+            local fmt_ok = pcall(json.encode, deep, { indent = true, sort_keys = true })
+            RESULT = {
+                all_res[1],
+                all_res[2],
+                all_res[3],
+                caught,
+                empty_ok,
+                reject_err,
+                pretty == "{\n  \"a\": [\n    1,\n    2\n  ],\n  \"b\": 2\n}",
+                sorted == "{\"a\":1,\"b\":2}",
+                empty_same,
+                nan_fmt,
+                plain_ok,
+                fmt_ok,
+            }
+        end)
+        "#,
+    )
+    .unwrap();
+    run_for(&vm, 60);
+    assert_eq!(
+        vm.eval("return RESULT").unwrap(),
+        json!(["a", "b", "c", "boom", true, "bad", true, true, true, true, false, false])
+    );
+}
+
+#[test]
 fn register_client_event_and_ped_player_dead_aliases() {
     let (vm, _) = vm_with("radar", false, &Info::default(), None, |vm, _| {
         vm.load(
@@ -1994,4 +2172,19 @@ fn register_client_event_and_ped_player_dead_aliases() {
     )
     .unwrap();
     assert_eq!(vm.eval("return GOT").unwrap(), json!([42, true, false, true, false]));
+}
+
+/// Where the mod gives the game's own `IsPedDeadOrDying` (dying counts), the
+/// dead-only alias does not replace it.
+#[test]
+fn the_games_dead_or_dying_wins_over_the_alias() {
+    let (vm, _) = vm_with("radar", false, &Info::default(), None, |vm, _| {
+        vm.load(
+            "mocks",
+            "__fivem.game = { PlayerPedId = function() return 77 end, IsEntityDead = function() return false end, IsPedDeadOrDying = function(e) return e == 77 end }",
+        )
+        .unwrap();
+    });
+    vm.load_fivem("d.lua", "GOT = { IsPedDeadOrDying(PlayerPedId(), true), IsPlayerDead(PlayerId()) }").unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([true, false]));
 }

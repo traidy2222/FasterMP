@@ -2,7 +2,7 @@
 //! Checked here, checked again in every game before anything is used.
 use super::Manifest;
 use serde::Deserialize;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 const MAX_FILES: usize = sixm_script::content::MAX_MODELS;
@@ -77,7 +77,55 @@ fn check(p: &Part) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn validate(text: &str) -> Result<usize, String> {
+/// Signed volume only when every geometric edge has one face in each direction.
+/// Match positions rather than corner indices: a hard normal seam has two
+/// corners at the same point, not a hole. Do not weld nearby positions.
+fn closed_signed_volume(corners: &[[f32; 6]], faces: &[[u32; 3]]) -> Option<f64> {
+    if !(3..=MAX_CORNERS).contains(&corners.len()) || !(4..=MAX_FACES).contains(&faces.len()) {
+        return None;
+    }
+    let mut points = HashMap::new();
+    let ids: Vec<_> = corners.iter().enumerate().map(|(i, p)| {
+        let key = [p[0], p[1], p[2]].map(|x| if x == 0.0 { 0 } else { x.to_bits() });
+        *points.entry(key).or_insert(i)
+    }).collect();
+    let origin = corners.get(faces[0][0] as usize)?;
+    let mut edges = HashMap::new();
+    let mut sum = 0.0;
+    let mut abs_sum = 0.0;
+    for [a, b, c] in faces.iter().map(|f| f.map(|i| i as usize)) {
+        let [i, j, k] = [*ids.get(a)?, *ids.get(b)?, *ids.get(c)?];
+        for (u, v) in [(i, j), (j, k), (k, i)] {
+            if u == v { return None; }
+            let (key, sign) = if u < v { ((u, v), 1) } else { ((v, u), -1) };
+            match edges.entry(key) {
+                std::collections::hash_map::Entry::Vacant(e) => { e.insert(sign); }
+                std::collections::hash_map::Entry::Occupied(mut e) => {
+                    if *e.get() != -sign { return None; }
+                    e.insert(0);
+                }
+            }
+        }
+        let local = |i: usize| -> [f64; 3] {
+            std::array::from_fn(|k| f64::from(corners[i][k]) - f64::from(origin[k]))
+        };
+        let ([ax, ay, az], [bx, by, bz], [cx, cy, cz]) = (local(a), local(b), local(c));
+        let v = ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx);
+        sum += v;
+        abs_sum += v.abs();
+    }
+    if edges.values().any(|&direction| direction != 0) { return None; }
+    // Ignore cancellation at numerical noise scale, not small real volumes.
+    Some(if sum.abs() <= abs_sum * 1e-10 { 0.0 } else { sum / 6.0 })
+}
+
+fn winding_warning(model: &str, part: u16, lod: u8, corners: &[[f32; 6]], faces: &[[u32; 3]]) -> Option<String> {
+    closed_signed_volume(corners, faces).is_some_and(|v| v > 0.).then(|| format!(
+        "{model}: part {part} LOD {lod}: faces wind the wrong way: it will show inside out (reverse each face, or convert with tools/convert_obj_model.py)"
+    ))
+}
+
+fn validated(text: &str) -> Result<Model, String> {
     let model: Model = serde_json::from_str(text).map_err(|e| e.to_string())?;
     let shape: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
     if !shape["parts"].as_array().is_some_and(|rows| rows.iter().all(|r| r.is_object())) {
@@ -99,7 +147,11 @@ fn validate(text: &str) -> Result<usize, String> {
             return Err(format!("parts[{i}]: part and lod listed twice"));
         }
     }
-    Ok(model.parts.len())
+    Ok(model)
+}
+
+fn validate(text: &str) -> Result<usize, String> {
+    validated(text).map(|m| m.parts.len())
 }
 
 /// A model of a name of its own ([`super::names`]): its shape per detail level, no stock part.
@@ -188,7 +240,7 @@ impl Named {
 
 /// The resource's model files, as every player's game gets them, and its model names with the
 /// keys they stand for.
-pub(super) fn load(resource: &str, dir: &Path, m: &Manifest) -> Result<(BTreeMap<String, String>, BTreeMap<String, u64>), String> {
+pub(super) fn load(resource: &str, dir: &Path, m: &Manifest, warnings: &mut Vec<String>) -> Result<(BTreeMap<String, String>, BTreeMap<String, u64>), String> {
     if m.models.len() > MAX_FILES {
         return Err(format!("at most {MAX_FILES} model files per resource"));
     }
@@ -226,7 +278,10 @@ pub(super) fn load(resource: &str, dir: &Path, m: &Manifest) -> Result<(BTreeMap
                 if v.get("key").is_some() || v.get("like").is_some() {
                     return Err(format!("{p}: a model's own key is the server's to give: give the model a name"));
                 }
-                validate(&text).map_err(|e| format!("{p}: {e}"))?;
+                let model = validated(&text).map_err(|e| format!("{p}: {e}"))?;
+                for part in &model.parts {
+                    warnings.extend(winding_warning(p, part.part, part.lod, &part.corners, &part.faces));
+                }
                 files.insert(p.clone(), text);
             }
         }
@@ -240,6 +295,11 @@ pub(super) fn load(resource: &str, dir: &Path, m: &Manifest) -> Result<(BTreeMap
             validate(&text).map_err(|e| format!("{p}: {e}"))?;
             if text.len() > MAX_BYTES {
                 return Err(format!("{p}: models exceed 16 MiB per resource"));
+            }
+            // Named LODs may be copied to several donor LODs. Warn once per
+            // authored part, not once for every copied or blank donor part.
+            for (i, part) in n.parts.iter().enumerate() {
+                warnings.extend(winding_warning(p, i as u16, part.lod, &part.corners, &part.faces));
             }
             files.insert(p.clone(), text);
             names.insert(n.name.clone(), key);
@@ -279,6 +339,38 @@ fn keyed(text: &str, key: u64, like: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn winding_warning_requires_a_closed_consistently_wound_part() {
+        // Hard-edged cube: each of the six sides has its own four corners.
+        let xyz = [[0.,0.,0.], [1.,0.,0.], [1.,1.,0.], [0.,1.,0.],
+                   [0.,0.,1.], [1.,0.,1.], [1.,1.,1.], [0.,1.,1.]];
+        let mut corners = Vec::new();
+        let mut faces = Vec::new();
+        for quad in [[0,3,2,1], [4,5,6,7], [0,1,5,4],
+                     [1,2,6,5], [2,3,7,6], [3,0,4,7]] {
+            let i = corners.len() as u32;
+            for k in quad {
+                let [x,y,z] = xyz[k];
+                corners.push([x + 100., y, z, 0., 0., 1.]);
+            }
+            faces.extend([[i,i+1,i+2], [i,i+2,i+3]]);
+        }
+        let warn = |f: &[[u32; 3]]| winding_warning("models/cube.model.json", 3, 1, &corners, f);
+        assert_eq!(closed_signed_volume(&corners, &faces), Some(1.0));
+        assert!(warn(&faces).unwrap().contains("cube.model.json: part 3 LOD 1: faces wind the wrong way"));
+        assert!(warn(&faces[..2]).is_none(), "open quad");
+        assert!(warn(&faces[..10]).is_none(), "open cube");
+        faces.push(faces[0]);
+        assert!(warn(&faces).is_none(), "nonmanifold edge");
+        faces.pop();
+        faces[0].swap(1,2);
+        assert!(warn(&faces).is_none(), "inconsistent winding");
+        faces[0].swap(1,2);
+        for f in &mut faces { f.swap(1,2); }
+        assert_eq!(closed_signed_volume(&corners, &faces), Some(-1.0));
+        assert!(warn(&faces).is_none(), "clockwise");
+    }
+
     use super::*;
 
     const SHA: &str = "4505b9a7a2643c1d017b13a71b1fdec6a2c374cb7f70a3795dc7a8e48cd8c9f2";
@@ -316,19 +408,19 @@ mod tests {
         let path = "models/kiosk.model.json";
         let mut m = Manifest { models: vec![path.into(), "models/Kiosk.model.json".into()], ..Default::default() };
         let dir = Path::new("missing");
-        assert!(load("t", dir, &m).unwrap_err().contains("duplicate"));
+        assert!(load("t", dir, &m, &mut Vec::new()).unwrap_err().contains("duplicate"));
         m.models.pop();
         m.files.push(path.into());
-        assert!(load("t", dir, &m).unwrap_err().contains("models-only"));
+        assert!(load("t", dir, &m, &mut Vec::new()).unwrap_err().contains("models-only"));
         m.client_scripts.push("client.luau".into());
-        assert!(load("t", dir, &m).unwrap_err().contains("duplicate"));
+        assert!(load("t", dir, &m, &mut Vec::new()).unwrap_err().contains("duplicate"));
         m.files.clear();
         for p in ["../a.model.json", "models/a.json", "maps/a.model.json"] {
             m.models = vec![p.into()];
-            assert!(load("t", dir, &m).unwrap_err().contains("expected models/"));
+            assert!(load("t", dir, &m, &mut Vec::new()).unwrap_err().contains("expected models/"));
         }
         m.models = vec![path.into(); MAX_FILES + 1];
-        assert!(load("t", dir, &m).unwrap_err().contains("at most"));
+        assert!(load("t", dir, &m, &mut Vec::new()).unwrap_err().contains("at most"));
     }
 
     #[test]
