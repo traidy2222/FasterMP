@@ -1933,12 +1933,12 @@ fn controls_are_their_keyboard_keys() {
     vm.fire("tick", &[]);
     off();
     vm.fire("tick", &[]);
-    assert_eq!(logged(&said), vec![("input.block".into(), vec![json!("attack"), json!(true)])]);
+    assert_eq!(logged(&said), vec![("input.block".into(), vec![json!("attack"), json!(true), json!("fivem frame")])]);
     // Then false, still called each frame: let go on the first tick with no
     // true, and only once.
     shut();
     vm.fire("tick", &[]);
-    let both = vec![("input.block".into(), vec![json!("attack"), json!(true)]), ("input.block".into(), vec![json!("attack"), json!(false)])];
+    let both = vec![("input.block".into(), vec![json!("attack"), json!(true), json!("fivem frame")]), ("input.block".into(), vec![json!("attack"), json!(false), json!("fivem frame")])];
     assert_eq!(logged(&said), both);
     shut();
     vm.fire("tick", &[]);
@@ -1951,7 +1951,7 @@ fn controls_are_their_keyboard_keys() {
     said.borrow_mut().clear();
     vm.load("t", "SetPlayerControl(PlayerId() + 1, false) SetPlayerControl(PlayerId(), false) SetPlayerControl(PlayerId(), 0)").unwrap();
     let locked = ["INPUT_MOVE_UD", "INPUT_MOVE_LR", "INPUT_MOVE_UP_ONLY", "attack", "aim", "punch", "jump", "enter"];
-    let blocks = |on: bool| locked.iter().map(|n| ("input.block".to_string(), vec![json!(n), json!(on)])).collect::<Vec<_>>();
+    let blocks = |on: bool| locked.iter().map(|n| ("input.block".to_string(), vec![json!(n), json!(on), json!("fivem lock")])).collect::<Vec<_>>();
     assert_eq!(logged(&said), blocks(true), "once, for the player's own id only");
     off();
     vm.fire("tick", &[]);
@@ -1959,7 +1959,9 @@ fn controls_are_their_keyboard_keys() {
     vm.fire("tick", &[]);
     vm.load("t", "EnableControlAction(0, 24)").unwrap();
     vm.fire("tick", &[]);
-    assert_eq!(logged(&said), blocks(true), "held while control is off");
+    // The per-frame claim comes and goes on its own; the lock's claims stay.
+    let frame = |on: bool| ("input.block".to_string(), vec![json!("attack"), json!(on), json!("fivem frame")]);
+    assert_eq!(logged(&said), [blocks(true), vec![frame(true), frame(false)]].concat(), "the lock's claims held while control is off");
     assert_eq!(vm.eval("return { IsPlayerControlOn(PlayerId()), IsPlayerControlOn(PlayerId() + 1) }").unwrap(), json!([false, true]));
     said.borrow_mut().clear();
     vm.load("t", "SetPlayerControl(PlayerId(), true)").unwrap();

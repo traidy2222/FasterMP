@@ -1874,7 +1874,11 @@ do
         -- Only the controls sixm can block; the rest stay on.
         local BLOCKS = { [22] = "jump", [23] = "enter", [24] = "attack", [25] = "aim", [140] = "punch", [141] = "punch",
             [142] = "punch", [257] = "attack", [263] = "punch", [264] = "punch", [37] = "wheel" }
-        local blocked, asked, kept = {}, {}, {}
+        -- Each kind of block is its own claim (`input.block`'s third
+        -- argument), so the per-frame blocks, the player-control lock and
+        -- the script's own `input.block` calls never give back each other's.
+        local FRAME, LOCK = "fivem frame", "fivem lock"
+        local blocked, asked = {}, {}
         if sixm_input.block then
             -- `disable` false (a menu passing whether it is open) asks for
             -- nothing: a block it made goes a frame later as usual.
@@ -1883,53 +1887,41 @@ do
                 local name = BLOCKS[tonumber(control) or -1]
                 if not name then return end
                 asked[name] = true
-                -- `input.block` says whether this call took the block: one
-                -- the resource already held its own way stays its own, and
-                -- is never given back from here.
-                if not blocked[name] and sixm_input.block(name, true) ~= false then
+                if not blocked[name] then
                     blocked[name] = true
+                    sixm_input.block(name, true, FRAME)
                 end
             end
             function EnableControlAction(_, control)
                 local name = BLOCKS[tonumber(control) or -1]
-                if name and blocked[name] and not kept[name] then
+                if name and blocked[name] then
                     blocked[name], asked[name] = nil, nil
-                    sixm_input.block(name, false)
+                    sixm_input.block(name, false, FRAME)
                 end
             end
             -- `SetPlayerControl(PlayerId(), false)`: walking, attacking,
             -- aiming, jumping and getting into cars stay blocked until it is
-            -- given back with true, whatever the per-frame blocks do.
+            -- given back with true, whatever the other blocks do.
             local LOCKED = { "INPUT_MOVE_UD", "INPUT_MOVE_LR", "INPUT_MOVE_UP_ONLY", "attack", "aim", "punch", "jump", "enter" }
             local locked, said_full = false, false
-            -- All the blocks or none: one the host refuses (its limit of
+            -- All the claims or none: one the host refuses (its limit of
             -- blocks) gives back those this call took, and control stays on,
-            -- so a later call tries again. A block the resource already held
-            -- its own way (`input.block` says it took nothing) is left to it,
-            -- now and when control comes back.
+            -- so a later call tries again.
             local function lock()
                 local took = {}
                 for _, name in LOCKED do
-                    if not blocked[name] then
-                        local ok, why = pcall(sixm_input.block, name, true)
-                        if ok and why == false then continue end
-                        if not ok then
-                            for _, back in took do
-                                blocked[back] = nil
-                                pcall(sixm_input.block, back, false)
-                            end
-                            if not said_full then
-                                said_full = true
-                                sixm_print(`SetPlayerControl: control stays on, {why}`)
-                            end
-                            return false
+                    local ok, why = pcall(sixm_input.block, name, true, LOCK)
+                    if not ok then
+                        for _, back in took do
+                            pcall(sixm_input.block, back, false, LOCK)
                         end
-                        blocked[name] = true
-                        table.insert(took, name)
+                        if not said_full then
+                            said_full = true
+                            sixm_print(`SetPlayerControl: control stays on, {why}`)
+                        end
+                        return false
                     end
-                end
-                for _, name in LOCKED do
-                    if blocked[name] then kept[name] = true end
+                    table.insert(took, name)
                 end
                 return true
             end
@@ -1943,11 +1935,7 @@ do
                 end
                 locked = false
                 for _, name in LOCKED do
-                    kept[name] = nil
-                    if blocked[name] and not asked[name] then
-                        blocked[name] = nil
-                        sixm_input.block(name, false)
-                    end
+                    sixm_input.block(name, false, LOCK)
                 end
             end
             function IsPlayerControlOn(player)
@@ -1955,9 +1943,9 @@ do
             end
             sixm_on("tick", function()
                 for name in next, blocked do
-                    if not asked[name] and not kept[name] then
+                    if not asked[name] then
                         blocked[name] = nil
-                        sixm_input.block(name, false)
+                        sixm_input.block(name, false, FRAME)
                     end
                 end
                 asked = {}
