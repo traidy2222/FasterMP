@@ -157,14 +157,29 @@ impl<'a> ShapeIndex<'a> {
         Self { by_header, lengths, shapes }
     }
 }
-fn shape_at<'a>(v: usize, shapes: &ShapeIndex<'a>) -> Option<(usize, &'a Shape, usize)> {
-    let len = (get::<u32>(v + 8)? as usize).checked_mul(usize::from(get::<u16>(v + 12)? & 0xFFF))?;
-    if !shapes.lengths.contains(&len) { return None; }
-    let memory = ptr(v + 0x18)?;
+/// What a part's corner buffer holds, as [`fit`] reads it.
+#[derive(Debug)]
+enum PartShape<'a> {
+    /// One of the grown shapes (its index), with where the buffer's bytes are.
+    Ours(usize, &'a Shape, usize),
+    /// Read whole and not one of ours: a stock part.
+    Stock,
+    /// Not read yet (the buffer, or the bytes of one as long as a grown shape): a walk that
+    /// meets one is not complete.
+    Unread,
+}
+
+fn shape_at<'a>(v: usize, shapes: &ShapeIndex<'a>) -> PartShape<'a> {
+    let (Some(count), Some(stride)) = (get::<u32>(v + 8), get::<u16>(v + 12)) else { return PartShape::Unread };
+    let Some(len) = (count as usize).checked_mul(usize::from(stride & 0xFFF)) else { return PartShape::Stock };
+    if !shapes.lengths.contains(&len) { return PartShape::Stock; }
+    let Some(memory) = ptr(v + 0x18) else { return PartShape::Unread };
     let mut head = [0; 128];
-    if !crate::pool::copy(memory, &mut head) { return None; }
-    let i = *shapes.by_header.get(&(len, head))?;
-    Some((i, shapes.shapes[i], memory))
+    if !crate::pool::copy(memory, &mut head) { return PartShape::Unread; }
+    match shapes.by_header.get(&(len, head)) {
+        Some(&i) => PartShape::Ours(i, shapes.shapes[i], memory),
+        None => PartShape::Stock,
+    }
 }
 
 /// Cache identity is a snapshot, not permission to dereference later.
@@ -344,7 +359,10 @@ fn merged(pieces: Vec<super::collision::Piece>, most: usize) -> Vec<super::colli
 /// What [`fit`] did for one model.
 #[derive(Debug, Default, PartialEq)]
 pub(super) struct Fitted {
-    /// Matched every distinct keyed shape; do not cache a partially streamed one.
+    /// Final for this drawable and shape set: every part read, every grown part's boxes written,
+    /// the model's own boxes hold them, and a keyed model's every distinct shape was found. Only a
+    /// complete fit may stand for a later one ([`super::fit_model`] fits again otherwise): a walk
+    /// that met a part still streaming in is partial, however many parts it did find.
     pub complete: bool,
     /// Grown parts found in its drawable.
     pub parts: usize,
@@ -357,14 +375,31 @@ pub(super) struct Fitted {
     /// The model info and drawable walked (0 if not found).
     pub info: usize,
     pub drawable: usize,
+    /// The box around its grown parts (when it has any), that its own boxes were grown to hold.
+    pub low: [f32; 3],
+    pub high: [f32; 3],
     /// The collision pieces of its grown parts, each part once.
     pub pieces: Vec<super::collision::Piece>,
 }
 
+/// Whether the model info's and drawable's boxes still hold `f`'s grown parts: a complete fit
+/// kept from before stands for a fresh one only while they do (a drawable streamed out and back
+/// in at the same address comes back with its stock box).
+pub(super) fn still_holds(f: &Fitted) -> bool {
+    let holds = |at: usize| get::<[f32; 7]>(at)
+        .is_some_and(|b| (0..3).all(|a| b[a] <= f.low[a] && b[a + 4] >= f.high[a]));
+    f.parts == 0 || (holds(f.info + 0x30) && holds(f.drawable + 0x30))
+}
+
 /// Grows the boxes of model `key` around the grown parts in its drawable.
 pub(super) fn fit(base: usize, key: u64, expected: Binding, shapes: &[&Shape]) -> Fitted {
+    fit_walk(expected, super::is_keyed(key), &|| binding(base, key) == Some(expected), shapes)
+}
+
+/// [`fit`] on the drawable and model info of `expected`, as long as `current` says it is still
+/// the model's. Bounded: at most 64 models and [`MOST_PROBES`] part slots are looked at.
+fn fit_walk(expected: Binding, keyed: bool, current: &dyn Fn() -> bool, shapes: &[&Shape]) -> Fitted {
     let mut out = Fitted::default();
-    let current = || binding(base, key) == Some(expected);
     if shapes.is_empty() || !current() { return out; }
     let (info, d) = (expected.info, expected.drawable);
     (out.info, out.drawable) = (info, d);
@@ -373,20 +408,27 @@ pub(super) fn fit(base: usize, key: u64, expected: Binding, shapes: &[&Shape]) -
     let mut seen = std::collections::HashSet::new();
     let (mut low, mut high) = ([f32::MAX; 3], [f32::MIN; 3]);
     let mut probes = 0;
+    // Every hop read and every grown part's boxes written: nothing left for a later walk.
+    let mut whole = true;
     for (level, &list) in expected.lods.iter().enumerate() {
-        if list == 0 || ptr(d + 0x50 + 8 * level) != Some(list) { continue; }
-        let (Some(models), Some(count)) = (ptr(list), get::<u16>(list + 8)) else { continue };
+        if list == 0 { continue; }
+        if ptr(d + 0x50 + 8 * level) != Some(list) { return Fitted::default(); }
+        let (Some(models), Some(count)) = (ptr(list), get::<u16>(list + 8)) else { whole = false; continue };
         if count > 64 { return Fitted::default(); }
         for i in 0..usize::from(count) {
-            let Some(model) = ptr(models + 8 * i) else { continue };
-            let (Some(n), Some(parts)) = (get::<u16>(model + 0x36), ptr(model + 8)) else { continue };
+            let Some(model) = ptr(models + 8 * i) else { whole = false; continue };
+            let (Some(n), Some(parts)) = (get::<u16>(model + 0x36), ptr(model + 8)) else { whole = false; continue };
             probes += usize::from(n);
             if n > 256 || probes > MOST_PROBES { return Fitted::default(); }
             let n = usize::from(n);
             for j in 0..n {
-                let Some(part) = ptr(parts + 8 * j) else { continue };
-                let Some(v) = ptr(part + 8) else { continue };
-                let Some((shape, s, memory)) = shape_at(v, &shapes) else { continue };
+                let Some(part) = ptr(parts + 8 * j) else { whole = false; continue };
+                let Some(v) = ptr(part + 8) else { whole = false; continue };
+                let (shape, s, memory) = match shape_at(v, &shapes) {
+                    PartShape::Ours(shape, s, memory) => (shape, s, memory),
+                    PartShape::Stock => continue,
+                    PartShape::Unread => { whole = false; continue }
+                };
                 let current_part = || current() && ptr(list) == Some(models)
                     && ptr(models + 8 * i) == Some(model) && ptr(model + 8) == Some(parts)
                     && ptr(parts + 8 * j) == Some(part) && ptr(part + 8) == Some(v)
@@ -403,7 +445,7 @@ pub(super) fn fit(base: usize, key: u64, expected: Binding, shapes: &[&Shape]) -
                         part_ok &= grow_box(pairs, s.low, s.high).is_some();
                     }
                 }
-                if part_ok { seen.insert(shape); }
+                if part_ok { seen.insert(shape); } else { whole = false; }
                 out.parts += 1;
                 if !s.pieces.is_empty() && solid.insert(std::sync::Arc::as_ptr(&s.pieces)) {
                     out.pieces.extend(s.pieces.iter().copied());
@@ -415,8 +457,14 @@ pub(super) fn fit(base: usize, key: u64, expected: Binding, shapes: &[&Shape]) -
             }
         }
     }
-    if out.parts == 0 { return out; }
+    if out.parts == 0 {
+        // Nothing grown in it: final for a stock model walked whole; a keyed model's shape
+        // is not in yet.
+        out.complete = whole && !keyed && current();
+        return out;
+    }
     if !current() { return Fitted::default(); }
+    (out.low, out.high) = (low, high);
     let mut envelope = false;
     if let Some(grew) = grow_box(d + 0x30, low, high) {
         if !current() { return Fitted::default(); }
@@ -429,7 +477,7 @@ pub(super) fn fit(base: usize, key: u64, expected: Binding, shapes: &[&Shape]) -
         envelope &= fit_sphere(info + 0x20).is_some();
         out.info_grew = grew;
     } else { envelope = false; }
-    out.complete = envelope && (!super::is_keyed(key) || seen.len() == shapes.by_header.len());
+    out.complete = whole && envelope && (!keyed || seen.len() == shapes.by_header.len());
     out
 }
 
@@ -641,15 +689,103 @@ mod tests {
         buffer[12..14].copy_from_slice(&0xF004u16.to_le_bytes());
         buffer[0x18..0x20].copy_from_slice(&(block.as_ptr() as usize).to_le_bytes());
         let shapes = [shape];
-        assert!(shape_at(buffer.as_ptr() as usize, &ShapeIndex::new(&[&shapes[0]])).is_some());
+        assert!(matches!(shape_at(buffer.as_ptr() as usize, &ShapeIndex::new(&[&shapes[0]])), PartShape::Ours(..)));
         let other: Vec<u8> = (1..201u8).collect();
         buffer[0x18..0x20].copy_from_slice(&(other.as_ptr() as usize).to_le_bytes());
-        assert!(shape_at(buffer.as_ptr() as usize, &ShapeIndex::new(&[&shapes[0]])).is_none());
+        assert!(matches!(shape_at(buffer.as_ptr() as usize, &ShapeIndex::new(&[&shapes[0]])), PartShape::Stock));
         // Two parts grown to the same length: each buffer is known as its own, whichever is first.
         let second = Shape { len: 200, head: other[..128].to_vec(), low: [2.; 3], high: [3.; 3], pieces: Default::default() };
         let both = [shapes[0].clone(), second];
-        assert_eq!(shape_at(buffer.as_ptr() as usize, &ShapeIndex::new(&[&both[0], &both[1]])).map(|(_, s, _)| s.low), Some([2.; 3]));
+        assert_eq!(ours(shape_at(buffer.as_ptr() as usize, &ShapeIndex::new(&[&both[0], &both[1]]))), Some([2.; 3]));
         buffer[0x18..0x20].copy_from_slice(&(block.as_ptr() as usize).to_le_bytes());
-        assert_eq!(shape_at(buffer.as_ptr() as usize, &ShapeIndex::new(&[&both[0], &both[1]])).map(|(_, s, _)| s.low), Some([0.; 3]));
+        assert_eq!(ours(shape_at(buffer.as_ptr() as usize, &ShapeIndex::new(&[&both[0], &both[1]]))), Some([0.; 3]));
+        // As long as a grown shape, its bytes not there yet: not known, never taken for stock.
+        buffer[0x18..0x20].copy_from_slice(&0usize.to_le_bytes());
+        assert!(matches!(shape_at(buffer.as_ptr() as usize, &ShapeIndex::new(&[&both[0], &both[1]])), PartShape::Unread));
+        // Another length: stock, without its bytes read.
+        buffer[8..12].copy_from_slice(&51u32.to_le_bytes());
+        assert!(matches!(shape_at(buffer.as_ptr() as usize, &ShapeIndex::new(&[&both[0], &both[1]])), PartShape::Stock));
+    }
+
+    fn ours(p: PartShape<'_>) -> Option<[f32; 3]> {
+        match p { PartShape::Ours(_, s, _) => Some(s.low), _ => None }
+    }
+
+    /// A model to fit: its info (sphere +20, box +30) and drawable (sphere +20, box +30, levels
+    /// +50) with one level of one model whose parts' corner buffers are `parts` long (count 50,
+    /// stride 4: 200 bytes) and hold the bytes at `memory` (0: not there yet).
+    struct Model { info: usize, d: usize, buffers: Vec<usize> }
+    fn model(f: &mut Fake, memory: &[usize]) -> Model {
+        let unit = ([-0.5; 3], [0.5; 3]);
+        let (info, d) = (f.block(0x60), f.block(0x80));
+        for at in [info, d] {
+            Fake::put(at + 0x20, [0f32, 0., 0., 0.9]);
+            Fake::boxed(at + 0x30, unit.0, unit.1);
+        }
+        let (list, array, m) = (f.block(0x10), f.block(8), f.block(0x40));
+        let slots = f.block(8 * memory.len());
+        Fake::put(d + 0x50, list);
+        Fake::put(list, array);
+        Fake::put(list + 8, 1u16);
+        Fake::put(array, m);
+        Fake::put(m + 8, slots);
+        Fake::put(m + 0x36, memory.len() as u16);
+        let buffers = memory.iter().enumerate().map(|(j, &at)| {
+            let (part, buffer) = (f.block(0x10), f.block(0x70));
+            Fake::put(slots + 8 * j, part);
+            Fake::put(part + 8, buffer);
+            Fake::put(buffer + 8, 50u32);
+            Fake::put(buffer + 12, 0xF004u16);
+            Fake::put(buffer + 0x18, at);
+            Fake::boxed(buffer + 0x50, unit.0, unit.1);
+            buffer
+        }).collect();
+        Model { info, d, buffers }
+    }
+    fn bound(m: &Model) -> Binding {
+        Binding { index: 1, stream: 2, info: m.info, drawable: m.d, lods: get(m.d + 0x50).unwrap() }
+    }
+    fn grown(bytes: &[u8], low: f32, high: f32) -> Shape {
+        Shape { len: 200, head: bytes[..128].to_vec(), low: [low; 3], high: [high; 3], pieces: Default::default() }
+    }
+
+    #[test]
+    fn a_part_still_streaming_in_leaves_the_fit_partial_until_it_is_in() {
+        let (a, b): (Vec<u8>, Vec<u8>) = ((0..200u8).collect(), (1..201u8).collect());
+        let shapes = [grown(&a, -2., 2.), grown(&b, -3., 5.)];
+        let shapes: Vec<&Shape> = shapes.iter().collect();
+        let mut f = Fake(Vec::new());
+        // The second grown part's bytes are not there yet.
+        let m = model(&mut f, &[a.as_ptr() as usize, 0]);
+        let first = fit_walk(bound(&m), true, &|| true, &shapes);
+        assert_eq!((first.parts, first.complete), (1, false), "one part in: found, but partial");
+        assert!(still_holds(&first));
+        // The same for a stock model's replacement: a part not read yet is never final.
+        assert!(!fit_walk(bound(&m), false, &|| true, &shapes).complete);
+        // In now: both found, the boxes hold both, complete.
+        Fake::put(m.buffers[1] + 0x18, b.as_ptr() as usize);
+        let then = fit_walk(bound(&m), true, &|| true, &shapes);
+        assert_eq!((then.parts, then.complete), (2, true));
+        assert_eq!((then.low, then.high), ([-3.; 3], [5.; 3]));
+        assert!(still_holds(&then));
+        // Streamed out and back in at the same address, its stock box again: no longer held.
+        Fake::boxed(m.d + 0x30, [-0.5; 3], [0.5; 3]);
+        assert!(!still_holds(&then));
+        // Every keyed shape present but one part's boxes not writable (not a box): partial.
+        let m = model(&mut f, &[a.as_ptr() as usize, b.as_ptr() as usize]);
+        Fake::boxed(m.buffers[0] + 0x50, [f32::NAN; 3], [1.; 3]);
+        assert!(!fit_walk(bound(&m), true, &|| true, &shapes).complete);
+        // A part slot with nothing in it yet: partial.
+        let m = model(&mut f, &[a.as_ptr() as usize, b.as_ptr() as usize]);
+        let slots = ptr(ptr(ptr(ptr(m.d + 0x50).unwrap()).unwrap()).unwrap() + 8).unwrap();
+        Fake::put(slots + 8, 0usize);
+        assert!(!fit_walk(bound(&m), true, &|| true, &shapes).complete);
+        // A keyed model with none of its shapes in: not final; a stock model with none: final.
+        let stock = f.block(200);
+        let m = model(&mut f, &[stock]);
+        assert_eq!(fit_walk(bound(&m), true, &|| true, &shapes), Fitted { info: m.info, drawable: m.d, ..Fitted::default() });
+        assert!(fit_walk(bound(&m), false, &|| true, &shapes).complete);
+        // Not the model's any more: nothing, and nothing final.
+        assert_eq!(fit_walk(bound(&m), false, &|| false, &shapes), Fitted::default());
     }
 }

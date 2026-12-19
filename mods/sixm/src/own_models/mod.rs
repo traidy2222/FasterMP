@@ -793,7 +793,8 @@ pub(super) fn tick(m: &larp_mod_api::Mod) {
 }
 
 /// Budget the background sweep. The placement path has its own existing
-/// per-look admission cap and uses the same per-drawable cache.
+/// per-look admission cap and uses the same per-drawable cache, but only its complete fits
+/// ([`FitUse::Place`]).
 const FIT_PROBES: usize = 24;
 const FIT_WRITES: usize = 2;
 const FIT_SLICE: std::time::Duration = std::time::Duration::from_micros(850);
@@ -806,10 +807,49 @@ struct Memo<T> {
     retry_at: Option<Instant>,
 }
 impl<T: PartialEq> Memo<T> {
-    fn hit(&self, binding: T, shapes: impl IntoIterator<Item = usize>, now: Instant) -> bool {
-        self.binding == binding && self.shapes.iter().copied().eq(shapes)
-            && self.retry_at.is_none_or(|at| now < at)
+    /// Made for this drawable and this set of shapes.
+    fn same(&self, binding: &T, shapes: &[usize]) -> bool {
+        self.binding == *binding && self.shapes == shapes
     }
+    /// Whether it may stand for a fresh fit for this use.
+    fn reusable(&self, use_: FitUse, now: Instant) -> bool {
+        self.result.complete || (use_ == FitUse::Sweep && self.retry_at.is_some_and(|at| now < at))
+    }
+}
+
+/// Who asks for a fit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FitUse {
+    /// The background sweep: a partial fit is not tried again before its retry time.
+    Sweep,
+    /// Right before a map object is made: a partial fit never stands for a fresh one (a part
+    /// still streaming in when it was made may be in now), and a complete one only while the
+    /// model's boxes still hold it.
+    Place,
+}
+
+/// The memo of `key` for this `use_`, or a fresh fit (`true`), which is remembered: a complete
+/// one for both uses, a partial one only to keep the sweep off it until its retry time.
+/// `holds` checks a complete memo against the game's boxes before it is reused.
+#[allow(clippy::too_many_arguments)]
+fn memo_fit<T: Copy + PartialEq>(
+    entries: &mut std::collections::HashMap<u64, Memo<T>>, key: u64, binding: Option<T>, shapes: Vec<usize>,
+    now: Instant, use_: FitUse, holds: impl FnOnce(&bounds::Fitted) -> bool, fit: impl FnOnce(T) -> bounds::Fitted,
+) -> Option<(Arc<bounds::Fitted>, bool)> {
+    let Some(binding) = binding.filter(|_| !shapes.is_empty()) else {
+        // An observed unload must invalidate even if the next load reuses the address.
+        entries.remove(&key);
+        return None;
+    };
+    if let Some(e) = entries.get(&key).filter(|e| e.same(&binding, &shapes) && e.reusable(use_, now))
+        && (!e.result.complete || holds(&e.result))
+    {
+        return Some((e.result.clone(), false));
+    }
+    let result = Arc::new(fit(binding));
+    let retry_at = (!result.complete).then_some(now + FIT_RECHECK);
+    entries.insert(key, Memo { binding, shapes, result: result.clone(), retry_at });
+    Some((result, true))
 }
 
 #[derive(Default)]
@@ -862,27 +902,14 @@ impl FitCache {
 static FITS: std::sync::LazyLock<Mutex<FitCache>> = std::sync::LazyLock::new(|| Mutex::new(FitCache::default()));
 
 fn fit_cached(
-    cache: &mut FitCache, a: &dyn Live, base: usize, key: u64, now: Instant,
+    cache: &mut FitCache, a: &dyn Live, base: usize, key: u64, now: Instant, use_: FitUse,
 ) -> Option<(Arc<bounds::Fitted>, bool)> {
     let shapes = a.shapes(is_keyed(key).then_some(key));
-    if shapes.is_empty() {
-        cache.entries.remove(&key);
-        return None;
-    }
-    let Some(binding) = bounds::binding(base, key) else {
-        // An observed unload must invalidate even if the next load reuses the address.
-        cache.entries.remove(&key);
-        return None;
-    };
-    let ids = || shapes.iter().map(|&s| std::ptr::from_ref(s) as usize);
-    if let Some(entry) = cache.entries.get(&key).filter(|e| e.hit(binding, ids(), now)) {
-        return Some((entry.result.clone(), false));
-    }
-    let stamp = ids().collect();
-    let result = Arc::new(bounds::fit(base, key, binding, &shapes));
-    let retry_at = (!result.complete).then_some(now + FIT_RECHECK);
-    cache.entries.insert(key, Memo { binding, shapes: stamp, result: result.clone(), retry_at });
-    Some((result, true))
+    // No shapes: no model reads either.
+    let binding = if shapes.is_empty() { None } else { bounds::binding(base, key) };
+    let ids = shapes.iter().map(|&s| std::ptr::from_ref(s) as usize).collect();
+    memo_fit(&mut cache.entries, key, binding, ids, now, use_, bounds::still_holds,
+        |binding| bounds::fit(base, key, binding, &shapes))
 }
 
 fn fit_bounds(m: &larp_mod_api::Mod, a: &Arc<dyn Live>) {
@@ -893,7 +920,7 @@ fn fit_bounds(m: &larp_mod_api::Mod, a: &Arc<dyn Live>) {
     cache.plan(a);
     cache.follow(keys);
     cache.slice(begin, || begin.elapsed() >= FIT_SLICE, |cache, key| {
-        let Some((f, true)) = fit_cached(cache, a.as_ref(), base, key, begin) else { return false; };
+        let Some((f, true)) = fit_cached(cache, a.as_ref(), base, key, begin, FitUse::Sweep) else { return false; };
         if f.info_grew || f.drawable_grew || f.buffer_grew {
             m.log(&format!("models: {key:016x} loaded: {} grown part(s), its boxes grown to hold them", f.parts));
         }
@@ -905,18 +932,112 @@ fn fit_bounds(m: &larp_mod_api::Mod, a: &Arc<dyn Live>) {
 mod fit_cache_tests {
     use super::*;
 
+    fn fitted(parts: usize, complete: bool) -> bounds::Fitted {
+        bounds::Fitted { parts, complete, info: 1, drawable: 2, ..Default::default() }
+    }
+
     #[test]
     fn unchanged_3000_drawables_do_not_fit_again() {
         let now = Instant::now();
         let entries: Vec<_> = (0..3000).map(|i| Memo {
             binding: (i, i + 3000), shapes: vec![i + 6000],
-            result: Arc::new(bounds::Fitted::default()), retry_at: None,
+            result: Arc::new(fitted(1, true)), retry_at: None,
         }).collect();
-        assert_eq!(entries.iter().enumerate().filter(|(i,e)| !e.hit((*i, i + 3000), [i + 6000], now)).count(), 0);
-        assert!(!entries[0].hit((0, 4000), [6000], now));
-        assert!(!entries[0].hit((0, 3000), [7000], now));
+        let hit = |e: &Memo<(usize, usize)>, b, s: usize, u| e.same(&b, &[s]) && e.reusable(u, now);
+        assert!(entries.iter().enumerate().all(|(i, e)| hit(e, (i, i + 3000), i + 6000, FitUse::Sweep)));
+        assert!(entries.iter().enumerate().all(|(i, e)| hit(e, (i, i + 3000), i + 6000, FitUse::Place)));
+        assert!(!hit(&entries[0], (0, 4000), 6000, FitUse::Sweep));
+        assert!(!hit(&entries[0], (0, 3000), 7000, FitUse::Sweep));
         let reloaded = Memo { binding: (0, 4000), shapes: vec![6000], result: entries[0].result.clone(), retry_at: None };
-        assert!(reloaded.hit((0, 4000), [6000], now));
+        assert!(hit(&reloaded, (0, 4000), 6000, FitUse::Sweep));
+    }
+
+    #[test]
+    fn placement_never_reuses_a_partial_fit() {
+        let now = Instant::now();
+        let mut entries = std::collections::HashMap::new();
+        let fits = std::cell::Cell::new(0);
+        let fit = |f: bounds::Fitted| { let fits = &fits; move |_| { fits.set(fits.get() + 1); f } };
+        // The sweep sees one grown part while the other still streams in: partial.
+        let (f, fresh) = memo_fit(&mut entries, 7, Some((1, 2)), vec![9, 10], now, FitUse::Sweep, |_| true, fit(fitted(1, false))).unwrap();
+        assert!(fresh && !f.complete && fits.get() == 1);
+        // The sweep leaves it until its retry time...
+        assert!(!memo_fit(&mut entries, 7, Some((1, 2)), vec![9, 10], now, FitUse::Sweep, |_| true, |_| unreachable!()).unwrap().1);
+        // ...but placement, right away and with the same drawable and shapes, fits afresh,
+        // however often it asks while the fit stays partial.
+        for _ in 0..3 {
+            let (f, fresh) = memo_fit(&mut entries, 7, Some((1, 2)), vec![9, 10], now, FitUse::Place, |_| true, fit(fitted(1, false))).unwrap();
+            assert!(fresh && !f.complete);
+        }
+        assert_eq!(fits.get(), 4);
+        // Placement's own partial fit is no more reusable than the sweep's.
+        assert!(!entries[&7].reusable(FitUse::Place, now));
+    }
+
+    #[test]
+    fn a_part_ready_later_is_picked_up_by_placement() {
+        let now = Instant::now();
+        let mut entries = std::collections::HashMap::new();
+        let once = |f: bounds::Fitted| move |_| f;
+        memo_fit(&mut entries, 7, Some((1, 2)), vec![9, 10], now, FitUse::Sweep, |_| true, once(fitted(1, false)));
+        // The second part is in now: placement finds both, and the fit is complete.
+        let (f, fresh) = memo_fit(&mut entries, 7, Some((1, 2)), vec![9, 10], now, FitUse::Place, |_| true, once(fitted(2, true))).unwrap();
+        assert!(fresh && f.complete && f.parts == 2);
+        // Complete: it stands for the next placement and the sweep, with no fit...
+        for use_ in [FitUse::Place, FitUse::Sweep] {
+            let (f, fresh) = memo_fit(&mut entries, 7, Some((1, 2)), vec![9, 10], now, use_, |_| true, |_| unreachable!()).unwrap();
+            assert!(!fresh && f.parts == 2);
+        }
+        // ...while the model's boxes still hold it: not after a reload put the stock box back.
+        let (_, fresh) = memo_fit(&mut entries, 7, Some((1, 2)), vec![9, 10], now, FitUse::Place, |_| false, once(fitted(2, true))).unwrap();
+        assert!(fresh);
+        // Another drawable, or another set of shapes: fitted again; unloaded: forgotten.
+        assert!(memo_fit(&mut entries, 7, Some((1, 3)), vec![9, 10], now, FitUse::Place, |_| true, once(fitted(2, true))).unwrap().1);
+        assert!(memo_fit(&mut entries, 7, Some((1, 3)), vec![9, 11], now, FitUse::Place, |_| true, once(fitted(2, true))).unwrap().1);
+        assert!(memo_fit(&mut entries, 7, None, vec![9, 11], now, FitUse::Place, |_| true, |_| unreachable!()).is_none());
+        assert!(entries.is_empty());
+    }
+
+    /// 3000 placed models through the real sweep and memo: no slice does more than its budget,
+    /// a pass fits each model once, and once all are complete a whole pass fits none.
+    #[test]
+    fn the_sweep_stays_in_budget_over_3000_models() {
+        for complete in [true, false] {
+            let start = Instant::now();
+            let mut cache = FitCache::default();
+            let mut entries = std::collections::HashMap::new();
+            cache.follow((0..3000).collect::<Vec<u64>>().into());
+            let mut fitted_keys = Vec::new();
+            let mut slices = 0;
+            let mut pass = |cache: &mut FitCache, now: Instant, fitted_keys: &mut Vec<u64>| {
+                let mut probes = 0;
+                loop {
+                    let (mut fits, before) = (0, probes);
+                    cache.slice(now, || false, |_, key| {
+                        probes += 1;
+                        let Some((_, fresh)) = memo_fit(&mut entries, key, Some((key, 0u64)), vec![key as usize], now, FitUse::Sweep,
+                            |_| true, |_| fitted(1, complete)) else { return false };
+                        if fresh { fits += 1; fitted_keys.push(key); }
+                        fresh
+                    });
+                    assert!(fits <= FIT_WRITES && probes - before <= FIT_PROBES);
+                    slices += 1;
+                    assert!(slices < 100_000, "the sweep never ends a pass");
+                    if probes == before { return probes; }
+                }
+            };
+            assert_eq!(pass(&mut cache, start, &mut fitted_keys), 3000);
+            assert!(fitted_keys.iter().copied().eq(0..3000), "each model fitted once in the first pass");
+            // Before the recheck time nothing at all is looked at.
+            let mut nothing = Vec::new();
+            assert_eq!(pass(&mut cache, start, &mut nothing), 0);
+            // The next pass: complete fits stand (no work); partial ones are tried again,
+            // still at most FIT_WRITES a slice.
+            let later = start + FIT_RECHECK + FIT_RECHECK;
+            let mut again = Vec::new();
+            assert_eq!(pass(&mut cache, later, &mut again), 3000);
+            assert_eq!(again.len(), if complete { 0 } else { 3000 });
+        }
     }
 
     #[test]
@@ -971,7 +1092,7 @@ pub(crate) fn fit_model(m: &larp_mod_api::Mod, key: u64) -> bool {
     let f = {
         let mut cache = FITS.lock().unwrap_or_else(|e| e.into_inner());
         cache.plan(&a);
-        fit_cached(&mut cache, a.as_ref(), base, key, Instant::now())
+        fit_cached(&mut cache, a.as_ref(), base, key, Instant::now(), FitUse::Place)
     };
     let Some((f, fresh)) = f else { return false };
     if fresh && (f.info_grew || f.drawable_grew || f.buffer_grew) {
