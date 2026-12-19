@@ -929,18 +929,109 @@ pub fn seat_occupant(m: &Mod, vehicle: Guid, seat: i32) -> Option<Option<Guid>> 
     Some(g.is_some().then_some(g))
 }
 
-/// Returns `Some(true)` only when the vehicle's passenger seat count and every
-/// seat from `-1` (driver) through `count - 1` read cleanly as empty.
-/// Returns `Some(false)` if any seat is occupied, and `None` if any read fails.
-pub fn all_seats_empty(m: &Mod, vehicle: Guid) -> Option<bool> {
-    let count = m.call(n::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS, &Args::new().guid(vehicle))?.int();
-    let count = capped_passengers(count)?;
-    for seat in -1..count {
-        if seat_occupant(m, vehicle, seat)?.is_some() {
-            return Some(false);
+/// Decides whether all seats of a vehicle are empty from raw native answers.
+///
+/// - Normal path (`engine_passengers` is `Some(p)` with `p >= 0`): checks seats
+///   `-1..p.min(MAX_PASSENGERS)` (driver + passengers).
+/// - Zero-seat / missing-layout path (`engine_passengers == Some(-1)`):
+///   disassembly of `GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS` (`title+0x213c8a0`)
+///   shows it returns `layout_seats - 1`, so `-1` means the layout returned `0`
+///   (either a zero-seat model or a null/zero per-instance override layout).
+///   When the model is loaded and `GET_VEHICLE_MODEL_NUMBER_OF_SEATS` reports
+///   a valid `0..=MAX_SEATS`, all 16 slots of the title's fixed seat array
+///   (`-1..MAX_PASSENGERS`, i.e. seats `-1..=14`) are checked via
+///   `GET_PED_IN_VEHICLE_SEAT` (which reads `comp+0x40` directly without the
+///   layout pointer) rather than trusting the model count against possible
+///   instance overrides.
+/// - Returns `Some(false)` if any checked seat is occupied (even if another
+///   seat was unreadable), `None` if the count is unknown or any checked seat
+///   failed to read, and `Some(true)` only when every checked seat read empty.
+pub fn all_seats_empty_with(
+    engine_passengers: Option<i32>,
+    model_seats: impl FnOnce() -> (bool, Option<i32>),
+    mut seat: impl FnMut(i32) -> Option<Option<Guid>>,
+) -> Option<bool> {
+    let upper = match engine_passengers {
+        Some(p) if p >= 0 => p.min(MAX_PASSENGERS),
+        Some(-1) => {
+            let (loaded, seats) = model_seats();
+            if !loaded {
+                return None;
+            }
+            match seats {
+                Some(n) if (0..=i32::from(MAX_SEATS)).contains(&n) => MAX_PASSENGERS,
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    let mut unknown = false;
+    for s in -1..upper {
+        match seat(s) {
+            Some(None) => {}
+            Some(Some(_)) => return Some(false),
+            None => unknown = true,
         }
     }
-    Some(true)
+    (!unknown).then_some(true)
+}
+
+/// Logs once per model (capped) when `GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS`
+/// returns `-1` or `None`, so field tests confirm the exact engine return value.
+fn log_unusual_seat_count(m: &Mod, model: Option<u64>, engine_passengers: Option<i32>, loaded: bool, model_seats: Option<i32>, result: Option<bool>) {
+    static SEEN: std::sync::Mutex<Option<std::collections::HashSet<u64>>> = std::sync::Mutex::new(None);
+    let key = model.unwrap_or(0);
+    let first = {
+        let mut guard = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let set = guard.get_or_insert_with(Default::default);
+        set.len() < 32 && set.insert(key)
+    };
+    if first {
+        m.log(&format!(
+            "world: unusual seat count model={key:016x} engine_passengers={engine_passengers:?} loaded={} model_seats={model_seats:?} empty={result:?}",
+            u8::from(loaded)
+        ));
+    }
+}
+
+/// Returns `Some(true)` only when `vehicle` exists and every seat reads cleanly
+/// as empty, `Some(false)` if any seat is occupied, and `None` if missing or
+/// unreadable. This covers seated occupants only, not unseated peds standing on
+/// or attached to the vehicle.
+pub fn all_seats_empty(m: &Mod, vehicle: Guid) -> Option<bool> {
+    // GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS returns 0 (not -1) and
+    // GET_PED_IN_VEHICLE_SEAT returns {0, 0} for missing/invalid handles.
+    if existence(m, vehicle) != Some(true) {
+        return None;
+    }
+    let engine_passengers = m
+        .call(n::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS, &Args::new().guid(vehicle))
+        .map(|r| r.int());
+    let mut fallback_info: Option<(Option<u64>, bool, Option<i32>)> = None;
+    let res = all_seats_empty_with(
+        engine_passengers,
+        || {
+            let model = model_of(m, vehicle).filter(|&mo| mo != 0);
+            let loaded = model.is_some_and(|mo| {
+                m.call(n::HAS_MODEL_LOADED, &Args::new().u64(mo))
+                    .is_some_and(|r| r.bool())
+            });
+            let seats = model
+                .filter(|_| loaded)
+                .and_then(|mo| {
+                    m.call(n::GET_VEHICLE_MODEL_NUMBER_OF_SEATS, &Args::new().u64(mo))
+                        .map(|r| r.int())
+                });
+            fallback_info = Some((model, loaded, seats));
+            (loaded, seats)
+        },
+        |seat| seat_occupant(m, vehicle, seat),
+    );
+    if matches!(engine_passengers, None | Some(-1)) {
+        let (model, loaded, seats) = fallback_info.unwrap_or_else(|| (model_of(m, vehicle), false, None));
+        log_unusual_seat_count(m, model, engine_passengers, loaded, seats, res);
+    }
+    res
 }
 
 /// `SET_VEHICLE_STEER_BIAS(vehicle, angle)`: the front wheels, radians.
@@ -1062,6 +1153,117 @@ mod seat_count_tests {
         assert_eq!(resolve_seat_count(None, Some(17), Kind::Plane), (16, SeatCountSource::ModelInfo));
         assert_eq!(resolve_seat_count(None, None, Kind::Boat), (1, SeatCountSource::SingleSeatFallback));
     }
+
+    #[test]
+    fn all_seats_empty_handles_normal_zero_seat_and_unreadable_layouts() {
+        let occ = larp_mod_api::Guid { low: 7, high: 0 };
+        // Normal path: checks driver (-1) through passenger count - 1.
+        let mut seen = Vec::new();
+        assert_eq!(
+            super::all_seats_empty_with(
+                Some(3),
+                || panic!("model fallback must not run for normal layout"),
+                |s| {
+                    seen.push(s);
+                    Some(None)
+                },
+            ),
+            Some(true)
+        );
+        assert_eq!(seen, vec![-1, 0, 1, 2]);
+
+        // Normal path: occupied seat wins even if an earlier seat was unreadable.
+        assert_eq!(
+            super::all_seats_empty_with(
+                Some(2),
+                || (false, None),
+                |s| if s == -1 { None } else if s == 1 { Some(Some(occ)) } else { Some(None) },
+            ),
+            Some(false)
+        );
+        // Normal path: unreadable seat with no occupied seat returns None.
+        assert_eq!(
+            super::all_seats_empty_with(
+                Some(1),
+                || (false, None),
+                |s| if s == 0 { None } else { Some(None) },
+            ),
+            None
+        );
+
+        // Zero-seat model (engine returned -1, model loaded and reports 0):
+        // scans all 16 fixed slots (-1..15) so a hidden occupant still blocks.
+        let mut zero_seen = Vec::new();
+        assert_eq!(
+            super::all_seats_empty_with(
+                Some(-1),
+                || (true, Some(0)),
+                |s| {
+                    zero_seen.push(s);
+                    Some(None)
+                },
+            ),
+            Some(true)
+        );
+        assert_eq!(zero_seen, (-1..super::MAX_PASSENGERS).collect::<Vec<_>>());
+        assert_eq!(
+            super::all_seats_empty_with(
+                Some(-1),
+                || (true, Some(0)),
+                |s| if s == 2 { Some(Some(occ)) } else { Some(None) },
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            super::all_seats_empty_with(
+                Some(-1),
+                || (true, Some(0)),
+                |s| if s == 0 { None } else { Some(None) },
+            ),
+            None
+        );
+
+        // Missing layout on a seated model (engine -1, model loaded and valid 0..=16):
+        // always scans all 16 fixed slots (-1..=14) rather than trusting model seats
+        // against possible instance overrides.
+        for model_n in [1, 4, 16] {
+            let mut model_seen = Vec::new();
+            assert_eq!(
+                super::all_seats_empty_with(
+                    Some(-1),
+                    || (true, Some(model_n)),
+                    |s| {
+                        model_seen.push(s);
+                        Some(None)
+                    },
+                ),
+                Some(true)
+            );
+            assert_eq!(model_seen, (-1..super::MAX_PASSENGERS).collect::<Vec<_>>(), "model_n={model_n}");
+        }
+
+        // On the -1 fallback path, occupied seat wins over an earlier unreadable seat
+        // (including seat 14 after seat -1 failed to read).
+        for model_n in [0, 4] {
+            assert_eq!(
+                super::all_seats_empty_with(
+                    Some(-1),
+                    || (true, Some(model_n)),
+                    |s| if s == -1 { None } else if s == 14 { Some(Some(occ)) } else { Some(None) },
+                ),
+                Some(false),
+                "model_n={model_n}"
+            );
+        }
+
+        // Unloaded model, missing model seats, invalid count, or failed native call stay unreadable.
+        assert_eq!(super::all_seats_empty_with(Some(-1), || (false, Some(0)), |_| Some(None)), None);
+        assert_eq!(super::all_seats_empty_with(Some(-1), || (true, None), |_| Some(None)), None);
+        assert_eq!(super::all_seats_empty_with(Some(-1), || (true, Some(-1)), |_| Some(None)), None);
+        assert_eq!(super::all_seats_empty_with(Some(-1), || (true, Some(17)), |_| Some(None)), None);
+        assert_eq!(super::all_seats_empty_with(Some(-2), || (true, Some(0)), |_| Some(None)), None);
+        assert_eq!(super::all_seats_empty_with(None, || (true, Some(0)), |_| Some(None)), None);
+    }
 }
 
 /// `TASK_ENTER_VEHICLE(ped, vehicle, no time limit, seat, walking pace, 1)`:
@@ -1149,6 +1351,31 @@ fn a_weapon_is_found_in_the_hand_or_stowed() {
     assert_eq!(carried_at(0x29e4_8687, holds), Some(0));
     assert_eq!(carried_at(0x13a8_dc79, holds), Some(9));
     assert_eq!(carried_at(0x362c_337e, holds), None);
+}
+
+/// Off with `SIXM_NO_CARRIED_WEAPONS=1`: ours aren't sent and copies keep
+/// whatever they were handed, as before carried weapons were shared.
+pub fn carried_off() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var("SIXM_NO_CARRIED_WEAPONS").as_deref() == Ok("1"))
+}
+
+/// Every weapon `ped` carries, in the hand or stowed, as the game says at
+/// each carry place: 32-bit hashes, without unarmed. None when the game
+/// answered at no place (no ped, or not now).
+pub fn carried(m: &Mod, ped: Guid) -> Option<Vec<u32>> {
+    let mut answered = false;
+    let mut out = Vec::new();
+    for at in CARRIED_AT {
+        let mut hash = 0u64;
+        let r = m.call(n::GET_CURRENT_PED_WEAPON, &Args::new().guid(ped).ptr(&raw mut hash).int(at).bool(false));
+        answered |= r.is_some();
+        if r.is_some_and(|r| r.bool()) {
+            let w = (hash & 0xffff_ffff) as u32;
+            if w != 0 && u64::from(w) != UNARMED { out.push(w); }
+        }
+    }
+    answered.then(|| larp_net::proto::carried_list(out))
 }
 
 /// Takes `weapon` from `ped`, in the hand or stowed. None: it carries none

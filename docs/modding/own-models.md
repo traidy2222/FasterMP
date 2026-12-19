@@ -91,7 +91,10 @@ A model file is the list entry from step 2 plus your shape, as JSON:
 ```
 
 - `corners` holds each corner's position and unit normal. `low`/`high` is the stock part's box (from `models watch`); corners may go outside it (the part then goes in grown). `faces` lists
-  three corner numbers per triangle.
+  three corner numbers per triangle, clockwise seen from outside (the game's front-face order).
+  Counter-clockwise faces disappear when viewed from outside, so the model looks inside out.
+  The server warns once per closed part with the wrong winding, but never changes or refuses
+  it for winding alone. Open surfaces such as a wall are not checked.
 - Limits: up to 16 files and 16 MiB per resource (games from before this get the resource without its models when they are over 8 files or 2 MiB; its scripts and pages still run, and so do its maps unless they place models by name, which would show the donors), and 64 parts per file. A part can have more
   corners and triangles than the stock part when it goes in grown (see above).
 - The server checks every file before the resource starts, and every player's game checks it
@@ -164,7 +167,9 @@ add). Start the resource: the server puts the model on a donor and every player 
   `--keep-origin` keeps the file's own.
 - Polygons become triangles, concave ones too; one that crosses itself is left out and the tool
   says which lines. Normals the file lacks are worked out from the faces; edges sharper
-  than 60 degrees stay sharp. `--flip` reverses every face if the prop shows inside out.
+  than 60 degrees stay sharp. The converter reverses ordinary counter-clockwise OBJ faces
+  into the game's clockwise order. Use `--flip` only for an already-clockwise OBJ, to keep
+  its file order.
 - A shape over what one part holds (65,535 corners or triangles) is simplified until it fits,
   and the tool says so. Keep the source lighter for a better result.
 - `--name` sets the model's name (default: the file's name, in `a-z`, `0-9` and `_`).
@@ -172,6 +177,35 @@ add). Start the resource: the server puts the model on a donor and every player 
   (default 150 m), and `--replace` writes over this model's own files from an earlier run (it
   never does without). A run that fails part way puts back what it replaced; one it can't
   put back is named with the backup file that holds its earlier copy.
+
+### Many props: bake the map
+
+Each named model takes one donor prop, and a server has 39. A map with more of its own props
+than that can be baked: `tools/bake-map.py` merges the placements of its named models by area,
+so each cell of a grid becomes one model holding every copy in it, where and how it stood, and
+the map places that model once.
+
+```
+python tools/bake-map.py resources/mymap baked/ --cell 200 --drop-unused
+```
+
+`baked/` must be a new folder: it appears whole or not at all, with the baked resource in
+`baked/mymap` (and `baked/mymap_2`, ... when one resource can't hold it all), and the tool says
+how many donors it needs. A resource with links (symlinks, junctions) in it is refused.
+Put those folders in the server's resources in place of the original.
+
+- Only frozen copies are baked, turned any way (the game's own rotation order, measured live).
+  Movable copies and stock models stay as they were.
+- Solid and walk-through copies bake apart. A group over what one part holds (65,535 corners or
+  triangles, every corner within 1000 m of its middle) is split along its longest side until
+  each piece fits, so heavy models or tall stacks may still take a few models.
+- The named models themselves are kept, since a script may create them by name, and each keeps
+  its donor. `--drop-unused` leaves out the ones no unbaked placement uses and no other file of
+  the resource mentions: that is what frees their donors.
+- Only the finest detail level is baked, and the whole cell shows from the farthest any copy in
+  it did (up to 1000 m).
+- A bigger `--cell` means fewer donors; a smaller one, smaller models that show and load by
+  area. Rerun with a bigger cell if it warns that it needs more than 39 donors.
 
 ### On a donor you pick
 
