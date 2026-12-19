@@ -1083,6 +1083,14 @@ function IsPointInAngledArea(x, y, z, x1, y1, z1, x2, y2, z2, width, _, include_
     local perp = math.abs(px * (-uy) + py * ux)
     return perp <= math.abs(width) * 0.5
 end
+function IsEntityAtCoord(e, x, y, z, sx, sy, sz)
+    numbers("IsEntityAtCoord", x, y, z, sx, sy, sz)
+    if not host.env.GetEntityCoords then return false end
+    local c = host.env.GetEntityCoords(e)
+    return math.abs(c.x - x) <= math.abs(sx)
+        and math.abs(c.y - y) <= math.abs(sy)
+        and math.abs(c.z - z) <= math.abs(sz)
+end
 -- An empty range (`b <= a`) gives `a`, not an error.
 function GetRandomIntInRange(a, b)
     numbers("GetRandomIntInRange", a, b)

@@ -663,6 +663,7 @@ KVP is separate from `store`. Keep the serialized map within 1 MiB. NoSync names
 | `GetHeadingFromVector_2d` | `dx, dy` | GTA heading in degrees `[0, 360)` for a 2D direction (`0` = north/+Y). Safe every frame. | `GetHeadingFromVector_2d(-1,0)` |
 | `GetAngleBetween_2dVectors` | `x1, y1, x2, y2` | Angle in degrees `[0, 180]` between two 2D vectors (`0` if either is zero). Safe every frame. | `GetAngleBetween_2dVectors(1,0,0,1)` |
 | `IsPointInAngledArea` | `x, y, z, x1, y1, z1, x2, y2, z2, width, debug?, includeZ?` | True if `(x, y, z)` lies inside the angled box defined by centerline `(x1, y1, z1)-(x2, y2, z2)` and `width`. | `IsPointInAngledArea(1,1,5,0,0,0,4,4,10,2,false,true)` |
+| `IsEntityAtCoord` | `e, x, y, z, xSize, ySize, zSize, ...` | True if `GetEntityCoords(e)` is within `±(xSize, ySize, zSize)` of `(x, y, z)`. | `IsEntityAtCoord(ped, 10, 20, 30, 2, 2, 2)` |
 | `GetRandomIntInRange` | `a, b` | Whole number from `a` up to but not including `b`; fractions in `a` and `b` are cut off. `b <= a` gives `a`. A non-number argument raises an error. | `GetRandomIntInRange(1,7)` |
 | `GetRandomFloatInRange` | `a, b` | Number from `a` up to but not including `b`. `b <= a` gives `a`. A non-number argument raises an error. | `GetRandomFloatInRange(0,1)` |
 | `PerformHttpRequest` | `url, cb?` | Void. No network; schedules `cb(0,nil,{})`. | `PerformHttpRequest("example.com",fn)` |
