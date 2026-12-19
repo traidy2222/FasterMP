@@ -34,6 +34,34 @@ const SUCCESS_DISPATCH: usize = 0x2E7E900;
 const SUCCESS_DISPATCH_BYTES: [u8; 11] = [0x48, 0x8B, 0x01, 0x89, 0xD1, 0x4C, 0x89, 0xC2, 0x48, 0xFF, 0xE0];
 const OTHER_DISPATCH: usize = 0x6127E0;
 const OTHER_DISPATCH_BYTES: [u8; 8] = [0x48, 0x89, 0xC8, 0x89, 0xD1, 0x48, 0xFF, 0x20];
+/// The three vehicle-creation queue call sites that poll the "still wanted"
+/// callback (`[slot+0x368]`) with `(inline_storage, request_id)` and cancel
+/// the request when it returns 0 (`title+0x3B200B0`, `0x3B1F950`, `0x3B1FD70`).
+const WANTED_CALL_1: usize = 0x3B4A235;
+const WANTED_CALL_1_BYTES: [u8; 33] = [
+    0x49, 0x8B, 0x84, 0x24, 0x68, 0x03, 0x00, 0x00, // mov rax, [r12+0x368]
+    0x48, 0x85, 0xC0, // test rax, rax
+    0x74, 0x1A, // je +0x1A
+    0x41, 0x8B, 0x14, 0x24, // mov edx, [r12]
+    0x49, 0x8D, 0x8C, 0x24, 0xE7, 0x02, 0x00, 0x00, // lea rcx, [r12+0x2E7]
+    0x48, 0x83, 0xE1, 0xF0, // and rcx, -16
+    0xFF, 0xD0, // call rax
+    0x84, 0xC0, // test al, al
+];
+const WANTED_CALL_2: usize = 0x3B4ACB9;
+const WANTED_CALL_2_BYTES: [u8; 33] = WANTED_CALL_1_BYTES;
+const WANTED_CALL_3: usize = 0x3B4B83C;
+const WANTED_CALL_3_BYTES: [u8; 35] = [
+    0x49, 0x8B, 0x84, 0x24, 0x68, 0x03, 0x00, 0x00, // mov rax, [r12+0x368]
+    0x48, 0x85, 0xC0, // test rax, rax
+    0x74, 0x16, // je +0x16
+    0x41, 0x8B, 0x14, 0x24, // mov edx, [r12]
+    0x49, 0x8D, 0x8C, 0x24, 0xE7, 0x02, 0x00, 0x00, // lea rcx, [r12+0x2E7]
+    0x48, 0x83, 0xE1, 0xF0, // and rcx, -16
+    0xFF, 0xD0, // call rax
+    0x84, 0xC0, // test al, al
+    0x74, 0x5B, // je +0x5B (0x3B4B8BA)
+];
 /// `register(entity, mission, script, 0, owner, 0)`: gives a new entity to a
 /// script (its record in the script's entity list), as the completion of
 /// CREATE_VEHICLE does (title+0x4AB8FC0) with the request's bytes +0x39 and
@@ -223,51 +251,196 @@ impl Request {
 }
 
 /// The stubs and their ring, made once and never freed.
-struct Stubs { success: usize, failure: usize, wanted: usize, ring: usize }
+struct Stubs {
+    success: usize,
+    failure: usize,
+    wanted: usize,
+    ring: usize,
+    abandoned: usize,
+    wanted_cancel_enabled: bool,
+}
 
 /// One ring entry: request id, a written flag, the car (0: failed).
 const ENTRY: usize = 16;
+/// Fixed-size lock-free abandoned-ID table in the never-freed data page.
+/// `u32::MAX` marks an empty slot (the queue never issues `u32::MAX`).
+const ABANDON_CAP: usize = 256;
+const ABANDON_EMPTY: u32 = u32::MAX;
+/// Cursor for round-robin eviction if all `ABANDON_CAP` slots are occupied.
+static ABANDON_CURSOR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static ABANDON_MARKED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static ABANDON_CLEARED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static ABANDON_EVICTED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+fn wanted_cancel_supported() -> bool {
+    crate::pool::matches_code(WANTED_CALL_1, &WANTED_CALL_1_BYTES)
+        && crate::pool::matches_code(WANTED_CALL_2, &WANTED_CALL_2_BYTES)
+        && crate::pool::matches_code(WANTED_CALL_3, &WANTED_CALL_3_BYTES)
+}
+
+/// Emits the `wanted(ecx = id) -> al` stub machine code.
+/// When `cancel_enabled` is false, fails closed to `mov al, 1; ret`.
+/// Otherwise scans the fixed `ABANDON_CAP` table of `u32` IDs at `table_addr`
+/// (zero locks, zero stack, zero DLL references, volatile registers only).
+fn emit_wanted_stub(stub_addr: usize, table_addr: usize, cancel_enabled: bool) -> Vec<u8> {
+    if !cancel_enabled {
+        return vec![0xB0, 0x01, 0xC3]; // mov al, 1; ret
+    }
+    let mut c: Vec<u8> = Vec::with_capacity(48);
+    // cmp ecx, -1; je .yes
+    c.extend([0x83, 0xF9, 0xFF]);
+    c.extend([0x74, 0x00]);
+    let je_yes_patch = c.len() - 1;
+    // lea r8, [rip + disp32] -> table_addr
+    c.extend([0x4C, 0x8D, 0x05]);
+    let next = stub_addr + c.len() + 4;
+    c.extend(((table_addr as isize - next as isize) as i32).to_le_bytes());
+    // xor r9d, r9d
+    c.extend([0x45, 0x31, 0xC9]);
+    let loop_start = c.len();
+    // mov r10d, dword ptr [r8 + r9*4]
+    c.extend([0x47, 0x8B, 0x14, 0x88]);
+    // cmp r10d, ecx
+    c.extend([0x41, 0x39, 0xCA]);
+    // je .no
+    c.extend([0x74, 0x00]);
+    let je_no_patch = c.len() - 1;
+    // inc r9d
+    c.extend([0x41, 0xFF, 0xC1]);
+    // cmp r9d, ABANDON_CAP
+    c.extend([0x41, 0x81, 0xF9]);
+    c.extend((ABANDON_CAP as u32).to_le_bytes());
+    // jb .loop
+    c.extend([0x72, 0x00]);
+    let jb_loop_patch = c.len() - 1;
+    // .yes: mov al, 1; ret
+    let yes_at = c.len();
+    c.extend([0xB0, 0x01, 0xC3]);
+    // .no: xor eax, eax; ret
+    let no_at = c.len();
+    c.extend([0x31, 0xC0, 0xC3]);
+
+    c[je_yes_patch] = (yes_at - (je_yes_patch + 1)) as u8;
+    c[je_no_patch] = (no_at - (je_no_patch + 1)) as u8;
+    c[jb_loop_patch] = (loop_start as isize - (jb_loop_patch + 1) as isize) as i8 as u8;
+    c
+}
+
+/// Lock-free operations on a fixed `ABANDON_CAP`-slot `AtomicU32` table.
+/// Empty slots hold `ABANDON_EMPTY` (`u32::MAX`).
+unsafe fn table_slice<'a>(base: usize) -> &'a [std::sync::atomic::AtomicU32] {
+    // SAFETY: caller ensures `base` points to `ABANDON_CAP` initialized, 4-byte-aligned u32s.
+    unsafe { std::slice::from_raw_parts(base as *const std::sync::atomic::AtomicU32, ABANDON_CAP) }
+}
+
+fn table_mark(slots: &[std::sync::atomic::AtomicU32], cursor: &std::sync::atomic::AtomicUsize, id: u32) -> (bool, bool) {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+    if id == ABANDON_EMPTY {
+        return (false, false);
+    }
+    for s in slots {
+        if s.load(Acquire) == id {
+            return (true, false);
+        }
+    }
+    for s in slots {
+        if s.load(Acquire) == ABANDON_EMPTY
+            && s.compare_exchange(ABANDON_EMPTY, id, Release, Relaxed).is_ok()
+        {
+            return (true, false);
+        }
+    }
+    let idx = cursor.fetch_add(1, Relaxed) & (slots.len() - 1);
+    slots[idx].store(id, Release);
+    (true, true)
+}
+
+fn table_clear(slots: &[std::sync::atomic::AtomicU32], id: u32) -> bool {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+    if id == ABANDON_EMPTY {
+        return false;
+    }
+    let mut cleared = false;
+    for s in slots {
+        if s.load(Acquire) == id
+            && s.compare_exchange(id, ABANDON_EMPTY, Release, Relaxed).is_ok()
+        {
+            cleared = true;
+        }
+    }
+    cleared
+}
+
+fn mark_abandoned(id: u32) {
+    let Some(s) = stubs() else { return };
+    if !s.wanted_cancel_enabled { return; }
+    // SAFETY: `s.abandoned` is initialized to `ABANDON_EMPTY` in the never-freed data page.
+    let (marked, evicted) = table_mark(unsafe { table_slice(s.abandoned) }, &ABANDON_CURSOR, id);
+    if marked {
+        ABANDON_MARKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    if evicted {
+        ABANDON_EVICTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn clear_abandoned(id: u32) {
+    let Some(s) = stubs() else { return };
+    if !s.wanted_cancel_enabled { return; }
+    // SAFETY: `s.abandoned` is initialized to `ABANDON_EMPTY` in the never-freed data page.
+    if table_clear(unsafe { table_slice(s.abandoned) }, id) {
+        ABANDON_CLEARED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn allocate_stubs(cancel_enabled: bool) -> Option<Stubs> {
+    // SAFETY: a fresh private allocation: one page of code, one of data.
+    let mem = unsafe { VirtualAlloc(std::ptr::null(), 0x2000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) } as usize;
+    if mem == 0 { return None; }
+    let (code, data) = (mem, mem + 0x1000);
+    let counter = data;
+    let ring = data + 16;
+    let abandoned = data + 16 + RING * ENTRY; // 0x410 bytes into data page
+    // Initialize every abandoned slot to ABANDON_EMPTY before any stub can read it.
+    // SAFETY: `abandoned..abandoned + ABANDON_CAP * 4` is inside the freshly allocated RW data page.
+    unsafe {
+        std::ptr::write_bytes(abandoned as *mut u8, 0xFF, ABANDON_CAP * size_of::<u32>());
+    }
+    let mut c: Vec<u8> = Vec::new();
+    let rel = |c: &Vec<u8>, len_after: usize, target: usize| -> [u8; 4] {
+        let next = code + c.len() + len_after;
+        ((target as isize - next as isize) as i32).to_le_bytes()
+    };
+    // failure(ecx = id): the car is 0, then as success.
+    c.extend([0x31, 0xD2]); // xor edx, edx
+    let success = code + c.len();
+    // success(ecx = id, rdx = car)
+    c.extend([0xB8, 1, 0, 0, 0]); // mov eax, 1
+    c.extend([0xF0, 0x0F, 0xC1, 0x05]); // lock xadd [rip+d], eax
+    let d = rel(&c, 4, counter); c.extend(d);
+    c.extend([0x83, 0xE0, (RING - 1) as u8]); // and eax, RING-1
+    c.extend([0xC1, 0xE0, 0x04]); // shl eax, 4
+    c.extend([0x4C, 0x8D, 0x05]); // lea r8, [rip+d]
+    let d = rel(&c, 4, ring); c.extend(d);
+    c.extend([0x49, 0x89, 0x54, 0x00, 0x08]); // mov [r8+rax+8], rdx
+    c.extend([0x41, 0x89, 0x0C, 0x00]); // mov [r8+rax], ecx
+    c.extend([0x41, 0xC7, 0x44, 0x00, 0x04, 1, 0, 0, 0]); // mov dword [r8+rax+4], 1
+    c.extend([0xC3]); // ret
+    while c.len() % 16 != 0 { c.push(0xCC); }
+    let wanted = code + c.len();
+    c.extend(emit_wanted_stub(wanted, abandoned, cancel_enabled));
+    // SAFETY: `code` is this allocation's first page, writable now.
+    unsafe { std::ptr::copy_nonoverlapping(c.as_ptr(), code as *mut u8, c.len()); }
+    let mut old = 0u32;
+    // SAFETY: the code page of our own allocation.
+    if unsafe { VirtualProtect(code as *const _, 0x1000, PAGE_EXECUTE_READ, &mut old) } == 0 { return None; }
+    let failure = code;
+    Some(Stubs { success, failure, wanted, ring, abandoned, wanted_cancel_enabled: cancel_enabled })
+}
 
 fn stubs() -> Option<&'static Stubs> {
     static STUBS: OnceLock<Option<Stubs>> = OnceLock::new();
-    STUBS.get_or_init(|| {
-        // SAFETY: a fresh private allocation: one page of code, one of data.
-        let mem = unsafe { VirtualAlloc(std::ptr::null(), 0x2000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) } as usize;
-        if mem == 0 { return None; }
-        let (code, data) = (mem, mem + 0x1000);
-        let counter = data;
-        let ring = data + 16;
-        let mut c: Vec<u8> = Vec::new();
-        let rel = |c: &Vec<u8>, len_after: usize, target: usize| -> [u8; 4] {
-            let next = code + c.len() + len_after;
-            ((target as isize - next as isize) as i32).to_le_bytes()
-        };
-        // failure(ecx = id): the car is 0, then as success.
-        c.extend([0x31, 0xD2]); // xor edx, edx
-        let success = code + c.len();
-        // success(ecx = id, rdx = car)
-        c.extend([0xB8, 1, 0, 0, 0]); // mov eax, 1
-        c.extend([0xF0, 0x0F, 0xC1, 0x05]); // lock xadd [rip+d], eax
-        let d = rel(&c, 4, counter); c.extend(d);
-        c.extend([0x83, 0xE0, (RING - 1) as u8]); // and eax, RING-1
-        c.extend([0xC1, 0xE0, 0x04]); // shl eax, 4
-        c.extend([0x4C, 0x8D, 0x05]); // lea r8, [rip+d]
-        let d = rel(&c, 4, ring); c.extend(d);
-        c.extend([0x49, 0x89, 0x54, 0x00, 0x08]); // mov [r8+rax+8], rdx
-        c.extend([0x41, 0x89, 0x0C, 0x00]); // mov [r8+rax], ecx
-        c.extend([0x41, 0xC7, 0x44, 0x00, 0x04, 1, 0, 0, 0]); // mov dword [r8+rax+4], 1
-        c.extend([0xC3]); // ret
-        while c.len() % 16 != 0 { c.push(0xCC); }
-        let wanted = code + c.len();
-        c.extend([0xB0, 0x01, 0xC3]); // mov al, 1; ret
-        // SAFETY: `code` is this allocation's first page, writable now.
-        unsafe { std::ptr::copy_nonoverlapping(c.as_ptr(), code as *mut u8, c.len()); }
-        let mut old = 0u32;
-        // SAFETY: the code page of our own allocation.
-        if unsafe { VirtualProtect(code as *const _, 0x1000, PAGE_EXECUTE_READ, &mut old) } == 0 { return None; }
-        let failure = code;
-        Some(Stubs { success, failure, wanted, ring })
-    }).as_ref()
+    STUBS.get_or_init(|| allocate_stubs(wanted_cancel_supported())).as_ref()
 }
 
 /// Whether the title's code at the queue and its dispatches is the code this
@@ -297,7 +470,7 @@ pub(crate) fn counts() -> String {
     SHOW.store(true,std::sync::atomic::Ordering::Relaxed);
     let audit = answers(|a| format!("extra answers {}, unmatched {}, dropped before observed answer {}, evicted handles {}; unlisted cars in next tick log",
         a.book.extra,a.book.unknown,a.book.early,a.book.lost));
-    format!("{audit}; asked {}, queued {}, cars back {} ({} given to our script), refused by the title {}, unresolved {}, unclaimed and retired {}; not queued by status: [{}]; the title counts {} cars of scripts, 100 at most", c[0], c[1], c[2], c[6], c[3], c[4], c[5], st.join(" "), script_cars().map_or("?".into(), |n| n.to_string()))
+    format!("{audit}; asked {}, queued {}, cars back {} ({} given to our script), refused by the title {}, unresolved {}, unclaimed and retired {}; wanted_cancel={} (marked {}, cleared {}, evicted {}); not queued by status: [{}]; the title counts {} cars of scripts, 100 at most", c[0], c[1], c[2], c[6], c[3], c[4], c[5], if stubs().is_some_and(|s| s.wanted_cancel_enabled) { "on" } else { "off" }, ABANDON_MARKED.load(std::sync::atomic::Ordering::Relaxed), ABANDON_CLEARED.load(std::sync::atomic::Ordering::Relaxed), ABANDON_EVICTED.load(std::sync::atomic::Ordering::Relaxed), st.join(" "), script_cars().map_or("?".into(), |n| n.to_string()))
 }
 
 /// `mod sixm directcars off` turns it off (the search path again). Each car
@@ -416,7 +589,13 @@ fn repeated_handle_and_unknown_request_are_not_car_proof() {
 }
 
 pub(crate) fn dropped(id: u32, site: &str) {
-    answers(|a| a.book.dropped(id,site));
+    let unanswered = answers(|a| {
+        a.book.dropped(id, site);
+        !a.book.rows.get(&id).is_some_and(|r| r.seen > 0) && !a.got.contains_key(&id)
+    });
+    if unanswered && site != "stale_tick" {
+        mark_abandoned(id);
+    }
 }
 pub(crate) fn disposition(g: Guid, phase: &str, gone: bool) {
     if gone { answers(|a| { a.book.leases.remove(&g); }); }
@@ -521,11 +700,16 @@ pub(crate) fn submit(key: Option<crate::puppets::VehicleKey>, model: u64, at: [f
     let full = if status == REFUSED { script_cars().map_or(String::new(), |n| format!(" script_cars={n}")) } else { String::new() };
     crate::stats::event(format!("ev=direct_car phase=submit model={model:016x} status={status} queued={}{full}", u8::from(queued)));
     if !queued { trace(seq,&format!("refused status={status}")); }
-    queued.then(|| { answers(|a| {
-        let now = Instant::now();
-        a.book.ask(id,seq,model,a.got.contains_key(&id),now);
-        a.asked.insert(id,now);
-    }); id })
+    queued.then(|| {
+        // Clear any stale abandoned marker if the engine ever reuses `id`.
+        clear_abandoned(id);
+        answers(|a| {
+            let now = Instant::now();
+            a.book.ask(id,seq,model,a.got.contains_key(&id),now);
+            a.asked.insert(id,now);
+        });
+        id
+    })
 }
 
 /// Moves the ring's answers into [`ANSWERS`]. Game thread, every tick.
@@ -541,6 +725,8 @@ fn drain() {
             let id = (e as *const u32).read_volatile();
             let car = ((e + 8) as *const usize).read_volatile();
             flag.store(0, std::sync::atomic::Ordering::Release);
+            // The engine has finished with `id`; free any abandoned marker.
+            clear_abandoned(id);
             answers(|a| {
                 let stamp=a.book.answer(id,car != 0);
                 if let Some((_,_,old))=a.got.insert(id,(car,Instant::now(),stamp)) {
@@ -591,8 +777,14 @@ fn take_inner(id: u32, story: bool, do_register: bool, accept: impl FnOnce(Guid)
 
 /// Request `id` is no longer wanted (its copy went or gave up waiting).
 pub(crate) fn abandon(id: u32) {
-    dropped(id,"bind_timeout");
-    answers(|a| { a.asked.remove(&id); });
+    let unanswered = answers(|a| {
+        a.asked.remove(&id);
+        a.book.dropped(id, "bind_timeout");
+        !a.book.rows.get(&id).is_some_and(|r| r.seen > 0) && !a.got.contains_key(&id)
+    });
+    if unanswered {
+        mark_abandoned(id);
+    }
 }
 
 fn stale_answers(a:&mut Answers, now:Instant) -> Vec<(u32,usize,(u64,u64))> {
@@ -729,5 +921,59 @@ mod tests {
             assert_eq!(a.got.get(&42).map(|g| g.0), Some(0));
             a.got.clear();
         });
+    }
+    #[test]
+    fn wanted_stub_reports_abandoned_ids_and_fails_closed() {
+        // Enabled stub: real x64 stub bytes over its own abandoned table.
+        let s = allocate_stubs(true).expect("enabled stubs");
+        let cursor = std::sync::atomic::AtomicUsize::new(0);
+        // SAFETY: `s.wanted` is our freshly allocated RX stub; `s.abandoned` is initialized RW data.
+        unsafe {
+            let wanted: extern "system" fn(u32) -> u8 = std::mem::transmute(s.wanted);
+            let slots = table_slice(s.abandoned);
+            assert_eq!(wanted(0), 1);
+            assert_eq!(wanted(43), 1);
+            assert_eq!(wanted(ABANDON_EMPTY), 1);
+
+            // Mark 0 (valid id) and 0x40001; idempotent on repeat.
+            assert_eq!(table_mark(slots, &cursor, 0), (true, false));
+            assert_eq!(table_mark(slots, &cursor, 0), (true, false));
+            assert_eq!(table_mark(slots, &cursor, 0x40001), (true, false));
+            assert_eq!(table_mark(slots, &cursor, ABANDON_EMPTY), (false, false));
+            assert_eq!(wanted(0), 0);
+            assert_eq!(wanted(0x40001), 0);
+            assert_eq!(wanted(0x40002), 1);
+            assert_eq!(wanted(ABANDON_EMPTY), 1);
+
+            // Clearing frees the slot and restores wanted=1.
+            assert!(table_clear(slots, 0));
+            assert!(!table_clear(slots, 0));
+            assert_eq!(wanted(0), 1);
+            assert_eq!(wanted(0x40001), 0);
+            assert!(table_clear(slots, 0x40001));
+            assert_eq!(wanted(0x40001), 1);
+
+            // Fill all ABANDON_CAP slots, then verify overflow evicts round-robin.
+            for id in 1000..1000 + ABANDON_CAP as u32 {
+                assert_eq!(table_mark(slots, &cursor, id), (true, false));
+            }
+            for id in 1000..1000 + ABANDON_CAP as u32 {
+                assert_eq!(wanted(id), 0);
+            }
+            assert_eq!(wanted(9999), 1);
+            assert_eq!(table_mark(slots, &cursor, 9999), (true, true));
+            assert_eq!(wanted(9999), 0);
+            assert_eq!(wanted(1000), 1); // evicted slot 0
+        }
+
+        // Disabled stub: fails closed to always returning 1.
+        let off = allocate_stubs(false).expect("disabled stubs");
+        // SAFETY: `off.wanted` is our freshly allocated RX stub.
+        unsafe {
+            let wanted: extern "system" fn(u32) -> u8 = std::mem::transmute(off.wanted);
+            let slots = table_slice(off.abandoned);
+            let _ = table_mark(slots, &cursor, 43);
+            assert_eq!(wanted(43), 1);
+        }
     }
 }
