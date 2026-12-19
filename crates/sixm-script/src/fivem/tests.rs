@@ -2432,3 +2432,23 @@ fn the_games_dead_or_dying_wins_over_the_alias() {
     vm.load_fivem("d.lua", "GOT = { IsPedDeadOrDying(PlayerPedId(), true), IsPlayerDead(PlayerId()) }").unwrap();
     assert_eq!(vm.eval("return GOT").unwrap(), json!([true, false]));
 }
+
+#[test]
+fn vehicle_fuel_level_set_and_get() {
+    let (vm, _) = vm_with("fuel", false, &Info::default(), None, |vm, _| {
+        vm.load("mocks", "__fivem.game = { PlayerPedId = function() return 1 end }").unwrap();
+    });
+    vm.load_fivem(
+        "fuel.lua",
+        r#"
+        local a = GetVehicleFuelLevel(21)
+        SetVehicleFuelLevel(21, 42.5)
+        local b = GetVehicleFuelLevel(21)
+        SetVehicleFuelLevel(21, 150)
+        local c = GetVehicleFuelLevel(21)
+        GOT = { a, b, c }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([65, 42.5, 100]));
+}

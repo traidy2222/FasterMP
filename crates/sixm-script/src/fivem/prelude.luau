@@ -2338,6 +2338,21 @@ do
             return if h then h.body * 1000 else 1000.0
         end
     end
+    do
+        local fuels = {}
+        if not game.SetVehicleFuelLevel then
+            function SetVehicleFuelLevel(veh, level)
+                if veh ~= nil and veh ~= 0 then
+                    fuels[veh] = math.clamp(tonumber(level) or 0.0, 0.0, 100.0)
+                end
+            end
+        end
+        if not game.GetVehicleFuelLevel then
+            function GetVehicleFuelLevel(veh)
+                return fuels[veh] or 65.0
+            end
+        end
+    end
 
     -- Doors: FiveM numbers them front left, front right, rear left, rear
     -- right, hood, boot; sixm names them. The car you are in, or a shared
