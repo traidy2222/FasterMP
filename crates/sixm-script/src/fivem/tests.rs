@@ -2432,3 +2432,34 @@ fn the_games_dead_or_dying_wins_over_the_alias() {
     vm.load_fivem("d.lua", "GOT = { IsPedDeadOrDying(PlayerPedId(), true), IsPlayerDead(PlayerId()) }").unwrap();
     assert_eq!(vm.eval("return GOT").unwrap(), json!([true, false]));
 }
+
+#[test]
+fn entity_matrix_and_world_to_local_offset_match_rotation() {
+    let (vm, _) = vm_with("mat", false, &Info::default(), None, |vm, _| {
+        vm.load(
+            "mocks",
+            r#"
+            __fivem.game = {
+                GetEntityCoords = function() return 10, 20, 5 end,
+                GetEntityRotation = function() return 0, 0, 90 end,
+            }
+            "#,
+        )
+        .unwrap();
+    });
+    vm.load_fivem(
+        "mat.lua",
+        r#"
+        local f, r, u, p = GetEntityMatrix(1)
+        local off = GetOffsetFromEntityGivenWorldCoords(1, 8, 23, 7)
+        local function close(a, b) return math.abs(a - b) < 1e-5 end
+        assert(close(f.x, -1) and close(f.y, 0) and close(f.z, 0))
+        assert(close(r.x, 0) and close(r.y, 1) and close(r.z, 0))
+        assert(close(u.x, 0) and close(u.y, 0) and close(u.z, 1))
+        assert(close(p.x, 10) and close(p.y, 20) and close(p.z, 5))
+        -- World (8, 23, 7) minus (10, 20, 5) = (-2, 3, 2); right=(0,1,0)->3, forward=(-1,0,0)->2, up=(0,0,1)->2
+        assert(close(off.x, 3) and close(off.y, 2) and close(off.z, 2))
+        "#,
+    )
+    .unwrap();
+}

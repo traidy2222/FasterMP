@@ -2141,13 +2141,50 @@ if not game then return end
 for name, f in game do
     if name:sub(1, 1) ~= "_" then host.env[name] = f end
 end
-for _, name in { "GetEntityCoords", "GetEntityVelocity", "GetEntityRotation", "GetOffsetFromEntityInWorldCoords", "GetEntityForwardVector",
+for _, name in { "GetEntityCoords", "GetEntityVelocity", "GetEntityRotation", "GetOffsetFromEntityInWorldCoords",
+        "GetOffsetFromEntityGivenWorldCoords", "GetEntityForwardVector",
         "GetGameplayCamCoord", "GetGameplayCamRot", "GetFinalRenderedCamCoord", "GetFinalRenderedCamRot" } do
     local f = game[name]
     if f then
         host.env[name] = function(...)
             local x, y, z = f(...)
             return vector3(x, y, z)
+        end
+    end
+end
+do
+    local function entity_basis(e)
+        local pos = if host.env.GetEntityCoords then host.env.GetEntityCoords(e) else vector3(0, 0, 0)
+        local rot = if host.env.GetEntityRotation then host.env.GetEntityRotation(e, 2)
+            elseif host.env.GetEntityHeading then vector3(0, 0, host.env.GetEntityHeading(e))
+            else vector3(0, 0, 0)
+        local rx, ry, rz = math.rad(rot.x), math.rad(rot.y), math.rad(rot.z)
+        local cx, sx = math.cos(rx), math.sin(rx)
+        local cy, sy = math.cos(ry), math.sin(ry)
+        local cz, sz = math.cos(rz), math.sin(rz)
+        local forward = vector3(-cx * sz, cx * cz, sx)
+        local right = vector3(cy * cz - sx * sy * sz, cy * sz + sx * sy * cz, -cx * sy)
+        local up = vector3(sy * cz + sx * cy * sz, sy * sz - sx * cy * cz, cx * cy)
+        return forward, right, up, pos
+    end
+    if game.GetEntityMatrix then
+        local f = game.GetEntityMatrix
+        function GetEntityMatrix(e)
+            local fx, fy, fz, rx, ry, rz, ux, uy, uz, px, py, pz = f(e)
+            return vector3(fx, fy, fz), vector3(rx, ry, rz), vector3(ux, uy, uz), vector3(px, py, pz)
+        end
+    elseif game.GetEntityCoords then
+        function GetEntityMatrix(e) return entity_basis(e) end
+    end
+    if not host.env.GetOffsetFromEntityGivenWorldCoords and game.GetEntityCoords then
+        function GetOffsetFromEntityGivenWorldCoords(e, wx, wy, wz)
+            local forward, right, up, pos = entity_basis(e)
+            local d = vector3(wx, wy, wz) - pos
+            return vector3(
+                d.x * right.x + d.y * right.y + d.z * right.z,
+                d.x * forward.x + d.y * forward.y + d.z * forward.z,
+                d.x * up.x + d.y * up.y + d.z * up.z
+            )
         end
     end
 end

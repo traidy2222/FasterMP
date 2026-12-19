@@ -879,6 +879,8 @@ Only with the [client game bindings](../../mods/sixm/src/fivem.rs). Use returned
 | `IsPlayerDead` | `player` | Client, boolean dead flag for `PlayerId()`, false for others. | `IsPlayerDead(PlayerId())` |
 | `GetEntityModel` | `e` | Numeric low-53-bit token, not full model hash. | `GetEntityModel(e)` |
 | `GetOffsetFromEntityInWorldCoords` | `e, x, y, z` | World vector3 from local offset; each component finite and below 100000 in magnitude. | `GetOffsetFromEntityInWorldCoords(e,0,1,0)` |
+| `GetOffsetFromEntityGivenWorldCoords` | `e, x, y, z` | Local offset vector3 relative to `e` for a world position. | `GetOffsetFromEntityGivenWorldCoords(e,10,20,3)` |
+| `GetEntityMatrix` | `e` | Four vector3s: `forward`, `right`, `up`, `position`. | `GetEntityMatrix(e)` |
 | `HasEntityClearLosToEntity` | `a, b, flags?` | Boolean visibility, flags default 17. | `HasEntityClearLosToEntity(a,b,17)` |
 | `GetModelDimensions` | `m` | Two vector3 bounds. Use a token returned by this VM. | `GetModelDimensions(m)` |
 | `IsThisModelABoat` | `m` | Boolean model test. Unknown tokens return false. | `IsThisModelABoat(m)` |
