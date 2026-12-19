@@ -4101,6 +4101,11 @@ fn fivem_server_scripts_see_shared_cars() {
     let said = lines.lock().unwrap().join("\n");
     assert!(said.contains("cars 1 true true true 2 true true 7 1"), "{said}");
     assert!(server.handle().object(car).is_none(), "deleted");
+    // Their last report still has them in it: a car that is gone is none.
+    r.console(&format!("cars {ia}"));
+    std::thread::sleep(Duration::from_millis(200));
+    let said = lines.lock().unwrap().join("\n");
+    assert!(said.contains("cars 0 false"), "{said}");
     drop((a, r, own));
 }
 

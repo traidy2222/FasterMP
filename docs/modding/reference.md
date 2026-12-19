@@ -734,7 +734,7 @@ A player's state bag is their [player data](#server): `Player(id).state` and `Lo
 | `NetworkGetEntityFromNetworkId` | `net` | Server. A shared car's entity from its network ID, which is its object id (`NetToVeh` takes the same in the game; `player_car` and `objects` give it), or 0 for none. The entity is the object id plus 0x40000000. | `local veh = NetworkGetEntityFromNetworkId(net)` |
 | `NetworkGetNetworkIdFromEntity` | `e` | Server. A shared car's network ID (its object id), or 0. | `NetworkGetNetworkIdFromEntity(veh)` |
 | `NetworkGetEntityOwner` | `e` | Server. The player whose game runs it: a car's owner, a ped's own player; -1 for none. | `NetworkGetEntityOwner(veh)` |
-| `GetVehiclePedIsIn` | `ped, last?` | Server. The shared car the player is in by the seat their game last reported (`player(id).car`), or 0; no last vehicle. | `GetVehiclePedIsIn(GetPlayerPed(src), false)` |
+| `GetVehiclePedIsIn` | `ped, last?` | Server. The shared car the player is in by the seat their game last reported (`player(id).car`), or 0; a car taken away since is 0; no last vehicle. | `GetVehiclePedIsIn(GetPlayerPed(src), false)` |
 | `GetPedInVehicleSeat` | `veh, seat` | Server. For seat -1, the ped of the player driving that shared car, else 0: the server keeps no other seat numbers. | `GetPedInVehicleSeat(veh, -1)` |
 | `GetAllVehicles` | none | Server. Every shared car, all zones, as entities: a snapshot from `objects`, so not every tick. | `for _, v in ipairs(GetAllVehicles()) do end` |
 | `GetAllPeds` | none | Server. Every player's ped. The game's own people are not entities here. | `GetAllPeds()` |

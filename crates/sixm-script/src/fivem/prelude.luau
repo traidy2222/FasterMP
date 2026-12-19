@@ -1275,9 +1275,11 @@ if SIDE_SERVER then
         return if o then o.owner else -1
     end
     -- The shared car a player is in, by the seat their game last reported.
+    -- A car taken away since that report is none.
     function GetVehiclePedIsIn(ped)
         local p = ped_of(ped)
-        return if p and p.car then VEHICLE + p.car.object else 0
+        local veh = if p and p.car then VEHICLE + p.car.object else 0
+        return if veh ~= 0 and car_of(veh) then veh else 0
     end
     -- The driver only: the server keeps no other seat numbers.
     function GetPedInVehicleSeat(veh, seat)
