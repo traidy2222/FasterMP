@@ -1664,9 +1664,28 @@ end
 -- raise them there too (the server's come from `player_died`): killed by
 -- another player, or died with no player to blame (`killerType` -1).
 if not SIDE_SERVER then
+    -- The last death of the player's own character, until they are up
+    -- again: what GetPedCauseOfDeath and GetPedSourceOfDeath answer.
+    local last_death = nil
+    local function own_death(ped)
+        local g = host.game
+        if not last_death or not g or not g.PlayerPedId or ped ~= g.PlayerPedId() then return nil end
+        return last_death
+    end
+    function GetPedCauseOfDeath(ped)
+        local d = own_death(ped)
+        return if d then d.weapon else 0
+    end
+    function GetPedSourceOfDeath(ped)
+        local d, g = own_death(ped), host.game
+        if not d or not d.killer or not g.GetPlayerPed then return 0 end
+        return g.GetPlayerPed(d.killer) or 0
+    end
+    sixm_on("own_respawned", function() last_death = nil end)
     sixm_on("own_died", function(death)
         if raw_type(death) ~= "table" then return end
         local killer = tonumber(death.killer)
+        last_death = { weapon = tonumber(death.weapon) or 0, killer = killer }
         if killer then
             run("baseevents:onPlayerKilled", "", killer, { weaponhash = tonumber(death.weapon) or 0 })
         else
