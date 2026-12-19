@@ -6614,7 +6614,6 @@ fn clear_but_why<G: Copy>(
 
 /// Clear of everything but what `ours` names: nothing nearest; or the nearest
 /// ours and `others` (the rest looked through) none. Unread is not clear.
-#[cfg(test)]
 fn clear_but<G: Copy>(nearest: Option<Option<G>>, ours: impl Fn(G) -> bool, others: impl FnOnce() -> Option<bool>) -> bool {
     clear_but_why(nearest, ours, others, BlockReason::Car).is_ok()
 }
