@@ -2921,10 +2921,26 @@ fn resources_call_each_other_while_they_run() {
 
 #[test]
 fn fivem_resources_hear_other_resources_start_stop_and_restart() {
-    let root = std::env::temp_dir().join(format!("sixm-cross-lifecycle-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
+    struct OwnedTempDir(PathBuf);
+    impl Drop for OwnedTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    static NEXT_TEMP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let unique = NEXT_TEMP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root_path = std::env::temp_dir().join(format!(
+        "sixm-cross-lifecycle-{}-{nanos}-{unique}",
+        std::process::id()
+    ));
+    std::fs::create_dir(&root_path).unwrap();
+    let root = OwnedTempDir(root_path);
     let write = |name: &str, manifest: &str, file: &str, body: &str| {
-        let dir = root.join(name);
+        let dir = root.0.join(name);
         std::fs::create_dir_all(&dir).unwrap();
         let m = if manifest == "fxmanifest.lua" {
             format!("fx_version 'cerulean'\ngame 'gta5'\nserver_script '{file}'\n")
@@ -2977,7 +2993,7 @@ fn fivem_resources_hear_other_resources_start_stop_and_restart() {
     let server = rt.block_on(start(options, |_| {})).unwrap();
     let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let l = lines.clone();
-    let r = Resources::start(&server, root.clone(), Admins::default(), move |line| {
+    let r = Resources::start(&server, root.0.clone(), Admins::default(), move |line| {
         l.lock().unwrap().push(line)
     });
     let ask = |command: &str| -> String {
@@ -3007,7 +3023,6 @@ fn fivem_resources_hear_other_resources_start_stop_and_restart() {
     assert!(ask("native_log").contains("NATIVE:1"));
 
     drop((r, server));
-    let _ = std::fs::remove_dir_all(root);
 }
 
 /// What `c` is sent until `done` says it has all it needs (or 10 s), in order: script events as
