@@ -2636,3 +2636,17 @@ fn point_in_angled_area_checks_width_length_and_optional_z() {
     .unwrap();
     assert_eq!(vm.eval("return GOT").unwrap(), json!([true, true, false, true, false, false]));
 }
+
+#[test]
+fn entity_population_type_checks_existence() {
+    let (vm, _) = vm_with("pop", false, &Info::default(), None, |vm, _| {
+        vm.load(
+            "mocks",
+            "__fivem.game = { PlayerPedId = function() return 1 end, DoesEntityExist = function(e) return e == 15 end }",
+        )
+        .unwrap();
+    });
+    vm.load_fivem("pop.lua", "GOT = { GetEntityPopulationType(15), GetEntityPopulationType(99), GetEntityPopulationType(0) }")
+        .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([7, 0, 0]));
+}
