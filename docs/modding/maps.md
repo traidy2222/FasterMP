@@ -46,6 +46,24 @@ Every player's game places the `objects` itself, with no script needed:
 - Restarting the resource replaces its objects; stopping it or leaving the
   server removes them.
 
+## Dropping objects
+
+A resource's client script can drop one of its own map objects with
+`maps.drop(file, n)` ([reference](reference.md#client)): `n` counts the
+objects of that file from 1, in the order they are listed. The object
+shakes in place for a moment (`warn`, 1 s unless asked otherwise), falls
+for 3 s and is taken away. Anything standing on it falls with it.
+
+- It happens in that player's game only. A server that wants every player
+  to see it tells every game, for example with `net.emit(-1, "drop", 37)`
+  and a client handler that calls `maps.drop`, and keeps the list for
+  players who join later.
+- A dropped object stays away, also when the player goes out of range and
+  comes back, until `maps.restore` brings it back or the resource restarts.
+- The fall is moved by FasterMP frame by frame (placed objects have no
+  physics of their own), so it looks the same in every game. Each game
+  starts it when its word arrives, so games may differ by their ping.
+
 ## Hiding the game's own parts
 
 A `hide` entry takes the game's own parts of `model` out of a sphere (`pos`,

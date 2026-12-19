@@ -4355,6 +4355,7 @@ impl Runtime {
             })
         })?;
         map_api(vm, &m)?;
+        maps_api(vm)?;
         anim_api(vm)?;
         car_api(vm, m)?;
         phone_api(vm)?;
@@ -4849,6 +4850,46 @@ fn a_script_gets_false_and_why_when_car_fit_could_send_nothing() {
         ok, why = fit({"zz"}, nil, "all")
         assert(ok == false and type(why) == "string", "bad looks are still false and why")
     "#).exec().unwrap();
+}
+
+/// `maps.drop(file, n, opts?)`, `maps.restore(file?, n?)` and `maps.dropped(file, n)`: this
+/// resource's map objects in this game only. A server that wants everyone to see a drop sends
+/// every game the word.
+fn maps_api(vm: &Vm) -> Result<(), String> {
+    let num = |what: &str, n: f64| -> mlua::Result<u32> {
+        if n.fract() != 0.0 || !(1.0..=u32::MAX as f64).contains(&n) {
+            return Err(mlua::Error::runtime(format!("{what}: the object's number is a whole number from 1")));
+        }
+        Ok(n as u32)
+    };
+    let owner = vm.name().to_owned();
+    vm.function("maps", "drop", move |_, (file, n, opts): (String, f64, Option<Table>)| {
+        let n = num("maps.drop", n)?;
+        let warn = match opts.map(|t| t.get::<Option<f64>>("warn")).transpose()?.flatten() {
+            None => 1000.0,
+            Some(ms) if (0.0..=crate::map_objects::MOST_WARN.as_millis() as f64).contains(&ms) => ms,
+            Some(_) => return Err(mlua::Error::runtime("maps.drop: warn is 0 to 5000 ms")),
+        };
+        let warn = std::time::Duration::from_millis(warn as u64);
+        Ok(match crate::map_objects::drop_object(&owner, &file, n, warn, std::time::Instant::now()) {
+            Ok(()) => (true, None),
+            Err(why) => (false, Some(why.why())),
+        })
+    })?;
+    let owner = vm.name().to_owned();
+    vm.function("maps", "restore", move |_, (file, n): (Option<String>, Option<f64>)| {
+        let n = n.map(|n| num("maps.restore", n)).transpose()?;
+        if n.is_some() && file.is_none() {
+            return Err(mlua::Error::runtime("maps.restore: a number needs its map file"));
+        }
+        Ok(crate::map_objects::restore(&owner, file.as_deref(), n, std::time::Instant::now()))
+    })?;
+    let owner = vm.name().to_owned();
+    vm.function("maps", "dropped", move |_, (file, n): (String, f64)| {
+        let n = num("maps.dropped", n)?;
+        Ok(crate::map_objects::dropped(&owner, &file, n))
+    })?;
+    Ok(())
 }
 
 /// `map.load(name)`, `map.unload(name)` and `map.loaded(name)`: map parts
