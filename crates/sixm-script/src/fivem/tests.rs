@@ -1539,7 +1539,7 @@ map = { load = log("map.load"), unload = log("map.unload"), loaded = function(n)
     waypoint_release = function(...) __log("map.waypoint_release", ...) return true end,
     route = function(...) __log("map.route", ...) if wp_ok == false then return false end wp_token = (wp_token or 0) + 1 return true, wp_token end }
 waypoint = function() if wp then return 10, 20, 30 end return nil end
-weapon = { current = function() return "362c337e" end, remove = log("weapon.remove") }
+weapon = { current = function() return held or "362c337e" end, remove = log("weapon.remove") }
 ammo = { count = function() return 12, 250 end, fill = log("ammo.fill") }
 health = { set = log("health.set"), revive = function(...) __log("health.revive", ...) return false end }
 car = { engine = log("car.engine"), repair = log("car.repair"), health = function() return if car_body then { body = car_body, parts = 0 } else nil end,
@@ -2115,6 +2115,29 @@ fn anims_fades_and_wanted_go_through_sixms_own_functions() {
     );
 }
 
+/// The weapon in hand, as FiveM's scripts ask: bare hands are not a weapon,
+/// and another ped has none known.
+#[test]
+fn the_weapon_in_hand_is_read_as_fivem_asks() {
+    let (vm, _) = game_vm();
+    vm.load_fivem(
+        "c.lua",
+        r#"
+        local me = PlayerPedId()
+        local function current(p) local ok, w = GetCurrentPedWeapon(p, true) return { ok, w } end
+        got = { current(me), IsPedArmed(me, 7), current(99), IsPedArmed(99, 7) }
+        held = "5595784f"
+        table.insert(got, current(me))
+        table.insert(got, IsPedArmed(me, 7))
+        "#,
+    )
+    .unwrap();
+    assert_eq!(
+        vm.eval("return got").unwrap(),
+        json!([[true, 0x362c337e], true, [false, 0x5595784f], false, [false, 0x5595784f], false])
+    );
+}
+
 /// A control is the key GTA V gives it on a keyboard: pressed, held and let
 /// go a frame later. Turning one off holds sixm's block while the script asks.
 #[test]
@@ -2527,6 +2550,27 @@ fn the_games_dead_or_dying_wins_over_the_alias() {
     });
     vm.load_fivem("d.lua", "GOT = { IsPedDeadOrDying(PlayerPedId(), true), IsPlayerDead(PlayerId()) }").unwrap();
     assert_eq!(vm.eval("return GOT").unwrap(), json!([true, false]));
+}
+
+#[test]
+fn get_player_invincible_tracks_setters() {
+    let (vm, _) = vm_with("inv", false, &Info::default(), None, |vm, _| {
+        vm.load("mocks", "__fivem.game = { PlayerPedId = function() return 7 end, PlayerId = function() return 0 end }").unwrap();
+        vm.load("ped", "ped = { set = function() end }").unwrap();
+    });
+    vm.load_fivem(
+        "inv.lua",
+        r#"
+        local a = GetPlayerInvincible(PlayerId())
+        SetPlayerInvincible(PlayerId(), true)
+        local b = GetPlayerInvincible(PlayerId())
+        SetEntityInvincible(PlayerPedId(), false)
+        local c = GetPlayerInvincible(PlayerId())
+        GOT = { a, b, c }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([false, true, false]));
 }
 
 #[test]
