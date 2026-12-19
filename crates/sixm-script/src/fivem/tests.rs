@@ -2696,6 +2696,29 @@ fn point_in_angled_area_checks_width_length_and_optional_z() {
 }
 
 #[test]
+fn vehicle_engine_health_set_and_get() {
+    let (vm, _) = vm_with("eng", false, &Info::default(), None, |vm, _| {
+        vm.load("mocks", "__fivem.game = { PlayerPedId = function() return 1 end }").unwrap();
+    });
+    vm.load_fivem(
+        "eng.lua",
+        r#"
+        local a = GetVehicleEngineHealth(55)
+        SetVehicleEngineHealth(55, 250.5)
+        local b = GetVehicleEngineHealth(55)
+        SetVehicleEngineHealth(55, -5000)
+        local c = GetVehicleEngineHealth(55)
+        SetVehicleEngineHealth(55, "nan")
+        local d = GetVehicleEngineHealth(55)
+        SetVehicleEngineHealth(0, 100)
+        SetVehicleEngineHealth(nil, 100)
+        local e = GetVehicleEngineHealth(0)
+        GOT = { a, b, c, d, e }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([1000, 250.5, -4000, 1000, 1000]));
+
 fn flush_resource_kvp_is_callable_after_nosync_writes() {
     let store: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, String>>> = Default::default();
     let s1 = store.clone();
