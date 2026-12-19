@@ -853,10 +853,11 @@ const ROOM_AT_ONCE: usize = 4;
 const ROOM_EVERY: Duration = Duration::from_secs(1);
 const ROOM_HOLD: Duration = Duration::from_secs(30);
 
-/// Which copies make room: the farthest first, at most [`ROOM_AT_ONCE`].
-fn room_order(mut copies: Vec<(f32, u32)>) -> Vec<u32> {
-    copies.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-    copies.into_iter().take(ROOM_AT_ONCE).map(|(_, id)| id).collect()
+/// Which copies make room: empty cars before cars with a bound NPC copy,
+/// then farthest first, then id ascending, at most [`ROOM_AT_ONCE`].
+fn room_order_prefer_empty(mut copies: Vec<(bool, f32, u32)>) -> Vec<u32> {
+    copies.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.total_cmp(&a.1)).then(a.2.cmp(&b.2)));
+    copies.into_iter().take(ROOM_AT_ONCE).map(|(_, _, id)| id).collect()
 }
 
 /// The title makes at most 100 cars for scripts, and every copy of another
@@ -865,7 +866,9 @@ fn room_order(mut copies: Vec<(f32, u32)>) -> Vec<u32> {
 /// and never came (2026-12-14). When a player's car is refused for want of
 /// room, the farthest copies of other games' street and parked cars that no
 /// one drives and we are not in are taken away, a few at a time, and not made
-/// again for [`ROOM_HOLD`]. Players' cars, ours, and what we shared stay.
+/// again for [`ROOM_HOLD`]. Cars with no bound NPC copy go first; if one with
+/// a bound NPC copy must go, those NPCs are retired with it and wait until
+/// the car returns or their owner reports them on foot.
 fn make_room(m: &Mod, view: &View, me: u32, here: Option<Vector3>) {
     static LAST: Mutex<Option<Instant>> = Mutex::new(None);
     if !puppets::room_wanted() || !crate::direct_car::full() { return; }
@@ -874,34 +877,44 @@ fn make_room(m: &Mod, view: &View, me: u32, here: Option<Vector3>) {
         if last.is_some_and(|t| t.elapsed() < ROOM_EVERY) { return; }
         *last = Some(Instant::now());
     }
+    let raw: Vec<(f32, u32, Guid)> = {
+        let o = objects();
+        o.by_id.iter().filter_map(|(id, l)| {
+            let net = view.objects.get(id)?;
+            if manual(net) || net.owner == me || l.street_native || l.parked_native || driven_by_owner(view, *id, net.owner) {
+                return None;
+            }
+            let g = l.slot.guid()?;
+            if !puppets::car_is_clear(m, g) { return None; }
+            let d = here.zip(game::coords(m, g)).map_or(f32::INFINITY, |(a, b)| a.distance(b));
+            Some((d, *id, g))
+        }).collect()
+    };
+    let expected: std::collections::BTreeMap<u32, Guid> = raw.iter().map(|&(_, id, g)| (id, g)).collect();
+    // Query puppets outside the objects lock so lock ordering stays acyclic.
+    let annotated: Vec<(bool, f32, u32)> = raw.into_iter()
+        .map(|(d, id, g)| (puppets::has_bound_npc(g), d, id))
+        .collect();
     let mut o = objects();
-    let copies: Vec<(f32, u32)> = o.by_id.iter().filter_map(|(id, l)| {
-        let net = view.objects.get(id)?;
-        if manual(net) || net.owner == me || l.street_native || l.parked_native || driven_by_owner(view, *id, net.owner) {
-            return None;
-        }
-        let g = l.slot.guid()?;
-        if !puppets::car_is_clear(m, g) { return None; }
-        let d = here.zip(game::coords(m, g)).map_or(f32::INFINITY, |(a, b)| a.distance(b));
-        Some((d, *id))
-    }).collect();
     let mut taken = Vec::new();
-    for id in room_order(copies) {
+    for id in room_order_prefer_empty(annotated) {
+        let Some(&want) = expected.get(&id) else { continue };
         let Some(l) = o.by_id.get_mut(&id) else { continue };
-        let Some(g) = l.slot.guid() else { continue };
+        let Some(g) = l.slot.guid().filter(|&g| g == want) else { continue };
+        if !puppets::car_is_clear(m, g) { continue; }
         l.copied.stop_horn_and_reset_lights(m, g);
         l.slot = Slot::None;
         l.copied = Default::default();
         l.looks_receiver = Default::default();
         l.paint_playback = Default::default();
         l.room_until = Some(Instant::now() + ROOM_HOLD);
-        taken.push(g);
+        taken.push((id, g));
     }
     // Taken away outside the list's lock, as a car gone from the server is.
     drop(o);
-    for &g in &taken {
+    for &(car_id, g) in &taken {
         crate::vehicle_lights::forget_vehicle(g);
-        puppets::retire_npcs_in_car(m, g);
+        puppets::retire_npcs_for_room(m, car_id, g);
         puppets::retire_car(m, g);
     }
     if !taken.is_empty() {
@@ -911,9 +924,28 @@ fn make_room(m: &Mod, view: &View, me: u32, here: Option<Vector3>) {
 
 #[test]
 fn room_is_made_by_the_farthest_copies_first() {
-    assert_eq!(room_order(vec![(10.0, 1), (500.0, 2), (f32::INFINITY, 3), (80.0, 4), (300.0, 5), (5.0, 6)]), vec![3, 2, 5, 4]);
-    assert_eq!(room_order(vec![(10.0, 1)]), vec![1]);
-    assert!(room_order(Vec::new()).is_empty());
+    assert_eq!(
+        room_order_prefer_empty(vec![
+            (false, 10.0, 1),
+            (false, 500.0, 2),
+            (false, f32::INFINITY, 3),
+            (false, 80.0, 4),
+            (false, 300.0, 5),
+            (false, 5.0, 6),
+        ]),
+        vec![3, 2, 5, 4]
+    );
+    assert_eq!(
+        room_order_prefer_empty(vec![
+            (true, 900.0, 1),
+            (false, 20.0, 2),
+            (true, 500.0, 3),
+            (false, 50.0, 4),
+        ]),
+        vec![4, 2, 1, 3]
+    );
+    assert_eq!(room_order_prefer_empty(vec![(true, 10.0, 1)]), vec![1]);
+    assert!(room_order_prefer_empty(Vec::new()).is_empty());
 }
 
 fn run(m: &Mod, client: &Client, view: &View, only: Option<u32>) {

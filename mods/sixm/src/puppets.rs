@@ -1628,9 +1628,13 @@ struct Puppets {
     by_player: BTreeMap<u32, Puppet>,
     /// Clones of other games' NPCs, by object id.
     by_object: BTreeMap<u32, Puppet>,
+    /// NPC object ids retired because their shared car was evicted to make room,
+    /// mapped to that car's object id so they are not recreated until the car
+    /// copy exists again or their owner reports them on foot.
+    evicted_for_car: BTreeMap<u32, u32>,
 }
 
-static PUPPETS: Mutex<Puppets> = Mutex::new(Puppets { far_bodies: BTreeMap::new(), contacts: BTreeMap::new(), pose_since: BTreeMap::new(), delays: BTreeMap::new(), last_tick: None, pop: None, watch: unseen::Watch::new(), on: true, by_player: BTreeMap::new(), by_object: BTreeMap::new() });
+static PUPPETS: Mutex<Puppets> = Mutex::new(Puppets { far_bodies: BTreeMap::new(), contacts: BTreeMap::new(), pose_since: BTreeMap::new(), delays: BTreeMap::new(), last_tick: None, pop: None, watch: unseen::Watch::new(), on: true, by_player: BTreeMap::new(), by_object: BTreeMap::new(), evicted_for_car: BTreeMap::new() });
 
 fn puppets() -> std::sync::MutexGuard<'static, Puppets> {
     PUPPETS.lock().unwrap_or_else(|e| e.into_inner())
@@ -2195,6 +2199,7 @@ pub(crate) fn purge_streamed_but(m: &Mod, car: Option<Guid>) {
         if let Some(meter) = &mut p.pop { meter.purge(); }
         p.contacts.clear();
         p.pose_since.clear();
+        p.evicted_for_car.clear();
         (std::mem::take(&mut p.by_player), std::mem::take(&mut p.by_object))
     };
     let (aboard, players): (BTreeMap<_, _>, BTreeMap<_, _>) = players.into_iter().partition(|(_, p)| {
@@ -2217,15 +2222,55 @@ fn remove_object_with(m: &Mod, p: &mut Puppet, object_id: Option<u32>, caller: R
     }
 }
 
+const MAX_EVICTED_FOR_CAR: usize = 512;
+
+fn record_evicted(map: &mut BTreeMap<u32, u32>, npc_id: u32, car_id: u32) {
+    if !map.contains_key(&npc_id)
+        && map.len() >= MAX_EVICTED_FOR_CAR
+        && let Some(&first) = map.keys().next()
+    {
+        map.remove(&first);
+    }
+    map.insert(npc_id, car_id);
+}
+
+fn npc_evicted_wait(car_exists: bool, on_foot: bool) -> bool {
+    !car_exists && !on_foot
+}
+
+/// Whether any active NPC copy is bound to `car`. Must not be called while holding `OBJECTS`.
+pub(crate) fn has_bound_npc(car: Guid) -> bool {
+    puppets().by_object.values().any(|pup| pup.vehicle.guid() == Some(car) || pup.riding == Some(car))
+}
+
 /// Retires any remote NPC copy bound to `car` before `car` itself is retired.
 pub(crate) fn retire_npcs_in_car(m: &Mod, car: Guid) {
+    retire_npcs_in_car_inner(m, None, car);
+}
+
+/// Retires any remote NPC copy bound to `car` when `car` is evicted to make room,
+/// holding those NPCs out of `tick_npcs` until `car_id` exists again or they go on foot.
+pub(crate) fn retire_npcs_for_room(m: &Mod, car_id: u32, car: Guid) {
+    retire_npcs_in_car_inner(m, Some(car_id), car);
+}
+
+fn retire_npcs_in_car_inner(m: &Mod, car_id: Option<u32>, car: Guid) {
     let removed: Vec<(u32, Puppet)> = {
         let mut p = puppets();
         let ids: Vec<u32> = p.by_object.iter()
             .filter(|(_, pup)| pup.vehicle.guid() == Some(car) || pup.riding == Some(car))
             .map(|(id, _)| *id)
             .collect();
-        ids.into_iter().filter_map(|id| p.by_object.remove(&id).map(|pup| (id, pup))).collect()
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(pup) = p.by_object.remove(&id) {
+                if let Some(cid) = car_id {
+                    record_evicted(&mut p.evicted_for_car, id, cid);
+                }
+                out.push((id, pup));
+            }
+        }
+        out
     };
     for (id, mut pup) in removed {
         let own_car = pup.vehicle.guid();
@@ -2401,6 +2446,50 @@ fn format_seated_line(ped: Guid, info: SeatedInfo, outcome: &str) -> String {
     )
 }
 
+struct SeatedLogRate {
+    window_start: Option<Instant>,
+    sent: u32,
+    suppressed: u32,
+}
+
+impl SeatedLogRate {
+    const WINDOW: Duration = Duration::from_secs(1);
+    const MAX_PER_WINDOW: u32 = 4;
+
+    const fn new() -> Self {
+        Self { window_start: None, sent: 0, suppressed: 0 }
+    }
+
+    /// Returns `Some(suppressed_before_this)` if allowed to log now, or `None` when throttled.
+    fn allow(&mut self, now: Instant) -> Option<u32> {
+        let reset = self.window_start.is_none_or(|t| now.saturating_duration_since(t) >= Self::WINDOW);
+        if reset {
+            self.window_start = Some(now);
+            self.sent = 1;
+            return Some(std::mem::take(&mut self.suppressed));
+        }
+        if self.sent < Self::MAX_PER_WINDOW {
+            self.sent += 1;
+            Some(0)
+        } else {
+            self.suppressed = self.suppressed.saturating_add(1);
+            None
+        }
+    }
+}
+
+fn log_seated(m: &Mod, ped: Guid, info: SeatedInfo, outcome: &str) {
+    static RATE: Mutex<SeatedLogRate> = Mutex::new(SeatedLogRate::new());
+    let Some(suppressed) = RATE.lock().unwrap_or_else(|e| e.into_inner()).allow(Instant::now()) else {
+        return;
+    };
+    let mut line = format_seated_line(ped, info, outcome);
+    if suppressed > 0 {
+        line.push_str(&format!(" suppressed={suppressed}"));
+    }
+    m.log(&line);
+}
+
 #[test]
 fn seated_retire_log_line_stays_under_400_chars() {
     let info = SeatedInfo {
@@ -2412,7 +2501,8 @@ fn seated_retire_log_line_stays_under_400_chars() {
         dist: Some(12345.6),
         caller: RetireCaller::PeopleShort,
     };
-    let line = format_seated_line(Guid { low: u64::MAX, high: u64::MAX }, info, "gave_up:local_seated");
+    let mut line = format_seated_line(Guid { low: u64::MAX, high: u64::MAX }, info, "gave_up:local_seated");
+    line.push_str(&format!(" suppressed={}", u32::MAX));
     assert!(line.starts_with("ev=retire_seated "));
     assert!(line.len() < 400, "line too long: {} bytes: {line}", line.len());
 }
@@ -2483,7 +2573,7 @@ fn retire_ped_ctx(
             world::DetachOutcome::Refused(reason) => format!("refused:{}", reason.as_str()),
             world::DetachOutcome::NotSeated => unreachable!(),
         };
-        m.log(&format_seated_line(ped, info, &outcome));
+        log_seated(m, ped, info, &outcome);
         Some(info)
     } else {
         None
@@ -2544,16 +2634,109 @@ pub(crate) fn retire_car(m: &Mod, car: Guid) {
         crate::direct_car::disposition(car,"retirement_missing",true);
         return;
     }
-    let hidden = if car_is_clear(m, car) {
-        hide_car(m, car);
-        Some(Instant::now())
+    let (hidden, tries) = if car_is_clear(m, car) {
+        match hide_car(m, car) {
+            HideCarOutcome::Hidden => (Some(Instant::now()), 0),
+            HideCarOutcome::Refused(_) => (None, 1),
+        }
     } else {
         // Keep tracking the exact handle, but do not touch the player's vehicle.
-        None
+        (None, 0)
     };
-    RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push((car, hidden, true, crate::direct_car::receipt(car), 0, None));
+    RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push((car, hidden, true, crate::direct_car::receipt(car), tries, None));
     car_event(m, car, "retired");
     crate::direct_car::disposition(car,"retirement_queued",false);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StepExitAction {
+    RetireAndClear,
+    ClearWithoutRetire,
+    Wait,
+}
+
+fn step_exit_action(res: Result<(), world::UnseatReason>) -> StepExitAction {
+    match res {
+        Ok(()) => StepExitAction::RetireAndClear,
+        Err(
+            world::UnseatReason::VehicleGone
+            | world::UnseatReason::VehicleRetired
+            | world::UnseatReason::VehicleDeletePending,
+        ) => StepExitAction::ClearWithoutRetire,
+        Err(_) => StepExitAction::Wait,
+    }
+}
+
+#[test]
+fn round2_unseat_and_eviction_decisions() {
+    assert_eq!(step_exit_action(Ok(())), StepExitAction::RetireAndClear);
+    for r in [
+        world::UnseatReason::VehicleGone,
+        world::UnseatReason::VehicleRetired,
+        world::UnseatReason::VehicleDeletePending,
+    ] {
+        assert_eq!(step_exit_action(Err(r)), StepExitAction::ClearWithoutRetire);
+    }
+    for r in [
+        world::UnseatReason::PedMissing,
+        world::UnseatReason::PedUnreadable,
+        world::UnseatReason::OccupancyUnreadable,
+        world::UnseatReason::VehicleMissing,
+        world::UnseatReason::VehicleUnreadable,
+        world::UnseatReason::LocalPlayerSeated,
+        world::UnseatReason::NoCoords,
+        world::UnseatReason::LimpHeld,
+        world::UnseatReason::TeleportFailed,
+    ] {
+        assert_eq!(step_exit_action(Err(r)), StepExitAction::Wait);
+    }
+
+    assert_eq!(bury_refusal_ending(false, world::UnseatReason::PedMissing, 1), world::UnseatEnding::DropGone);
+    assert_eq!(bury_refusal_ending(true, world::UnseatReason::PedMissing, 1), world::UnseatEnding::Retry);
+    assert_eq!(bury_refusal_ending(true, world::UnseatReason::PedMissing, world::MAX_UNSEAT_TRIES), world::UnseatEnding::Release);
+    assert_eq!(bury_refusal_ending(true, world::UnseatReason::LocalPlayerSeated, world::MAX_UNSEAT_TRIES), world::UnseatEnding::Retry);
+
+    assert!(npc_evicted_wait(false, false));
+    assert!(!npc_evicted_wait(true, false));
+    assert!(!npc_evicted_wait(false, true));
+    assert!(!npc_evicted_wait(true, true));
+
+    let mut evicted = BTreeMap::new();
+    for i in 0..(MAX_EVICTED_FOR_CAR as u32 + 5) {
+        record_evicted(&mut evicted, i, i + 1000);
+    }
+    assert_eq!(evicted.len(), MAX_EVICTED_FOR_CAR);
+    assert!(!evicted.contains_key(&0));
+    assert!(evicted.contains_key(&(MAX_EVICTED_FOR_CAR as u32 + 4)));
+
+    let mut rate = SeatedLogRate::new();
+    let t0 = Instant::now();
+    for _ in 0..SeatedLogRate::MAX_PER_WINDOW {
+        assert_eq!(rate.allow(t0), Some(0));
+    }
+    assert_eq!(rate.allow(t0 + Duration::from_millis(100)), None);
+    assert_eq!(rate.allow(t0 + Duration::from_millis(200)), None);
+    assert_eq!(rate.allow(t0 + SeatedLogRate::WINDOW), Some(2));
+    assert_eq!(rate.allow(t0 + SeatedLogRate::WINDOW), Some(0));
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HideCarOutcome {
+    Hidden,
+    Refused(world::UnseatReason),
+}
+
+fn bury_refusal_ending(car: bool, reason: world::UnseatReason, tries: u8) -> world::UnseatEnding {
+    // An occupant PedMissing inside a car's seat scan does not mean the car itself is gone.
+    if car && reason == world::UnseatReason::PedMissing {
+        if tries >= world::MAX_UNSEAT_TRIES {
+            world::UnseatEnding::Release
+        } else {
+            world::UnseatEnding::Retry
+        }
+    } else {
+        world::unseat_ending(reason, tries)
+    }
 }
 
 fn retired_hidden(m: &Mod, car: Guid, hidden: bool) {
@@ -2563,12 +2746,17 @@ fn retired_hidden(m: &Mod, car: Guid, hidden: bool) {
     m.call(n::FREEZE_ENTITY_POSITION, &Args::new().guid(car).bool(hidden));
 }
 
-fn hide_car(m: &Mod, car: Guid) {
+fn hide_car(m: &Mod, car: Guid) -> HideCarOutcome {
     use larp_mod_api::{Args, natives as n};
-    m.call(n::SET_ENTITY_AS_MISSION_ENTITY, &Args::new().guid(car).bool(true).bool(true));
-    let _ = world::detach_for_retirement(m, car, true);
-    retired_hidden(m, car, true);
-    car_event(m, car, "hidden");
+    match world::empty_vehicle_checked(m, car, true) {
+        world::DetachOutcome::NotSeated | world::DetachOutcome::Unseated => {
+            m.call(n::SET_ENTITY_AS_MISSION_ENTITY, &Args::new().guid(car).bool(true).bool(true));
+            retired_hidden(m, car, true);
+            car_event(m, car, "hidden");
+            HideCarOutcome::Hidden
+        }
+        world::DetachOutcome::Refused(reason) => HideCarOutcome::Refused(reason),
+    }
 }
 
 /// None means that the player's seat could not be read, not that the vehicle is empty.
@@ -2653,9 +2841,10 @@ fn bury(m: &Mod, unloading: bool) {
             continue;
         }
         // Bound seat scans too. Retried entries go to the back, behind any
-        // that didn't get a turn. Only actual delete calls cost a delete slot.
-        if action == Disposal::Delete {
-            if inspected >= 2 * BURY_MOST {
+        // that didn't get a turn. Hide refusals and Delete refusals consume
+        // the delete budget so a failing entry cannot spin unchecked.
+        if action == Disposal::Delete || action == Disposal::Hide {
+            if inspected >= 2 * BURY_MOST || (action == Disposal::Hide && deleted >= BURY_MOST) {
                 wait.push((g, hidden, car, proof, unseat_tries, seated_info));
                 continue;
             }
@@ -2665,11 +2854,35 @@ fn bury(m: &Mod, unloading: bool) {
         if action != Disposal::Wait && !world::exists(m, g) {
             if !car && world::existence(m, g) == Some(false) { forget_block(g); }
             if let Some(info) = seated_info {
-                m.log(&format_seated_line(g, info, "gone"));
+                log_seated(m, g, info, "gone");
             }
             if car { crate::direct_car::disposition(g,"retirement_lost_or_unreadable",true); }
             continue;
         }
+        let release_for_giveup = |g: Guid, reason: world::UnseatReason, tries: u8, info: Option<SeatedInfo>| {
+            if !car && !restore_block(m, g) {
+                m.log("puppet: bullet reset unconfirmed, releasing after unseat give-up");
+            }
+            world::note_unseat_gave_up();
+            if car {
+                retired_hidden(m, g, false);
+                crate::leftovers::note(m, g, true);
+                world::release(m, g);
+                car_event(m, g, "unseat_gave_up");
+                crate::direct_car::disposition(g, "unseat_gave_up_released", true);
+                m.log(&format!("ev=retire_unseat_giveup kind=car ent={g} reason={} tries={tries} outcome=released", reason.as_str()));
+            } else {
+                retired_hidden(m, g, false);
+                world::block_events(m, g, false);
+                crate::leftovers::note(m, g, false);
+                world::release(m, g);
+                if let Some(info) = info {
+                    log_seated(m, g, info, &format!("gave_up:{}", reason.as_str()));
+                } else {
+                    m.log(&format!("ev=retire_unseat_giveup kind=ped ent={g} reason={} tries={tries} outcome=released", reason.as_str()));
+                }
+            }
+        };
         match action {
             Disposal::Delete => {
                 match world::try_delete_detail(m, g, car) {
@@ -2679,7 +2892,7 @@ fn bury(m: &Mod, unloading: bool) {
                             forget_block(g);
                             if let Some(info) = seated_info {
                                 world::note_seated_deleted();
-                                m.log(&format_seated_line(g, info, "deleted"));
+                                log_seated(m, g, info, "deleted");
                             }
                         }
                         if car { car_event(m,g,"deleted"); crate::direct_car::disposition(g,"taken_away evidence=delete_ack",true); }
@@ -2695,43 +2908,20 @@ fn bury(m: &Mod, unloading: bool) {
                         continue;
                     }
                     world::DeleteAttempt::Refused(reason) => {
+                        deleted += 1;
                         unseat_tries = unseat_tries.saturating_add(1);
-                        match world::unseat_ending(reason, unseat_tries) {
+                        match bury_refusal_ending(car, reason, unseat_tries) {
                             world::UnseatEnding::Retry => {
                                 retry.push((g, Some(Instant::now()), car, proof, unseat_tries, seated_info));
                             }
                             world::UnseatEnding::DropGone => {
                                 if !car { forget_block(g); }
                                 if let Some(info) = seated_info {
-                                    m.log(&format_seated_line(g, info, "deleted"));
+                                    log_seated(m, g, info, "gone");
                                 }
                             }
                             world::UnseatEnding::Release => {
-                                if !car && !restore_block(m, g) {
-                                    m.log("puppet: bullet reset unconfirmed, withholding handback");
-                                    continue;
-                                }
-                                world::note_unseat_gave_up();
-                                if car {
-                                    retired_hidden(m, g, false);
-                                    crate::leftovers::note(m, g, true);
-                                    world::release(m, g);
-                                    car_event(m, g, "unseat_gave_up");
-                                    crate::direct_car::disposition(g, "unseat_gave_up_released", true);
-                                    m.log(&format!("ev=retire_unseat_giveup kind=car ent={g} reason={} tries={unseat_tries} outcome=released", reason.as_str()));
-                                } else {
-                                    use larp_mod_api::{Args, natives as n};
-                                    world::block_events(m, g, false);
-                                    m.call(n::SET_ENTITY_COLLISION, &Args::new().guid(g).bool(true).bool(false));
-                                    m.call(n::FREEZE_ENTITY_POSITION, &Args::new().guid(g).bool(false));
-                                    crate::leftovers::note(m, g, false);
-                                    world::release(m, g);
-                                    if let Some(info) = seated_info {
-                                        m.log(&format_seated_line(g, info, &format!("gave_up:{}", reason.as_str())));
-                                    } else {
-                                        m.log(&format!("ev=retire_unseat_giveup kind=ped ent={g} reason={} tries={unseat_tries} outcome=released", reason.as_str()));
-                                    }
-                                }
+                                release_for_giveup(g, reason, unseat_tries, seated_info);
                             }
                         }
                         continue;
@@ -2751,7 +2941,29 @@ fn bury(m: &Mod, unloading: bool) {
                 }
                 hidden = None;
             }
-            Disposal::Hide => { hide_car(m, g); hidden = Some(Instant::now()); }
+            Disposal::Hide => {
+                match hide_car(m, g) {
+                    HideCarOutcome::Hidden => {
+                        hidden = Some(Instant::now());
+                    }
+                    HideCarOutcome::Refused(reason) => {
+                        deleted += 1;
+                        unseat_tries = unseat_tries.saturating_add(1);
+                        match bury_refusal_ending(car, reason, unseat_tries) {
+                            world::UnseatEnding::Retry => {
+                                retry.push((g, None, car, proof, unseat_tries, seated_info));
+                            }
+                            world::UnseatEnding::DropGone => {
+                                if !car { forget_block(g); }
+                            }
+                            world::UnseatEnding::Release => {
+                                release_for_giveup(g, reason, unseat_tries, seated_info);
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
             Disposal::Wait => {}
         }
         if !unloading { wait.push((g, hidden, car, proof, unseat_tries, seated_info)); }
@@ -3971,15 +4183,35 @@ pub fn tick_npcs(m: &Mod, view: &View) -> Vec<Impact> {
     }
     let me = view.id;
     let theirs = |id: &u32| view.objects.get(id).is_some_and(|o| o.kind == ObjectKind::Ped && Some(o.owner) != me);
-    let mut gone: Vec<(u32, Puppet, RetireCaller)> = {
+    let (mut gone, evicted_to_check): (Vec<(u32, Puppet, RetireCaller)>, Vec<(u32, u32)>) = {
         let mut p = puppets();
         // One handed to us is left for `crate::npcs` to take over later this
         // tick: removed here, the person vanished at every change of hands
         // and was shared anew, over and over.
         let handed = |id: &u32| view.objects.get(id).is_some_and(|o| o.kind == ObjectKind::Ped && Some(o.owner) == me);
         let ids: Vec<u32> = p.by_object.keys().copied().filter(|id| !theirs(id) && !handed(id)).collect();
-        ids.into_iter().filter_map(|id| p.by_object.remove(&id).map(|pup| (id, pup, RetireCaller::ViewDrop))).collect()
+        let gone = ids.into_iter().filter_map(|id| p.by_object.remove(&id).map(|pup| (id, pup, RetireCaller::ViewDrop))).collect();
+        p.evicted_for_car.retain(|id, _| theirs(id));
+        let evicted = p.evicted_for_car.iter().map(|(&id, &car_id)| (id, car_id)).collect();
+        (gone, evicted)
     };
+    let mut blocked_evicted = std::collections::BTreeSet::new();
+    let mut cleared_evicted = Vec::new();
+    for (id, car_id) in evicted_to_check {
+        let car_back = crate::objects::seat_vehicle(car_id).is_some();
+        let on_foot = view.object_history.get(&id).and_then(|h| h.back()).is_some_and(|(s, _)| s.vehicle == 0);
+        if npc_evicted_wait(car_back, on_foot) {
+            blocked_evicted.insert(id);
+        } else {
+            cleared_evicted.push(id);
+        }
+    }
+    if !cleared_evicted.is_empty() {
+        let mut p = puppets();
+        for id in cleared_evicted {
+            p.evicted_for_car.remove(&id);
+        }
+    }
     let now = Instant::now();
     let here = game::player_ped(m).and_then(|g| game::coords(m, g));
     if let Some(here) = here && crate::crashfix::people_short() {
@@ -4005,7 +4237,7 @@ pub fn tick_npcs(m: &Mod, view: &View) -> Vec<Impact> {
     {
         let p = puppets();
         for (id, object) in &view.objects {
-            if !theirs(id) { continue; }
+            if !theirs(id) || blocked_evicted.contains(id) { continue; }
             let Some(history) = view.object_history.get(id) else { continue; };
             let Some((latest, received)) = history.back() else { continue; };
             // Do not abandon a submitted request: it still needs proof and may
@@ -5379,11 +5611,23 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
     }
     if let Some(veh) = p.vehicle.guid() {
         // Out of the vehicle: the puppet steps out where the player is.
-        let _ = world::guarded_unseat_to(m, ped, target, retired);
-        p.lights.stop_horn_and_reset(m, veh);
-        retire_car(m, veh);
-        p.vehicle = Slot::None;
-        p.walk.reset(m, Some(ped));
+        match step_exit_action(world::guarded_unseat_to(m, ped, target, retired)) {
+            StepExitAction::RetireAndClear => {
+                p.lights.stop_horn_and_reset(m, veh);
+                retire_car(m, veh);
+                p.vehicle = Slot::None;
+                p.walk.reset(m, Some(ped));
+            }
+            StepExitAction::ClearWithoutRetire => {
+                crate::vehicle_lights::forget_vehicle(veh);
+                p.vehicle = Slot::None;
+                p.walk.reset(m, Some(ped));
+            }
+            StepExitAction::Wait => {
+                p.doing = "waiting for safe exit";
+                return;
+            }
+        }
     }
     // A move request isn't proof of exit. Wait for next tick's readback.
     if !on_foot {

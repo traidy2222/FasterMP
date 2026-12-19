@@ -885,10 +885,12 @@ mod unseat_stats {
         DELETED.fetch_add(1, Ordering::Relaxed);
         DIRTY.store(true, Ordering::Relaxed);
     }
-    pub(super) fn take_line() -> Option<String> {
-        if !DIRTY.swap(false, Ordering::Relaxed) {
-            return None;
-        }
+    pub(super) fn format_counts(
+        refusals: &[u32; UnseatReason::COUNT],
+        unseated: u32,
+        gave_up: u32,
+        deleted: u32,
+    ) -> String {
         let mut s = String::from("ev=retire_unseat_counts");
         for (i, reason) in [
             UnseatReason::PedMissing,
@@ -910,15 +912,25 @@ mod unseat_stats {
             s.push(' ');
             s.push_str(reason.as_str());
             s.push('=');
-            s.push_str(&REFUSALS[i].load(Ordering::Relaxed).to_string());
+            s.push_str(&refusals[i].to_string());
         }
         s.push_str(&format!(
-            " unseated={} gave_up={} deleted={}",
+            " unseated={unseated} gave_up={gave_up} deleted={deleted}"
+        ));
+        s
+    }
+
+    pub(super) fn take_line() -> Option<String> {
+        if !DIRTY.swap(false, Ordering::Relaxed) {
+            return None;
+        }
+        let refusals = std::array::from_fn(|i| REFUSALS[i].load(Ordering::Relaxed));
+        Some(format_counts(
+            &refusals,
             UNSEATED.load(Ordering::Relaxed),
             GAVE_UP.load(Ordering::Relaxed),
             DELETED.load(Ordering::Relaxed),
-        ));
-        Some(s)
+        ))
     }
 }
 
@@ -971,9 +983,11 @@ struct UnseatProbe {
     check: UnseatCheck,
 }
 
-fn probe_unseat(
+fn probe_unseat_for(
     m: &Mod,
     ped: Guid,
+    ignore_vehicle: Option<Guid>,
+    check_delete_pending: bool,
     is_vehicle_retired: impl Fn(Guid) -> bool,
 ) -> UnseatProbe {
     let ped_exists = existence(m, ped);
@@ -986,8 +1000,9 @@ fn probe_unseat(
                 .filter(|g| g.is_some());
             match veh {
                 Some(v) => {
-                    let retired = is_vehicle_retired(v);
-                    let del_pending = delete_requested(v);
+                    let is_self = ignore_vehicle == Some(v);
+                    let retired = !is_self && is_vehicle_retired(v);
+                    let del_pending = (!is_self || check_delete_pending) && delete_requested(v);
                     let exists = existence(m, v);
                     (Some(v), exists, retired, del_pending)
                 }
@@ -1005,6 +1020,14 @@ fn probe_unseat(
         vehicle_delete_pending,
     );
     UnseatProbe { ped_exists, vehicle, vehicle_exists, vehicle_retired, vehicle_delete_pending, check }
+}
+
+fn probe_unseat(
+    m: &Mod,
+    ped: Guid,
+    is_vehicle_retired: impl Fn(Guid) -> bool,
+) -> UnseatProbe {
+    probe_unseat_for(m, ped, None, true, is_vehicle_retired)
 }
 
 /// Checks `ped` and its reported vehicle before calling `SET_ENTITY_COORDS` to unseat it.
@@ -1086,22 +1109,6 @@ pub(crate) fn guarded_unseat_to(
     }
 }
 
-/// Detach occupants before starting the retirement grace. None means a native
-/// could not establish the state or the unseat guard refused; true means
-/// detachment was needed this tick.
-pub(crate) fn detach_for_retirement(m: &Mod, entity: Guid, vehicle: bool) -> Option<bool> {
-    let outcome = if vehicle {
-        empty_vehicle_checked(m, entity)
-    } else {
-        detach_ped(m, entity, crate::puppets::retired).outcome
-    };
-    match outcome {
-        DetachOutcome::NotSeated => Some(false),
-        DetachOutcome::Unseated => Some(true),
-        DetachOutcome::Refused(_) => None,
-    }
-}
-
 /// Submit final deletion after retirement. A consumed guid acknowledges the
 /// request; physical destruction may finish later. Do not submit it repeatedly
 /// while DOES_ENTITY_EXIST still sees the entity in the engine's destroy queue.
@@ -1120,8 +1127,15 @@ pub(crate) fn try_delete(m: &Mod, entity: Guid, vehicle: bool) -> Option<bool> {
 }
 
 pub(crate) fn try_delete_detail(m: &Mod, entity: Guid, vehicle: bool) -> DeleteAttempt {
+    let now = std::time::Instant::now();
+    // Check an in-flight delete request for this entity BEFORE emptying it, so a
+    // declined DELETE_VEHICLE waits out AGAIN_AFTER instead of turning into a
+    // VehicleDeletePending unseat refusal and premature give-up release.
+    if DELETES.lock().unwrap_or_else(|e| e.into_inner()).has(entity, now) {
+        return DeleteAttempt::AlreadyAsked;
+    }
     let outcome = if vehicle {
-        empty_vehicle_checked(m, entity)
+        empty_vehicle_checked(m, entity, false)
     } else {
         detach_ped(m, entity, crate::puppets::retired).outcome
     };
@@ -1130,7 +1144,7 @@ pub(crate) fn try_delete_detail(m: &Mod, entity: Guid, vehicle: bool) -> DeleteA
         DetachOutcome::Unseated => return DeleteAttempt::NeedGrace,
         DetachOutcome::Refused(reason) => return DeleteAttempt::Refused(reason),
     }
-    if !DELETES.lock().unwrap_or_else(|e| e.into_inner()).may_ask(entity, std::time::Instant::now()) {
+    if !DELETES.lock().unwrap_or_else(|e| e.into_inner()).may_ask(entity, now) {
         return DeleteAttempt::AlreadyAsked;
     }
     let mut var = entity;
@@ -1184,6 +1198,7 @@ impl DeleteLedger {
     const MAX: usize = 512;
     pub(crate) const fn new() -> Self { Self { asked: Vec::new() } }
     /// Whether `entity` has an active delete request within [`Self::AGAIN_AFTER`].
+    /// Prunes expired entries; never inserts `entity`.
     pub(crate) fn has(&mut self, entity: Guid, now: std::time::Instant) -> bool {
         self.asked.retain(|(_, at)| now.saturating_duration_since(*at) < Self::AGAIN_AFTER);
         self.asked.iter().any(|(g, _)| *g == entity)
@@ -1874,10 +1889,40 @@ pub fn go_to_facing(m: &Mod, ped: Guid, to: Vector3, speed: f32, heading: f32) -
     m.call(n::TASK_GO_STRAIGHT_TO_COORD, &s.onto(Args::new().guid(ped))).map(|_| ())
 }
 
+/// Resolves the exclusive upper passenger seat index (`-1..upper`) for
+/// `GET_PED_IN_VEHICLE_SEAT` checks, reusing the `-1` / zero-seat fallback
+/// verified from `title+0x213c8a0` (`GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS`).
+fn seat_check_upper(
+    engine_passengers: Option<i32>,
+    model_seats: impl FnOnce() -> (bool, Option<i32>),
+) -> Option<i32> {
+    match engine_passengers {
+        Some(p) if p >= 0 => Some(p.min(MAX_PASSENGERS)),
+        Some(-1) => {
+            let (loaded, seats) = model_seats();
+            if !loaded {
+                return None;
+            }
+            match seats {
+                Some(n) if (0..=i32::from(MAX_SEATS)).contains(&n) => Some(MAX_PASSENGERS),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Puts occupants beside the vehicle. Inspect every reported passenger seat;
 /// an unavailable seat read is not evidence that the vehicle is empty.
-pub(crate) fn empty_vehicle_checked(m: &Mod, vehicle: Guid) -> DetachOutcome {
-    if delete_requested(vehicle) {
+///
+/// When `check_delete_pending` is false, the caller (`try_delete_detail`) has
+/// already checked `DELETES.has(vehicle)`.
+pub(crate) fn empty_vehicle_checked(
+    m: &Mod,
+    vehicle: Guid,
+    check_delete_pending: bool,
+) -> DetachOutcome {
+    if check_delete_pending && delete_requested(vehicle) {
         unseat_stats::note_refusal(UnseatReason::VehicleDeletePending);
         return DetachOutcome::Refused(UnseatReason::VehicleDeletePending);
     }
@@ -1892,11 +1937,21 @@ pub(crate) fn empty_vehicle_checked(m: &Mod, vehicle: Guid) -> DetachOutcome {
         }
         Some(true) => {}
     }
-    let Some(count) = m.call(n::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS, &Args::new().guid(vehicle)).map(|r| r.int()) else {
-        unseat_stats::note_refusal(UnseatReason::OccupancyUnreadable);
-        return DetachOutcome::Refused(UnseatReason::OccupancyUnreadable);
-    };
-    let Some(count) = capped_passengers(count) else {
+    let engine_passengers = m
+        .call(n::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS, &Args::new().guid(vehicle))
+        .map(|r| r.int());
+    let Some(count) = seat_check_upper(engine_passengers, || {
+        let model = model_of(m, vehicle).filter(|&mo| mo != 0);
+        let loaded = model.is_some_and(|mo| {
+            m.call(n::HAS_MODEL_LOADED, &Args::new().u64(mo))
+                .is_some_and(|r| r.bool())
+        });
+        let seats = model.filter(|_| loaded).and_then(|mo| {
+            m.call(n::GET_VEHICLE_MODEL_NUMBER_OF_SEATS, &Args::new().u64(mo))
+                .map(|r| r.int())
+        });
+        (loaded, seats)
+    }) else {
         unseat_stats::note_refusal(UnseatReason::OccupancyUnreadable);
         return DetachOutcome::Refused(UnseatReason::OccupancyUnreadable);
     };
@@ -1930,21 +1985,19 @@ pub(crate) fn empty_vehicle_checked(m: &Mod, vehicle: Guid) -> DetachOutcome {
     // from this pass, even when all the moves were accepted.
     let mut refused = None;
     for ped in occupants {
-        match existence(m, ped) {
-            Some(true) => match teleport_ped_held(m, ped, beside) {
+        let probe = probe_unseat_for(m, ped, Some(vehicle), check_delete_pending, crate::puppets::retired);
+        match probe.check {
+            UnseatCheck::NotSeated => {}
+            UnseatCheck::Allow => match teleport_ped_held(m, ped, beside) {
                 Ok(()) => unseat_stats::note_unseated(),
                 Err(reason) => {
                     unseat_stats::note_refusal(reason);
                     refused = Some(reason);
                 }
             },
-            Some(false) => {
-                unseat_stats::note_refusal(UnseatReason::PedMissing);
-                refused = Some(UnseatReason::PedMissing);
-            }
-            None => {
-                unseat_stats::note_refusal(UnseatReason::PedUnreadable);
-                refused = Some(UnseatReason::PedUnreadable);
+            UnseatCheck::Refuse(reason) => {
+                unseat_stats::note_refusal(reason);
+                refused = Some(reason);
             }
         }
     }
