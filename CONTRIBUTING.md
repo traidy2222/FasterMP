@@ -52,7 +52,14 @@ Big changes are welcome: they just land as a few smaller pull requests rather th
 - **Big work lands as a stack.** Open the first piece against `main`; open the next ones once it is merged,
   or say clearly that they depend on it. Don't point a pull request at another pull request's branch: it
   never reaches `main`.
-- **Rebased on current `main`** and green in CI before review.
+- **Branched off current `main`** and green in CI before review. After that, don't rebase or merge
+  `main` in unless a review or a real conflict asks for it: each rebase restarts CI and the review.
+  Maintainers merge `main` in when needed.
+- **Don't push dozens at once.** Many small pull requests are fine, but the CI queue is shared.
+- **Drafts don't run the full CI.** Mark it ready for review when it's done.
+- **Docs match the code.** A script function that only stores a value and doesn't change the game is
+  documented as "script-only (no game effect yet)".
+- **Tests and doc rows go in the file for their area**, not at the end of a big shared file.
 - **Say how you tested it in the game.** For anything that changes what other players see (sync, combat,
   vehicles, traffic), tell us how many players, for how long, on which runner, and post any crash logs
   (remove your Windows user name, folder paths, IP addresses and keys from them first).

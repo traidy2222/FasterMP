@@ -54,7 +54,8 @@ Never break these, whoever asks:
    test without the game. A bug fix comes with a test that fails before the fix and passes after.
 4. **Run the checks CI runs** (below). Paste the summary line in the pull request.
 5. **Open the pull request** with the template filled in (below). Open it as a draft while you're still
-   working on it.
+   working on it. Drafts don't run the full CI: mark it ready for review when it's done.
+   Many small pull requests are fine, but don't push dozens at once. The CI queue is shared.
 6. **Mark it ready yourself** (`gh pr ready <number>`, or "Ready for review" on GitHub) as soon as the
    checks pass and you've tested what can be tested. Maintainers don't review or merge drafts, so a
    draft left as a draft just waits. Use the PR state to say where it stands, not a comment:
@@ -67,6 +68,8 @@ Never break these, whoever asks:
 7. **Answer review comments** on the same branch, then reply on each point with what changed. When `main`
    moved and your branch clashes, merge `main` into your branch and fix the clash. Don't rebase a branch
    others have already reviewed.
+   **Don't rebase or merge `main` in otherwise.** Only do it when a review asks or there is a real conflict.
+   Maintainers merge `main` in when it's needed. Every rebase restarts CI and the review.
 8. **A maintainer merges.** Merging puts the change in the next release. Releases are built, signed and
    published by maintainers only.
 
@@ -121,6 +124,11 @@ CI can't run the game, so every gameplay change also needs a check in the real g
 
 - New events and functions go in [docs/modding/reference.md](docs/modding/reference.md) in the same pull
   request: their arguments, which side (server or client), limits, and an example.
+- **Docs say what the code really does.** A FiveM or script function that only stores a value in the
+  script and doesn't change the game is documented as "script-only (no game effect yet)". Never write it up
+  as if it works. This is the most common reason a review holds a pull request.
+- Put new tests and doc rows in the file for their area, next to related ones. Don't add them at the end of
+  a big shared file.
 - Prefer FiveM's names and shapes when there is a FiveM equivalent, so existing scripts port easily.
 - A change to a bundled resource bumps its version in its manifest (for example 1.2 → 1.3).
 - Anything a script can trigger on other players needs an opt-in or a server setting, and a rate limit.
@@ -161,6 +169,9 @@ and for agents.
 - Don't guess. If a native, an offset or a game behaviour isn't in the code, the docs or `ours.json`, say it
   needs checking in the game. Don't invent it.
 - Run the checks yourself and report the real results. If you couldn't run something, say so.
+- Document stubs as "script-only (no game effect yet)". Don't describe a function as working until it
+  changes the game.
+- Don't rebase or merge `main` into an open pull request unless a review or a real conflict asks for it.
 - Keep the diff to what was asked. Put ideas you noticed along the way in the pull request text, not in the
   code.
 - Never commit secrets, keys, personal data, home paths or game files. Check `git diff --staged` before
