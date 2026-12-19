@@ -33,7 +33,7 @@ fn player_queue_budget_is_bounded_and_released() {
 fn one_players_full_queue_still_serves_another() {
     let (player_queue, warnings) = PlayerQueueBudget::new();
     let (tx, rx) = mpsc::channel();
-    let scripts = ToThread { tx, player_queue, pending_wanted: Mutex::default(), connecting: Default::default() };
+    let scripts = ToThread { tx, player_queue, pending_wanted: Mutex::default(), connecting: Default::default(), admitted: Default::default() };
     let name = "chat:message";
     let args = vec![json!("hello")];
     let charge = event_queue_bytes(name, &args);
@@ -53,6 +53,37 @@ fn one_players_full_queue_still_serves_another() {
     drop(rx);
     scripts.session_command(2, 3, "closed".into());
     assert_eq!(scripts.player_queue.charges().total, 0);
+}
+
+/// A join turned away at the scripts' queue was never seen there: its end
+/// is not told. One that got in is told once.
+#[test]
+fn only_joins_the_thread_took_have_their_end_told() {
+    let (player_queue, _) = PlayerQueueBudget::new();
+    let (tx, rx) = mpsc::channel();
+    let scripts = ToThread { tx, player_queue, pending_wanted: Mutex::default(), connecting: Default::default(), admitted: Default::default() };
+    let who = |attempt| larp_net::server::Joining { attempt, name: "p".into(), key: None, fluxer: None };
+    let mut answers = Vec::new();
+    for n in 1..=connecting::MOST_QUEUED as u32 + 1 {
+        let (verdict, answer) = tokio::sync::oneshot::channel();
+        scripts.connecting(who(n), verdict);
+        answers.push(answer);
+    }
+    let busy = answers.pop().unwrap().try_recv();
+    assert_eq!(busy, Ok(Err(connecting::BUSY.into())), "the queue is full");
+    let queued: Vec<_> = rx.try_iter().collect();
+    assert_eq!(queued.len(), connecting::MOST_QUEUED);
+    scripts.connect_ended(connecting::MOST_QUEUED as u32 + 1);
+    assert!(rx.try_recv().is_err(), "never taken: no end told");
+    scripts.connect_ended(1);
+    assert!(matches!(rx.try_recv(), Ok(In::ConnectEnded(1))));
+    scripts.connect_ended(1);
+    assert!(rx.try_recv().is_err(), "told once");
+    let p = larp_net::PlayerInfo { id: 5, name: "p".into(), key: "k5".into(), fluxer: None };
+    scripts.joined_after(&p, Some(2));
+    assert!(matches!(rx.try_recv(), Ok(In::Joined(_, Some(2)))));
+    scripts.joined_after(&p, Some(999));
+    assert!(matches!(rx.try_recv(), Ok(In::Joined(_, None))), "a join the thread never had has no number");
 }
 
 #[test]
@@ -3606,8 +3637,21 @@ fn resources_decide_who_comes_in() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let options = ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), max_players: 8, ..Default::default() };
     let server = rt.block_on(start(options, |_| {})).unwrap();
-    let dir = std::env::temp_dir().join(format!("sixm-connecting-{}-{}", std::process::id(), server.addr.port()));
-    let _ = std::fs::remove_dir_all(&dir);
+    /// A folder this test made, new, and so may remove.
+    struct Own(std::path::PathBuf);
+    impl Drop for Own {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let own = (0u32..)
+        .find_map(|n| {
+            let path = std::env::temp_dir().join(format!("sixm-connecting-{}-{n}", std::process::id()));
+            // `create_dir` fails on a folder that is there: that one isn't ours.
+            std::fs::create_dir(&path).ok().map(|()| Own(path))
+        })
+        .unwrap();
+    let dir = own.0.clone();
     for d in ["gate", "fxgate"] {
         std::fs::create_dir_all(dir.join(d)).unwrap();
     }
@@ -3706,6 +3750,5 @@ fn resources_decide_who_comes_in() {
     }
     assert!(said.contains("[gate] refused \"mallory\" joining"), "{said}");
     drop((alice, mallory, bob, eve, carol, dave, frank, gina));
-    drop(host);
-    let _ = std::fs::remove_dir_all(dir);
+    drop((host, own));
 }

@@ -391,6 +391,9 @@ struct ToThread {
     pending_wanted: Mutex<BTreeMap<u32, Arc<Mutex<Option<CoalescedWanted>>>>>,
     /// Joining players queued for the scripts' thread, until it takes them.
     connecting: connecting::Queue,
+    /// The join attempts sent to the scripts' thread, until they end: only
+    /// their end is told there.
+    admitted: Mutex<std::collections::BTreeSet<u32>>,
 }
 
 impl Scripts for ToThread {
@@ -401,16 +404,21 @@ impl Scripts for ToThread {
             let _ = verdict.send(Err(connecting::BUSY.into()));
             return;
         };
+        self.admitted.lock().unwrap_or_else(|e| e.into_inner()).insert(who.attempt);
         // A closed thread drops the verdict, which lets the player in:
         // nothing runs to object.
         let _ = self.tx.send(In::Connecting { who, verdict, _queued: queued });
     }
     fn joined_after(&self, player: &PlayerInfo, attempt: Option<u32>) {
         if player.is_guest() { self.player_queue.charges().guests.insert(player.id); }
+        let attempt = attempt.filter(|n| self.admitted.lock().unwrap_or_else(|e| e.into_inner()).remove(n));
         let _ = self.tx.send(In::Joined(player.clone(), attempt));
     }
     fn connect_ended(&self, attempt: u32) {
-        let _ = self.tx.send(In::ConnectEnded(attempt));
+        // One the thread never had (turned away at its queue): nothing to tell.
+        if self.admitted.lock().unwrap_or_else(|e| e.into_inner()).remove(&attempt) {
+            let _ = self.tx.send(In::ConnectEnded(attempt));
+        }
     }
     fn joined(&self, player: &PlayerInfo) {
         self.joined_after(player, None);
@@ -595,6 +603,7 @@ impl Resources {
             player_queue,
             pending_wanted: Mutex::default(),
             connecting: Default::default(),
+            admitted: Default::default(),
         }));
         let handle = server.handle();
         std::thread::Builder::new()
@@ -1210,14 +1219,17 @@ impl Host {
                 self.send(snapshot);
                 let mut player = player_json(&p, None, self.handle.zone(p.id), self.handle.fluxer(p.id), None);
                 // The join `player_connecting` was asked about, as `p.join` there.
+                let attempt = attempt.filter(|&n| self.joins.borrow_mut().ended(n));
                 if let (Some(n), Json::Object(o)) = (attempt, &mut player) {
                     o.insert("join".into(), Json::from(n));
                 }
                 self.fire_all("player_joined", &[player]);
             }
             In::ConnectEnded(n) => {
-                self.joins.borrow_mut().ended(n);
-                self.fire_all("player_connecting_failed", &[Json::from(n)]);
+                // Only for a join the scripts were asked about.
+                if self.joins.borrow_mut().ended(n) {
+                    self.fire_all("player_connecting_failed", &[Json::from(n)]);
+                }
             }
             In::Settle(done) => {
                 // Stop callbacks can still submit their final saves. Only then
@@ -2754,6 +2766,7 @@ end)
             player_queue,
             pending_wanted: Mutex::default(),
             connecting: Default::default(),
+            admitted: Default::default(),
         };
         let p1 = PlayerInfo {
             id: 1,
@@ -2879,6 +2892,7 @@ end)
             player_queue: player_queue.clone(),
             pending_wanted: Mutex::default(),
             connecting: Default::default(),
+            admitted: Default::default(),
         }));
         let handle = server.handle();
         let dir = root.0.join("resources");

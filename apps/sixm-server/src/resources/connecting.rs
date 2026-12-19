@@ -53,12 +53,14 @@ struct Pending {
 #[derive(Default)]
 pub struct Joins {
     pending: BTreeMap<u32, Pending>,
+    /// The joins the resources were asked about, until they end.
+    asked: BTreeSet<u32>,
 }
 
 impl Joins {
     /// Join `n` begins. False (and `verdict` dropped) if `n` is already open.
     pub fn open(&mut self, n: u32, verdict: Verdict) -> bool {
-        if self.pending.contains_key(&n) {
+        if !self.asked.insert(n) {
             return false;
         }
         self.pending.insert(
@@ -73,9 +75,10 @@ impl Joins {
     }
 
     /// Join `n` ended (the player came in, was refused, or left): nothing
-    /// more to answer.
-    pub fn ended(&mut self, n: u32) {
+    /// more to answer. True when the resources were asked about it.
+    pub fn ended(&mut self, n: u32) -> bool {
         self.pending.remove(&n);
+        self.asked.remove(&n)
     }
 
     /// `resource` holds join `n` until it calls [`Joins::done`]. False when
@@ -177,7 +180,7 @@ mod tests {
 
     fn join(j: &mut Joins) -> (u32, oneshot::Receiver<Result<(), String>>) {
         let (tx, rx) = oneshot::channel();
-        let n = j.pending.keys().last().map_or(1, |n| n + 1);
+        let n = j.asked.iter().last().map_or(1, |n| n + 1);
         assert!(j.open(n, tx));
         (n, rx)
     }
@@ -252,9 +255,11 @@ mod tests {
         let (n, _rx) = join(&mut j);
         let (tx, _) = oneshot::channel();
         assert!(!j.open(n, tx));
-        j.ended(n);
+        assert!(j.ended(n), "asked about");
         assert_eq!(j.waiting(), 0);
         assert!(!j.hold(n, "queue"));
+        assert!(!j.ended(n), "told once");
+        assert!(!j.ended(n + 1), "never asked about");
     }
 
     #[test]
