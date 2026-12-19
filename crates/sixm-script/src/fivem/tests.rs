@@ -2696,6 +2696,27 @@ fn point_in_angled_area_checks_width_length_and_optional_z() {
 }
 
 #[test]
+fn is_entity_at_coord_checks_extents_around_center() {
+    let (vm, _) = vm_with("eat", false, &Info::default(), None, |vm, _| {
+        vm.load(
+            "mocks",
+            "__fivem.game = { PlayerPedId = function() return 1 end, GetEntityCoords = function(e) return e == 1 and 10 or 50, 20, 30 end }",
+        )
+        .unwrap();
+    });
+    vm.load_fivem(
+        "eat.lua",
+        r#"
+        GOT = {
+            IsEntityAtCoord(1, 11, 19, 30, 2, 2, 2, false, true, 0),
+            IsEntityAtCoord(1, 15, 20, 30, 2, 2, 2, false, true, 0),
+            IsEntityAtCoord(2, 10, 20, 30, 2, 2, 2, false, true, 0),
+        }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([true, false, false]));
+
 fn flush_resource_kvp_is_callable_after_nosync_writes() {
     let store: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, String>>> = Default::default();
     let s1 = store.clone();
