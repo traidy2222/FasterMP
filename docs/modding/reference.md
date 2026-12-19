@@ -629,6 +629,10 @@ KVP is separate from `store`. Keep the serialized map within 1 MiB. NoSync names
 | `SetConvar` | `...` | Void. Ignored: settings come from `server.toml` and last until the server restarts. | `SetConvar("demo","1")` |
 | `SetConvarReplicated` | `...` | Void. Ignored. Only the host's `[convars_players]` names are sent to players. | `SetConvarReplicated("demo","1")` |
 | `GetGameTimer` | none | Integer elapsed resource milliseconds. | `GetGameTimer()` |
+| `GetCloudTimeAsInt` | none | Both. Current Unix timestamp in seconds (`os.time()`). | `GetCloudTimeAsInt()` |
+| `GetPosixTime` | none | Both. Current UTC date/time as `year, month, day, hour, minute, second`. | `GetPosixTime()` |
+| `GetUtcTime` | none | Both. Current UTC date/time as `year, month, day, hour, minute, second`. | `GetUtcTime()` |
+| `GetLocalTime` | none | Both. Current local date/time as `year, month, day, hour, minute, second`. | `GetLocalTime()` |
 | `IsDuplicityVersion` | none | Boolean, true on server. | `IsDuplicityVersion()` |
 | `GetGameName` | none | Fixed string `sixm`. | `GetGameName()` |
 | `GetDistanceBetweenCoords` | `x1, y1, z1, x2, y2, z2, useZ` | Number, the distance between two points. `useZ` false or missing ignores height. A non-number argument raises an error. Plain maths, safe to call every frame. | `GetDistanceBetweenCoords(0,0,0,3,4,12,true)` |

@@ -592,6 +592,19 @@ end
 function SetConvar() end
 function SetConvarReplicated() end
 function GetGameTimer() return math.floor(sixm_now() * 1000) end
+function GetCloudTimeAsInt() return os.time() end
+function GetPosixTime()
+    local t = os.date("!*t")
+    return t.year, t.month, t.day, t.hour, t.min, t.sec
+end
+function GetUtcTime()
+    local t = os.date("!*t")
+    return t.year, t.month, t.day, t.hour, t.min, t.sec
+end
+function GetLocalTime()
+    local t = os.date("*t")
+    return t.year, t.month, t.day, t.hour, t.min, t.sec
+end
 function IsDuplicityVersion() return SIDE_SERVER end
 function GetGameName() return "sixm" end
 
