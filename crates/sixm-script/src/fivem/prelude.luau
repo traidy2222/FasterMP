@@ -2251,6 +2251,34 @@ do
             if mine(ped, "SetEntityHealth") then sixm_health.set(math.clamp(tonumber(n) or 0, 0, 100000)) end
         end
     end
+    do
+        local armour, max_armour = {}, {}
+        if not game.SetPlayerMaxArmour then
+            function SetPlayerMaxArmour(player, value)
+                if player ~= nil then
+                    max_armour[player] = math.clamp(math.floor(tonumber(value) or 100), 0, 100000)
+                end
+            end
+        end
+        if not game.GetPlayerMaxArmour then
+            function GetPlayerMaxArmour(player)
+                return max_armour[player] or 100
+            end
+        end
+        if not game.SetPedArmour then
+            function SetPedArmour(ped, amount)
+                if ped ~= nil and ped ~= 0 then
+                    local cap = if player_ped and ped == player_ped() then GetPlayerMaxArmour(own_player()) else 100
+                    armour[ped] = math.clamp(math.floor(tonumber(amount) or 0), 0, cap)
+                end
+            end
+        end
+        if not game.GetPedArmour then
+            function GetPedArmour(ped)
+                return armour[ped] or 0
+            end
+        end
+    end
 
     if sixm_ped then
         -- Held still, kept from harm and turned: sixm's own holds,
