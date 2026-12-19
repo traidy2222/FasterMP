@@ -1159,12 +1159,23 @@ impl Host {
     }
 
     /// The resources in the folder, by name, with whether they start on
-    /// their own.
+    /// their own. Kept cheap for `resources` and `refresh`.
     fn found(&self) -> Vec<(String, bool)> {
-        self.found_with_deps()
-            .into_iter()
-            .map(|(name, auto, _)| (name, auto))
-            .collect()
+        let mut out = Vec::new();
+        let Ok(entries) = std::fs::read_dir(&self.dir) else { return out };
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if !enabled(&name, self.online) { continue; }
+            let manifest = e.path().join("resource.toml");
+            if good_name(&name) && manifest.is_file() {
+                let auto = std::fs::read_to_string(&manifest).ok().and_then(|t| toml::from_str::<Manifest>(&t).ok()).is_none_or(|m| m.autostart);
+                out.push((name, auto));
+            } else if good_name(&name) && fivem::file(&e.path()).is_some() {
+                out.push((name, true));
+            }
+        }
+        out.sort();
+        out
     }
 
     fn found_with_deps(&self) -> Vec<(String, bool, Vec<String>)> {
