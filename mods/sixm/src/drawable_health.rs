@@ -119,6 +119,10 @@ fn read_slots(pool: &Pool) -> Result<Slots, String> {
     Ok(s)
 }
 
+pub(super) fn drawables_slots() -> Option<(u32, u32)> {
+    read_slots(&DRAWABLES).ok().map(|s| (s.used, s.capacity))
+}
+
 pub(super) fn sample() -> Result<String, String> {
     let s = read_slots(&DRAWABLES)?;
     // The allocation site chooses its heap through thread-local state.

@@ -110,6 +110,7 @@ mod free_save;
 mod parked;
 mod direct_create;
 mod direct_car;
+mod car_count;
 mod pool;
 // Poses carry their rig (model, shared bones, parents print) and go only on
 // a puppet of the same rig.
@@ -301,7 +302,7 @@ pub(crate) fn is_ours(g: Guid) -> bool {
 const HELP: &str = "sixm: menu (the server browser, F8) | connect <ip> | servers | join <n> | join <host:port> <fingerprint> | site [url] | ui size [percent] | disconnect | streams [download CODE|without CODE|cancel] | name [n] | rules | players | things [watch 1..60] | anim play <dict> <clip> [flags] [ms <n>] [move]|stop|clear|state|keys (a clip on your own ped) | gamephone [status|held [log on|off]|held <#id> [put|task|create <state>|destroy]|home|grid|add <name> <words>|remove <name>|hide <app>|show <app>|log on|off|events|take <app>|give <app>] (the game phone's home screen) | gametext [status|get <label>|set <label> <words>|clear <label>] (the game's texts) | settings | voice [on|off|hotmic [on/off]|status|diag|mute <id>|unmute <id>] (hold N to talk nearby) | serverradio [on|off|status] (a server's own radio station in cars; off keeps it off) | sounds [on|off|status|volume 0..100] (sounds a server's scripts play; off keeps them off) | tp <name or #id> (also /tp in chat) | ride (H beside another player's car) | bind [menu|console|ride <key>] | ping <id>|all | resources | quit | nui [status|release] | console [open|close] (F9 in game) | execute <command line> (as a resource command, the chat's /...) | spawn [model] [ahead m] | walker [ahead m] (spawn + walk 15 m on) | car [model] [ahead m] | \
 walk <id> <x> <y> <z> [speed] | walk <id> here|ahead <m> [speed] | stop <id> | health <id> [hp] | del <id>|all | list | \
 model (the player's) | obey <id> | puppets [on|off] | record <name>|stop | find [radius] (adopt a ped) | cars [radius] (models of vehicles near) | \
-update [now] (this build; load a newer one) | nameplates [perf] (names shown, and what they cost) | story [on|off] (switch between story mode and online; your last save loads) | share [model] [ahead m] (a shared car) | models [on|off|watch seconds] | objects | npcs (the shared population) | handover [off] (NPCs your game culls go on in another game that sees them) | traffic (cars by distance, empty ones, drivers, ghost cars taken away) | ghosts [off] (take away empty cars moving near you) | doorprobe [metres] | dooropen [ratio] | iplnear [metres] | crashcam (the crash camera, kept off online) | slowtime (menus, scripts, focus and Wasted don't slow time online) | drop <id> | fights | spawnpoint [clear] | pause [status|trace] (the game's pause flags; who asked for a pause) | skycam [on|off|test|sound|clear|stop] (the sky camera for long teleports and server switches) | killcam [on|off|status|test] (the view turns to whoever killed you) | fxtrace start|stop (records the natives the game calls, for developers)";
+update [now] (this build; load a newer one) | nameplates [perf] (names shown, and what they cost) | story [on|off] (switch between story mode and online; your last save loads) | share [model] [ahead m] (a shared car) | models [on|off|watch seconds] | objects | npcs (the shared population) | handover [off] (NPCs your game culls go on in another game that sees them) | traffic (cars by distance, empty ones, drivers, ghost cars taken away) | ghosts [off] (take away empty cars moving near you) | doorprobe [metres] | dooropen [ratio] | iplnear [metres] | crashcam (the crash camera, kept off online) | slowtime (menus, scripts, focus and Wasted don't slow time online) | drop <id> | fights | spawnpoint [clear] | pause [status|trace] (the game's pause flags; who asked for a pause) | skycam [on|off|test|sound|clear|stop] (the sky camera for long teleports and server switches) | killcam [on|off|status|test] (the view turns to whoever killed you) | fxtrace start|stop (records the natives the game calls, for developers) | carcount [status|one|one_noreg|stress <1..=130> [models]|clean] (developer diagnostic for the 100 script-vehicle counter)";
 
 /// Every command in [`HELP`]: its name and how it is used (a command with
 /// two forms is there twice).
@@ -573,6 +574,7 @@ fn main(m: Mod, provider: *const ()) {
         menu::hide(&unloader);
         net::away(&unloader);
         net::disconnect_and_clear(&unloader);
+        car_count::cleanup(&unloader, "unload");
         puppets::finish_unload(&unloader);
         pvplog::stop(&unloader);
         carinput::tick(&unloader);
@@ -637,6 +639,7 @@ fn tick(m: &Mod) {
     }
     leftovers::tick(m);
     direct_car::tick(m);
+    car_count::tick(m);
     let pending: Vec<Pending> = std::mem::take(&mut state().pending);
     let mut keep = Vec::new();
     for p in pending {
@@ -762,7 +765,7 @@ fn console_family(line: &str, server_tp: bool) -> Option<u32> {
     use larp_net::proto::console::*;
     let mut w = line.split_whitespace();
     Some(match (w.next()?, w.next()) {
-        ("car" | "share" | "directcars" | "drop", _) => CARS,
+        ("car" | "share" | "directcars" | "carcount" | "drop", _) => CARS,
         ("spawn" | "clone" | "walker" | "find" | "walk" | "stop" | "obey" | "health" | "del" | "delete", _) => PEOPLE,
         // A resource's own /tp keeps its own rules.
         ("tp", _) if !server_tp => MOVES,
@@ -801,7 +804,7 @@ fn a_server_can_close_the_consoles_tool_families() {
         assert_eq!(console_closed(open, false, Some(0)), None, "{open}");
     }
     for (line, bit) in [("spawn", PEOPLE), ("del 3", PEOPLE), ("eval x print(1)", CODE), ("execute say hi", CODE),
-        ("spawnpoint here", MOVES), ("marker", TESTS), ("directcars test", CARS)] {
+        ("spawnpoint here", MOVES), ("marker", TESTS), ("directcars test", CARS), ("carcount status", CARS)] {
         assert!(console_closed(line, false, Some(ALL & !bit)).is_some(), "{line}");
         assert_eq!(console_closed(line, false, Some(bit)), None, "{line}");
     }
@@ -995,6 +998,7 @@ pub(crate) fn command(m: &Mod, line: &str) -> Result<String, String> {
             match w.next() { Some("test") => return Ok(direct_car::test(&m)), Some("off") => direct_car::OFF.store(true, std::sync::atomic::Ordering::Relaxed), Some("on") => direct_car::OFF.store(false, std::sync::atomic::Ordering::Relaxed), _ => {} }
             Ok(format!("car copies made by the title's queue: {}; {}", if direct_car::available() { "on" } else { "off (the search path)" }, direct_car::counts()))
         }
+        "carcount" => car_count::command(m, w),
         "vehicles" => Ok(parked::report(m)),
         "paint" => vehicle_paint::report(m, w.next()),
         "drop" => {
