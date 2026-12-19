@@ -168,10 +168,17 @@ fn ps5_name(name: &str) -> String {
     format!("{}{TAG}", if base.is_empty() { "Player" } else { base })
 }
 
-/// M15b75: no server's sounds: `--no-sounds`, or a server we could only join without.
+/// M15b75: no server's sounds at all: `--no-sounds` (the player's choice).
 static NO_SOUNDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(!cfg!(feature = "voice-link"));
+/// The one server we could only join without its sounds (it insisted on other files, or its download failed).
+/// Another server still gets its sounds; this one gets them again after the bridge restarts.
+static NO_SOUNDS_AT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+fn sounds_for(server: &str) -> bool {
+    !NO_SOUNDS.load(std::sync::atomic::Ordering::Relaxed)
+        && NO_SOUNDS_AT.lock().unwrap_or_else(|e| e.into_inner()).as_deref() != Some(server)
+}
 fn connect(a: &Args, server: &str, id: Identity, fp: Option<&str>) -> Result<Client, larp_net::Error> {
-    if NO_SOUNDS.load(std::sync::atomic::Ordering::Relaxed) { return Client::connect_build(server, &a.name, id, fp, a.build); }
+    if !sounds_for(server) { return Client::connect_build(server, &a.name, id, fp, a.build); }
     Client::connect_sounds(server, &a.name, id, fp, a.build, a.cache.with_file_name("sounds-cache"), sounds::DOWNLOAD_MOST)
 }
 
@@ -820,8 +827,8 @@ fn main() {
             } else if let Event::Disconnected(why) | Event::Refused(why) = &e {
                 // M15b75: a server that insists on files we don't take, or a download that failed: join without its sounds
                 if why.contains(larp_net::streams::NOT_OURS) || why.contains("download") {
-                    log!("server sounds: off until the bridge starts again ({why})");
-                    NO_SOUNDS.store(true, std::sync::atomic::Ordering::Relaxed);
+                    log!("server sounds: off for {server} until the bridge starts again ({why})");
+                    *NO_SOUNDS_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(server.clone());
                 }
                 // FasterMP-PS5: the disconnect that follows a build refusal must not undo its one-minute wait
                 // (it did: the bridge asked every 3 s)

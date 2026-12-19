@@ -3096,6 +3096,32 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// PR 793 review: optional sounds over the budget don't cost the join when the required ones fit;
+    /// the required sound comes, the optional one doesn't.
+    #[test]
+    fn a_client_of_sounds_alone_joins_when_only_its_required_sounds_fit() {
+        let dir = std::env::temp_dir().join(format!("sixm-stream-sounds-mixed-{}", std::process::id()));
+        let (need, extra) = (dir.join("need"), dir.join("extra"));
+        for d in [&need, &extra] { std::fs::create_dir_all(d.join("stream")).unwrap(); }
+        let small = streams::sound::tests::tone(1, 0.2);
+        let big = streams::sound::tests::tone(2, 2.0);
+        std::fs::write(need.join("stream").join("door.opus"), &small).unwrap();
+        std::fs::write(extra.join("stream").join("music.opus"), &big).unwrap();
+        let (_rt, server, addr) = serve();
+        let store = server.handle().streams();
+        let publish = |name: &str, res: &std::path::Path, required: bool| store.publish(store.preflight(name, store.scan(name, res, true, required).unwrap()).unwrap()).unwrap();
+        publish("need", &need, true);
+        publish("extra", &extra, false);
+        let most = small.len() as u64 + big.len() as u64 / 2;
+        let c = Client::connect_sounds(&addr, "ps5", Identity::generate().unwrap(), None, None, dir.join("cache"), most).unwrap();
+        assert!(wait_for(&c, |v| v.id.is_some()).id.is_some(), "joined");
+        let d = c.downloads.clone().unwrap();
+        until(|| d.status(false).is_some_and(|s| s.contains("optional sounds are too big")));
+        let got = d.take_staged();
+        assert_eq!(got.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["door.opus"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn a_game_that_offered_joins_a_server_with_no_files_as_before() {
         let (_rt, server, addr) = serve();

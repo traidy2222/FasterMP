@@ -420,14 +420,16 @@ impl Downloads {
         let rows:Vec<Row>=serde_json::from_str(&json).map_err(|_|refuse())?;
         let total=validate(&rows).map_err(|_|refuse())?;
         let required=rows.iter().any(|r|r.required);
+        let mut optional_fits=true;
         if let Some(most)=self.sounds {
             // Never says yes to files it doesn't take.
             if rows.iter().any(|r|r.required && !self.takes(r)) {return Err(Error::Refused(NOT_OURS.into()));}
-            if rows.iter().filter(|r|self.takes(r)).map(|r|r.size).sum::<u64>()>most {
-                if required {return Err(Error::Refused(NOT_OURS.into()));}
-                self.done("This server's sounds are too big: not downloaded.".into());
-                return Ok(None);
-            }
+            // The required sounds alone decide the join; optional ones come only with the budget they leave.
+            let bytes=|req:bool| rows.iter().filter(|r|r.required==req && self.takes(r)).map(|r|(&r.hash,r.size))
+                .collect::<BTreeMap<_,_>>().values().copied().sum::<u64>();
+            let need=bytes(true);
+            if need>most {return Err(Error::Refused(NOT_OURS.into()));}
+            optional_fits=need.saturating_add(bytes(false))<=most;
         }
         let cert=conn.peer_identity().and_then(|v|v.downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>().ok())
             .ok_or_else(refuse)?;
@@ -439,6 +441,10 @@ impl Downloads {
             send.write_all(&[1]).await.map_err(|e|Error::Io(e.to_string()))?;
         }
         if !rows.iter().any(|r| !r.required && self.takes(r)) {return Ok(None);}
+        if !optional_fits {
+            self.done("This server's optional sounds are too big: not downloaded.".into());
+            return Ok(None);
+        }
         let action=self.run(conn.clone(),rows,token("optional"),total,false);
         Ok(Some(Serving(tokio::spawn(async move {let _=action.await;}))))
     }
