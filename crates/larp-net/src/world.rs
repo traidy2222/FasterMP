@@ -2,6 +2,9 @@
 use serde::{Deserialize, Serialize};
 pub const MAP: u32 = 1;
 pub const SHOVE: u32 = 2;
+/// Players' carried weapons ([`crate::proto::ClientMsg::Carried`]): what each
+/// carries, stowed or in hand, so other games' copies wear the same.
+pub const CARRIED_WEAPONS: u32 = 4;
 pub const COMPACT_POSE: u32 = 8;
 /// States without their default fields: [`crate::compact_state`].
 pub const COMPACT_STATE: u32 = 16;
@@ -53,6 +56,8 @@ pub const STREAM_SOUNDS: u32 = 2097152;
 /// game gets the resource's legacy files ([`crate::server::Server::start_resource_with_legacy`]),
 /// within the limits games had before: [`crate::proto::LEGACY_BUNDLE`].
 pub const BIG_BUNDLES: u32 = 1 << 27;
+/// The client accepts models with a dedicated key and template.
+pub const KEYED_MODELS: u32 = 1 << 28;
 /// Private invitations and responses for two players on foot.
 pub const GESTURES: u32 = 1 << 22;
 /// Wait for both players to line up before starting the gesture.
@@ -85,7 +90,7 @@ pub fn local_population_owner(at: [f32; 3], sources: impl Iterator<Item = (u32, 
 pub const PATROL_RETURN: u32 = 65536;
 pub const EMERGENCY_VEHICLES: u32 = 262144;
 /// Receive NPC pose sequences assigned by the relay across ownership changes.
-pub const ORDERED_NPC_POSE: u32 = 1 << 28;
+pub const ORDERED_NPC_POSE: u32 = 1 << 29;
 const ENABLED: u32 = SHOVE
     | COMPACT_POSE
     | COMPACT_STATE
@@ -105,11 +110,13 @@ const ENABLED: u32 = SHOVE
     | STREAM_SOUNDS
     | GESTURES
     | GESTURE_READY
-    | WANTED | VOICE_EFFECTS | BIG_BUNDLES; // MAP stays off
+    | WANTED | VOICE_EFFECTS | BIG_BUNDLES | KEYED_MODELS | CARRIED_WEAPONS; // MAP stays off
 /// Every feature, MAP too. A new one goes here as well.
-const FEATURES: [u32; 26] = [
+const FEATURES: [u32; 28] = [
     ORDERED_NPC_POSE,
+    CARRIED_WEAPONS,
     BIG_BUNDLES,
+    KEYED_MODELS,
     MAP,
     SHOVE,
     COMPACT_POSE,
@@ -298,7 +305,7 @@ mod tests {
                     | STREAM_SOUNDS
                     | GESTURES
                     | GESTURE_READY
-                    | WANTED | VOICE_EFFECTS | BIG_BUNDLES
+                    | WANTED | VOICE_EFFECTS | BIG_BUNDLES | KEYED_MODELS | CARRIED_WEAPONS
             )
         );
         assert_eq!(negotiate(ENABLED & !GRAPPLE, offer()), offer_without(GRAPPLE));
@@ -381,7 +388,7 @@ mod tests {
                     | STREAM_SOUNDS
                     | GESTURES
                     | GESTURE_READY
-                    | WANTED | VOICE_EFFECTS | BIG_BUNDLES
+                    | WANTED | VOICE_EFFECTS | BIG_BUNDLES | KEYED_MODELS | CARRIED_WEAPONS
             )
         );
     }
