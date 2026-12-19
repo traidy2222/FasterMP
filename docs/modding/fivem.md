@@ -158,6 +158,7 @@ Choose this when most of the script has to change anyway, or when you want
 | `CreateThread` with `Wait(0)` | `on("tick", fn)` in the game |
 | `SetResourceKvp` / `GetResourceKvpString` | `store.set` / `store.get`, tables too |
 | `playerJoining` / `playerDropped` | `player_joined(p)` / `player_left(p)` |
+| `chatMessage` (server) | `on("chat:said", ...)`: a line said to everyone, once the `chat` resource let it through; `CancelEvent` can't hold it back |
 | `GetEntityCoords(GetPlayerPed(id))` | `player(id).pos` |
 
 Put a `resource.toml` in the folder and FasterMP reads it as its own, even if an

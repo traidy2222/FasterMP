@@ -453,6 +453,7 @@ These are conventions, not extra VM functions. They depend on the [shipped resou
 | `chat:removeSuggestion` | `name` | Client. Takes away what `chat:addSuggestion` added under that name (the same name rules). Nothing happens if there is none, so calling it every frame is safe. | `TriggerEvent("chat:removeSuggestion", "/heal")` |
 | `chat:clear` | none | Client. Empties the chat box, as `/clear` does; what was sent (Up) stays. Nothing happens if it is empty, so calling it every frame is safe (it keeps the box empty). From a FiveM resource or the server, as `chat:addSuggestion`. | `TriggerEvent("chat:clear")` |
 | `chat:message` | `src, text` | Server. Cleans UTF-8, caps at 200 characters, five-line burst then one per 1.5 s. | `net.on("chat:message", fn)` |
+| `chat:said` | `src, kind, text` | Server-local, from the `chat` resource (1.7) to every server script once a line passed its checks: `kind` `say` (to everyone) or `me`, `text` as shown. Already sent to the players: it can't be held back. FiveM resources hear `say` lines as `chatMessage` (`source, author, text`). | `on("chat:said", function(src, kind, text) end)` |
 | `peds:open` | `src, ticket` | Server. Positive connected source; one decimal ticket string (1-9 digits); one response per 0.5 seconds per player. |
 | `menu_select` | `id` | Client local, only to the page owner. Visibility never authorises gameplay. | `on("menu_select", print)` |
 | `peds:pages` | `ticket, flags` | Client. One matching receipt within 3.5 seconds per open. Boolean true exposes a known local shortcut. Ignore late or duplicate replies. Never use this as shared authority. |
@@ -580,6 +581,7 @@ Use `AddEventHandler`. No return expected. Start events fire in the order below,
 | `RemoveEventHandler` | `handler` | Void. Remove matching callback. | `RemoveEventHandler(handler)` |
 | `RegisterNetEvent` | `name, fn?` | Enables incoming name; handler record with callback, nil without. Both aliases on either side. | `RegisterNetEvent("demo:ready",fn)` |
 | `RegisterServerEvent` | `name, fn?` | Enables incoming name; handler record with callback, nil without. Both aliases on either side. | `RegisterServerEvent("demo:ready",fn)` |
+| `RegisterClientEvent` | `name, fn?` | Alias of `RegisterNetEvent`. | `RegisterClientEvent("demo:ready",fn)` |
 | `TriggerEvent` | `name, ...` | Boolean, false if cancelled. Also forwards to other resources; cancellation does not retract that send. | `TriggerEvent("ready",1)` |
 | `CancelEvent` | none | Void. Sets this VM's cancellation flag. | `CancelEvent()` |
 | `WasEventCanceled` | none | Boolean cancellation flag since last local trigger. | `WasEventCanceled()` |
@@ -629,11 +631,17 @@ KVP is separate from `store`. Keep the serialized map within 1 MiB. NoSync names
 | `SetConvar` | `...` | Void. Ignored: settings come from `server.toml` and last until the server restarts. | `SetConvar("demo","1")` |
 | `SetConvarReplicated` | `...` | Void. Ignored. Only the host's `[convars_players]` names are sent to players. | `SetConvarReplicated("demo","1")` |
 | `GetGameTimer` | none | Integer elapsed resource milliseconds. | `GetGameTimer()` |
+| `GetCloudTimeAsInt` | none | Both. Current Unix timestamp in seconds (`os.time()`). | `GetCloudTimeAsInt()` |
+| `GetPosixTime` | none | Both. Current UTC date/time as `year, month, day, hour, minute, second`. | `GetPosixTime()` |
+| `GetUtcTime` | none | Both. Current UTC date/time as `year, month, day, hour, minute, second`. | `GetUtcTime()` |
+| `GetLocalTime` | none | Both. Current local date/time as `year, month, day, hour, minute, second`. | `GetLocalTime()` |
 | `IsDuplicityVersion` | none | Boolean, true on server. | `IsDuplicityVersion()` |
 | `GetGameName` | none | Fixed string `sixm`. | `GetGameName()` |
 | `GetDistanceBetweenCoords` | `x1, y1, z1, x2, y2, z2, useZ` | Number, the distance between two points. `useZ` false or missing ignores height. A non-number argument raises an error. Plain maths, safe to call every frame. | `GetDistanceBetweenCoords(0,0,0,3,4,12,true)` |
 | `Vdist` | `x1, y1, z1, x2, y2, z2` | Number, the distance in 3D. A non-number argument raises an error. Safe every frame. | `Vdist(0,0,0,3,4,12)` |
 | `Vdist2` | `x1, y1, z1, x2, y2, z2` | Number, the distance in 3D squared (no square root: cheaper to compare). A non-number argument raises an error. Safe every frame. | `Vdist2(0,0,0,3,4,12)` |
+| `GetHeadingFromVector_2d` | `dx, dy` | GTA heading in degrees `[0, 360)` for a 2D direction (`0` = north/+Y). Safe every frame. | `GetHeadingFromVector_2d(-1,0)` |
+| `GetAngleBetween_2dVectors` | `x1, y1, x2, y2` | Angle in degrees `[0, 180]` between two 2D vectors (`0` if either is zero). Safe every frame. | `GetAngleBetween_2dVectors(1,0,0,1)` |
 | `GetRandomIntInRange` | `a, b` | Whole number from `a` up to but not including `b`; fractions in `a` and `b` are cut off. `b <= a` gives `a`. A non-number argument raises an error. | `GetRandomIntInRange(1,7)` |
 | `GetRandomFloatInRange` | `a, b` | Number from `a` up to but not including `b`. `b <= a` gives `a`. A non-number argument raises an error. | `GetRandomFloatInRange(0,1)` |
 | `PerformHttpRequest` | `url, cb?` | Void. No network; schedules `cb(0,nil,{})`. | `PerformHttpRequest("example.com",fn)` |
@@ -641,6 +649,8 @@ KVP is separate from `store`. Keep the serialized map within 1 MiB. NoSync names
 | `GetHashKey` | `value` | Number unchanged, otherwise joaat of string form. | `GetHashKey("demo")` |
 | `json.encode` | `value` | JSON string, compatibility cleanup to 32 table levels. Nonfinite numbers become null. | `json.encode({n=1})` |
 | `json.decode` | `text` | Value or nil on failure; pure coordinate tables can become vectors. | `json.decode("[1]")` |
+| `msgpack.pack` | `value` | Both. MessagePack binary string for `nil`, booleans, numbers, strings, arrays and maps (up to 32 table levels). | `msgpack.pack({a=1})` |
+| `msgpack.unpack` | `data` | Both. Decoded value from a MessagePack string (up to 4 MiB); rejects 64-bit integers outside exact 53-bit precision (`±2^53`) and malformed input. | `msgpack.unpack(bytes)` |
 | `math.tointeger` | `value` | Integral number or nil. | `math.tointeger("2")` |
 | `math.type` | `value` | String integer or float, nil for nonnumber. | `math.type(2)` |
 | `debug.traceback` | `message?` | Just message string or empty string. | `debug.traceback("here")` |
@@ -684,6 +694,7 @@ A player's state bag is their [player data](#server): `Player(id).state` and `Lo
 | `GetNumPlayerIndices` | none | Player count. | `GetNumPlayerIndices()` |
 | `GetPlayerFromIndex` | `i` | String ID or nil, zero-based. | `GetPlayerFromIndex(0)` |
 | `GetPlayerName` | `id` | Name or nil. | `GetPlayerName(id)` |
+| `DoesPlayerExist` | `id` | Server, boolean. `true` if `id` (number or text, including a joining `source`) is a live or connecting player. | `DoesPlayerExist(source)` |
 | `GetPlayerIdentifiers` | `id` | Array: `"license:<key>"`, then `"fluxer:<id>"` when the player is signed in with a Fluxer account (digits only, as `player(id).fluxer.id` and the `moderate` ban ticket give it). Empty for no such player. Not signed in: no `fluxer:` entry, as FiveM leaves out an identifier a player does not have. Gives scripts nothing `player(id)` does not already. Keep private. | `GetPlayerIdentifiers(id)` |
 | `GetNumPlayerIdentifiers` | `id` | Zero, one or two. | `GetNumPlayerIdentifiers(id)` |
 | `GetPlayerIdentifier` | `id, i?` | Identifier or nil, index defaults to 0. | `GetPlayerIdentifier(id,0)` |
@@ -695,6 +706,7 @@ A player's state bag is their [player data](#server): `Player(id).state` and `Lo
 | `IsPrincipalAceAllowed` | `...` | Always false. | `IsPrincipalAceAllowed("group","count")` |
 | `GetPlayerPed` | `id` | Synthetic player handle or zero. | `GetPlayerPed(id)` |
 | `DoesEntityExist` | `e` | Boolean for synthetic player handles only. | `DoesEntityExist(e)` |
+| `IsPedAPlayer` | `e` | Server, boolean for synthetic player handles (`GetPlayerPed`). | `IsPedAPlayer(GetPlayerPed(id))` |
 | `GetEntityCoords` | `e` | Position vector3, zero vector if unknown. | `GetEntityCoords(e)` |
 | `SetPlayerRoutingBucket` | `id, bucket` | Void. `set_zone(id, bucket)`: players in one zone see and hear only each other. Nobody for an id that is no player. A bucket that is no whole number from 0 raises, and nobody moves. | `SetPlayerRoutingBucket(id, 5)` |
 | `GetPlayerRoutingBucket` | `id` | The player's zone, 0 for no such player. | `GetPlayerRoutingBucket(id)` |
@@ -828,6 +840,8 @@ Only with the [client game bindings](../../mods/sixm/src/fivem.rs). Use returned
 | `GetEntityMaxHealth` | `e` | Integer maximum health the game gives the entity; 0 for no entity. | `GetEntityHealth(e) / GetEntityMaxHealth(e)` |
 | `GetPedMaxHealth` | `ped` | Integer maximum health of a ped; 0 when it is not a ped. | `GetPedMaxHealth(PlayerPedId())` |
 | `IsEntityDead` | `e, ignored?` | Boolean dead flag. | `IsEntityDead(e,false)` |
+| `IsPedDeadOrDying` | `ped, check?` | Client, alias of `IsEntityDead`. | `IsPedDeadOrDying(PlayerPedId(),true)` |
+| `IsPlayerDead` | `player` | Client, boolean dead flag for `PlayerId()`, false for others. | `IsPlayerDead(PlayerId())` |
 | `GetEntityModel` | `e` | Numeric low-53-bit token, not full model hash. | `GetEntityModel(e)` |
 | `GetOffsetFromEntityInWorldCoords` | `e, x, y, z` | World vector3 from local offset; each component finite and below 100000 in magnitude. | `GetOffsetFromEntityInWorldCoords(e,0,1,0)` |
 | `HasEntityClearLosToEntity` | `a, b, flags?` | Boolean visibility, flags default 17. | `HasEntityClearLosToEntity(a,b,17)` |
@@ -844,6 +858,10 @@ Only with the [client game bindings](../../mods/sixm/src/fivem.rs). Use returned
 | `SetVehicleFixed` | `veh` | Client. For the car you drive, `car.repair()`, with its limits (standing still, your own car). Another car is left as it is, said once in the console. | `SetVehicleFixed(GetVehiclePedIsIn(PlayerPedId(), false))` |
 | `SetVehicleDeformationFixed` | `veh` | Client. The same as `SetVehicleFixed`: `car.repair()` fixes the body too. | `SetVehicleDeformationFixed(veh)` |
 | `GetVehicleBodyHealth` | `veh` | Client. 0 to 1000 as on FiveM, from `car.health().body`, for the car you are in (any seat); 1000 for any other car, whose body this game can't read. | `if GetVehicleBodyHealth(veh) < 300 then end` |
+| `FreezeEntityPosition` | `ped, frozen` | Client. Your own character only: `ped.set({frozen})`, held until set again or the resource stops. Another entity is left, said once in the console. | `FreezeEntityPosition(PlayerPedId(), true)` |
+| `SetEntityInvincible` | `ped, on` | Client. Your own character only: `ped.set({invincible})`. | `SetEntityInvincible(PlayerPedId(), true)` |
+| `SetPlayerInvincible` | `player, on` | Client. Your own player (`PlayerId()` or -1) only: `ped.set({invincible})`. | `SetPlayerInvincible(PlayerId(), true)` |
+| `SetEntityHeading` | `ped, heading` | Client. Your own character, on foot: `ped.face(heading)`, degrees as on FiveM. | `SetEntityHeading(PlayerPedId(), 90.0)` |
 | `GetVehiclePedIsUsing` | `p` | Vehicle in use or 0. | `GetVehiclePedIsUsing(p)` |
 | `GetVehiclePedIsEntering` | `p` | Vehicle being entered or 0. | `GetVehiclePedIsEntering(p)` |
 | `IsPedGettingIntoAVehicle` | `p` | Boolean entry in progress. | `IsPedGettingIntoAVehicle(p)` |
