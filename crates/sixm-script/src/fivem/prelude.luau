@@ -2298,6 +2298,49 @@ if game.IsPedInAnyVehicle and game.GetVehiclePedIsIn then
         return in_car(ped) == nil
     end
 end
+-- What kind of vehicle a ped sits in, from the model of the one the game
+-- has them in.
+if game.GetVehiclePedIsIn and game.GetEntityModel then
+    local function vehicle_of(ped)
+        local v = game.GetVehiclePedIsIn(ped, false)
+        return if v and v ~= 0 then v else nil
+    end
+    local function in_kind(...)
+        local tests = {}
+        for _, name in { ... } do
+            if game[name] then table.insert(tests, game[name]) end
+        end
+        if #tests == 0 then return nil end
+        return function(ped)
+            local v = vehicle_of(ped)
+            if not v then return false end
+            local model = game.GetEntityModel(v)
+            for _, test in tests do
+                if test(model) == true then return true end
+            end
+            return false
+        end
+    end
+    IsPedInAnyHeli = in_kind("IsThisModelAHeli")
+    IsPedInAnyPlane = in_kind("IsThisModelAPlane")
+    IsPedInAnyBoat = in_kind("IsThisModelABoat", "IsThisModelAJetski")
+    if game.GetVehicleClass then
+        -- Motorcycles (8) and bicycles (13), as FiveM's classes number them.
+        function IsPedOnAnyBike(ped)
+            local v = vehicle_of(ped)
+            if not v then return false end
+            local class = game.GetVehicleClass(v)
+            return class == 8 or class == 13
+        end
+    end
+end
+if game.GetPlayerPed and game.IsEntityDead then
+    -- Playing: the player has a character, and it is alive.
+    function IsPlayerPlaying(player)
+        local ped = game.GetPlayerPed(player)
+        return ped ~= nil and ped ~= 0 and game.IsEntityDead(ped) ~= true
+    end
+end
 if game.GetModelDimensions then
     function GetModelDimensions(model)
         local a, b, c, x, y, z = game.GetModelDimensions(model)

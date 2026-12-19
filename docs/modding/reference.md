@@ -899,6 +899,11 @@ Only with the [client game bindings](../../mods/sixm/src/fivem.rs). Use returned
 | `IsPedSittingInVehicle` | `ped, vehicle` | Client. Boolean: the ped is in that vehicle. | `IsPedSittingInVehicle(PlayerPedId(), veh)` |
 | `IsPedInVehicle` | `ped, vehicle, atGetIn?` | Client. The same as `IsPedSittingInVehicle`; `atGetIn` is not read, so getting in doesn't count. | `IsPedInVehicle(ped, veh, false)` |
 | `IsPedOnFoot` | `ped` | Client. Boolean: the ped exists and is in no vehicle. | `IsPedOnFoot(PlayerPedId())` |
+| `IsPedInAnyHeli` | `ped` | Client. Boolean: the model of the vehicle the ped is in is a helicopter, as the game reads the model. False on foot. | `IsPedInAnyHeli(PlayerPedId())` |
+| `IsPedInAnyPlane` | `ped` | Client. The same for a plane. | `IsPedInAnyPlane(PlayerPedId())` |
+| `IsPedInAnyBoat` | `ped` | Client. The same for a boat; a jet ski counts. | `IsPedInAnyBoat(PlayerPedId())` |
+| `IsPedOnAnyBike` | `ped` | Client. Boolean: the ped's vehicle is of class 8 (motorcycles) or 13 (bicycles), as `GetVehicleClass` gives it. A model `GetVehicleClass` doesn't know is class 1, so not a bike. | `IsPedOnAnyBike(PlayerPedId())` |
+| `IsPlayerPlaying` | `player` | Client. Boolean: `GetPlayerPed(player)` gives a character and it isn't dead. | `IsPlayerPlaying(PlayerId())` |
 | `SetVehicleEngineOn` | `veh, on, instantly?, noAutoStart?` | Client. For the car you drive, `car.engine(on)`: off is held, so the driver can't start it again until `true` (or the resource stops). Another car is left as it is, said once in the console. | `SetVehicleEngineOn(veh, false, true, true)` |
 | `SetVehicleFixed` | `veh` | Client. For the car you drive, `car.repair()`, with its limits (standing still, your own car). Another car is left as it is, said once in the console. | `SetVehicleFixed(GetVehiclePedIsIn(PlayerPedId(), false))` |
 | `SetVehicleDeformationFixed` | `veh` | Client. The same as `SetVehicleFixed`: `car.repair()` fixes the body too. | `SetVehicleDeformationFixed(veh)` |

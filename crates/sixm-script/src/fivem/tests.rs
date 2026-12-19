@@ -1615,6 +1615,64 @@ fn sitting_in_a_car_is_asked_as_fivem_scripts_do() {
     assert_eq!(vm.eval("return seated").unwrap(), json!([false, true, true, true, false, false]));
 }
 
+/// FiveM's questions about what kind of vehicle a ped is in read the
+/// model of the game's own vehicle of that ped.
+#[test]
+fn the_kind_of_vehicle_is_asked_as_fivem_scripts_do() {
+    let (vm, _) = vm_with("radar", false, &Info::default(), None, |vm, _| {
+        vm.function("", "__log", |_, _: Variadic<Value>| Ok(())).unwrap();
+        vm.function("input", "has_key", |_, _: String| Ok(true)).unwrap();
+        vm.load("mocks", GAME_MOCKS).unwrap();
+        vm.load(
+            "kinds",
+            r#"
+        local models = { [22] = 1, [23] = 2, [24] = 3, [25] = 4, [26] = 5, [27] = 6 }
+        local g = __fivem.game
+        g.GetEntityModel = function(e) return models[e] or 0 end
+        g.IsThisModelAHeli = function(m) return m == 1 end
+        g.IsThisModelAPlane = function(m) return m == 2 end
+        g.IsThisModelABoat = function(m) return m == 3 end
+        g.IsThisModelAJetski = function(m) return m == 4 end
+        g.GetVehicleClass = function(v) return if v == 26 then 8 elseif v == 27 then 13 else 1 end
+        g.GetPlayerPed = function(p) return if p == 3 or p == -1 then 11 else 0 end
+        g.IsEntityDead = function(e) return e == 11 and dead == true end
+        "#,
+        )
+        .unwrap();
+    });
+    vm.load_fivem(
+        "c.lua",
+        r#"
+        local me = PlayerPedId()
+        local function ask() return { IsPedInAnyHeli(me), IsPedInAnyPlane(me), IsPedInAnyBoat(me), IsPedOnAnyBike(me) } end
+        seen = { ask() }
+        for _, v in { 22, 23, 24, 25, 26, 27, 33 } do
+            in_car = v
+            table.insert(seen, ask())
+        end
+        playing = { IsPlayerPlaying(PlayerId()), IsPlayerPlaying(5) }
+        dead = true
+        table.insert(playing, IsPlayerPlaying(PlayerId()))
+        "#,
+    )
+    .unwrap();
+    let no = json!([false, false, false, false]);
+    assert_eq!(
+        vm.eval("return seen").unwrap(),
+        json!([
+            no,
+            [true, false, false, false],
+            [false, true, false, false],
+            [false, false, true, false],
+            [false, false, true, false],
+            [false, false, false, true],
+            [false, false, false, true],
+            no
+        ])
+    );
+    assert_eq!(vm.eval("return playing").unwrap(), json!([true, false, false]));
+}
+
 /// FiveM's engine, repair and body health go through sixm's car functions,
 /// for the car the player drives (or is in, to read) only.
 #[test]
