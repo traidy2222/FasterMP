@@ -2639,16 +2639,12 @@ fn point_in_angled_area_checks_width_length_and_optional_z() {
 
 #[test]
 fn entity_kind_checks_inspect_pools() {
-    let (vm, _) = vm_with("kind", false, &Info::default(), None, |vm, _| {
+    let (vm, _) = vm_with("kind", true, &Info::default(), None, |vm, _| {
         vm.load(
-            "mocks",
+            "objs",
             r#"
-            __fivem.game = {
-                PlayerPedId = function() return 1 end,
-                _vehicles = function() return { 10 } end,
-                _peds = function() return { 20 } end,
-                _objects = function() return { 30 } end,
-            }
+            object = function(id) return id == 10 and { id = 10, kind = 'vehicle', owner = 1 } or nil end
+            player = function(id) return id == 1 and { id = 1, name = 'a' } or nil end
             "#,
         )
         .unwrap();
@@ -2656,13 +2652,15 @@ fn entity_kind_checks_inspect_pools() {
     vm.load_fivem(
         "kind.lua",
         r#"
+        local veh = 0x40000000 + 10
+        local ped = 0x10000 + 1
         GOT = {
-            IsEntityAVehicle(10), IsEntityAVehicle(20),
-            IsEntityAPed(20), IsEntityAPed(30),
-            IsEntityAnObject(30), IsEntityAnObject(10),
+            IsEntityAVehicle(veh), IsEntityAVehicle(ped),
+            IsEntityAPed(ped), IsEntityAPed(veh),
+            IsEntityAnObject(veh), IsEntityAnObject(ped),
         }
         "#,
     )
     .unwrap();
-    assert_eq!(vm.eval("return GOT").unwrap(), json!([true, false, true, false, true, false]));
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([true, false, true, false, false, false]));
 }
