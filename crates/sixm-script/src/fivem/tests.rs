@@ -2432,3 +2432,33 @@ fn the_games_dead_or_dying_wins_over_the_alias() {
     vm.load_fivem("d.lua", "GOT = { IsPedDeadOrDying(PlayerPedId(), true), IsPlayerDead(PlayerId()) }").unwrap();
     assert_eq!(vm.eval("return GOT").unwrap(), json!([true, false]));
 }
+
+#[test]
+fn get_closest_ped_finds_nearest_ped() {
+    let (vm, _) = vm_with("cped", false, &Info::default(), None, |vm, _| {
+        vm.load(
+            "mocks",
+            r#"
+            __fivem.game = {
+                PlayerPedId = function() return 1 end,
+                _peds = function() return { 10, 20 } end,
+                GetEntityCoords = function(p)
+                    if p == 10 then return 8, 0, 0 end
+                    return 3, 0, 0
+                end,
+            }
+            "#,
+        )
+        .unwrap();
+    });
+    vm.load_fivem(
+        "cped.lua",
+        r#"
+        local ok1, p1 = GetClosestPed(0, 0, 0, 10)
+        local ok2, p2 = GetClosestPed(0, 0, 0, 1)
+        GOT = { ok1, p1, ok2, p2 }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([true, 20, false, 0]));
+}
