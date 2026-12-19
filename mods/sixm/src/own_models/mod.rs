@@ -12,6 +12,7 @@ mod keys;
 mod key_budget;
 mod key_stage;
 mod pictures;
+pub(crate) mod script_tracker;
 
 pub(crate) fn keyed_model_support() -> bool {
     keys::supported()
@@ -590,6 +591,8 @@ fn off(s: &mut State) -> Result<(), String> {
 }
 pub(super) fn command(m: &larp_mod_api::Mod, line: &str) -> Result<String, String> {
     let cmd = commands::parse(line)?;
+    // Placement takes its lock before consulting the model state, never the reverse.
+    let map_status = matches!(&cmd, Command::Status).then(crate::map_objects::headroom_status);
     let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
     if UNLOADING.load(Acquire) {
         return Err("unloading".into());
@@ -597,7 +600,7 @@ pub(super) fn command(m: &larp_mod_api::Mod, line: &str) -> Result<String, Strin
     match cmd {
         Command::Status => {
             return Ok(format!(
-                "models {} watch={} collision={} ({} model(s)) {:?} places={:?} {}{}{}{}",
+                "models {} watch={} collision={} ({} model(s)) {:?} places={:?} {}{}{}{}{}",
                 match (&s.active, s.from_server) {
                     (Some(_), true) => "on (the server's)",
                     (Some(_), false) => "on (yours)",
@@ -611,7 +614,8 @@ pub(super) fn command(m: &larp_mod_api::Mod, line: &str) -> Result<String, Strin
                 s.active.as_ref().map(|x| x.status()).unwrap_or_default(),
                 served(&s),
                 s.registration.status(),
-                pictures::status()
+                pictures::status(),
+                map_status.as_deref().unwrap_or_default()
             ));
         }
         Command::Enable(false) => {

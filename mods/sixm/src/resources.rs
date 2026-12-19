@@ -2314,7 +2314,7 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<std::sync::Arc<View>>
                 rt.stop(m, &n);
             }
             rt.wanted.clear();
-            // The map tick runs only while connected: the map's objects and hides go now.
+            // Withdraw the map now; the placement tick keeps confirming deletes after disconnect.
             crate::map_objects::clear(m);
         crate::map_parts::clear(m);
         #[cfg(windows)]
