@@ -66,5 +66,9 @@ flags in the low bits. The file's length is 16 plus both sizes, and a section
 above 64 KB must be a whole number of 64 KB blocks (pad it with zeros): such a
 file that was not padded crashed the game.
 
+A `.ztd` is for a lasting change that every player who agrees gets. To change one texture live,
+in one player's view, and give it back later, a client script can use `texture.replace` instead
+(see the [reference](reference.md)).
+
 Why only these kinds, and what comes next: [Models, sounds and clothes from a
 server, safely](../dev/safe-streams.md).
