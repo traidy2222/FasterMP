@@ -1492,6 +1492,7 @@ waypoint = function() if wp then return 10, 20, 30 end return nil end
 weapon = { current = function() return "362c337e" end, remove = log("weapon.remove") }
 ammo = { count = function() return 12, 250 end, fill = log("ammo.fill") }
 health = { set = log("health.set"), revive = function(...) __log("health.revive", ...) return false end }
+car = { engine = log("car.engine"), repair = log("car.repair"), health = function() return if car_body then { body = car_body, parts = 0 } else nil end }
 anim = { play = function(dict, ...) if dict == "" then error("bad dictionary") end __log("anim.play", dict, ...) end,
     stop = log("anim.stop"), playing = function() return true end,
     is = function(dict, clip) return (anim_state or {})[dict .. "/" .. clip] end }
@@ -1502,6 +1503,8 @@ input.block = log("input.block")
 __fivem.game = {
     PlayerPedId = function() return 11 end,
     VehToNet = function(v) return if v == 22 then 900 else 0 end,
+    GetVehiclePedIsIn = function(p) return if p == 11 and in_car then in_car else 0 end,
+    GetPedInVehicleSeat = function(v, s) return if v == in_car and s == -1 and driver then 11 else 0 end,
     DoesBlipExist = function(b) return b == 5 end,
     RemoveBlip = log("RemoveBlip"),
 }
@@ -1523,6 +1526,41 @@ fn game_vm() -> (Vm, Said) {
 /// Only the calls the mocks wrote down, in order.
 fn logged(said: &Said) -> Vec<(String, Vec<Json>)> {
     said.borrow().iter().filter(|(name, _)| !name.contains(' ') && name != "notice").cloned().collect()
+}
+
+/// FiveM's engine, repair and body health go through sixm's car functions,
+/// for the car the player drives (or is in, to read) only.
+#[test]
+fn car_calls_go_through_sixms_car_functions() {
+    let (vm, said) = game_vm();
+    vm.load_fivem(
+        "c.lua",
+        r#"
+        in_car, driver, car_body = 22, true, 0.75
+        SetVehicleEngineOn(22, false, true, true)
+        SetVehicleEngineOn(22, true, false)
+        SetVehicleFixed(22)
+        SetVehicleEngineOn(33, false, true, true)
+        SetVehicleFixed(33)
+        got = { GetVehicleBodyHealth(22), GetVehicleBodyHealth(33) }
+        driver = false
+        SetVehicleEngineOn(22, false, true, true)
+        SetVehicleFixed(22)
+        table.insert(got, GetVehicleBodyHealth(22))
+        in_car = nil
+        table.insert(got, GetVehicleBodyHealth(22))
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return got").unwrap(), json!([750, 1000, 750, 1000]));
+    assert_eq!(
+        logged(&said),
+        vec![
+            ("car.engine".into(), vec![json!(false)]),
+            ("car.engine".into(), vec![json!(true)]),
+            ("car.repair".into(), vec![]),
+        ]
+    );
 }
 
 /// What FiveM scripts change in the game goes through sixm's own functions,
@@ -1732,6 +1770,29 @@ fn controls_are_their_keyboard_keys() {
 }
 
 #[test]
+fn cloud_posix_utc_and_local_time_return_valid_components() {
+    let (vm, _) = vm(true, &Info::default());
+    assert_eq!(
+        vm.eval(
+            r#"
+            local ts = GetCloudTimeAsInt()
+            local py, pm, pd, ph, pmin, ps = GetPosixTime()
+            local uy, um, ud, uh, umin, us = GetUtcTime()
+            local ly, lm, ld, lh, lmin, ls = GetLocalTime()
+            return {
+                type(ts) == "number" and ts > 1700000000,
+                py >= 2024 and pm >= 1 and pm <= 12 and pd >= 1 and pd <= 31 and ph >= 0 and ph <= 23 and pmin >= 0 and pmin <= 59 and ps >= 0 and ps <= 60,
+                uy == py and um == pm and ud == pd,
+                ly >= 2024 and lm >= 1 and lm <= 12 and ld >= 1 and ld <= 31 and lh >= 0 and lh <= 23 and lmin >= 0 and lmin <= 59 and ls >= 0 and ls <= 60,
+            }
+            "#
+        )
+        .unwrap(),
+        json!([true, true, true, true])
+    );
+}
+
+#[test]
 fn quat_type_rotation_inverse_and_slerp() {
     let (vm, _) = vm(true, &Info::default());
     assert_eq!(
@@ -1745,6 +1806,9 @@ fn quat_type_rotation_inverse_and_slerp() {
             local mid = slerp(id, rz, 0.5)
             local from_vecs = quat(vector3(1, 0, 0), vector3(0, 1, 0))
             local rot2 = from_vecs * vector3(1, 0, 0)
+            local scaled_rot = (2 * rz) * vector3(1, 0, 0)
+            local raw_nonunit = quat(2, 0, 0, 2) * vector3(1, 0, 0)
+            local zero_ok = pcall(function() return quat(0, 0, 0, 0) * vector3(1, 0, 0) end)
             return {
                 type(rz),
                 tostring(id),
@@ -1753,10 +1817,13 @@ fn quat_type_rotation_inverse_and_slerp() {
                 math.abs(#mid - 1) < 1e-6,
                 math.abs(rot2.x) < 1e-6 and math.abs(rot2.y - 1) < 1e-6,
                 rz * inv(rz) == id or math.abs((rz * inv(rz)).w - 1) < 1e-6,
+                math.abs(scaled_rot.x) < 1e-6 and math.abs(scaled_rot.y - 1) < 1e-6 and math.abs(#scaled_rot - 1) < 1e-6,
+                math.abs(raw_nonunit.x) < 1e-6 and math.abs(raw_nonunit.y - 1) < 1e-6 and math.abs(#raw_nonunit - 1) < 1e-6,
+                zero_ok,
             }
             "#
         )
         .unwrap(),
-        json!(["quat", "quat(1, 0, 0, 0)", true, true, true, true, true])
+        json!(["quat", "quat(1, 0, 0, 0)", true, true, true, true, true, true, true, false])
     );
 }
