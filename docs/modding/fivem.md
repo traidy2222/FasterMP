@@ -98,7 +98,7 @@ FiveM's don't have.
 | `IsControlJustPressed` | `input.pressed("e")` in the game, or `RegisterKeyMapping` |
 | `DrawText`, `AddTextEntry` | `ui.show`, `ui.notify`, or a page |
 | `GiveWeaponToPed` | `give_weapon(id, name)` on the server, with the bundled weapons resource |
-| `AddBlipForCoord` | works as a point on the map, with its limits ([reference](reference.md#client-game-queries)): FiveM's sprite numbers and colours are not translated |
+| `AddBlipForCoord` | works as a point on the map, with its limits ([reference](reference.md#client-game-queries)): FiveM's sprite numbers and colours are not translated. The usual set-up calls (`SetBlipDisplay`, `SetBlipAsShortRange`, the name commands) go through, `GetBlipInfoIdCoord` reads its place back, and `SetBlipRoute` puts the waypoint on it until the route is turned off, the blip removed or the resource stops (`map.route`) |
 | `SetPedComponentVariation`, `CreatePed`, `CreateObject` | nothing yet |
 
 **Models are different.** This is another game: `sultan` isn't in it, and
