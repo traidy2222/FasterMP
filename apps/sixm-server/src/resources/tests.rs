@@ -3519,13 +3519,13 @@ fn the_servers_own_data_reaches_every_game() {
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
-    let own = (0u32..)
-        .find_map(|n| {
-            let path = std::env::temp_dir().join(format!("sixm-gdata-{}-{n}", std::process::id()));
-            // `create_dir` fails on a folder that is there: that one isn't ours.
-            std::fs::create_dir(&path).ok().map(|()| Own(path))
-        })
-        .unwrap();
+    let own = {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let path = std::env::temp_dir().join(format!("sixm-gdata-{}-{nanos}", std::process::id()));
+        // `create_dir` fails on a folder that is there: that one isn't ours.
+        std::fs::create_dir(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        Own(path)
+    };
     let root = own.0.clone();
     let dir = root.join("world");
     std::fs::create_dir_all(&dir).unwrap();
