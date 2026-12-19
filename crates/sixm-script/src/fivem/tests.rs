@@ -2696,6 +2696,38 @@ fn point_in_angled_area_checks_width_length_and_optional_z() {
 }
 
 #[test]
+fn get_closest_vehicle_finds_nearest_matching_model() {
+    let (vm, _) = vm_with("cveh", false, &Info::default(), None, |vm, _| {
+        vm.load(
+            "mocks",
+            r#"
+            __fivem.game = {
+                PlayerPedId = function() return 1 end,
+                _vehicles = function() return { 10, 20, 30 } end,
+                GetEntityCoords = function(v)
+                    if v == 10 then return 2, 0, 0 end
+                    if v == 20 then return 5, 0, 0 end
+                    return 50, 0, 0
+                end,
+                GetEntityModel = function(v) return v == 10 and 111 or 222 end,
+            }
+            "#,
+        )
+        .unwrap();
+    });
+    vm.load_fivem(
+        "cveh.lua",
+        r#"
+        GOT = {
+            GetClosestVehicle(0, 0, 0, 10, 0, 70),
+            GetClosestVehicle(0, 0, 0, 10, 222, 70),
+            GetClosestVehicle(0, 0, 0, 1, 0, 70),
+        }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([10, 20, 0]));
+
 fn flush_resource_kvp_is_callable_after_nosync_writes() {
     let store: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, String>>> = Default::default();
     let s1 = store.clone();
