@@ -981,6 +981,14 @@ if SIDE_SERVER then
     local DROPPED = { quit = "Exiting", crashed = "Game crashed", timeout = "Timed out", kicked = "Kicked",
         stopped = "Server shutting down" }
     sixm_on("player_left", function(p, why) run("playerDropped", p.id, DROPPED[why] or "Disconnected") end)
+    -- FiveM's `chatMessage` (source, author, text): a line said to everyone,
+    -- as the chat resource tells once it has let it through. The line is
+    -- already shown, so CancelEvent can't hold it back.
+    sixm_on("chat:said", function(src, kind, text)
+        if kind ~= "say" then return end
+        local p = who(src)
+        run("chatMessage", src, src, if p then p.name else "", text)
+    end)
     -- baseevents' deaths, which FiveM's own scripts send to the server.
     sixm_on("player_died", function(p, death)
         local killer = death and tonumber(death.killer)
