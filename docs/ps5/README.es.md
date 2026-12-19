@@ -27,10 +27,12 @@ Las versiones de prueba de un pull request salen de CI: el artefacto `sixm-bridg
    # el servidor: dirección[:puerto]
    203.0.113.5:30120
    # la huella del certificado del servidor (sale en la lista de servidores)
-   --fp 0123abcd...64 caracteres hex...
-   --name PS5 Player
-   --key ps5.key
-   --exit-after 1800
+   --fp
+   0123abcd...64 caracteres hex...
+   --name
+   PS5 Player
+   --key
+   ps5.key
    ```
 2. Inicia el juego y entra al mundo.
 3. Envía `sixm-bridge-ps5.elf` al puerto 9021 con tu enviador de payloads.
@@ -57,6 +59,7 @@ Lee `/data/sixm-bridge/bridge.log` (por FTP). También `/data/leonida_loader.log
 
 | Ves | Qué significa |
 |---|---|
+| `unknown option ... one item per line` | Una opción y su valor están en la misma línea de `args.txt`. Pon cada uno en su propia línea, como arriba. |
 | `game side: installed` | Funcionó. |
 | `game side: GTA isn't running yet; sending it again in 30 s` | Entra al mundo. Lo reintenta solo. |
 | `game side: no answer ... is ps5debug-NG loaded?` | Carga ps5debug-NG y envía el archivo otra vez. |

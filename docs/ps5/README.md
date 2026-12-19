@@ -27,10 +27,12 @@ Test builds from a pull request come from CI instead: the `ps5` workflow's artif
    # the server: address[:port]
    203.0.113.5:30120
    # the server's certificate fingerprint (shown in the server list)
-   --fp 0123abcd...64 hex characters...
-   --name PS5 Player
-   --key ps5.key
-   --exit-after 1800
+   --fp
+   0123abcd...64 hex characters...
+   --name
+   PS5 Player
+   --key
+   ps5.key
    ```
 2. Start the game and load into the world.
 3. Send `sixm-bridge-ps5.elf` to port 9021 with your payload sender.
@@ -57,6 +59,7 @@ Read `/data/sixm-bridge/bridge.log` (over FTP). Also `/data/leonida_loader.log`.
 
 | You see | What it means |
 |---|---|
+| `unknown option ... one item per line` | An option and its value share a line in `args.txt`. Put each on its own line, as above. |
 | `game side: installed` | It worked. |
 | `game side: GTA isn't running yet; sending it again in 30 s` | Load into the world. It tries again by itself. |
 | `game side: no answer ... is ps5debug-NG loaded?` | Load ps5debug-NG, then send the file again. |
