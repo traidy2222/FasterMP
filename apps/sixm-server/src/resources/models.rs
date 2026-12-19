@@ -125,6 +125,13 @@ fn winding_warning(model: &str, part: u16, lod: u8, corners: &[[f32; 6]], faces:
     ))
 }
 
+/// [`winding_warning`] for a named model's part, whose corners may carry a
+/// picture's U and V after place and normal: the winding needs the place.
+fn named_winding_warning(model: &str, index: u16, part: &NamedPart) -> Option<String> {
+    let corners: Vec<[f32; 6]> = part.corners.iter().map(|c| c.get(..6)?.try_into().ok()).collect::<Option<_>>()?;
+    winding_warning(model, index, part.lod, &corners, &part.faces)
+}
+
 fn validated(text: &str) -> Result<Model, String> {
     let model: Model = serde_json::from_str(text).map_err(|e| e.to_string())?;
     let shape: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
@@ -370,7 +377,7 @@ pub(super) fn load(resource: &str, dir: &Path, m: &Manifest, warnings: &mut Vec<
             // Named LODs may be copied to several donor LODs. Warn once per
             // authored part, not once for every copied or blank donor part.
             for (i, part) in n.parts.iter().enumerate() {
-                warnings.extend(winding_warning(p, i as u16, part.lod, &part.corners, &part.faces));
+                warnings.extend(named_winding_warning(p, i as u16, part));
             }
             files.insert(p.clone(), text);
             names.insert(n.name.clone(), key);
@@ -440,6 +447,20 @@ mod tests {
         for f in &mut faces { f.swap(1,2); }
         assert_eq!(closed_signed_volume(&corners, &faces), Some(-1.0));
         assert!(warn(&faces).is_none(), "clockwise");
+        for f in &mut faces { f.swap(1,2); }
+
+        // A pictured named part: U and V after each corner's place and
+        // normal still give the warning.
+        let pictured = NamedPart {
+            lod: 1,
+            picture: Some("models/cube.png".into()),
+            corners: corners.iter().map(|c| [c.as_slice(), &[0.5, 0.5]].concat()).collect(),
+            faces: faces.clone(),
+        };
+        assert!(named_winding_warning("models/cube.model.json", 3, &pictured).unwrap().contains("part 3 LOD 1: faces wind the wrong way"));
+        for f in &mut faces { f.swap(1,2); }
+        let pictured = NamedPart { faces: faces.clone(), ..pictured };
+        assert!(named_winding_warning("models/cube.model.json", 3, &pictured).is_none(), "clockwise");
     }
 
     use super::*;
