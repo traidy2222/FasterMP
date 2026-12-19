@@ -2488,22 +2488,21 @@ do
         end
     end
     do
-        local engine_hp = {}
-        if not game.SetVehicleEngineHealth then
+        local engine_hp, noted = {}, false
+        if not game.SetVehicleEngineHealth and not game.GetVehicleEngineHealth then
             function SetVehicleEngineHealth(veh, health)
+                if not noted then
+                    noted = true
+                    sixm_print("SetVehicleEngineHealth: sixm remembers this per resource only; the game's engine is not changed")
+                end
                 if veh ~= nil and veh ~= 0 then
-                    engine_hp[veh] = math.clamp(tonumber(health) or 1000.0, -4000.0, 1000.0)
+                    local n = tonumber(health)
+                    n = if n and n == n then n else 1000.0
+                    engine_hp[veh] = math.clamp(n, -4000.0, 1000.0)
                 end
             end
-        end
-        if not game.GetVehicleEngineHealth then
             function GetVehicleEngineHealth(veh)
-                if engine_hp[veh] ~= nil then return engine_hp[veh] end
-                if sixm_car and sixm_car.health and in_car(veh) then
-                    local h = sixm_car.health()
-                    if h and h.engine ~= nil then return h.engine * 1000 end
-                end
-                return 1000.0
+                return if engine_hp[veh] ~= nil then engine_hp[veh] else 1000.0
             end
         end
     end

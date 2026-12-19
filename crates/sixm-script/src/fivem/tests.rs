@@ -2650,9 +2650,14 @@ fn vehicle_engine_health_set_and_get() {
         local b = GetVehicleEngineHealth(55)
         SetVehicleEngineHealth(55, -5000)
         local c = GetVehicleEngineHealth(55)
-        GOT = { a, b, c }
+        SetVehicleEngineHealth(55, "nan")
+        local d = GetVehicleEngineHealth(55)
+        SetVehicleEngineHealth(0, 100)
+        SetVehicleEngineHealth(nil, 100)
+        local e = GetVehicleEngineHealth(0)
+        GOT = { a, b, c, d, e }
         "#,
     )
     .unwrap();
-    assert_eq!(vm.eval("return GOT").unwrap(), json!([1000, 250.5, -4000]));
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([1000, 250.5, -4000, 1000, 1000]));
 }
