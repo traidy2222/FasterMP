@@ -2894,7 +2894,7 @@ impl Runtime {
                 // An ended connection ends its resources.
                 let names: Vec<String> = self.running.keys().cloned().collect();
                 for n in names {
-                    self.stop(m, &n);
+                    self.stop_one(m, &n, false);
                 }
                 self.wanted.clear();
                 let _ = drain_local_wanted();
@@ -2910,7 +2910,7 @@ impl Runtime {
                 let names: Vec<String> =
                     self.running.keys().filter(|n| !list.iter().any(|r| &r.name == *n)).cloned().collect();
                 for n in names {
-                    self.stop(m, &n);
+                    self.stop_one(m, &n, false);
                 }
                 self.wanted.clear();
                 for r in list {
