@@ -58,7 +58,7 @@ pub fn runner() -> &'static str {
 const EVENT_KEY_EVERY: Duration = Duration::from_secs(1);
 const EVENT_STALE: Duration = Duration::from_secs(30);
 const EVENT_MAX_KEYS: usize = 256;
-const EVENT_LINE_MAX: usize = 390;
+pub(crate) const EVENT_LINE_MAX: usize = 390;
 
 /// Rate-limit key for an `ev=` line: `(ev=..., car=...)` when a car id is
 /// present so different cars do not hide each other's events; otherwise `ev=...`.
@@ -73,7 +73,7 @@ fn event_key(line: &str) -> String {
 }
 
 /// Trims `line` to at most `max_len` bytes on a space boundary when possible.
-fn cap_event_line(mut line: String, max_len: usize) -> String {
+pub(crate) fn cap_event_line(mut line: String, max_len: usize) -> String {
     if line.len() <= max_len {
         return line;
     }
