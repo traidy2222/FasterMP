@@ -2487,6 +2487,17 @@ do
             return if h then h.body * 1000 else 1000.0
         end
     end
+    do
+        local noted = false
+        if not game.SetVehicleBodyHealth then
+            function SetVehicleBodyHealth()
+                if not noted then
+                    noted = true
+                    sixm_print("SetVehicleBodyHealth: sixm does not set vehicle body health; use SetVehicleFixed to repair")
+                end
+            end
+        end
+    end
 
     -- Doors: FiveM numbers them front left, front right, rear left, rear
     -- right, hood, boot; sixm names them. The car you are in, or a shared

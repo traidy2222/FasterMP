@@ -903,6 +903,7 @@ Only with the [client game bindings](../../mods/sixm/src/fivem.rs). Use returned
 | `SetVehicleFixed` | `veh` | Client. For the car you drive, `car.repair()`, with its limits (standing still, your own car). Another car is left as it is, said once in the console. | `SetVehicleFixed(GetVehiclePedIsIn(PlayerPedId(), false))` |
 | `SetVehicleDeformationFixed` | `veh` | Client. The same as `SetVehicleFixed`: `car.repair()` fixes the body too. | `SetVehicleDeformationFixed(veh)` |
 | `GetVehicleBodyHealth` | `veh` | Client. 0 to 1000 as on FiveM, from `car.health().body`, for the car you are in (any seat); 1000 for any other car, whose body this game can't read. | `if GetVehicleBodyHealth(veh) < 300 then end` |
+| `SetVehicleBodyHealth` | `veh, health` | Client. Void. Does nothing (said once in the console): `GetVehicleBodyHealth` is not changed; use `SetVehicleFixed` to repair. | `SetVehicleBodyHealth(veh, 1000.0)` |
 | `SetVehicleDoorOpen` | `veh, door, loose?, instantly?` | Client. `car.door` with FiveM's numbering, 0 front left, 1 front right, 2 rear left, 3 rear right, 4 hood, 5 boot: for the car you are in, or a shared car by its network ID (`VehToNet`), with `car.door`'s rules (yours to set). Another car is left, said once in the console. | `SetVehicleDoorOpen(veh, 5, false, false)` |
 | `SetVehicleDoorShut` | `veh, door, instantly?` | Client. As `SetVehicleDoorOpen`, shut. | `SetVehicleDoorShut(veh, 5, false)` |
 | `SetVehicleDoorsShut` | `veh, instantly?` | Client. Shuts all six, as `SetVehicleDoorShut`. | `SetVehicleDoorsShut(veh, true)` |
