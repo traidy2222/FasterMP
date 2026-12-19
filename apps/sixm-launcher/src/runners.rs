@@ -409,14 +409,58 @@ pub fn push(out: &mut Vec<Found>, exe: PathBuf, from: &str, extra: Option<PathBu
 pub const VODKA_LAUNCHER: &str = "the VODKA launcher";
 
 /// The VODKA launcher beside `vodka`, if it has Quick Play (`--play`, since
-/// VODKA 0.7.2): it starts the game with the player's saved settings.
-pub fn vodka_quick_play(vodka: &Path) -> Option<PathBuf> {
-    let launcher = vodka.parent()?.join("vodka-launcher.exe");
+/// VODKA 0.7.2) and its saved settings start this very `vodka`, `game` and
+/// mods folder. `--play` takes no paths: it starts what the launcher has
+/// saved, so anything we can't prove the same keeps the direct start.
+/// `roaming` is %APPDATA% (the launcher's settings unless it is portable).
+pub fn vodka_quick_play(
+    vodka: &Path,
+    game: &Path,
+    mods: &Path,
+    roaming: Option<&Path>,
+) -> Option<PathBuf> {
+    let dir = vodka.parent()?;
+    let launcher = dir.join("vodka-launcher.exe");
     let mut bytes = Vec::new();
     File::open(&launcher)
         .and_then(|f| f.take(MARK_LIMIT).read_to_end(&mut bytes))
         .ok()?;
-    (bytes.len() >= 64 * 1024 && memfind(&bytes, b"--play")).then_some(launcher)
+    if bytes.len() < 64 * 1024 || !memfind(&bytes, b"--play") {
+        return None;
+    }
+    // A portable VODKA keeps its settings beside the launcher.
+    let config = if dir.join("vodka-portable.txt").is_file() {
+        dir.join("launcher-config.json")
+    } else {
+        roaming?.join("app.skuza.vodka/launcher-config.json")
+    };
+    let v = crate::json::<Value>(&config).ok()?;
+    let paths = &v["paths"];
+    let text = |k: &str| {
+        paths[k]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+    };
+    // The vodka.exe it starts: the one named, else the one beside it.
+    let exe = text("larpExe").unwrap_or_else(|| dir.join("vodka.exe"));
+    let its_game = text("gameDir")?.join("game_scarlett_master.exe");
+    // Where it loads mods from first: its extra folder, else mods beside vodka.exe.
+    let its_mods = text("modsDir").unwrap_or_else(|| dir.join("mods"));
+    (same_path(&exe, vodka) && same_path(&its_game, game) && same_path(&its_mods, mods))
+        .then_some(launcher)
+}
+
+/// The same file or folder, as Windows compares names: any case, either slash.
+pub fn same_path(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| {
+        p.to_string_lossy()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_lowercase()
+    };
+    a.is_absolute() && b.is_absolute() && norm(a) == norm(b)
 }
 
 /// The VODKA launcher's settings: `launcher-config.json` beside it (portable)
