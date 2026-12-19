@@ -2305,6 +2305,43 @@ mod tests {
     }
 
     #[test]
+    fn carried_weapons_reach_games_that_agreed_on_change_late_join_and_zone_return() {
+        let (_rt, server, addr) = serve();
+        let a = Client::connect(&addr, "Alice", Identity::generate().unwrap()).unwrap();
+        let b = Client::connect(&addr, "Bob", Identity::generate().unwrap()).unwrap();
+        // A game that didn't agree to carried weapons: never told, and can't tell.
+        let old = Client::connect_with_mod_bits(&addr, "Old", Identity::generate().unwrap(), Some(world::SHOVE)).unwrap();
+        let ia = wait_for(&a, |v| v.players.len() == 2).id.unwrap();
+        let ib = wait_for(&b, |v| v.players.len() == 2).id.unwrap();
+        wait_for(&old, |v| v.players.len() == 2);
+        let expect = |client: &Client, who: u32, weapons: &[u32]| {
+            let view = wait_for(client, |v| v.carried.get(&who).map(Vec::as_slice) == Some(weapons));
+            assert_eq!(view.carried.get(&who).map(Vec::as_slice), Some(weapons));
+        };
+        // Sorted, without zeros, each once.
+        assert!(a.carried(vec![22, 0, 11, 22]));
+        expect(&b, ia, &[11, 22]);
+        assert!(!old.carried(vec![5]), "nothing is sent without the feature");
+        // A late joiner gets what is already carried.
+        let c = Client::connect(&addr, "Cara", Identity::generate().unwrap()).unwrap();
+        expect(&c, ia, &[11, 22]);
+        // Another zone hears nothing, and is told again on its way back.
+        assert!(server.handle().set_zone(ib, 5));
+        wait_for(&b, |v| !v.players.contains_key(&ia));
+        assert!(!b.view().carried.contains_key(&ia), "a player gone takes their weapons");
+        assert!(a.carried(vec![33]));
+        expect(&c, ia, &[33]);
+        assert!(server.handle().set_zone(ib, 0));
+        expect(&b, ia, &[33]);
+        // An empty list is a list: nothing carried.
+        assert!(a.carried(vec![]));
+        expect(&b, ia, &[]);
+        old.command("carried_barrier");
+        assert!(event(&old, |e| matches!(e, Event::Notice(t) if t == "this server runs no resources")).is_some());
+        assert!(old.view().carried.is_empty());
+    }
+
+    #[test]
     fn people_left_behind_go_to_whoever_is_by_them() {
         let (_rt, server, addr) = serve();
         let a = Client::connect(&addr, "a", Identity::generate().unwrap()).unwrap();

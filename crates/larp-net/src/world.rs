@@ -2,6 +2,9 @@
 use serde::{Deserialize, Serialize};
 pub const MAP: u32 = 1;
 pub const SHOVE: u32 = 2;
+/// Players' carried weapons ([`crate::proto::ClientMsg::Carried`]): what each
+/// carries, stowed or in hand, so other games' copies wear the same.
+pub const CARRIED_WEAPONS: u32 = 4;
 pub const COMPACT_POSE: u32 = 8;
 /// States without their default fields: [`crate::compact_state`].
 pub const COMPACT_STATE: u32 = 16;
@@ -105,9 +108,10 @@ const ENABLED: u32 = SHOVE
     | STREAM_SOUNDS
     | GESTURES
     | GESTURE_READY
-    | WANTED | VOICE_EFFECTS | BIG_BUNDLES | KEYED_MODELS; // MAP stays off
+    | WANTED | VOICE_EFFECTS | BIG_BUNDLES | KEYED_MODELS | CARRIED_WEAPONS; // MAP stays off
 /// Every feature, MAP too. A new one goes here as well.
-const FEATURES: [u32; 26] = [
+const FEATURES: [u32; 27] = [
+    CARRIED_WEAPONS,
     BIG_BUNDLES,
     KEYED_MODELS,
     MAP,
