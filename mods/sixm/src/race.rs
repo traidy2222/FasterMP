@@ -25,11 +25,13 @@ use larp_mod_api::{Args, Mod, Vector3, natives as n};
 use mlua::Table;
 
 pub(crate) const RESOURCE: &str = "race";
-/// Shared by every resource: the race's own (four, and a start for each saved race) and
-/// `map.marks` (banks, garages and the like on a roleplay server). The game's blip pool
-/// holds hundreds (428 counted in free roam, 2026-12-16), so a server can mark its
-/// places across the whole map; it was 20.
-pub(crate) const MAX_MARKS: usize = 100;
+/// The most marks the game is given for `map.marks`, all resources together (banks,
+/// garages, cameras and the like on a roleplay server), and for the race's own (four,
+/// and a start for each saved race). Each resource has its own share of it
+/// ([`crate::mark_quota`]). The game's blip pool holds hundreds (428 counted in free
+/// roam, 2026-12-16), so a server can mark its places across the whole map; it was 20,
+/// then 100.
+pub(crate) const MAX_MARKS: usize = larp_net::proto::MAP_MARKS_TOTAL as usize;
 /// How often live blips are checked against the game while nothing changes.
 const RECHECK: Duration = Duration::from_millis(500);
 /// `blip_style_objective`: the style the game's own missions give the place
