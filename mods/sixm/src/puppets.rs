@@ -8950,3 +8950,127 @@ fn a_ped_that_will_not_sit_is_placed_then_kept_aboard() {
     assert_eq!(seat_plan(6), (true, true));
     assert_eq!(seat_plan(255), (true, true));
 }
+
+#[cfg(test)]
+mod promote_tests {
+    use super::*;
+    use larp_mod_api::{Api, CommandFn, RawPad, RawRow, ScriptStartFn, TickFn, VERSION, natives as n};
+    use std::{cell::RefCell, ffi::{c_char, c_void}};
+
+    #[derive(Clone, Default)]
+    struct FakeEngine {
+        exists: bool,
+        model: Option<u64>,
+        driver_seat: Option<Guid>,
+    }
+
+    thread_local! {
+        static ENGINE: RefCell<FakeEngine> = RefCell::new(FakeEngine::default());
+    }
+
+    extern "C" fn invoke(hash: u64, _args: *const u64, _nargs: u32, out: *mut u64) -> bool {
+        ENGINE.with_borrow(|e| {
+            let mut words = [0u64; 4];
+            let ok = match hash {
+                n::DOES_ENTITY_EXIST => { words[0] = u64::from(e.exists); true }
+                n::GET_ENTITY_MODEL => match e.model {
+                    Some(m) => { words[0] = m; true }
+                    None => false,
+                },
+                n::IS_VEHICLE_SEAT_FREE => { words[0] = u64::from(e.driver_seat.is_none()); true }
+                n::GET_PED_IN_VEHICLE_SEAT => match e.driver_seat {
+                    Some(g) => { words[0] = g.low; words[1] = g.high; true }
+                    None => false,
+                },
+                _ => false,
+            };
+            if ok {
+                unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), out, 4); }
+            }
+            ok
+        })
+    }
+
+    macro_rules! unused {
+        ($name:ident($($arg:ident: $ty:ty),*) -> $result:ty) => {
+            extern "C" fn $name($($arg: $ty),*) -> $result { unreachable!("unexpected host callback") }
+        };
+    }
+    unused!(log(_module: *const c_char, _text: *const c_char) -> ());
+    unused!(register(_tick: TickFn, _user: *mut c_void) -> ());
+    unused!(key(_key: u32) -> bool);
+    extern "C" fn native(_hash: u64) -> bool { false }
+    unused!(ticks() -> u64);
+    unused!(command(_name: *const c_char, _command: CommandFn, _user: *mut c_void) -> ());
+    unused!(reply(_text: *const c_char) -> ());
+    unused!(panel(_surface: u32, _columns: u16, _rows: *const RawRow, _count: u32) -> bool);
+    unused!(hide(_surface: u32) -> ());
+    unused!(notify(_text: *const c_char, _ms: u32) -> ());
+    unused!(toggle(_on: bool) -> ());
+    unused!(pad(_out: *mut RawPad) -> bool);
+    unused!(data() -> *const c_char);
+    unused!(seconds() -> f64);
+    unused!(script(_filter: ScriptStartFn, _user: *mut c_void) -> ());
+    unused!(typed(_out: *mut u32, _max: u32) -> u32);
+    static API: Api = Api {
+        size: std::mem::size_of::<Api>() as u32, version: VERSION, log, on_tick: register,
+        invoke, key_pressed: key, key_down: key, native_exists: native, tick_count: ticks,
+        on_command: command, reply, show_panel: panel, hide_panel: hide, notify,
+        capture_input: toggle, pad, pad_pressed: key, data_dir: data, on_unload: register,
+        seconds, on_script_start: script, bare_content: toggle, want_text: toggle, typed,
+    };
+
+    #[test]
+    fn promote_driver_car_covers_pending_creation_driver_match_missing_handle_and_same_model_guard() {
+        let m = Mod::new(&API, "promote-driver-car").unwrap();
+        let pid = 42;
+        let obj_id = 700;
+        let model = 0xDEAD_BEEF;
+        let ped = Guid { low: 1, high: 10 };
+        let car = Guid { low: 2, high: 20 };
+        let wrong_ped = Guid { low: 3, high: 30 };
+
+        let mut p = Puppet::new();
+        p.ped = Slot::Have { guid: ped, model: 1 };
+        p.vehicle = Slot::Have { guid: car, model };
+        puppets().by_player.insert(pid, p);
+        awaited().retain(|w| w.key != VehicleKey::Player(pid) && w.key != VehicleKey::Shared(obj_id));
+
+        assert!(matches!(promote_driver_car(&m, pid, obj_id, model, false), Err(())));
+
+        ENGINE.with_borrow_mut(|e| *e = FakeEngine { exists: true, model: Some(model), driver_seat: Some(wrong_ped) });
+        assert!(matches!(promote_driver_car(&m, pid, obj_id, model, true), Err(())));
+
+        ENGINE.with_borrow_mut(|e| e.exists = false);
+        assert!(matches!(promote_driver_car(&m, pid, obj_id, model, true), Ok(None)));
+        assert!(matches!(puppets().by_player[&pid].vehicle, Slot::None));
+
+        puppets().by_player.get_mut(&pid).unwrap().vehicle = Slot::Have { guid: car, model };
+        ENGINE.with_borrow_mut(|e| *e = FakeEngine { exists: true, model: Some(model), driver_seat: Some(ped) });
+        let promoted = promote_driver_car(&m, pid, obj_id, model, true);
+        assert!(matches!(promoted, Ok(Some(Slot::Have { guid, model: m2 })) if guid == car && m2 == model));
+        assert!(matches!(puppets().by_player[&pid].vehicle, Slot::None));
+        assert_eq!(puppets().by_player[&pid].riding, Some(car));
+
+        let now = Instant::now();
+        puppets().by_player.get_mut(&pid).unwrap().vehicle = Slot::Asked {
+            model, at: Vector3::default(), before: None, since: now,
+        };
+        awaited().push(Awaited {
+            probe: vehicle_binding::ProbeState::new(now),
+            key: VehicleKey::Player(pid),
+            model,
+            at: Vector3::default(),
+            since: now,
+            before: None,
+            direct: None,
+        });
+        let pending = promote_driver_car(&m, pid, obj_id, model, true);
+        assert!(matches!(pending, Ok(Some(Slot::Asked { model: m2, .. })) if m2 == model));
+        assert!(awaited().iter().any(|w| w.key == VehicleKey::Shared(obj_id)));
+        assert!(!awaited().iter().any(|w| w.key == VehicleKey::Player(pid)));
+
+        awaited().retain(|w| w.key != VehicleKey::Shared(obj_id));
+        puppets().by_player.remove(&pid);
+    }
+}
