@@ -2305,15 +2305,20 @@ if game.GetModelDimensions then
     end
 end
 do
-    local max_speeds = {}
-    if not game.SetEntityMaxSpeed then
+    -- Per-resource fallback when the host has no max-speed bindings; does not limit speed in the game.
+    local max_speeds, noted = {}, false
+    if not game.SetEntityMaxSpeed and not game.GetEntityMaxSpeed then
         function SetEntityMaxSpeed(e, speed)
+            if not noted then
+                noted = true
+                sixm_print("SetEntityMaxSpeed: sixm remembers this per resource only; entity speed is not limited in the game")
+            end
             if e ~= nil and e ~= 0 then
-                max_speeds[e] = math.max(0.0, tonumber(speed) or 0.0)
+                local n = tonumber(speed)
+                n = if n and n == n then n else 0.0
+                max_speeds[e] = math.max(0.0, n)
             end
         end
-    end
-    if not game.GetEntityMaxSpeed then
         function GetEntityMaxSpeed(e)
             return max_speeds[e] or 0.0
         end
