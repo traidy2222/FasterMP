@@ -845,6 +845,10 @@ Only with the [client game bindings](../../mods/sixm/src/fivem.rs). Use returned
 | `SetBlipColour` | `id, colour` | Unsupported colour table; no change. | `SetBlipColour(id, 1)` |
 | `SetBlipAlpha` | `id, alpha` | Unsupported transparency; no change. | `SetBlipAlpha(id, 128)` |
 | `IsPauseMenuActive` | none | Boolean title overlay state. | `IsPauseMenuActive()` |
+| `GetClockHours` | none | The game's hour of day, 0 to 23: the server's clock (`world.get().hour`) on a server, 0 if the game can't say. | `if GetClockHours() >= 22 then end` |
+| `GetClockMinutes` | none | The game's minute, 0 to 59, 0 if the game can't say. | `GetClockMinutes()` |
+| `GetClockSeconds` | none | The game's second, 0 to 59, 0 if the game can't say. | `GetClockSeconds()` |
+| `GetClockDayOfWeek` | none | The game's day of the week, 0 (Sunday) to 6, 0 if the game can't say. | `GetClockDayOfWeek()` |
 | `GetGamePool` | `name` | Handle list within 424 m for CVehicle or CPed. CObject and unknown pools empty. | `GetGamePool("CPed")` |
 | `FindFirstVehicle` | none | Snapshot cursor and first handle or 0. Object pool empty. | `FindFirstVehicle()` |
 | `FindFirstPed` | none | Snapshot cursor and first handle or 0. Object pool empty. | `FindFirstPed()` |
