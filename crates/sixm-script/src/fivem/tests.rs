@@ -2696,6 +2696,17 @@ fn point_in_angled_area_checks_width_length_and_optional_z() {
 }
 
 #[test]
+fn delete_vehicle_and_delete_ped_forward_cleanly() {
+    let (vm, _) = vm_with("del", false, &Info::default(), None, |vm, _| {
+        vm.load(
+            "mocks",
+            "DEL = {}; __fivem.game = { PlayerPedId = function() return 1 end, DeleteEntity = function(e) table.insert(DEL, e) end }",
+        )
+        .unwrap();
+    });
+    vm.load_fivem("del.lua", "DeleteVehicle(101); DeletePed(202)").unwrap();
+    assert_eq!(vm.eval("return DEL").unwrap(), json!([101, 202]));
+
 fn flush_resource_kvp_is_callable_after_nosync_writes() {
     let store: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, String>>> = Default::default();
     let s1 = store.clone();
