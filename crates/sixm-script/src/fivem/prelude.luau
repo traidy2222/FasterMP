@@ -2393,24 +2393,29 @@ do
     if sixm_screen and sixm_screen.effect and sixm_screen.effect_stop then
         -- Kept by the name as the host hashes it (case doesn't count), so
         -- "Rampage" and "rampage" are the one effect here as on the screen.
-        local runs, last = {}, 0
+        -- A timed effect keeps its end time with it, and one frame handler
+        -- ends those that are due: no timer each, so a start again, a stop
+        -- or stopping them all replaces or drops that end with the effect,
+        -- and nothing runs out of timers.
+        local runs = {}
         local function key(name) return if raw_type(name) == "string" then string.lower(name) else nil end
         local function play(name, ms, looped)
             if raw_type(name) ~= "string" or name == "" then return end
             if sixm_screen.effect(name) == false then return end
-            last += 1
-            local run, k = last, key(name)
-            runs[k] = run
             ms = tonumber(ms) or 0
-            if ms > 0 and not (looped == true or looped == 1) then
-                Citizen.SetTimeout(ms, function()
-                    if runs[k] == run then
-                        runs[k] = nil
-                        sixm_screen.effect_stop(name)
-                    end
-                end)
-            end
+            local timed = ms > 0 and not (looped == true or looped == 1)
+            runs[key(name)] = { name = name, ends = if timed then GetGameTimer() + ms else nil }
         end
+        sixm_on("tick", function()
+            if next(runs) == nil then return end
+            local now = GetGameTimer()
+            for k, run in next, runs do
+                if run.ends and now >= run.ends then
+                    runs[k] = nil
+                    sixm_screen.effect_stop(run.name)
+                end
+            end
+        end)
         local function stop(name)
             if raw_type(name) ~= "string" then return end
             runs[key(name)] = nil

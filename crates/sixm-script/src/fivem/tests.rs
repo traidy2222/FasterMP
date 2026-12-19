@@ -1873,6 +1873,18 @@ fn screen_effects_and_filters_go_through_sixms_screen() {
     vm.load("t", "AnimpostfxStop('GLOW')").unwrap();
     assert_eq!(vm.eval("return { AnimpostfxIsRunning('glow'), AnimpostfxIsRunning('Glow') }").unwrap(), json!([false, false]));
 
+    // Refreshed a thousand times, a long effect takes no timers: the
+    // resource's own still run. A timed effect ends with no timer at all.
+    said.borrow_mut().clear();
+    vm.load_fivem("t", "for _ = 1, 1000 do AnimpostfxPlay('Long', 600000, false) end fired = false Citizen.SetTimeout(5, function() fired = true end)").unwrap();
+    assert!(run_for(&vm, 40).is_empty());
+    assert_eq!(vm.eval("return { fired, AnimpostfxIsRunning('Long') }").unwrap(), json!([true, true]));
+    vm.load_fivem("t", "local set = Citizen.SetTimeout Citizen.SetTimeout = function() error('no timers') end AnimpostfxPlay('Short', 5, false) Citizen.SetTimeout = set").unwrap();
+    assert!(run_for(&vm, 40).is_empty());
+    assert!(said_after_last_play(&said, "Short"), "ended on time");
+    assert_eq!(vm.eval("return AnimpostfxIsRunning('Short')").unwrap(), json!(false));
+    vm.load("t", "AnimpostfxStopAll()").unwrap();
+
     // One the host doesn't take isn't running, and a refused filter leaves
     // the strength on the one before it.
     said.borrow_mut().clear();
