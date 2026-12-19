@@ -2305,15 +2305,17 @@ if game.GetModelDimensions then
     end
 end
 do
-    local hidden = {}
-    if not game.SetEntityVisible then
+    local hidden, noted = {}, false
+    if not game.SetEntityVisible and not game.IsEntityVisible then
         function SetEntityVisible(e, toggle)
-            if e ~= nil then
+            if not noted then
+                noted = true
+                sixm_print("SetEntityVisible: sixm remembers visibility per resource only; nothing changes in the game")
+            end
+            if e ~= nil and e ~= 0 then
                 hidden[e] = if (toggle == false or toggle == 0) then true else nil
             end
         end
-    end
-    if not game.IsEntityVisible then
         function IsEntityVisible(e)
             return not hidden[e]
         end

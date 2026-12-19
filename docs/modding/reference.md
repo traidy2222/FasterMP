@@ -874,8 +874,8 @@ Only with the [client game bindings](../../mods/sixm/src/fivem.rs). Use returned
 | `GetEntityRoll` | `e` | Rotation y in degrees. | `GetEntityRoll(e)` |
 | `GetEntitySpeed` | `e` | Scalar game speed. | `GetEntitySpeed(e)` |
 | `GetEntityVelocity` | `e` | Velocity vector3. | `GetEntityVelocity(e)` |
-| `SetEntityVisible` | `e, toggle, unk?` | Client. Sets entity visibility (`false` or `0` hides). | `SetEntityVisible(e,false,false)` |
-| `IsEntityVisible` | `e` | Client. True if entity is visible (defaults to `true`). | `IsEntityVisible(e)` |
+| `SetEntityVisible` | `e, toggle, unk?` | Client. Does nothing in the game (said once in the console); only remembered for this resource's own `IsEntityVisible`. | `SetEntityVisible(e,false,false)` |
+| `IsEntityVisible` | `e` | Client. Returns whether `e` is marked visible in this resource (`true` if unset), not the game's drawing state. | `IsEntityVisible(e)` |
 | `GetEntityForwardVector` | `e` | Forward vector3. | `GetEntityForwardVector(e)` |
 | `GetEntityHealth` | `e` | Integer health. | `GetEntityHealth(e)` |
 | `GetEntityMaxHealth` | `e` | Integer maximum health the game gives the entity; 0 for no entity. | `GetEntityHealth(e) / GetEntityMaxHealth(e)` |
